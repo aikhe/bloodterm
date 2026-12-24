@@ -63,9 +63,16 @@ if (Test-Path -LiteralPath $target) {
 }
 Rename-Item -LiteralPath $new "bloodterm.exe"
 
+# The taskbar remembers a shortcut's picture by the name of its icon file, so a new icon gets a new name.
+$iconHash = (Get-FileHash (Join-Path $root "assets\bloodterm.ico")).Hash.Substring(0, 8).ToLower()
+$icon = Join-Path $InstallDir "bloodterm-$iconHash.ico"
+Get-ChildItem $InstallDir -Filter "bloodterm-*.ico" | Where-Object FullName -ne $icon | Remove-Item -Force -ErrorAction SilentlyContinue
+[IO.File]::WriteAllBytes($icon, $ico)
+
 $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $StartMenu "Bloodterm.lnk"))
 $shortcut.TargetPath = $target
 $shortcut.WorkingDirectory = $env:USERPROFILE
+$shortcut.IconLocation = "$icon,0"
 $shortcut.Save()
 
 # Windows search keeps its own picture of each app and never renews it, so an update would show the old icon.

@@ -8,9 +8,9 @@ subprocess.run([os.environ['BROWSER_EXE'],'--headless=new','--disable-gpu','--al
 im=Image.open(out).convert('RGBA'); print(im.size)
 for i,f in enumerate(fs): im.crop((i%C*S,i//C*S,i%C*S+S,i//C*S+S)).save(f[:-4]+'.png')
 
-# Smaller sizes use simpler art so the drop stays clear.
+# Smaller sizes use simpler art so the drop stays clear. Windows search shrinks the 96 px one to about 30 px.
 ASSETS=os.path.join(H,'..','..','..','assets')
-SIZES={256:'app',128:'app',96:'app',64:'app',48:'app-small',40:'app-small',32:'app-small',24:'app-small',20:'app-small',16:'app-tiny'}
+SIZES={256:'app',128:'app',96:'app-small',64:'app-small',48:'app-small',40:'app-small',32:'app-small',24:'app-small',20:'app-small',16:'app-tiny'}
 imgs=[Image.open(f'{H}/out/{n}.png').resize((z,z),Image.LANCZOS) for z,n in SIZES.items()]
 imgs[0].save(ASSETS+'/bloodterm.ico',sizes=[(z,z) for z in SIZES],append_images=imgs[1:])
 shutil.copy(H+'/out/app.svg',ASSETS+'/bloodterm.svg')
