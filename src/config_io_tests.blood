@@ -159,13 +159,14 @@ test "cio_default_config_path and cio_ghostty_config_path follow platform preced
         assert from_home == .Some("/tmp/home-demo/.config/bloodterm/config.toml")
 
         let appdata_vars: Vec<(str, str)> = [
+            ("HOME", "/tmp/home-demo"),
             ("APPDATA", "C:\\Users\\demo\\AppData\\Roaming"),
         ]
         let from_appdata: Option<str> = provide { CiotEnv(appdata_vars) } { cio_default_config_path() }
         let want_appdata: Option<str> = if std.os.target() is .Windows {
             .Some("C:\\Users\\demo\\AppData\\Roaming\\bloodterm\\config.toml")
         } else {
-            .None
+            .Some("/tmp/home-demo/.config/bloodterm/config.toml")
         }
         assert from_appdata == want_appdata
 

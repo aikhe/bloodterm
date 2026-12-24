@@ -217,19 +217,19 @@ priv fn cfg_clone(cfg: BtConfig) -> BtConfig {
     }
 }
 
-/// Resolves the default `bloodterm` config file path from `XDG_CONFIG_HOME`, `HOME`, or (on Windows)
-/// `APPDATA`.
+/// Resolves the default `bloodterm` config file path from `XDG_CONFIG_HOME`, `APPDATA` (on Windows),
+/// or `HOME`. `APPDATA` comes first because Git Bash also sets `HOME`.
 priv fn cio_default_config_path() -> Option<str> needs { std.sys.Env } {
     if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
         return .Some(cio_join_rel(xdg, "bloodterm/config.toml", '/'))
-    }
-    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
-        return .Some(cio_join_rel(home, ".config/bloodterm/config.toml", '/'))
     }
     if std.os.target() is .Windows {
         if std.sys.Env.var_non_empty("APPDATA") is .Some(appdata) {
             return .Some(cio_join_rel(appdata, "bloodterm\\config.toml", '\\'))
         }
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return .Some(cio_join_rel(home, ".config/bloodterm/config.toml", '/'))
     }
     .None
 }
