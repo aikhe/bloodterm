@@ -19,6 +19,7 @@ test "cfg_default sets expected field defaults and field scopes" {
     assert cfg.scrollback_lines == 10000u64
     assert cfg.shell_integration
     assert cfg.confirm_close
+    assert !cfg.persist_sessions
     assert !cfg.copy_on_select
     assert cfg.clipboard_write == BtClipboardPolicy.Allow
     assert cfg.bell_visual
@@ -29,13 +30,14 @@ test "cfg_default sets expected field defaults and field scopes" {
 
     assert cfg_field_scope("scrollback_lines") == BtConfigScope.NewPane
     assert cfg_field_scope("shell_integration") == BtConfigScope.NewPane
+    assert cfg_field_scope("persist_sessions") == BtConfigScope.NextLaunch
     assert cfg_field_scope("theme") == BtConfigScope.Live
     assert cfg_field_scope("font_size") == BtConfigScope.Live
     assert cfg_field_scope("keys") == BtConfigScope.Live
 }
 
 test "cfg_parse_toml parses valid config including int-for-float, enums, features, and keys" {
-    let src: str = "theme = \"Gruvbox\"\nfont_family = \"JetBrains Mono\"\nfont_size = 14\nline_height = 1.25\ncell_width = 0.95\nfont_features = [\"-calt\", \"ss01\"]\npadding_x = 8\npadding_y = 6.5\nbackground_opacity = 0.1\nglass = true\nunfocused_split_opacity = 1\noption_as_alt = \"Left\"\nscrollback_lines = 50000\nshell_integration = false\nconfirm_close = false\ncopy_on_select = true\nclipboard_write = \"Ask\"\nbell_visual = false\nbell_haptic = false\ncursor_blink = false\nquick_terminal_hotkey = \"ctrl+grave\"\n\n[keys]\n\"shift+enter\" = \"text:\\\\x1b\\\\r\"\nf1 = \"toggle_fullscreen\"\n"
+    let src: str = "theme = \"Gruvbox\"\nfont_family = \"JetBrains Mono\"\nfont_size = 14\nline_height = 1.25\ncell_width = 0.95\nfont_features = [\"-calt\", \"ss01\"]\npadding_x = 8\npadding_y = 6.5\nbackground_opacity = 0.1\nglass = true\nunfocused_split_opacity = 1\noption_as_alt = \"Left\"\nscrollback_lines = 50000\nshell_integration = false\nconfirm_close = false\npersist_sessions = true\ncopy_on_select = true\nclipboard_write = \"Ask\"\nbell_visual = false\nbell_haptic = false\ncursor_blink = false\nquick_terminal_hotkey = \"ctrl+grave\"\n\n[keys]\n\"shift+enter\" = \"text:\\\\x1b\\\\r\"\nf1 = \"toggle_fullscreen\"\n"
     match cfg_parse_toml(src) {
         .Ok(load) => {
             assert load.warnings.len() == 0u64
@@ -55,6 +57,7 @@ test "cfg_parse_toml parses valid config including int-for-float, enums, feature
             assert load.config.scrollback_lines == 50000u64
             assert !load.config.shell_integration
             assert !load.config.confirm_close
+            assert load.config.persist_sessions
             assert load.config.copy_on_select
             assert load.config.clipboard_write == BtClipboardPolicy.Ask
             assert !load.config.bell_visual

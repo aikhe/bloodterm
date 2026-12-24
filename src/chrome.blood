@@ -96,6 +96,7 @@ priv enum BtMsg {
     ToggleCopyOnSelect,
     CycleClipboardWrite,
     ToggleConfirmClose,
+    TogglePersistSessions,
     ToggleBellVisual,
     ToggleBellHaptic,
     PickFontPreset(u64),
@@ -120,6 +121,22 @@ priv struct BtPaneEntry {
     is_remote: bool,
     notif_buf: Vec<DmNotifPending>,
     a11y_tracker: DmA11yTracker,
+    is_hosted: bool = false,
+    session_id: u64 = 0u64,
+    pending_spawn_req: u64 = 0u64,
+    in_snapshot: bool = false,
+    was_exited_before_attach: bool = false,
+    pending_ack_exit: bool = false,
+    exit_acked: bool = false,
+    needs_resize_after_snapshot: bool = false,
+    spawn_cwd: str = "",
+    spawn_cmd: str = "",
+    spawn_allow_cwd_fallback: bool = false,
+    spawned_rows: u16 = 0u16,
+    spawned_cols: u16 = 0u16,
+    spawned_px_w: u32 = 0u32,
+    spawned_px_h: u32 = 0u32,
+    pending_input: Vec<u8> = [],
 }
 
 priv struct BtWinModel {
@@ -1648,6 +1665,9 @@ priv fn bt_settings_behavior(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg
         v.col("rows", ch_group_box(mut v, pal)) { mut v =>
             ch_settings_toggle(mut v, "confirm_close", pal, "Confirm before closing active sessions",
                 m.cfg.confirm_close, .ToggleConfirmClose)
+            ch_inset_divider(mut v, "before_persist", pal)
+            ch_settings_toggle(mut v, "persist_sessions", pal, "Keep sessions running after closing (next launch)",
+                m.cfg.persist_sessions, .TogglePersistSessions)
         }
     }
     v.col("bell", ui.Box.col(8.0)) { mut v =>

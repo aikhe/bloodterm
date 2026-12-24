@@ -683,7 +683,7 @@ priv fn sh_spawn_session(
     let is_win: bool = std.os.target() is .Windows
     let prog: str = ""
     let args: Vec<str> = Vec.new<str>()
-    let extra_env: Vec<(str, str)> = Vec.new<(str, str)>()
+    let staged_env: Vec<(str, str)> = Vec.new<(str, str)>()
     let raw_win_args: Option<str> = .None
 
     if sh_should_use_shell_integration(req.program, req.args.len()) {
@@ -693,29 +693,51 @@ priv fn sh_spawn_session(
             req.program.clone()
         }
         let shell_cmd: std.sys.Command = dm_local_shell_command(shell, "", is_win)
-        let (staged_env, hook) = sh_stage_shell_env(shell, host.env.integration_root, is_win)
+        let (s_env, hook) = sh_stage_shell_env(shell, host.env.integration_root, is_win)
         bt_apply_shell_integration_args(mut shell_cmd, shell, "", is_win, false, hook)
         prog = shell_cmd.program.clone()
         args = move shell_cmd.args
         raw_win_args = shell_cmd.raw_win_args.clone()
-        extra_env = move staged_env
+        staged_env = move s_env
     } else {
         prog = req.program.clone()
-        let ai: u64 = 0u64
-        while ai < req.args.len() {
-            args.push(req.args[ai].clone())
-            ai += 1u64
+        let base: str = dm_shell_basename(prog)
+        let is_win_cmd_exec: bool = is_win
+            && (std.text.eq_ignore_ascii_case(base, "cmd")
+                || std.text.eq_ignore_ascii_case(base, "cmd.exe"))
+            && req.args.len() == 4u64
+            && std.text.eq_ignore_ascii_case(req.args[0u64], "/d")
+            && std.text.eq_ignore_ascii_case(req.args[1u64], "/s")
+            && std.text.eq_ignore_ascii_case(req.args[2u64], "/c")
+        if is_win_cmd_exec {
+            let cmd_obj: std.sys.Command = std.sys.Command.win_shell(prog, req.args[3u64])
+            args = move cmd_obj.args
+            raw_win_args = cmd_obj.raw_win_args.clone()
+        } else {
+            let ai: u64 = 0u64
+            while ai < req.args.len() {
+                args.push(req.args[ai].clone())
+                ai += 1u64
+            }
         }
-        extra_env = [
+        staged_env = [
             ("TERM_PROGRAM", "Bloodterm"),
             ("TERM_PROGRAM_VERSION", VERSION_TRIPLE),
         ]
     }
 
+    // Apply the window's environment before host-staged integration variables so fresh window
+    // variables win over the host's copy without clobbering BLOODTERM_PS_HOOK or TERM_PROGRAM.
+    let extra_env: Vec<(str, str)> = Vec.with_capacity<(str, str)>(req.env.len() + staged_env.len())
     let ei: u64 = 0u64
     while ei < req.env.len() {
         extra_env.push((req.env[ei].key.clone(), req.env[ei].value.clone()))
         ei += 1u64
+    }
+    let si: u64 = 0u64
+    while si < staged_env.len() {
+        extra_env.push((staged_env[si].0.clone(), staged_env[si].1.clone()))
+        si += 1u64
     }
 
     let grid_sz: vt.GridSize = vt.GridSize.new(req.size.rows.to_u64(), req.size.cols.to_u64())

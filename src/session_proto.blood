@@ -9,16 +9,19 @@
 /// - Bytes `5..5 + payload_len`: message payload.
 ///
 /// Total wire frame size is `5 + payload_len` bytes and MUST NOT exceed `SP_MAX_FRAME_LEN`
-/// (1 MiB = 1,048,576 bytes), so `payload_len <= SP_MAX_PAYLOAD_LEN` (1,048,571 bytes).
-/// Larger `Input`, `Output`, and `Snapshot` payloads are split across multiple frames.
+/// (4 MiB + 13 bytes = 4,194,317 bytes, large enough for one 4 MiB `Input` frame), so
+/// `payload_len <= SP_MAX_PAYLOAD_LEN` (4,194,312 bytes). Host `Output` and `Snapshot` pieces
+/// remain capped within `SP_MAX_HOST_FRAME_LEN` (1 MiB).
 namespace bloodterm
 
 pub const SP_PROTOCOL_VERSION: u32 = 1u32
 pub const SP_HEADER_LEN: u64 = 5u64
-pub const SP_MAX_FRAME_LEN: u64 = 1_048_576u64
+pub const SP_MAX_HOST_FRAME_LEN: u64 = 1_048_576u64
+pub const SP_MAX_INPUT_CHUNK: u64 = 4_194_304u64
+pub const SP_MAX_FRAME_LEN: u64 = SP_HEADER_LEN + 8u64 + SP_MAX_INPUT_CHUNK
 pub const SP_MAX_PAYLOAD_LEN: u64 = SP_MAX_FRAME_LEN - SP_HEADER_LEN
-pub const SP_MAX_DATA_CHUNK: u64 = SP_MAX_PAYLOAD_LEN - 8u64
-pub const SP_MAX_SNAPSHOT_CHUNK: u64 = SP_MAX_PAYLOAD_LEN - 9u64
+pub const SP_MAX_DATA_CHUNK: u64 = SP_MAX_HOST_FRAME_LEN - SP_HEADER_LEN - 8u64
+pub const SP_MAX_SNAPSHOT_CHUNK: u64 = SP_MAX_HOST_FRAME_LEN - SP_HEADER_LEN - 9u64
 
 pub const SP_MAX_ARGS: u64 = 1024u64
 pub const SP_MAX_ENV_VARS: u64 = 1024u64
@@ -91,6 +94,7 @@ pub struct SpSessionInfo {
     pub title: str,
     pub size: SpTermSize,
     pub state: SpSessionState,
+    pub attached: bool = false,
 }
 
 /// Typed failure reason carried by `SpHostMsg.Failed`.
@@ -280,7 +284,7 @@ priv fn sp_finish_frame(mut out: std.bytes.Bytes, start: u64) -> Result<(), SpEr
     .Ok(())
 }
 
-priv fn sp_encode_stream_chunks(tag: u8, session_id: u64, data: [u8], mut out: std.bytes.Bytes) {
+priv fn sp_encode_stream_chunks(tag: u8, session_id: u64, data: [u8], max_chunk: u64, mut out: std.bytes.Bytes) {
     let total: u64 = data.len()
     if total == 0u64 {
         out.reserve(SP_HEADER_LEN + 8u64)
@@ -289,12 +293,12 @@ priv fn sp_encode_stream_chunks(tag: u8, session_id: u64, data: [u8], mut out: s
         out.push_u64_le(session_id)
         return
     }
-    let frames: u64 = (total + SP_MAX_DATA_CHUNK - 1u64) / SP_MAX_DATA_CHUNK
+    let frames: u64 = (total + max_chunk - 1u64) / max_chunk
     out.reserve(total + frames * (SP_HEADER_LEN + 8u64))
     let off: u64 = 0u64
     while off < total {
         let rem: u64 = total - off
-        let take: u64 = if rem > SP_MAX_DATA_CHUNK { SP_MAX_DATA_CHUNK } else { rem }
+        let take: u64 = if rem > max_chunk { max_chunk } else { rem }
         out.push_u32_le((8u64 + take).to_u32())
         out.push_byte(tag)
         out.push_u64_le(session_id)
@@ -303,15 +307,16 @@ priv fn sp_encode_stream_chunks(tag: u8, session_id: u64, data: [u8], mut out: s
     }
 }
 
-/// Encodes raw shell output bytes into one or more `Output` frames directly into `out`,
-/// avoiding intermediate copies on the typing latency path.
+/// Encodes raw shell output bytes into one or more `Output` frames (<= 1 MiB each) directly into
+/// `out`, avoiding intermediate copies on the typing latency path.
 pub fn sp_encode_output_chunks(session_id: u64, data: [u8], mut out: std.bytes.Bytes) {
-    sp_encode_stream_chunks(SP_TAG_OUTPUT, session_id, data, mut out)
+    sp_encode_stream_chunks(SP_TAG_OUTPUT, session_id, data, SP_MAX_DATA_CHUNK, mut out)
 }
 
-/// Encodes raw client input bytes into one or more `Input` frames directly into `out`.
+/// Encodes raw client input bytes into one or more `Input` frames (up to 4 MiB each so any paste
+/// that fits the shell's 4 MiB queue travels as one atomic message) directly into `out`.
 pub fn sp_encode_input_chunks(session_id: u64, data: [u8], mut out: std.bytes.Bytes) {
-    sp_encode_stream_chunks(SP_TAG_INPUT, session_id, data, mut out)
+    sp_encode_stream_chunks(SP_TAG_INPUT, session_id, data, SP_MAX_INPUT_CHUNK, mut out)
 }
 
 /// Encodes raw snapshot bytes into one or more `Snapshot` frames directly into `out`,
@@ -479,6 +484,7 @@ pub fn sp_encode_host(msg: SpHostMsg, mut out: std.bytes.Bytes) -> Result<(), Sp
                         out.push_u32_le(code.to_u32())
                     },
                 }
+                out.push_byte(if sessions[i].attached { 1u8 } else { 0u8 })
                 if out.len() - start - SP_HEADER_LEN > SP_MAX_PAYLOAD_LEN {
                     let over: u64 = out.len() - start - SP_HEADER_LEN
                     out.truncate(mark)
@@ -724,8 +730,8 @@ priv fn sp_decode_host_payload(tag: u8, payload: [u8]) -> Result<SpHostMsg, SpEr
             if count > SP_MAX_SESSIONS {
                 return .Err(.CountTooLarge { count, max: SP_MAX_SESSIONS })
             }
-            // Minimum encoded size per SpSessionInfo: 8(id) + 4(folder) + 4(title) + 12(size) + 1(state) = 29B.
-            if count * 29u64 > r.remaining() {
+            // Minimum encoded size per SpSessionInfo: 8(id) + 4(folder) + 4(title) + 12(size) + 1(state) + 1(attached) = 30B.
+            if count * 30u64 > r.remaining() {
                 return .Err(.TruncatedPayload)
             }
             let sessions: Vec<SpSessionInfo> = Vec.with_capacity<SpSessionInfo>(count)
@@ -743,7 +749,8 @@ priv fn sp_decode_host_payload(tag: u8, payload: [u8]) -> Result<SpHostMsg, SpEr
                 } else {
                     return .Err(.InvalidTag { raw: state_tag })
                 }
-                sessions.push(SpSessionInfo { id, folder, title, size, state })
+                let attached: bool = sp_read_bool(mut r)?
+                sessions.push(SpSessionInfo { id, folder, title, size, state, attached })
                 i += 1u64
             }
             sp_expect_eof(r)?

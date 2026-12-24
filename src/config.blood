@@ -11,6 +11,7 @@ priv const CFG_GHOSTTY_BYTES_PER_LINE: u64 = 80u64
 priv enum BtConfigScope {
     Live,
     NewPane,
+    NextLaunch,
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -43,6 +44,7 @@ priv struct BtConfig {
     scrollback_lines: u64 = 10000u64,
     shell_integration: bool = true,
     confirm_close: bool = true,
+    persist_sessions: bool = false,
     copy_on_select: bool = false,
     clipboard_write: BtClipboardPolicy = .Allow,
     bell_visual: bool = true,
@@ -67,7 +69,9 @@ priv fn cfg_default() -> BtConfig {
 
 /// Returns when a change to the given configuration field takes effect.
 priv fn cfg_field_scope(path: str) -> BtConfigScope {
-    if path == "scrollback_lines" || path == "shell_integration" {
+    if path == "persist_sessions" {
+        .NextLaunch
+    } else if path == "scrollback_lines" || path == "shell_integration" {
         .NewPane
     } else {
         .Live
@@ -279,6 +283,9 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
         },
         "confirm_close" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
             cfg.confirm_close = v
+        },
+        "persist_sessions" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
+            cfg.persist_sessions = v
         },
         "copy_on_select" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
             cfg.copy_on_select = v
@@ -890,6 +897,7 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         scrollback_lines,
         shell_integration,
         confirm_close,
+        persist_sessions,
         copy_on_select,
         clipboard_write,
         bell_visual,
@@ -914,6 +922,7 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         scrollback_lines: d_scrollback_lines,
         shell_integration: d_shell_integration,
         confirm_close: d_confirm_close,
+        persist_sessions: d_persist_sessions,
         copy_on_select: d_copy_on_select,
         clipboard_write: d_clipboard_write,
         bell_visual: d_bell_visual,
@@ -972,6 +981,9 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
     }
     if include_defaults || confirm_close != d_confirm_close {
         cfg_push_kv_bool(mut out, "confirm_close", confirm_close)
+    }
+    if include_defaults || persist_sessions != d_persist_sessions {
+        cfg_push_kv_bool(mut out, "persist_sessions", persist_sessions)
     }
     if include_defaults || copy_on_select != d_copy_on_select {
         cfg_push_kv_bool(mut out, "copy_on_select", copy_on_select)

@@ -168,6 +168,7 @@ pub fn ss_list_sessions(store: SsStore) -> Vec<SpSessionInfo> {
             title: store.sessions[i].title.clone(),
             size: store.sessions[i].size,
             state: store.sessions[i].status,
+            attached: store.sessions[i].attached_client is .Some(_),
         })
         i += 1u64
     }
@@ -185,6 +186,7 @@ pub fn ss_session_info(store: SsStore, session_id: u64) -> Option<SpSessionInfo>
         title: store.sessions[idx].title.clone(),
         size: store.sessions[idx].size,
         state: store.sessions[idx].status,
+        attached: store.sessions[idx].attached_client is .Some(_),
     })
 }
 

@@ -86,7 +86,10 @@ test "dm_parse_args defaults, demo mode, theme, sizing, screenshot, and help" {
     assert host_only.session_host && (host_only.session_pipe is .None) && (host_only.error is .None)
     let host_pipe: DmArgs = dm_parse_args(["--session-host", "--session-pipe", "\\\\.\\pipe\\test-1"])
     assert host_pipe.session_host && host_pipe.session_pipe == .Some("\\\\.\\pipe\\test-1") && (host_pipe.error is .None)
-    assert dm_parse_args(["--session-pipe", "\\\\.\\pipe\\test-1"]).error == .Some("--session-pipe requires --session-host")
+    let win_pipe: DmArgs = dm_parse_args(["--session-pipe", "\\\\.\\pipe\\test-1"])
+    assert !win_pipe.session_host && win_pipe.session_pipe == .Some("\\\\.\\pipe\\test-1") && (win_pipe.error is .None)
+    assert dm_parse_args(["--session-pipe"]).error == .Some("missing value for --session-pipe")
+    assert dm_parse_args(["--session-pipe", ""]).error == .Some("empty value for --session-pipe")
     assert dm_parse_args(["--session-host", "--session-pipe"]).error == .Some("missing value for --session-pipe")
     assert dm_parse_args(["--session-host", "--session-pipe", ""]).error == .Some("empty value for --session-pipe")
 }

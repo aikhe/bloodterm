@@ -1,0 +1,879 @@
+/// Focused unit and real-host end-to-end tests for `session_client.blood` (`namespace bloodterm`).
+namespace bloodterm
+
+priv fn sct_info(id: u64, folder: str, title: str, state: SpSessionState, attached: bool) -> SpSessionInfo {
+    SpSessionInfo {
+        id,
+        folder: folder.clone(),
+        title: title.clone(),
+        size: SpTermSize { rows: 24u16, cols: 80u16 },
+        state,
+        attached,
+    }
+}
+
+priv fn sct_leaf_tab(sid: u64, title: str, folder: str, tab_title: Option<str>) -> ScLayoutTab {
+    let nodes: Vec<ScLayoutNode> = [.Leaf { session_id: sid, title: title.clone(), folder: folder.clone() }]
+    ScLayoutTab {
+        title: tab_title.clone(),
+        focused_session_id: sid,
+        zoomed_session_id: .None,
+        root: 0u64,
+        nodes,
+    }
+}
+
+priv fn sct_split_tab(
+    dir: SplitDir,
+    ratio: f32,
+    sid1: u64,
+    sid2: u64,
+    focused: u64,
+    zoomed: Option<u64>,
+) -> ScLayoutTab {
+    let nodes: Vec<ScLayoutNode> = [
+        .Split { dir, ratio, first: 1u64, second: 2u64 },
+        .Leaf { session_id: sid1, title: "left", folder: "C:\\a" },
+        .Leaf { session_id: sid2, title: "right", folder: "C:\\b" },
+    ]
+    ScLayoutTab {
+        title: .Some("work"),
+        focused_session_id: focused,
+        zoomed_session_id: zoomed,
+        root: 0u64,
+        nodes,
+    }
+}
+
+priv fn sct_count_tab_leaves(tab: ScLayoutTab) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < tab.nodes.len() {
+        if tab.nodes[i] is .Leaf { .. } {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+priv fn sct_pad3(n: u64) -> str {
+    let out: str = std.text.with_capacity(3u64)
+    if n < 10u64 { out.push("00") }
+    else if n < 100u64 { out.push("0") }
+    std.text.push_u64(mut out, n)
+    out
+}
+
+priv fn sct_count_substr(haystack: str, needle: str) -> u64 {
+    if needle.is_empty() { return 0u64 }
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos + needle.len() <= haystack.len() {
+        let found: Option<u64> = try { .Some(haystack.find_from(needle, pos)?) } catch { NotFound { .. } => .None }
+        match found {
+            .Some(idx) => { count += 1u64; pos = idx + needle.len() },
+            .None => { break },
+        }
+    }
+    count
+}
+
+priv fn sct_pane_all_text(pane: ui.terminal.PaneState) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sb: u64 = pane.term.scrollback_len()
+    let i: u64 = 0u64
+    while i < sb {
+        out.push_str(pane.term.scrollback_row_text(i))
+        out.push_byte('\n')
+        i += 1u64
+    }
+    let r: u64 = 0u64
+    while r < pane.term.rows() {
+        out.push_str(pane.term.row_text(r))
+        out.push_byte('\n')
+        r += 1u64
+    }
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests: layout codec, damaged/unknown layouts, matching, reconnect, filters
+// ---------------------------------------------------------------------------
+
+test "sc layout encode and decode round trip multi-window nested splits and metadata" {
+    let nested_nodes: Vec<ScLayoutNode> = [
+        .Split { dir: .Horizontal, ratio: 0.35, first: 1u64, second: 2u64 },
+        .Leaf { session_id: 10u64, title: "editor", folder: "C:\\code" },
+        .Split { dir: .Vertical, ratio: 0.72, first: 3u64, second: 4u64 },
+        .Leaf { session_id: 11u64, title: "tests", folder: "C:\\code\\tests" },
+        .Leaf { session_id: 12u64, title: "logs", folder: "C:\\logs" },
+    ]
+    let tab1: ScLayoutTab = ScLayoutTab {
+        title: .Some("main"),
+        focused_session_id: 11u64,
+        zoomed_session_id: .Some(11u64),
+        root: 0u64,
+        nodes: nested_nodes,
+    }
+    let tab2: ScLayoutTab = sct_leaf_tab(13u64, "shell", "C:\\home", .None)
+    let win1: ScLayoutWindow = ScLayoutWindow { active_tab: 1u64, tabs: [tab1, tab2] }
+    let win2: ScLayoutWindow = ScLayoutWindow { active_tab: 0u64, tabs: [sct_leaf_tab(20u64, "second", "D:\\tmp", .Some("win2"))] }
+    let orig: ScLayout = ScLayout { active_window: 1u64, windows: [win1, win2] }
+
+    let .Ok(encoded) = sc_encode_layout(orig) else { assert false; return }
+    let .Ok(decoded) = sc_decode_layout(encoded.view_of()) else { assert false; return }
+    assert decoded == orig
+}
+
+test "sc_decode_layout rejects empty, unknown version, damaged, trailing, NaN ratio, and duplicate sessions" {
+    let empty: [u8; 0] = []
+    assert sc_decode_layout(empty[0u64..0u64]) == .Err(.Empty)
+    assert sc_decode_layout(b"NOPE\x01\x00") == .Err(.BadMagic)
+
+    // Unknown version 2
+    let lay: ScLayout = ScLayout {
+        active_window: 0u64,
+        windows: [ScLayoutWindow { active_tab: 0u64, tabs: [sct_leaf_tab(1u64, "t", "C:\\", .None)] }],
+    }
+    let .Ok(valid) = sc_encode_layout(lay) else { assert false; return }
+
+    let v2: Vec<u8> = Vec.with_capacity<u8>(valid.len())
+    for b in valid.view_of() { v2.push(b) }
+    v2[4u64] = 2u8
+    v2[5u64] = 0u8
+    assert sc_decode_layout(v2.view_of()) == .Err(.UnsupportedVersion { version: 2u16 })
+
+    // Truncated at every prefix
+    let cut: u64 = 1u64
+    while cut < valid.len() {
+        assert sc_decode_layout(valid.view_of()[0u64..cut]) is .Err(_)
+        cut += 1u64
+    }
+
+    // Trailing byte
+    let trailing: Vec<u8> = Vec.with_capacity<u8>(valid.len() + 1u64)
+    for b in valid.view_of() { trailing.push(b) }
+    trailing.push(0x99u8)
+    assert sc_decode_layout(trailing.view_of()) == .Err(.TrailingBytes)
+
+    // NaN split ratio
+    let split_lay: ScLayout = ScLayout {
+        active_window: 0u64,
+        windows: [ScLayoutWindow { active_tab: 0u64, tabs: [sct_split_tab(.Horizontal, 0.5, 1u64, 2u64, 1u64, .None)] }],
+    }
+    let .Ok(split_enc) = sc_encode_layout(split_lay) else { assert false; return }
+    // Locate the 0.5f32 IEEE bits (00 00 00 3F) and replace with quiet NaN (00 00 C0 7F).
+    let nan_buf: Vec<u8> = Vec.with_capacity<u8>(split_enc.len())
+    for b in split_enc.view_of() { nan_buf.push(b) }
+    let patched: bool = false
+    let k: u64 = 0u64
+    while k + 3u64 < nan_buf.len() {
+        if nan_buf[k] == 0x00u8 && nan_buf[k + 1u64] == 0x00u8 && nan_buf[k + 2u64] == 0x00u8 && nan_buf[k + 3u64] == 0x3Fu8 {
+            nan_buf[k + 2u64] = 0xC0u8
+            nan_buf[k + 3u64] = 0x7Fu8
+            patched = true
+            break
+        }
+        k += 1u64
+    }
+    assert patched
+    assert sc_decode_layout(nan_buf.view_of()) == .Err(.InvalidRatio)
+
+    // Duplicate session ID across tabs
+    let dup_lay: ScLayout = ScLayout {
+        active_window: 0u64,
+        windows: [ScLayoutWindow {
+            active_tab: 0u64,
+            tabs: [sct_leaf_tab(5u64, "a", "", .None), sct_leaf_tab(5u64, "b", "", .None)],
+        }],
+    }
+    let .Ok(dup_enc) = sc_encode_layout(dup_lay) else { assert false; return }
+    assert sc_decode_layout(dup_enc.view_of()) == .Err(.DuplicateSession { session_id: 5u64 })
+}
+
+test "sc_plan_restore reconciles missing, extra, exited, attached-elsewhere, and damaged layouts" {
+    // Saved layout:
+    // - Window 0: Tab 0 has split (1 | 2), Tab 1 has leaf (3, missing from host), Tab 2 has leaf (4, exited).
+    // - Window 1: Tab 0 has leaf (5, attached in another process).
+    let saved: ScLayout = ScLayout {
+        active_window: 0u64,
+        windows: [
+            ScLayoutWindow {
+                active_tab: 0u64,
+                tabs: [
+                    sct_split_tab(.Horizontal, 0.4, 1u64, 2u64, 2u64, .None),
+                    sct_leaf_tab(3u64, "dead", "C:\\dead", .None),
+                    sct_leaf_tab(4u64, "done", "C:\\done", .Some("exited")),
+                ],
+            },
+            ScLayoutWindow {
+                active_tab: 0u64,
+                tabs: [sct_leaf_tab(5u64, "other-proc", "C:\\other", .None)],
+            },
+        ],
+    }
+    let .Ok(bytes) = sc_encode_layout(saved) else { assert false; return }
+
+    // Live sessions on host:
+    // - 1: running, unattached (in split -> collapses with 2 missing? Let's keep 1 & 2, drop 3, keep 4 exited, keep 5 attached, add extra 6!)
+    let sessions: Vec<SpSessionInfo> = [
+        sct_info(1u64, "C:\\live1", "pwsh1", .Running, false),
+        sct_info(4u64, "C:\\live4", "", .Exited(7i32), false),
+        sct_info(5u64, "C:\\other", "other", .Running, true),
+        sct_info(6u64, "C:\\extra", "extra", .Running, false),
+    ]
+    let plan: ScRestorePlan = sc_plan_restore(bytes.view_of(), sessions.view_of())
+    assert !plan.layout_ignored
+    // Window 0 restored (1 collapsed from split 1|2 because 2 is gone; 3 dropped; 4 kept; 6 added as extra tab).
+    assert plan.restore_windows.len() == 1u64
+    assert plan.restore_windows[0u64].tabs.len() == 3u64
+    // Tab 0 collapsed to leaf 1, focused updated to 1 since 2 disappeared.
+    assert sct_count_tab_leaves(plan.restore_windows[0u64].tabs[0u64]) == 1u64
+    assert plan.restore_windows[0u64].tabs[0u64].focused_session_id == 1u64
+    // Tab 1 is exited session 4, preserving saved title when live title is empty.
+    assert plan.restore_windows[0u64].tabs[1u64].focused_session_id == 4u64
+    assert plan.restore_windows[0u64].tabs[1u64].title == .Some("exited")
+    // Tab 2 is extra unattached session 6.
+    assert plan.restore_windows[0u64].tabs[2u64].focused_session_id == 6u64
+    // Window 1 (session 5, attached elsewhere) is NOT restored here, and IS preserved for SetLayout merging!
+    assert plan.preserved_windows.len() == 1u64
+    assert plan.preserved_windows[0u64].tabs[0u64].focused_session_id == 5u64
+
+    // Merge layout for save: combines own window + preserved foreign window without duplicates.
+    let own_w: ScLayoutWindow = ScLayoutWindow { active_tab: 0u64, tabs: [sct_leaf_tab(9u64, "mine", "", .None)] }
+    let merged: ScLayout = sc_merge_layout_for_save([own_w], 0u64, plan.preserved_windows.view_of())
+    assert merged.windows.len() == 2u64
+    assert merged.windows[0u64].tabs[0u64].focused_session_id == 9u64
+    assert merged.windows[1u64].tabs[0u64].focused_session_id == 5u64
+
+    // Damaged layout is ignored, yet all unattached sessions (1, 4, 6) still open and attached (5) is skipped.
+    let bad_plan: ScRestorePlan = sc_plan_restore(b"BTLY\xFF\x00corrupt", sessions.view_of())
+    assert bad_plan.layout_ignored
+    assert bad_plan.restore_windows.len() == 1u64
+    assert bad_plan.restore_windows[0u64].tabs.len() == 3u64
+    assert bad_plan.restore_windows[0u64].tabs[0u64].focused_session_id == 1u64
+    assert bad_plan.restore_windows[0u64].tabs[1u64].focused_session_id == 4u64
+    assert bad_plan.restore_windows[0u64].tabs[2u64].focused_session_id == 6u64
+}
+
+test "sc_decide_reconnect distinguishes live host reattach, taken over, slow host, dead host, and version mismatch" {
+    let live: Vec<SpSessionInfo> = [
+        sct_info(1u64, "", "", .Running, false),
+        sct_info(3u64, "", "", .Exited(2i32), false),
+        sct_info(4u64, "", "", .Running, true),
+    ]
+    let tracked: [u64; 4] = [1u64, 2u64, 3u64, 4u64]
+
+    // Same PID -> reattach free sessions (1, 3), treat attached session (4) as taken over, mark missing (2) gone.
+    let same_pid: ScReconnectDecision = sc_decide_reconnect(4242u32, true, 4242u32, false, tracked[0u64..4u64], live.view_of())
+    assert same_pid == .Reattach { reattach_ids: [1u64, 3u64], taken_over_ids: [4u64], gone_ids: [2u64] }
+
+    // Connect failed after full budget -> host dead, fall back to local shells.
+    assert sc_decide_reconnect(4242u32, false, 0u32, false, tracked[0u64..4u64], live.view_of()) == .HostDiedFallback
+
+    // Different server PID -> old host died and a fresh host took the pipe.
+    assert sc_decide_reconnect(4242u32, true, 9999u32, false, tracked[0u64..4u64], live.view_of()) == .HostDiedRestart
+
+    // Version mismatch -> fallback to local shells.
+    assert sc_decide_reconnect(4242u32, false, 0u32, true, tracked[0u64..4u64], live.view_of()) == .FallbackLocal
+}
+
+test "sc early input buffering and post-spawn resize handle typing and WM resize before Spawned" {
+    let buf: Vec<u8> = Vec.new<u8>()
+    assert sc_buffer_early_input(mut buf, b"ls ")
+    assert sc_buffer_early_input(mut buf, b"-la\r")
+    assert std.bytes.eq(buf.view_of(), b"ls -la\r")
+
+    // Oversized chunk that would exceed SC_MAX_EARLY_INPUT_BYTES is dropped whole without partial writes.
+    let big: std.bytes.Bytes = std.bytes.Bytes.zeroed(SC_MAX_EARLY_INPUT_BYTES)
+    assert !sc_buffer_early_input(mut buf, big.view_of())
+    assert std.bytes.eq(buf.view_of(), b"ls -la\r")
+
+    let initial: SpTermSize = SpTermSize { rows: 30u16, cols: 100u16 }
+    assert !sc_needs_post_spawn_resize(initial, SpTermSize { rows: 30u16, cols: 100u16 })
+    assert sc_needs_post_spawn_resize(initial, SpTermSize { rows: 42u16, cols: 88u16 })
+    assert sc_needs_post_spawn_resize(initial, SpTermSize { rows: 30u16, cols: 100u16, pixel_width: 800u32, pixel_height: 600u32 })
+}
+
+test "sc_spawn_folder resolves folders against the window's folder, not the host's" {
+    assert sc_spawn_folder("C:\\work\\app", "") == "C:\\work\\app"
+    assert sc_spawn_folder("C:\\work\\app", ".") == "C:\\work\\app"
+    assert sc_spawn_folder("C:\\work\\app", "..\\lib") == "C:\\work\\lib"
+    assert sc_spawn_folder("C:\\work\\app", "D:\\other") == "D:\\other"
+    assert sc_spawn_folder("", "D:\\other") == "D:\\other"
+}
+
+test "sc durable queue replays Close, AckExit, newest SetLayout, and reconciles in-flight Spawn without resending Input" {
+    let d: ScDurableState = sc_durable_new()
+    sc_durable_note_sessions(mut d, [
+        sct_info(1u64, "", "", .Running, true),
+        sct_info(2u64, "", "", .Exited(1i32), true),
+        sct_info(3u64, "", "", .Running, true),
+    ])
+
+    // Record control commands plus Input; Input must never be stored or replayed.
+    sc_durable_record_cmd(mut d, .Input { session_id: 1u64, data: [65u8, 66u8] })
+    sc_durable_record_cmd(mut d, .Close { request_id: 10u64, session_id: 1u64 })
+    sc_durable_record_cmd(mut d, .Close { request_id: 11u64, session_id: 3u64 })
+    sc_durable_record_cmd(mut d, .AckExit { session_id: 2u64 })
+    sc_durable_record_cmd(mut d, .SetLayout { request_id: 12u64, layout: [1u8, 2u8] })
+    sc_durable_record_cmd(mut d, .SetLayout { request_id: 13u64, layout: [3u8, 4u8] })
+    // Two in-flight spawns: req 20 succeeded on host before drop (sid 10), req 21 was never created, req 22 succeeded (sid 11) but was cancelled.
+    let base_req: SpSpawnReq = SpSpawnReq {
+        request_id: 20u64,
+        program: "cmd.exe",
+        args: Vec.new<str>(),
+        folder: "",
+        env: Vec.new<SpEnvVar>(),
+        size: SpTermSize { rows: 24u16, cols: 80u16 },
+    }
+    sc_durable_record_cmd(mut d, .Spawn { req: base_req.clone(), auto_attach: true })
+    let req21: SpSpawnReq = SpSpawnReq { request_id: 21u64, ..base_req.clone() }
+    sc_durable_record_cmd(mut d, .Spawn { req: req21, auto_attach: true })
+    let req22: SpSpawnReq = SpSpawnReq { request_id: 22u64, size: SpTermSize { rows: 40u16, cols: 120u16 }, ..base_req }
+    sc_durable_record_cmd(mut d, .Spawn { req: req22, auto_attach: true })
+    sc_durable_record_cmd(mut d, .CancelSpawn { request_id: 22u64 })
+
+    // Reconnect to same host: sid 1 still alive (Close unsent), sid 3 already closed, sid 2 still exited,
+    // sid 10 (24x80) and sid 11 (40x120) appeared unattached; host layout still [1, 2].
+    let live: Vec<SpSessionInfo> = [
+        sct_info(1u64, "", "", .Running, false),
+        sct_info(2u64, "", "", .Exited(1i32), false),
+        SpSessionInfo { id: 10u64, folder: "", title: "", size: SpTermSize { rows: 24u16, cols: 80u16 }, state: .Running, attached: false },
+        SpSessionInfo { id: 11u64, folder: "", title: "", size: SpTermSize { rows: 40u16, cols: 120u16 }, state: .Running, attached: false },
+    ]
+    let replay: ScReconnectReplay = sc_reconcile_durable_on_reconnect(mut d, live.view_of(), [1u8, 2u8], [])
+    assert replay.replay_closes == [(10u64, 1u64)]
+    assert replay.replay_acks == [2u64]
+    assert replay.replay_layout == .Some((13u64, [3u8, 4u8]))
+    assert replay.adopted_spawns == [(20u64, 10u64, true)]
+    assert replay.close_orphan_ids == [11u64]
+    assert replay.resend_spawns.len() == 1u64 && replay.resend_spawns[0u64].request_id == 21u64
+}
+
+test "sc persist_sessions toggle closes hosted shells when turned off and detaches when on" {
+    assert !sc_should_close_hosted_on_window_close(true)
+    assert sc_should_close_hosted_on_window_close(false)
+}
+
+test "sc_filter_snapshot_actions drops all side effects and keeps title and cwd" {
+    let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    let reply: std.bytes.Bytes = std.bytes.Bytes.new()
+    reply.push_str("\x1b[1;1R")
+    actions.push(.SendBytes(move reply))
+    actions.push(.Bell)
+    actions.push(.CopyText("secret"))
+    actions.push(.OpenLink(.Url("https://example.com")))
+    actions.push(.RequestPaste)
+    actions.push(.ResizePty { size: vt.GridSize.new(24u64, 80u64), pixels: .None })
+    actions.push(.TitleChanged("my-title"))
+    actions.push(.CwdChanged("C:\\work"))
+    actions.push(.OscExt(.KittyNotification {
+        notification: dmt_notif(true, "n1", "title", false, "App", "Hello"),
+        term: .Bel,
+    }))
+
+    sc_filter_snapshot_actions(mut actions)
+    assert actions.len() == 2u64
+    assert actions[0u64] is .TitleChanged(_)
+    assert actions[1u64] is .CwdChanged(_)
+}
+
+test "sc_input_fits_hosted_queue allows bracketed pastes up to 4 MiB atomically and rejects larger whole" {
+    let ok_paste: std.bytes.Bytes = std.bytes.Bytes.new()
+    ok_paste.push_str("\x1b[200~hello world\x1b[201~")
+    assert sc_is_bracketed_paste(ok_paste.view_of())
+    assert sc_input_fits_hosted_queue(ok_paste.view_of(), 0u64)
+
+    // 2 MiB and exact 4 MiB bracketed pastes both fit in one atomic Input frame.
+    let two_mb_paste: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2_097_152u64)
+    two_mb_paste.push_str("\x1b[200~")
+    let fill2: std.bytes.Bytes = std.bytes.Bytes.zeroed(2_097_140u64)
+    two_mb_paste.push_bytes(fill2.view_of())
+    two_mb_paste.push_str("\x1b[201~")
+    assert sc_is_bracketed_paste(two_mb_paste.view_of())
+    assert sc_input_fits_hosted_queue(two_mb_paste.view_of(), 0u64)
+
+    let exact_4m: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SP_MAX_INPUT_CHUNK)
+    exact_4m.push_str("\x1b[200~")
+    let fill4: std.bytes.Bytes = std.bytes.Bytes.zeroed(SP_MAX_INPUT_CHUNK - 12u64)
+    exact_4m.push_bytes(fill4.view_of())
+    exact_4m.push_str("\x1b[201~")
+    assert exact_4m.len() == SP_MAX_INPUT_CHUNK
+    assert sc_is_bracketed_paste(exact_4m.view_of())
+    assert sc_input_fits_hosted_queue(exact_4m.view_of(), 0u64)
+
+    // Bracketed paste 1 byte over 4 MiB is rejected whole so end marker can never be lost.
+    let over_4m: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SP_MAX_INPUT_CHUNK + 1u64)
+    over_4m.push_str("\x1b[200~")
+    let fill_over: std.bytes.Bytes = std.bytes.Bytes.zeroed(SP_MAX_INPUT_CHUNK - 11u64)
+    over_4m.push_bytes(fill_over.view_of())
+    over_4m.push_str("\x1b[201~")
+    assert sc_is_bracketed_paste(over_4m.view_of())
+    assert !sc_input_fits_hosted_queue(over_4m.view_of(), 0u64)
+
+    // Input exceeding remaining queue room is rejected whole.
+    let two_mb: std.bytes.Bytes = std.bytes.Bytes.zeroed(2_097_152u64)
+    assert sc_input_fits_hosted_queue(two_mb.view_of(), 0u64)
+    assert !sc_input_fits_hosted_queue(two_mb.view_of(), 3_000_000u64)
+}
+
+// ---------------------------------------------------------------------------
+// End-to-end tests with real session host + real shells on unique pipes
+// ---------------------------------------------------------------------------
+
+priv fn sct_accept_within(mut s: pipe.Server, timeout_ms: u64) -> pipe.Conn needs { pipe.Sys } fails { pipe.Error } {
+    let deadline: u64 = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    let w: pipe.WaitSet = pipe.WaitSet.new()
+    loop {
+        if s.try_accept()? is .Some(conn) {
+            break move conn
+        }
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline {
+            fail .Closed
+        }
+        w.clear()
+        w.add_server(s)
+        let _ = w.wait(std.time.nanos(deadline - now))?
+    }
+}
+
+priv fn sct_wait_events(
+    h: view ScHandle,
+    max_cap: u64,
+    deadline_ns: u64,
+) -> Vec<ScEvent> needs { pipe.Sys, std.sys.Clock } {
+    loop {
+        let evs: Vec<ScEvent> = sc_drain_events(h, max_cap)
+        if evs.len() > 0u64 {
+            return evs
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            return Vec.new<ScEvent>()
+        }
+        std.sys.Clock.sleep(std.time.millis(2i64))
+    }
+}
+
+test "sc e2e reconnect after host stall disconnect delivers numbered output exactly once" {
+    if !sht_is_windows() { return }
+    provide {
+        pipe.Sys,
+        pty.PtySys,
+        std.os.Libc,
+        std.sys.SystemEnv,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        DmHostPostSys,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let pipe_name: str = sht_unique_pipe("sc-reconnect")
+        let stop_host: std.sync.Shared<std.sync.Atomic<u32>> = std.sync.Shared.new_atomic<u32>(0u32)
+        defer std.sync.Shared.release_atomic<u32>(move stop_host)
+
+        // Small host client_write_cap (32 KiB) and 400 ms stall timeout so a paused client triggers
+        // the exact production stall disconnect + automatic reconnect path in under 2 seconds.
+        let host_cfg: ShConfig = ShConfig {
+            idle_timeout_ns: 60_000_000_000u64,
+            stall_timeout_ns: 400_000_000u64,
+            client_write_cap: 32_768u64,
+            held_output_cap: 524_288u64,
+        }
+        let host_env: ShEnv = sh_capture_env()
+        let wake_ev: pipe.WakeEvent = pipe.WakeEvent.new()?
+        let wake_h: u64 = wake_ev.raw_handle()
+        let sc_shared: std.sync.Shared<std.sync.Mutex<Vec<ScShared>>> = sc_new_shared()
+        let sc_cap: u64 = 16_384u64
+        let sc_cfg: ScConfig = ScConfig {
+            pipe_name: pipe_name.clone(),
+            exe_path: "",
+            connect_budget_ns: 5_000_000_000u64,
+            reconnect_budget_ns: 3_000_000_000u64,
+            max_queued_output_bytes: sc_cap,
+        }
+        let parent_tid: u64 = std.perf.thread_id()
+
+        let pane: ui.terminal.PaneState = ui.terminal.PaneState.with_scrollback(24u64, 100u64, .Dark, 10_000u64, .Other)
+        let got_reattached: bool = false
+        let got_exit: bool = false
+        let total_nums: u64 = 120u64
+
+        scope {
+            let host_task = fork {
+                let _ = sh_run_host_stoppable(pipe_name.clone(), host_cfg, host_env, .Some(stop_host.share()))
+            }
+            let client_task = fork {
+                sc_worker_main(parent_tid, sc_cfg, wake_h, sc_shared.share())
+            }
+            let handle: ScHandle = ScHandle { shared: sc_shared.share(), wake_handle: wake_h }
+
+            // 1. Wait for Ready
+            let ready_dl: u64 = std.sys.Clock.now().saturating_add(5_000_000_000u64)
+            let is_ready: bool = false
+            while !is_ready && std.sys.Clock.now() < ready_dl {
+                let evs_r: Vec<ScEvent> = sct_wait_events(handle, sc_cap, ready_dl)
+                for ev in move evs_r {
+                    if ev is .Ready { .. } {
+                        is_ready = true
+                    }
+                }
+            }
+            assert is_ready
+
+            // 2. Spawn a shell emitting 120 numbered lines with 2400B padding (~290 KiB total) so pausing
+            //    the client fills both the 64 KiB kernel pipe and 32 KiB host cap, triggering a real stall disconnect.
+            let ps_cmd: str = r##"$pad = 'X' * 2400; 1..120 | ForEach-Object { [Console]::WriteLine(('NUM_' + $_.ToString('D3') + ' ' + $pad)); Start-Sleep -Milliseconds 15 }; exit 0"##
+            let req_id: u64 = sc_alloc_req_id()
+            sc_push_cmd(handle, .Spawn {
+                req: SpSpawnReq {
+                    request_id: req_id,
+                    program: "powershell.exe",
+                    args: ["-NoLogo", "-NoProfile", "-Command", ps_cmd],
+                    folder: "",
+                    env: Vec.new<SpEnvVar>(),
+                    size: SpTermSize { rows: 24u16, cols: 100u16 },
+                },
+                auto_attach: true,
+            })
+
+            let sid: u64 = 0u64
+            let stalled_once: bool = false
+            let run_dl: u64 = std.sys.Clock.now().saturating_add(25_000_000_000u64)
+            let dummy_actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+            while !got_exit && std.sys.Clock.now() < run_dl {
+                let evs: Vec<ScEvent> = sct_wait_events(handle, sc_cap, run_dl)
+                for ev in move evs {
+                    match move ev {
+                        .Spawned { request_id: r, session_id } if r == req_id => { sid = session_id },
+                        .Reattached { session_id: rsid, size } if rsid == sid => {
+                            got_reattached = true
+                            pane = ui.terminal.PaneState.with_scrollback(size.rows.to_u64(), size.cols.to_u64(), .Dark, 10_000u64, .Other)
+                        },
+                        .Snapshot { session_id: ssid, data, .. } if ssid == sid => {
+                            dummy_actions.clear()
+                            pane.feed_deferred(data.view_of(), std.sys.Clock.now(), mut dummy_actions)
+                            sc_filter_snapshot_actions(mut dummy_actions)
+                        },
+                        .Output { session_id: osid, data } if osid == sid => {
+                            dummy_actions.clear()
+                            pane.feed_deferred(data.view_of(), std.sys.Clock.now(), mut dummy_actions)
+                            if !stalled_once && sct_pane_all_text(pane).contains("NUM_010") {
+                                // Stop draining until the host's 400 ms stall timer disconnects us.
+                                stalled_once = true
+                                let stall_dl: u64 = std.sys.Clock.now().saturating_add(1_500_000_000u64)
+                                while std.sys.Clock.now() < stall_dl {
+                                    std.sys.Clock.sleep(std.time.millis(25i64))
+                                }
+                            }
+                        },
+                        .Exited { session_id: esid, .. } if esid == sid => {
+                            got_exit = true
+                            sc_push_cmd(handle, .AckExit { session_id: sid })
+                        },
+                        _ => {},
+                    }
+                }
+            }
+
+            sc_release_handle(move handle)
+            sc_signal_shutdown(sc_shared, wake_h)
+            std.tasks.Task.join_ok(move client_task)
+            stop_host.with(|a: std.sync.Atomic<u32>| -> () { a.store(1u32, std.sync.Ordering.Release) })
+            std.tasks.Task.join_ok(move host_task)
+        }
+        sc_release_shared(move sc_shared)
+        pipe.WakeEvent.close(move wake_ev)
+
+        assert got_reattached
+        assert got_exit
+        let full: str = sct_pane_all_text(pane)
+        let n: u64 = 1u64
+        while n <= total_nums {
+            let tag: str = std.text.concat("NUM_", sct_pad3(n))
+            assert sct_count_substr(full, tag) == 1u64
+            n += 1u64
+        }
+    }
+}
+
+test "sc e2e side effects suppressed during Snapshot and fire normally on first Output" {
+    if !sht_is_windows() { return }
+    provide {
+        pipe.Sys,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        DmHostPostSys,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let pipe_name: str = sht_unique_pipe("sc-snap-suppress")
+        let server: pipe.Server = pipe.Server.listen(pipe_name)?
+        defer pipe.Server.close(move server)
+        let wake_ev: pipe.WakeEvent = pipe.WakeEvent.new()?
+        defer pipe.WakeEvent.close(move wake_ev)
+        let wake_h: u64 = wake_ev.raw_handle()
+        let sc_shared: std.sync.Shared<std.sync.Mutex<Vec<ScShared>>> = sc_new_shared()
+        defer sc_release_shared(move sc_shared)
+        let sc_cfg: ScConfig = ScConfig { pipe_name: pipe_name.clone(), exe_path: "" }
+        let parent_tid: u64 = std.perf.thread_id()
+
+        let pane: ui.terminal.PaneState = ui.terminal.PaneState.with_scrollback(24u64, 80u64, .Dark, 1000u64, .Other)
+        let snap_side_effects: u64 = 0u64
+        let snap_saw_title: bool = false
+        let snap_saw_cwd: bool = false
+        let out_saw_reply: bool = false
+        let out_saw_bell: bool = false
+        let out_saw_copy: bool = false
+        let out_saw_notif: bool = false
+        let accepted_ok: bool = false
+
+        scope {
+            let client_task = fork {
+                sc_worker_main(parent_tid, sc_cfg, wake_h, sc_shared.share())
+            }
+            // Accept on mock host pipe and send Welcome, Sessions, Snapshot (with queries/bell/OSC52/OSC99/title/cwd), then real Output.
+            let srv_opt: Option<pipe.Conn> = try { .Some(sct_accept_within(mut server, 3000u64)?) } catch { _ => .None }
+            if move srv_opt is .Some(srv_conn) {
+                accepted_ok = true
+                let dec: SpDecoder = sp_decoder_new()
+                let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+                let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+                let ws: pipe.WaitSet = pipe.WaitSet.new()
+
+                // Wait for Hello, send Welcome.
+                let got_hello: bool = false
+                let hs_dl: u64 = std.sys.Clock.now().saturating_add(3_000_000_000u64)
+                while !got_hello && std.sys.Clock.now() < hs_dl {
+                    rx.clear()
+                    if (try { srv_conn.read(mut rx)? } catch { _ => .Empty }) is .Data(_) {
+                        sp_decoder_push(mut dec, rx.view_of())
+                        if sp_decoder_next_client(mut dec) is .Ok(.Some(.Hello { .. })) {
+                            got_hello = true
+                        }
+                    } else {
+                        ws.clear(); ws.add_conn(srv_conn)
+                        let _ = try { let _ = ws.wait(std.time.millis(20i64))?; true } catch { _ => false }
+                    }
+                }
+                assert got_hello
+                tx.clear()
+                assert sp_encode_host(.Welcome { version: SP_PROTOCOL_VERSION, layout: Vec.new<u8>() }, mut tx) is .Ok(_)
+                let _ = try { let _ = srv_conn.write(tx.view_of())?; srv_conn.flush()?; true } catch { _ => false }
+
+                // Wait for List, send Sessions with 1 unattached session id=42.
+                let list_req: u64 = 0u64
+                while list_req == 0u64 && std.sys.Clock.now() < hs_dl {
+                    if sp_decoder_next_client(mut dec) is .Ok(.Some(.List { request_id })) {
+                        list_req = request_id
+                        break
+                    }
+                    rx.clear()
+                    if (try { srv_conn.read(mut rx)? } catch { _ => .Empty }) is .Data(_) {
+                        sp_decoder_push(mut dec, rx.view_of())
+                    } else {
+                        ws.clear(); ws.add_conn(srv_conn)
+                        let _ = try { let _ = ws.wait(std.time.millis(20i64))?; true } catch { _ => false }
+                    }
+                }
+                assert list_req != 0u64
+                tx.clear()
+                assert sp_encode_host(.Sessions {
+                    request_id: list_req,
+                    sessions: [sct_info(42u64, "C:\\snapdir", "snaptitle", .Running, false)],
+                }, mut tx) is .Ok(_)
+                let _ = try { let _ = srv_conn.write(tx.view_of())?; srv_conn.flush()?; true } catch { _ => false }
+
+                // Client side: receive Ready, send Attach(42).
+                let handle: ScHandle = ScHandle { shared: sc_shared.share(), wake_handle: wake_h }
+                let evs0: Vec<ScEvent> = sct_wait_events(handle, SC_MAX_QUEUED_OUTPUT_BYTES, hs_dl)
+                assert evs0.len() > 0u64
+                sc_push_cmd(handle, .Attach { request_id: sc_alloc_req_id(), session_id: 42u64 })
+
+                // Wait for Attach on server side, then send Snapshot containing side-effect sequences + title/cwd, followed by Output.
+                let got_att: bool = false
+                while !got_att && std.sys.Clock.now() < hs_dl {
+                    if sp_decoder_next_client(mut dec) is .Ok(.Some(.Attach { session_id: 42u64, .. })) {
+                        got_att = true
+                        break
+                    }
+                    rx.clear()
+                    if (try { srv_conn.read(mut rx)? } catch { _ => .Empty }) is .Data(_) {
+                        sp_decoder_push(mut dec, rx.view_of())
+                    } else {
+                        ws.clear(); ws.add_conn(srv_conn)
+                        let _ = try { let _ = ws.wait(std.time.millis(20i64))?; true } catch { _ => false }
+                    }
+                }
+                assert got_att
+
+                // Snapshot payload includes: title, OSC 9;9 cwd, DSR query (ESC[6n), bell (\x07), OSC 52 + iTerm2 Copy, OSC 99 notification.
+                let snap_payload: std.bytes.Bytes = std.bytes.Bytes.new()
+                snap_payload.push_str("\x1b]2;SnapTitle\x07\x1b]9;9;C:\\SnapCwd\x07\x1b[6n\x07\x1b]52;c;c25hcA==\x07\x1b]1337;Copy=:c25hcA==\x07\x1b]99;i=s1:d=1:p=title;SnapNotif\x07SNAP_OK")
+                let out_payload: std.bytes.Bytes = std.bytes.Bytes.new()
+                out_payload.push_str("\x1b[6n\x07\x1b]52;c;bGl2ZQ==\x07\x1b]1337;Copy=:bGl2ZQ==\x07\x1b]99;i=o1:d=1:p=title;LiveNotif\x07LIVE_OK")
+
+                tx.clear()
+                assert sp_encode_host(.Snapshot { session_id: 42u64, more: false, data: snap_payload.into_vec() }, mut tx) is .Ok(_)
+                assert sp_encode_host(.Output { session_id: 42u64, data: out_payload.into_vec() }, mut tx) is .Ok(_)
+                let _ = try { let _ = srv_conn.write(tx.view_of())?; srv_conn.flush()?; true } catch { _ => false }
+
+                // Client side drains Snapshot then Output and checks actions.
+                let saw_snap: bool = false
+                let saw_out: bool = false
+                let drain_dl: u64 = std.sys.Clock.now().saturating_add(3_000_000_000u64)
+                while (!saw_snap || !saw_out) && std.sys.Clock.now() < drain_dl {
+                    let evs_d: Vec<ScEvent> = sct_wait_events(handle, SC_MAX_QUEUED_OUTPUT_BYTES, drain_dl)
+                    for ev in move evs_d {
+                        match move ev {
+                            .Snapshot { session_id: 42u64, data, .. } => {
+                                saw_snap = true
+                                let acts: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+                                pane.feed_deferred(data.view_of(), std.sys.Clock.now(), mut acts)
+                                sc_filter_snapshot_actions(mut acts)
+                                for a in acts {
+                                    match a {
+                                        .TitleChanged(t) => if t == "SnapTitle" { snap_saw_title = true },
+                                        .CwdChanged(c) => if c == "C:\\SnapCwd" { snap_saw_cwd = true },
+                                        _ => { snap_side_effects += 1u64 },
+                                    }
+                                }
+                            },
+                            .Output { session_id: 42u64, data } => {
+                                saw_out = true
+                                let acts: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+                                pane.feed_deferred(data.view_of(), std.sys.Clock.now(), mut acts)
+                                for a in acts {
+                                    match a {
+                                        .SendBytes(_) => { out_saw_reply = true },
+                                        .Bell => { out_saw_bell = true },
+                                        .CopyText(_) => { out_saw_copy = true },
+                                        .OscExt(_) => { out_saw_notif = true },
+                                        _ => {},
+                                    }
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+                sc_release_handle(move handle)
+                pipe.Conn.close(move srv_conn)
+            }
+            sc_signal_shutdown(sc_shared, wake_h)
+            std.tasks.Task.join_ok(move client_task)
+        }
+
+        assert accepted_ok
+        assert snap_side_effects == 0u64
+        assert snap_saw_title && snap_saw_cwd
+        assert out_saw_reply && out_saw_bell && out_saw_copy && out_saw_notif
+        let txt: str = sct_pane_all_text(pane)
+        assert txt.contains("SNAP_OK") && txt.contains("LIVE_OK")
+    }
+}
+
+test "sc e2e close tab then immediate quit flushes Close and ends shell on host" {
+    if !sht_is_windows() { return }
+    provide {
+        pipe.Sys,
+        pty.PtySys,
+        std.os.Libc,
+        std.sys.SystemEnv,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        DmHostPostSys,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let pipe_name: str = sht_unique_pipe("sc-close-quit")
+        let stop_host: std.sync.Shared<std.sync.Atomic<u32>> = std.sync.Shared.new_atomic<u32>(0u32)
+        defer std.sync.Shared.release_atomic<u32>(move stop_host)
+
+        let host_cfg: ShConfig = ShConfig { idle_timeout_ns: 60_000_000_000u64 }
+        let host_env: ShEnv = sh_capture_env()
+        let wake_ev: pipe.WakeEvent = pipe.WakeEvent.new()?
+        defer pipe.WakeEvent.close(move wake_ev)
+        let wake_h: u64 = wake_ev.raw_handle()
+        let sc_shared: std.sync.Shared<std.sync.Mutex<Vec<ScShared>>> = sc_new_shared()
+        defer sc_release_shared(move sc_shared)
+        let sc_cfg: ScConfig = ScConfig { pipe_name: pipe_name.clone(), exe_path: "" }
+        let parent_tid: u64 = std.perf.thread_id()
+        let remaining_sessions: u64 = 999u64
+
+        scope {
+            let host_task = fork {
+                let _ = sh_run_host_stoppable(pipe_name.clone(), host_cfg, host_env, .Some(stop_host.share()))
+            }
+
+            // Client 1: connect, spawn a long-lived cmd.exe, immediately send Close + shutdown!
+            scope {
+                let client_task = fork {
+                    sc_worker_main(parent_tid, sc_cfg, wake_h, sc_shared.share())
+                }
+                let handle: ScHandle = ScHandle { shared: sc_shared.share(), wake_handle: wake_h }
+                let dl: u64 = std.sys.Clock.now().saturating_add(5_000_000_000u64)
+                let ready: bool = false
+                while !ready && std.sys.Clock.now() < dl {
+                    for ev in sct_wait_events(handle, SC_MAX_QUEUED_OUTPUT_BYTES, dl) {
+                        if ev is .Ready { .. } { ready = true }
+                    }
+                }
+                assert ready
+
+                let spawn_req: u64 = sc_alloc_req_id()
+                sc_push_cmd(handle, .Spawn {
+                    req: SpSpawnReq {
+                        request_id: spawn_req,
+                        program: "cmd.exe",
+                        args: Vec.new<str>(),
+                        folder: "",
+                        env: Vec.new<SpEnvVar>(),
+                        size: SpTermSize { rows: 24u16, cols: 80u16 },
+                    },
+                    auto_attach: true,
+                })
+                let sid: u64 = 0u64
+                while sid == 0u64 && std.sys.Clock.now() < dl {
+                    let evs_c: Vec<ScEvent> = sct_wait_events(handle, SC_MAX_QUEUED_OUTPUT_BYTES, dl)
+                    for ev in move evs_c {
+                        if ev is .Spawned { request_id: r, session_id } && r == spawn_req {
+                            sid = session_id
+                        }
+                    }
+                }
+                assert sid != 0u64
+
+                // Close tab and quit IMMEDIATELY without waiting for any reply!
+                let close_req: u64 = sc_alloc_req_id()
+                sc_push_cmd(handle, .Close { request_id: close_req, session_id: sid })
+                sc_release_handle(move handle)
+                sc_signal_shutdown(sc_shared, wake_h)
+                std.tasks.Task.join_ok(move client_task)
+            }
+
+            // Verify on a fresh connection that the host processed Close and 0 sessions remain.
+            let check_dl: u64 = std.sys.Clock.now().saturating_add(5_000_000_000u64)
+            let c2_opt: Option<ShTestClient> = try { .Some(sht_connect(pipe_name, 3000u64)?) } catch { _ => .None }
+            if move c2_opt is .Some(c2) {
+                while std.sys.Clock.now() < check_dl {
+                    if sht_list(mut c2, 1u64, 2000u64) is .Some(list) {
+                        remaining_sessions = list.len()
+                        if remaining_sessions == 0u64 {
+                            break
+                        }
+                    }
+                    std.sys.Clock.sleep(std.time.millis(10i64))
+                }
+                sht_close(move c2)
+            }
+
+            stop_host.with(|a: std.sync.Atomic<u32>| -> () { a.store(1u32, std.sync.Ordering.Release) })
+            std.tasks.Task.join_ok(move host_task)
+        }
+        assert remaining_sessions == 0u64
+    }
+}

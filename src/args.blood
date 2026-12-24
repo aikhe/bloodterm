@@ -246,9 +246,6 @@ priv fn dm_parse_args(words: Vec<str>) -> DmArgs {
     if (error is .None) && has_auth_env && !(mode is DmMode.Remote { .. }) {
         error = .Some("--auth-env requires --ws")
     }
-    if (error is .None) && (session_pipe is .Some(_)) && !session_host {
-        error = .Some("--session-pipe requires --session-host")
-    }
     // Parse errors take precedence over `-h`/`--help` regardless of flag order so
     // `--help --bogus` and `--bogus --help` both exit 2 and `show_help`/`error` stay exclusive.
     if error is .Some(_) {

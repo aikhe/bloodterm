@@ -121,6 +121,7 @@ test "sp round trip all host messages in bulk and one byte at a time" {
         title: "pwsh — main",
         size: SpTermSize { rows: 24u16, cols: 80u16, pixel_width: 640u32, pixel_height: 384u32 },
         state: .Running,
+        attached: true,
     })
     infos.push(SpSessionInfo {
         id: 2u64,
@@ -128,6 +129,7 @@ test "sp round trip all host messages in bulk and one byte at a time" {
         title: "",
         size: SpTermSize { rows: 40u16, cols: 120u16, pixel_width: 0u32, pixel_height: 0u32 },
         state: .Exited(-1073741819i32),
+        attached: false,
     })
 
     let msgs: Vec<SpHostMsg> = Vec.new<SpHostMsg>()
@@ -156,12 +158,12 @@ test "sp round trip all host messages in bulk and one byte at a time" {
     assert stepped == msgs
 }
 
-test "sp 1 MiB boundary and automatic multi-frame chunking for Output, Input, and Snapshot" {
-    // Exact 1 MiB total frame (5B header + 8B session_id + SP_MAX_DATA_CHUNK data = 1,048,576B).
+test "sp 1 MiB host chunking, 4 MiB atomic Input frame, and multi-frame splitting" {
+    // Exact 1 MiB host Output frame (5B header + 8B session_id + SP_MAX_DATA_CHUNK data = 1,048,576B).
     let exact: std.bytes.Bytes = std.bytes.Bytes.zeroed(SP_MAX_DATA_CHUNK)
     let wire_exact: std.bytes.Bytes = std.bytes.Bytes.new()
     sp_encode_output_chunks(99u64, exact.view_of(), mut wire_exact)
-    assert wire_exact.len() == SP_MAX_FRAME_LEN
+    assert wire_exact.len() == SP_MAX_HOST_FRAME_LEN
     let dec: SpDecoder = sp_decoder_new()
     sp_decoder_push(mut dec, wire_exact.view_of())
     let .Ok(.Some(.Output { session_id, data })) = sp_decoder_next_host(mut dec) else { assert false; return }
@@ -169,7 +171,7 @@ test "sp 1 MiB boundary and automatic multi-frame chunking for Output, Input, an
     assert data.len() == SP_MAX_DATA_CHUNK
     assert sp_decoder_next_host(mut dec) is .Ok(.None)
 
-    // 1 byte over the single-frame limit splits cleanly into 2 frames, each <= 1 MiB.
+    // 1 byte over the 1 MiB Output chunk limit splits cleanly into 2 frames, each <= 1 MiB.
     let over: std.bytes.Bytes = std.bytes.Bytes.zeroed(SP_MAX_DATA_CHUNK + 1u64)
     let ov_sl: [u8] = over.slice_mut(0u64, over.len())
     ov_sl[0u64] = 0xAAu8
@@ -186,16 +188,27 @@ test "sp 1 MiB boundary and automatic multi-frame chunking for Output, Input, an
     assert d1.len() == SP_MAX_DATA_CHUNK && d1[0u64] == 0xAAu8
     assert d2.len() == 1u64 && d2[0u64] == 0xBBu8
 
-    // Input also splits cleanly.
+    // Input up to 4 MiB fits in one single atomic frame; 4 MiB + 1 splits into 2 frames.
+    let exact_in: std.bytes.Bytes = std.bytes.Bytes.zeroed(SP_MAX_INPUT_CHUNK)
+    let wire_in_exact: std.bytes.Bytes = std.bytes.Bytes.new()
+    sp_encode_input_chunks(6u64, exact_in.view_of(), mut wire_in_exact)
+    assert wire_in_exact.len() == SP_MAX_FRAME_LEN
+    let dec_in1: SpDecoder = sp_decoder_new()
+    sp_decoder_push(mut dec_in1, wire_in_exact.view_of())
+    let .Ok(.Some(.Input { session_id: is0, data: id0 })) = sp_decoder_next_client(mut dec_in1) else { assert false; return }
+    assert is0 == 6u64 && id0.len() == SP_MAX_INPUT_CHUNK
+    assert sp_decoder_next_client(mut dec_in1) is .Ok(.None)
+
+    let over_in: std.bytes.Bytes = std.bytes.Bytes.zeroed(SP_MAX_INPUT_CHUNK + 1u64)
     let wire_in: std.bytes.Bytes = std.bytes.Bytes.new()
-    sp_encode_input_chunks(6u64, over.view_of(), mut wire_in)
+    sp_encode_input_chunks(6u64, over_in.view_of(), mut wire_in)
     let dec3: SpDecoder = sp_decoder_new()
     sp_decoder_push(mut dec3, wire_in.view_of())
     let .Ok(.Some(.Input { session_id: is1, data: id1 })) = sp_decoder_next_client(mut dec3) else { assert false; return }
     let .Ok(.Some(.Input { session_id: is2, data: id2 })) = sp_decoder_next_client(mut dec3) else { assert false; return }
-    assert is1 == 6u64 && is2 == 6u64 && id1.len() == SP_MAX_DATA_CHUNK && id2.len() == 1u64
+    assert is1 == 6u64 && is2 == 6u64 && id1.len() == SP_MAX_INPUT_CHUNK && id2.len() == 1u64
 
-    // Snapshot splits cleanly with more=true then more=false.
+    // Snapshot splits cleanly at 1 MiB with more=true then more=false.
     let snap_over: std.bytes.Bytes = std.bytes.Bytes.zeroed(SP_MAX_SNAPSHOT_CHUNK + 2u64)
     let wire_snap: std.bytes.Bytes = std.bytes.Bytes.new()
     sp_encode_snapshot_chunks(8u64, snap_over.view_of(), mut wire_snap)
@@ -206,7 +219,7 @@ test "sp 1 MiB boundary and automatic multi-frame chunking for Output, Input, an
     assert ss1 == 8u64 && m1 && sd1.len() == SP_MAX_SNAPSHOT_CHUNK
     assert ss2 == 8u64 && !m2 && sd2.len() == 2u64
 
-    // Non-splittable frame over 1 MiB is rejected on encode without leaving partial bytes.
+    // Non-splittable frame over SP_MAX_PAYLOAD_LEN is rejected on encode without leaving partial bytes.
     let big_layout: std.bytes.Bytes = std.bytes.Bytes.zeroed(SP_MAX_PAYLOAD_LEN)
     let err_out: std.bytes.Bytes = std.bytes.Bytes.new()
     err_out.push_byte(0x42u8)

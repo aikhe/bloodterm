@@ -21,7 +21,7 @@ A named pipe, one per Windows user, privilege level and protocol version. The ho
 
 ## Messages
 
-Each frame is a 4-byte little-endian payload length, a 1-byte type, then the payload. The length does not count the 5 header bytes. Frames over 1 MiB in total are refused. Larger shell data is split; a saved layout must fit in one frame.
+Each frame is a 4-byte little-endian payload length, a 1-byte type, then the payload. The length does not count the 5 header bytes. Frames over 4 MiB + 13 bytes in total (large enough for one 4 MiB Input message) are refused; host Snapshot and Output pieces stay within 1 MiB. Larger shell data is split; a saved layout must fit in one frame.
 
 List, Spawn, Attach, Detach, Close and SetLayout carry a request number. Sessions, Spawned and Failed repeat it. A successful Attach is answered by the Snapshot itself; Detach, Close and SetLayout answer only when they fail.
 
@@ -41,7 +41,7 @@ List, Spawn, Attach, Detach, Close and SetLayout carry a request number. Session
 | From host | Meaning |
 | --- | --- |
 | Welcome | Version and saved layout |
-| Sessions | Id, folder, title, size, running or exited |
+| Sessions | Id, folder, title, size, running or exited, attached |
 | Spawned / Failed | Reply to a request, by request number |
 | Snapshot | Bytes that redraw the screen and history, with a flag on every part but the last |
 | Output | New bytes from the shell |
@@ -67,6 +67,10 @@ Windows cannot signal when a shell prints, so the host checks: every 0.5 ms for 
 ## Limits
 
 Sessions end when the user signs out or Windows shuts down. The host has no window, so it gets no warning first.
+
+If `persist_sessions` is turned off in the config file while no window is open, shells that are already running keep running, unseen, until the setting is turned on again or the user signs out. Turning it off in an open window ends its shells when that window closes.
+
+When two bloodterm processes save their tabs, the last one wins. A shell missing from the saved tabs comes back as its own tab, so none is lost, but its split may be.
 
 ## Limits of a snapshot
 

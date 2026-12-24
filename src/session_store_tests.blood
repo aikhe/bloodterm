@@ -253,6 +253,9 @@ test "ss resize, password mode, layout storage, session listing, and zero scroll
     let .Ok(r_att) = ss_resize(mut store, sid, new_sz) else { assert false; return }
     assert r_att.len() == 0u64
 
+    let list_att: Vec<SpSessionInfo> = ss_list_sessions(store)
+    assert list_att.len() == 1u64 && list_att[0u64].attached
+
     assert ss_detach(mut store, sid, 9u64) == .Ok(true)
     let sz2: SpTermSize = SpTermSize { rows: 15u16, cols: 70u16, pixel_width: 560u32, pixel_height: 270u32 }
     let .Ok(r_unatt) = ss_resize(mut store, sid, sz2) else { assert false; return }
@@ -266,6 +269,7 @@ test "ss resize, password mode, layout storage, session listing, and zero scroll
     assert list[0u64].title == "init"
     assert list[0u64].size == sz2
     assert list[0u64].state == .Running
+    assert !list[0u64].attached
 }
 
 test "ss takeover displaces previous client and detach keeps session alive" {
