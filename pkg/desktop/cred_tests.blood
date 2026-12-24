@@ -1,0 +1,183 @@
+/// Pure unit tests for `CredentialHost` and `CredentialHost.Memory` (`namespace desktop`).
+namespace desktop_tests
+
+priv fn cred_with_nul(prefix: str, suffix: str) -> str {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(prefix)
+    raw.push_byte(0u8)
+    raw.push_str(suffix)
+    raw.to_str() ?? ""
+}
+
+priv fn cred_repeated_str(len: u64, ch: u8) -> str {
+    let raw = std.bytes.Bytes.with_capacity(len)
+    raw.resize(len, ch)
+    raw.to_str() ?? ""
+}
+
+test "validate_credential_key enforces non-empty, length limit, and no NUL bytes" {
+    let exact: str = cred_repeated_str(desktop.MAX_CREDENTIAL_KEY_BYTES, 'k')
+    let over: str = cred_repeated_str(desktop.MAX_CREDENTIAL_KEY_BYTES + 1u64, 'k')
+    let nul_s: str = cred_with_nul("ab", "cd")
+
+    desktop.validate_credential_key("svc", "acct")?
+    desktop.validate_credential_key(exact, exact)?
+
+    assert (try desktop.validate_credential_key("", "acct")) is .Err(.InvalidKey)
+    assert (try desktop.validate_credential_key("svc", "")) is .Err(.InvalidKey)
+    assert (try desktop.validate_credential_key("", "")) is .Err(.InvalidKey)
+    assert (try desktop.validate_credential_key(nul_s, "acct")) is .Err(.InvalidKey)
+    assert (try desktop.validate_credential_key("svc", nul_s)) is .Err(.InvalidKey)
+    assert (try desktop.validate_credential_key(over, "acct")) is .Err(.InvalidKey)
+    assert (try desktop.validate_credential_key("svc", over)) is .Err(.InvalidKey)
+}
+
+test "validate_credential_secret enforces non-empty and length limit" {
+    let empty: [u8; 0] = []
+    let one: [u8; 1] = [0x42u8]
+    let with_nul: [u8; 3] = [1u8, 0u8, 255u8]
+    let big = std.bytes.Bytes.zeroed(desktop.MAX_CREDENTIAL_SECRET_BYTES + 1u64)
+
+    desktop.validate_credential_secret(one)?
+    desktop.validate_credential_secret(with_nul)?
+    desktop.validate_credential_secret(big.view_range(0u64, desktop.MAX_CREDENTIAL_SECRET_BYTES))?
+
+    assert (try desktop.validate_credential_secret(empty)) is .Err(.InvalidSecret)
+    assert (try desktop.validate_credential_secret(big.view_of())) is .Err(.InvalidSecret)
+}
+
+test "CredentialHost.Memory supports set, get, overwrite, delete, and NotFound" {
+    provide { desktop.CredentialHost.Memory } {
+        assert desktop.MemoryCredentialCtrl.count() == 0u64
+        assert !desktop.MemoryCredentialCtrl.contains("svc-a", "alice")
+        assert (try desktop.CredentialHost.get("svc-a", "alice")) is .Err(.NotFound)
+        assert (try desktop.CredentialHost.delete("svc-a", "alice")) is .Err(.NotFound)
+
+        let s1: [u8; 3] = [1u8, 2u8, 3u8]
+        let s2: [u8; 4] = [9u8, 0u8, 8u8, 7u8]
+        let s3: [u8; 2] = [0xaau8, 0xbbu8]
+        desktop.CredentialHost.set("svc-a", "alice", s1)?
+        desktop.CredentialHost.set("svc-a", "bob", s2)?
+        desktop.CredentialHost.set("svc-b", "alice", s3)?
+
+        assert desktop.MemoryCredentialCtrl.count() == 3u64
+        assert desktop.MemoryCredentialCtrl.contains("svc-a", "alice")
+        assert desktop.MemoryCredentialCtrl.contains("svc-a", "bob")
+        assert desktop.MemoryCredentialCtrl.contains("svc-b", "alice")
+        assert !desktop.MemoryCredentialCtrl.contains("svc-b", "bob")
+
+        let got1: Vec<u8> = desktop.CredentialHost.get("svc-a", "alice")?
+        assert got1 == [1u8, 2u8, 3u8]
+        assert desktop.CredentialHost.get("svc-a", "bob")? == [9u8, 0u8, 8u8, 7u8]
+        assert desktop.CredentialHost.get("svc-b", "alice")? == [0xaau8, 0xbbu8]
+
+        // Mutating the returned copy does not alter the stored secret.
+        let mut_copy: Vec<u8> = move got1
+        mut_copy.set(0u64, 0xffu8)?
+        assert desktop.CredentialHost.get("svc-a", "alice")? == [1u8, 2u8, 3u8]
+
+        // Overwrite replaces secret without changing count or sibling entries.
+        let updated: [u8; 2] = [4u8, 5u8]
+        desktop.CredentialHost.set("svc-a", "alice", updated)?
+        assert desktop.MemoryCredentialCtrl.count() == 3u64
+        assert desktop.CredentialHost.get("svc-a", "alice")? == [4u8, 5u8]
+        assert desktop.CredentialHost.get("svc-a", "bob")? == [9u8, 0u8, 8u8, 7u8]
+
+        // Delete removes only the matching entry; deleting again returns NotFound.
+        desktop.CredentialHost.delete("svc-a", "alice")?
+        assert desktop.MemoryCredentialCtrl.count() == 2u64
+        assert !desktop.MemoryCredentialCtrl.contains("svc-a", "alice")
+        assert (try desktop.CredentialHost.get("svc-a", "alice")) is .Err(.NotFound)
+        assert (try desktop.CredentialHost.delete("svc-a", "alice")) is .Err(.NotFound)
+        assert desktop.CredentialHost.get("svc-a", "bob")? == [9u8, 0u8, 8u8, 7u8]
+        assert desktop.CredentialHost.get("svc-b", "alice")? == [0xaau8, 0xbbu8]
+    }
+}
+
+test "CredentialHost.Memory rejects invalid keys and secrets without mutating or consuming next_error" {
+    let nul_s: str = cred_with_nul("x", "y")
+    let over_key: str = cred_repeated_str(desktop.MAX_CREDENTIAL_KEY_BYTES + 1u64, 'a')
+    let empty_secret: [u8; 0] = []
+    let over_secret = std.bytes.Bytes.zeroed(desktop.MAX_CREDENTIAL_SECRET_BYTES + 1u64)
+    let ok_secret: [u8; 2] = [7u8, 8u8]
+
+    provide { desktop.CredentialHost.Memory } {
+        desktop.MemoryCredentialCtrl.set_next_error(.Some(desktop.CredentialError.AccessDenied))
+
+        assert (try desktop.CredentialHost.set("", "acct", ok_secret)) is .Err(.InvalidKey)
+        assert (try desktop.CredentialHost.set("svc", "", ok_secret)) is .Err(.InvalidKey)
+        assert (try desktop.CredentialHost.set(nul_s, "acct", ok_secret)) is .Err(.InvalidKey)
+        assert (try desktop.CredentialHost.set("svc", nul_s, ok_secret)) is .Err(.InvalidKey)
+        assert (try desktop.CredentialHost.set(over_key, "acct", ok_secret)) is .Err(.InvalidKey)
+        assert (try desktop.CredentialHost.set("svc", over_key, ok_secret)) is .Err(.InvalidKey)
+        assert (try desktop.CredentialHost.set("svc", "acct", empty_secret)) is .Err(.InvalidSecret)
+        assert (try desktop.CredentialHost.set("svc", "acct", over_secret.view_of())) is .Err(.InvalidSecret)
+
+        assert (try desktop.CredentialHost.get("", "acct")) is .Err(.InvalidKey)
+        assert (try desktop.CredentialHost.get("svc", nul_s)) is .Err(.InvalidKey)
+        assert (try desktop.CredentialHost.delete(over_key, "acct")) is .Err(.InvalidKey)
+        assert (try desktop.CredentialHost.delete("svc", "")) is .Err(.InvalidKey)
+
+        assert desktop.MemoryCredentialCtrl.count() == 0u64
+
+        // Pending injected error survived all rejected calls and fires on the next valid call.
+        assert (try desktop.CredentialHost.set("svc", "acct", ok_secret)) is .Err(.AccessDenied)
+        assert desktop.MemoryCredentialCtrl.count() == 0u64
+        assert !desktop.MemoryCredentialCtrl.contains("svc", "acct")
+    }
+}
+
+test "CredentialHost.Memory injects one-shot next_error for set, get, and delete" {
+    let secret: [u8; 2] = [10u8, 20u8]
+    provide { desktop.CredentialHost.Memory } {
+        // Injected error can be cleared with .None before any call.
+        desktop.MemoryCredentialCtrl.set_next_error(.Some(desktop.CredentialError.Unsupported))
+        desktop.MemoryCredentialCtrl.set_next_error(.None)
+        desktop.CredentialHost.set("svc", "alice", secret)?
+
+        // One-shot on get.
+        desktop.MemoryCredentialCtrl.set_next_error(.Some(desktop.CredentialError.AccessDenied))
+        assert (try desktop.CredentialHost.get("svc", "alice")) is .Err(.AccessDenied)
+        assert desktop.CredentialHost.get("svc", "alice")? == [10u8, 20u8]
+
+        // One-shot on set does not overwrite existing entry.
+        let next_secret: [u8; 2] = [30u8, 40u8]
+        desktop.MemoryCredentialCtrl.set_next_error(.Some(desktop.CredentialError.Failed))
+        assert (try desktop.CredentialHost.set("svc", "alice", next_secret)) is .Err(.Failed)
+        assert desktop.CredentialHost.get("svc", "alice")? == [10u8, 20u8]
+
+        // One-shot on delete does not remove existing entry.
+        desktop.MemoryCredentialCtrl.set_next_error(.Some(desktop.CredentialError.Unsupported))
+        assert (try desktop.CredentialHost.delete("svc", "alice")) is .Err(.Unsupported)
+        assert desktop.MemoryCredentialCtrl.contains("svc", "alice")
+        desktop.CredentialHost.delete("svc", "alice")?
+        assert desktop.MemoryCredentialCtrl.count() == 0u64
+    }
+}
+
+test "CredentialHost.Memory reset clears entries and pending error and isolates provide scopes" {
+    let s1: [u8; 2] = [1u8, 2u8]
+    let s2: [u8; 2] = [3u8, 4u8]
+    provide { desktop.CredentialHost.Memory } {
+        desktop.CredentialHost.set("svc", "a", s1)?
+        desktop.CredentialHost.set("svc", "b", s2)?
+        desktop.MemoryCredentialCtrl.set_next_error(.Some(desktop.CredentialError.Failed))
+        assert desktop.MemoryCredentialCtrl.count() == 2u64
+
+        desktop.MemoryCredentialCtrl.reset()
+        assert desktop.MemoryCredentialCtrl.count() == 0u64
+        assert !desktop.MemoryCredentialCtrl.contains("svc", "a")
+        assert !desktop.MemoryCredentialCtrl.contains("svc", "b")
+        // Pending error was cleared by reset, so get reports NotFound.
+        assert (try desktop.CredentialHost.get("svc", "a")) is .Err(.NotFound)
+
+        desktop.CredentialHost.set("svc", "a", s2)?
+        assert desktop.CredentialHost.get("svc", "a")? == [3u8, 4u8]
+    }
+
+    // Separate provide scope starts empty.
+    provide { desktop.CredentialHost.Memory } {
+        assert desktop.MemoryCredentialCtrl.count() == 0u64
+        assert !desktop.MemoryCredentialCtrl.contains("svc", "a")
+    }
+}

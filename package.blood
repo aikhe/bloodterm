@@ -1,0 +1,39 @@
+/// Standalone interactive terminal application (`bloodterm.main`, `namespace bloodterm`) hosting
+/// `pkg/ui/terminal` in a native `pkg/ui` window with `pkg/desktop` link opening.
+Package {
+    name: "bloodterm"
+    src: "src"
+    entry: "bloodterm.main"
+    deps: [
+        Dep { name: "ui.terminal", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "desktop", source: .Path { path: "pkg/desktop" }, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "vt", source: .Blood }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
+        Dep { name: "toml", source: .Blood }
+    ]
+    // No C sources of its own: FFI layers come from `pkg/ui/terminal`, `pkg/ui`, `pkg/desktop`,
+    // `pkg/pty`, and `std.os.Libc`. `blood_ui_post_event` is bound via a `shareable` service in
+    // `main.blood` so the background PTY worker can wake `Window.poll` without sharing `WindowHost`.
+    ffi: Ffi { symbols: ["blood_ui_post_event"] }
+    batches: [
+        Batch { name: "args", include: ["src/args.blood"] }
+        Batch { name: "notif", include: ["src/notif.blood"] }
+        Batch { name: "themes", include: ["src/themes.blood"] }
+        Batch { name: "layout", include: ["src/layout.blood"] }
+        Batch { name: "config", include: ["src/config.blood"] }
+        Batch { name: "redact", include: ["src/redact.blood"] }
+        Batch { name: "config_io", include: ["src/config_io.blood"] }
+        Batch { name: "keymap", include: ["src/keymap.blood"] }
+        Batch { name: "cli_cmds", include: ["src/cli_cmds.blood"] }
+        Batch { name: "transport", include: ["src/transport.blood"] }
+        Batch { name: "chrome", include: ["src/chrome.blood"] }
+        Batch { name: "inspector", include: ["src/inspector.blood"] }
+        Batch { name: "worker", include: ["src/worker.blood"] }
+        Batch { name: "bloodterm", marks: [.Leaf], include: ["src/main.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["src/*_tests.blood"] }
+    ]
+}
