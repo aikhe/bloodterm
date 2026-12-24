@@ -5,8 +5,8 @@
 .mock__part{margin:0 0 44px}
 .mock__title{font-size:15px;font-weight:600;margin:0 0 4px;color:var(--foreground)}
 .mock__note{margin:0 0 14px;color:var(--muted-foreground);max-width:62ch}
-.win{--bg:#0b0b0b;--ink:#f2f2f2;--quiet:#8a8a8a;--raise:#1a1a1a;position:relative;background:var(--bg);color:var(--ink);border-radius:8px;overflow:hidden}
-.win--light{--bg:#fbfbfb;--ink:#111;--quiet:#737373;--raise:#ededed}
+.win{--bg:#0b0b0b;--ink:#f2f2f2;--quiet:#8a8a8a;--raise:#1a1a1a;--line:#2a2a2a;position:relative;background:var(--bg);color:var(--ink);border-radius:8px;overflow:hidden}
+.win--light{--bg:#fbfbfb;--ink:#111;--quiet:#737373;--raise:#ededed;--line:#dedede}
 .bar{display:flex;align-items:center;height:40px;padding-left:18px;gap:22px;white-space:nowrap}
 .bar__tab{color:var(--quiet);position:relative;background:none;border:0;padding:0;font:inherit;cursor:pointer}
 .bar__tab:hover,.bar__tab--on{color:var(--ink)}
@@ -15,10 +15,11 @@
 .bar__add{color:var(--quiet);font-size:16px}
 .bar__sys{margin-left:auto;display:flex;height:100%}
 .bar__sys svg{width:42px;height:40px;stroke:var(--quiet);fill:none}
-.panes{display:grid;grid-template-columns:1.25fr 1fr;gap:28px;padding:8px 18px 18px;height:330px;box-sizing:border-box}
-.panes__col{display:grid;grid-template-rows:1fr 1fr;gap:24px;min-width:0;min-height:0}
-.pane{font-weight:400;font:12.5px/1.5 "Cascadia Mono","Cascadia Code",Consolas,monospace;white-space:pre;overflow:hidden;min-width:0;margin:0}
-.pane--rest{opacity:.5}
+.panes{display:grid;grid-template-columns:1.25fr 1fr;gap:1px;background:var(--line);height:330px}
+.panes--one{grid-template-columns:1fr}
+.panes__col{display:grid;grid-template-rows:1fr 1fr;gap:1px;min-width:0;min-height:0}
+.pane{font-weight:400;font:12.5px/1.5 "Cascadia Mono","Cascadia Code",Consolas,monospace;white-space:pre;overflow:hidden;min-width:0;margin:0;padding:10px 18px;background:var(--bg);color:var(--ink)}
+.pane--rest{--ink:#808080;--quiet:#4d4d4d}
 .pane i{font-style:normal;color:var(--quiet)}
 .pane b{font-weight:600}
 .pane__cur{display:inline-block;width:7.5px;height:15px;background:var(--ink);vertical-align:-2px}
@@ -38,19 +39,11 @@
 .set__list{display:grid;gap:15px;max-width:440px}
 .set__row{display:flex;justify-content:space-between;gap:20px}
 .set__row span:last-child{color:var(--quiet);text-align:right}
-.icons{display:flex;gap:36px;flex-wrap:wrap;align-items:flex-end}
-.icons__one{display:flex;gap:12px;align-items:flex-end}
-.icons__name{margin-top:8px;color:var(--muted-foreground)}
 @media(max-width:560px){.panes{grid-template-columns:1fr;height:auto}.panes__col{display:none}.set{grid-template-columns:1fr}.bar__sys{display:none}}
 </style></head><body><main class="mock">
-<svg width="0" height="0" style="position:absolute"><defs>
-<symbol id="a" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#0b0b0b"/><path d="M14 20 27 32 14 44" fill="none" stroke="#fff" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/><path d="M43 17C43 17 53 30 53 37a10 10 0 0 1-20 0C33 30 43 17 43 17Z" fill="#fff"/></symbol>
-<symbol id="b" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#0b0b0b"/><path d="M32 9C32 9 50 29 50 39a18 18 0 0 1-36 0C14 29 32 9 32 9Z" fill="#fff"/><rect x="26" y="32" width="12" height="16" fill="#0b0b0b"/></symbol>
-<symbol id="c" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#0b0b0b"/><path d="M20 13H44V43a6 6 0 0 1-12 0V37H20Z" fill="#fff"/></symbol>
-</defs></svg>
 
 <section class="mock__part"><h2 class="mock__title">Window</h2>
-<p class="mock__note">Tabs move into the title bar and show the project name, not the shell path. Space separates splits, and the ones you are not in fade. The dot means an agent is waiting for you.</p>
+<p class="mock__note">Tabs move into the title bar and show the project name, not the shell path. A subtle line separates splits, and the ones you are not in fade. The dot means an agent is waiting for you.</p>
 <div class="win"><div class="bar"><button class="bar__tab bar__tab--on">bloodterm</button><button class="bar__tab bar__tab--waiting">etch</button><button class="bar__tab">winrc</button><span class="bar__add">+</span>
 <span class="bar__sys"><svg><path d="M16 20.5h10"/></svg><svg><path d="M16.5 15.5h9v9h-9z"/></svg><svg><path d="m16.5 15.5 9 9m0-9-9 9"/></svg></span></div>
 <div class="panes"><pre class="pane"><i>~\local\bloodterm</i>
@@ -79,7 +72,7 @@ Reading src/layout.blood</pre></div></div></div></section>
 <section class="mock__part"><h2 class="mock__title">One place to go anywhere</h2>
 <p class="mock__note">The command palette and the project switcher become one box. Type a project, a branch or a command. Shortcuts are plain text.</p>
 <div class="win" style="height:350px"><div class="dim"><div class="bar"><span class="bar__tab bar__tab--on">bloodterm</span><span class="bar__tab">etch</span><span class="bar__tab">winrc</span></div>
-<div class="panes"><pre class="pane"><i>~\local\bloodterm</i>
+<div class="panes panes--one"><pre class="pane"><i>~\local\bloodterm</i>
 <b>&gt;</b> git status --short
  M src/chrome.blood</pre></div></div>
 <div class="find"><div class="find__input">et</div>
@@ -96,11 +89,4 @@ Reading src/layout.blood</pre></div></div></div></section>
 <div class="set"><div class="set__nav"><b>General</b><span>Look</span><span>Text</span><span>Keys</span></div>
 <div class="set__list"><div class="set__row"><span>Shell</span><span>PowerShell</span></div><div class="set__row"><span>Keep shells running after closing</span><span>On</span></div><div class="set__row"><span>Ask before closing</span><span>On</span></div><div class="set__row"><span>Copy when selecting</span><span>Off</span></div><div class="set__row"><span>History</span><span>10,000 lines</span></div></div></div></div></section>
 
-<section><h2 class="mock__title">Icon</h2>
-<p class="mock__note">Each at three sizes, down to the title bar. B is in the app now, because it stays clearest when small.</p>
-<div class="icons">
-<div><div class="icons__one"><svg width="64" height="64"><use href="#a"/></svg><svg width="32" height="32"><use href="#a"/></svg><svg width="16" height="16"><use href="#a"/></svg></div><div class="icons__name">A. Prompt and drop</div></div>
-<div><div class="icons__one"><svg width="64" height="64"><use href="#b"/></svg><svg width="32" height="32"><use href="#b"/></svg><svg width="16" height="16"><use href="#b"/></svg></div><div class="icons__name">B. Drop with a cursor</div></div>
-<div><div class="icons__one"><svg width="64" height="64"><use href="#c"/></svg><svg width="32" height="32"><use href="#c"/></svg><svg width="16" height="16"><use href="#c"/></svg></div><div class="icons__name">C. Dripping cursor</div></div>
-</div></section>
 </main></body></html>
