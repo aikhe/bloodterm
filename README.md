@@ -31,6 +31,8 @@ powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 
 This builds bloodterm, adds it to the Start menu, and adds a `bloodterm` command to new terminals. Run it again to update.
 
+It also downloads Microsoft's newer console (about 2 MB), so shells behave the same on every Windows version. Without it, bloodterm uses the console built into Windows.
+
 To build without installing:
 
 ```powershell

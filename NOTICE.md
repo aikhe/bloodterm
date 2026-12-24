@@ -7,4 +7,5 @@ The application started from `apps/bterm` in [Blood](https://github.com/anomalyc
 `pkg/desktop` is a copy of Blood's `pkg/ui/desktop` from the same commit, with its namespace changed to `desktop`.
 
 - Blood: MIT, Copyright (c) 2026 Anomaly. [License](licenses/blood-LICENSE.txt)
+- Windows console (`conpty.dll` and `OpenConsole.exe`), which the installer downloads from Microsoft's [NuGet package](https://www.nuget.org/packages/Microsoft.Windows.Console.ConPTY): MIT, Copyright (c) Microsoft Corporation. [License](licenses/microsoft-terminal-LICENSE.txt)
 - Works included in Blood: [notices](licenses/blood-THIRD-PARTY-NOTICES.md) and [Unicode license](licenses/UNICODE-LICENSE.txt)

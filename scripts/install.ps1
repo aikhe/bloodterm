@@ -57,11 +57,44 @@ $ok = $ok -and [Bloodterm.Resources]::UpdateResource($update, $groupType, 1, $la
 if (-not ($ok -and [Bloodterm.Resources]::EndUpdateResource($update, $false))) { throw "Could not add the icon." }
 
 # A running bloodterm keeps its file open. Windows allows renaming it, so open shells survive an update.
-Get-ChildItem $InstallDir -Filter "bloodterm.old-*.exe" | Remove-Item -Force -ErrorAction SilentlyContinue
+Get-ChildItem $InstallDir -Filter "*.old-*" | Remove-Item -Force -ErrorAction SilentlyContinue
 if (Test-Path -LiteralPath $target) {
     Rename-Item -LiteralPath $target "bloodterm.old-$([guid]::NewGuid().ToString('N')).exe"
 }
 Rename-Item -LiteralPath $new "bloodterm.exe"
+
+# Adds Microsoft's newer console, which runs the shells. Without it bloodterm uses the one built into Windows.
+$consoleVersion = "1.25.261218001"
+$consoleHash = "86e2d70f26646b6d717471d31d3c66651de9c2d96fd3e893a798e1682c9054ed"
+$consoleFiles = "runtimes/win-x64/native/conpty.dll", "build/native/runtimes/x64/OpenConsole.exe"
+$package = Join-Path $root "build\conpty-$consoleVersion.zip"
+try {
+    if (-not (Test-Path -LiteralPath $package) -or (Get-FileHash -LiteralPath $package).Hash -ne $consoleHash) {
+        New-Item -ItemType Directory -Force (Split-Path $package) | Out-Null
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $name = "microsoft.windows.console.conpty"
+        (New-Object Net.WebClient).DownloadFile("https://api.nuget.org/v3-flatcontainer/$name/$consoleVersion/$name.$consoleVersion.nupkg", $package)
+        if ((Get-FileHash -LiteralPath $package).Hash -ne $consoleHash) { throw "The download is not the expected file." }
+    }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [IO.Compression.ZipFile]::OpenRead($package)
+    try {
+        foreach ($entryName in $consoleFiles) {
+            $file = Join-Path $InstallDir (Split-Path $entryName -Leaf)
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($zip.GetEntry($entryName), "$file.new", $true)
+            if (Test-Path -LiteralPath $file) {
+                if ((Get-FileHash -LiteralPath $file).Hash -eq (Get-FileHash -LiteralPath "$file.new").Hash) {
+                    Remove-Item -LiteralPath "$file.new"
+                    continue
+                }
+                Rename-Item -LiteralPath $file "$(Split-Path $file -Leaf).old-$([guid]::NewGuid().ToString('N'))"
+            }
+            Rename-Item -LiteralPath "$file.new" (Split-Path $file -Leaf)
+        }
+    } finally { $zip.Dispose() }
+} catch {
+    Write-Warning "Could not add the newer Windows console: $($_.Exception.Message) Run this again to retry."
+}
 
 # The taskbar remembers a shortcut's picture by the name of its icon file, so a new icon gets a new name.
 $iconHash = (Get-FileHash (Join-Path $root "assets\bloodterm.ico")).Hash.Substring(0, 8).ToLower()
