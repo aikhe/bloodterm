@@ -21,7 +21,9 @@ A named pipe, one per Windows user, privilege level and protocol version. The ho
 
 ## Messages
 
-Each frame is a 4-byte little-endian length, a 1-byte type, then the payload. Frames over 1 MiB are refused. Larger data is split.
+Each frame is a 4-byte little-endian payload length, a 1-byte type, then the payload. The length does not count the 5 header bytes. Frames over 1 MiB in total are refused. Larger shell data is split; a saved layout must fit in one frame.
+
+List, Spawn, Attach, Detach, Close and SetLayout carry a request number, and their replies repeat it.
 
 | From window | Meaning |
 | --- | --- |
@@ -41,10 +43,11 @@ Each frame is a 4-byte little-endian length, a 1-byte type, then the payload. Fr
 | Welcome | Version and saved layout |
 | Sessions | Id, folder, title, size, running or exited |
 | Spawned / Failed | Reply to a request, by request number |
-| Snapshot | Bytes that redraw the screen and history |
+| Snapshot | Bytes that redraw the screen and history, with a flag on every part but the last |
 | Output | New bytes from the shell |
 | Password | Whether the shell is hiding input |
 | Exited | Exit code |
+| Detached | This window lost the session: taken over, or closed |
 
 ## Rules
 
@@ -53,6 +56,14 @@ Each frame is a 4-byte little-endian length, a 1-byte type, then the payload. Fr
 - Only the attached window answers terminal queries. The host answers them while nobody is attached, so programs do not hang.
 - An exit code is kept until a window sends AckExit, so it is reported exactly once.
 - An unknown message type or a bad length ends that connection, never the host.
+
+## Limits of a snapshot
+
+A window that reattaches gets the screen, history, alternate screen, modes, title, folder and any half-finished sequence. It does not get inline images, prompt marks from before the attach, or keyboard modes below the current one.
+
+The window must ignore query replies its terminal produces while it reads a Snapshot.
+
+A Snapshot of 10,000 lines is about 0.9 MB, and longer histories are larger than the pipe's write queue. The host therefore sends it in pieces as the queue drains, and holds that session's new output until the last piece is queued.
 
 ## Order of work
 

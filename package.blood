@@ -33,6 +33,8 @@ Package {
         Batch { name: "chrome", include: ["src/chrome.blood"] }
         Batch { name: "inspector", include: ["src/inspector.blood"] }
         Batch { name: "worker", include: ["src/worker.blood"] }
+        Batch { name: "session_proto", include: ["src/session_proto.blood"] }
+        Batch { name: "session_store", include: ["src/session_store.blood"] }
         Batch { name: "bloodterm", marks: [.Leaf], include: ["src/main.blood"] }
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["src/*_tests.blood"] }
     ]
