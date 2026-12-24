@@ -1,0 +1,541 @@
+/// Pure-Blood Windows named pipe transport and detached background process launcher
+/// (`namespace pipe`).
+///
+/// `Server` and `Conn` are structurally linear via a private `PipeGuard`, so every handle must be
+/// explicitly closed via `Server.close(move s)` or `Conn.close(move c)`. Closing cancels every
+/// in-flight overlapped operation (`CancelIoEx`) and waits synchronously for kernel completion
+/// (`GetOverlappedResult(..., TRUE)`) before closing OS handles or releasing buffers.
+///
+/// On non-Windows targets (macOS, Linux, Wasm), every operation compiles cleanly and fails with
+/// `Error.Unsupported`.
+namespace pipe
+
+/// Default cap in bytes for a connection's queued + in-flight outbound writes (2 MiB, large enough
+/// to accept a 1 MiB framed message in one call while bounding memory against a stalled peer).
+pub const DEFAULT_WRITE_CAP: u64 = 2_097_152u64
+
+/// Typed error reported by `pkg/pipe` operations.
+@derive(std.Eq, std.Show)
+pub enum Error {
+    /// Named pipes and detached Win32 spawning are not implemented on this platform.
+    Unsupported,
+    /// Invalid pipe name, program path, argument, or wait-set configuration.
+    Invalid(str),
+    /// A server listener already exists for this pipe name (`FILE_FLAG_FIRST_PIPE_INSTANCE`).
+    AlreadyExists,
+    /// No server is listening on the pipe name, or the target program was not found.
+    NotFound,
+    /// All pipe server instances remained busy until the connect wait budget expired.
+    Busy,
+    /// Access was denied by the OS, object DACL, or mandatory integrity label.
+    PermissionDenied,
+    /// The remote peer does not match both the current Windows user SID and token integrity level
+    /// (or could not be verified).
+    PeerMismatch,
+    /// The pipe was closed by the peer or is broken.
+    Closed,
+    /// The parent is inside a Job Object that kills children on close and forbids breakaway.
+    BreakawayDenied,
+    /// Another Win32 error code with the failing API name.
+    Os { code: u32, detail: str },
+}
+
+/// Outcome of a non-blocking `Conn.read`.
+@derive(std.Eq, std.Show, Copy)
+pub enum ReadStatus {
+    /// Appended `n` (`n > 0`) newly received bytes into the caller's buffer.
+    Data(u64),
+    /// No bytes are available yet; sleep with `WaitSet` and retry.
+    Empty,
+    /// The peer closed the pipe and all buffered bytes have been returned.
+    Closed,
+}
+
+/// Outcome of a non-blocking `Conn.write`.
+@derive(std.Eq, std.Show, Copy)
+pub enum WriteStatus {
+    /// All bytes were accepted (sent immediately or queued within the connection's write cap).
+    Accepted,
+    /// Accepting these bytes would exceed the connection's write queue cap; no bytes were queued.
+    QueueFull,
+}
+
+/// Outcome of `WaitSet.wait`.
+@derive(std.Eq, std.Show, Copy)
+pub enum WaitOutcome {
+    /// At least one registered server or connection is ready (accept, read/close, or write flush).
+    Ready,
+    /// The timeout elapsed without any registered server or connection becoming ready.
+    TimedOut,
+}
+
+/// Foreign Win32 `kernel32.dll` and `advapi32.dll` operations backing `pkg/pipe`.
+/// LLVM parameter and return shapes match `std.rt.WinKernelSys`, `std.WinProcSys`, and
+/// `pty.PtySys` so single-shard Windows builds never hit conflicting declarations.
+pub shareable extern service Sys {
+    @target(os = "windows")
+    priv fn win_get_last_error() -> u32 = "GetLastError";
+    @target(os = "windows")
+    priv fn win_close_handle(handle: u64) -> i32 = "CloseHandle";
+    @target(os = "windows")
+    priv fn win_set_handle_information(handle: u64, mask: u32, flags: u32) -> i32 = "SetHandleInformation";
+    @target(os = "windows")
+    priv fn win_get_handle_information(handle: u64, mut flags: u32) -> i32 = "GetHandleInformation";
+    @target(os = "windows")
+    priv fn win_get_current_process() -> Option<WinPtr> = "GetCurrentProcess";
+    @target(os = "windows")
+    priv fn win_get_current_process_id() -> u32 = "GetCurrentProcessId";
+    @target(os = "windows")
+    priv fn win_get_tick_count64() -> u64 = "GetTickCount64";
+    @target(os = "windows")
+    priv fn win_sleep(ms: u32) = "Sleep";
+    @target(os = "windows")
+    priv fn win_create_event_w(
+        sec: Option<WinPtr>,
+        manual_reset: i32,
+        initial_state: i32,
+        name: Option<WinPtr>,
+    ) -> u64 = "CreateEventW";
+    @target(os = "windows")
+    priv fn win_set_event(h_event: u64) -> i32 = "SetEvent";
+    @target(os = "windows")
+    priv fn win_reset_event(h_event: u64) -> i32 = "ResetEvent";
+    @target(os = "windows")
+    priv fn win_wait_for_single_object(handle: u64, timeout_ms: u32) -> u32 = "WaitForSingleObject";
+    @target(os = "windows")
+    priv fn win_wait_for_multiple_objects(
+        count: u32,
+        @ptr handles: [u64],
+        wait_all: i32,
+        timeout_ms: u32,
+    ) -> u32 = "WaitForMultipleObjects";
+    @target(os = "windows")
+    priv fn win_create_named_pipe_w(
+        @ptr name: [u16],
+        open_mode: u32,
+        pipe_mode: u32,
+        max_instances: u32,
+        out_buf_size: u32,
+        in_buf_size: u32,
+        default_timeout: u32,
+        @ptr sec_attrs: Option<[u64]>,
+    ) -> u64 = "CreateNamedPipeW";
+    @target(os = "windows")
+    priv fn win_connect_named_pipe(
+        h_pipe: u64,
+        @ptr mut overlapped: [u64],
+    ) -> i32 = "ConnectNamedPipe";
+    @target(os = "windows")
+    priv fn win_disconnect_named_pipe(h_pipe: u64) -> i32 = "DisconnectNamedPipe";
+    @target(os = "windows")
+    priv fn win_wait_named_pipe_w(
+        @ptr name: [u16],
+        timeout_ms: u32,
+    ) -> i32 = "WaitNamedPipeW";
+    @target(os = "windows")
+    priv fn win_get_named_pipe_server_pid(h_pipe: u64, mut pid: u32) -> i32 = "GetNamedPipeServerProcessId";
+    @target(os = "windows")
+    priv fn win_get_named_pipe_client_pid(h_pipe: u64, mut pid: u32) -> i32 = "GetNamedPipeClientProcessId";
+    @target(os = "windows")
+    priv fn win_create_file_w(
+        @ptr path: [u16],
+        desired_access: u32,
+        share_mode: u32,
+        sec_attrs: Option<WinPtr>,
+        creation_disp: u32,
+        flags_and_attrs: u32,
+        template_file: u64,
+    ) -> u64 = "CreateFileW";
+    @target(os = "windows")
+    priv fn win_read_file(
+        handle: Option<WinPtr>,
+        @ptr mut buf: [u8],
+        to_read: u32,
+        mut bytes_read: Option<WinU32Out>,
+        @ptr mut overlapped: [u64],
+    ) -> i32 = "ReadFile";
+    @target(os = "windows")
+    priv fn win_write_file(
+        handle: Option<WinPtr>,
+        @ptr buf: [u8],
+        to_write: u32,
+        mut bytes_written: Option<WinU32Out>,
+        @ptr mut overlapped: [u64],
+    ) -> i32 = "WriteFile";
+    @target(os = "windows")
+    priv fn win_get_overlapped_result(
+        h_file: u64,
+        @ptr mut overlapped: [u64],
+        mut transferred: u32,
+        wait: i32,
+    ) -> i32 = "GetOverlappedResult";
+    @target(os = "windows")
+    priv fn win_cancel_io_ex(
+        h_file: u64,
+        @ptr mut overlapped: [u64],
+    ) -> i32 = "CancelIoEx";
+    @target(os = "windows")
+    priv fn win_open_process(desired_access: u32, inherit_handle: i32, process_id: u32) -> u64 = "OpenProcess";
+    @target(os = "windows")
+    priv fn win_terminate_process(h_process: Option<WinPtr>, exit_code: u32) -> i32 = "TerminateProcess";
+    @target(os = "windows")
+    priv fn win_create_process_w(
+        @ptr app_name: Option<[u16]>,
+        @ptr mut cmd_line: [u16],
+        proc_attrs: Option<WinPtr>,
+        thread_attrs: Option<WinPtr>,
+        inherit_handles: i32,
+        creation_flags: u32,
+        env_block: Option<WinPtr>,
+        @ptr cur_dir: Option<[u16]>,
+        @ptr startup_info: [u64],
+        mut proc_info: WinProcessInfo,
+    ) -> i32 = "CreateProcessW";
+    @target(os = "windows")
+    priv fn win_get_file_attributes_w(@ptr path: [u16]) -> u32 = "GetFileAttributesW";
+    @target(os = "windows")
+    priv fn win_is_process_in_job(h_proc: Option<WinPtr>, h_job: u64, mut result: i32) -> i32 = "IsProcessInJob";
+    @target(os = "windows")
+    priv fn win_query_information_job_object(
+        h_job: u64,
+        info_class: u32,
+        @ptr mut info: [u64],
+        info_len: u32,
+        ret_len: Option<WinPtr>,
+    ) -> i32 = "QueryInformationJobObject";
+    @target(os = "windows")
+    priv fn win_get_process_times(
+        h_proc: Option<WinPtr>,
+        mut create: u64,
+        mut exit: u64,
+        mut kernel: u64,
+        mut user: u64,
+    ) -> i32 = "GetProcessTimes";
+    @target(os = "windows")
+    priv fn win_local_free(mem: u64) -> u64 = "LocalFree";
+    @target(os = "windows")
+    priv fn win_lstrlen_w(s: Option<WinPtr>) -> i32 = "lstrlenW";
+    @target(os = "windows")
+    priv fn win_wide_to_utf8(
+        code_page: u32,
+        flags: u32,
+        wide_str: Option<WinPtr>,
+        cch_wide: i32,
+        @ptr mut mb_str: Option<[u8]>,
+        cb_mb: i32,
+        default_char: Option<WinPtr>,
+        used_default: Option<WinPtr>,
+    ) -> i32 = "WideCharToMultiByte";
+
+    // advapi32.dll security primitives
+    @target(os = "windows")
+    priv fn win_open_process_token(h_proc: Option<WinPtr>, access: u32, mut token: u64) -> i32 = "OpenProcessToken";
+    @target(os = "windows")
+    priv fn win_get_token_information(
+        token: u64,
+        info_class: u32,
+        @ptr mut buf: [u8],
+        buf_len: u32,
+        mut ret_len: u32,
+    ) -> i32 = "GetTokenInformation";
+    @target(os = "windows")
+    priv fn win_is_valid_sid(sid: Option<WinPtr>) -> i32 = "IsValidSid";
+    @target(os = "windows")
+    priv fn win_get_length_sid(sid: Option<WinPtr>) -> u32 = "GetLengthSid";
+    @target(os = "windows")
+    priv fn win_copy_sid(dest_len: u32, @ptr mut dest: [u8], src: Option<WinPtr>) -> i32 = "CopySid";
+    @target(os = "windows")
+    priv fn win_equal_sid(@ptr sid1: [u8], @ptr sid2: [u8]) -> i32 = "EqualSid";
+    @target(os = "windows")
+    priv fn win_convert_sid_to_string_sid_w(@ptr sid: [u8], mut out_str: u64) -> i32 = "ConvertSidToStringSidW";
+    @target(os = "windows")
+    priv fn win_sddl_to_sd(
+        @ptr sddl: [u16],
+        rev: u32,
+        mut out_sd: u64,
+        out_size: Option<WinPtr>,
+    ) -> i32 = "ConvertStringSecurityDescriptorToSecurityDescriptorW";
+    @target(os = "windows")
+    priv fn win_sd_to_sddl(
+        sd: Option<WinPtr>,
+        rev: u32,
+        sec_info: u32,
+        mut out_sddl: u64,
+        out_len: Option<WinPtr>,
+    ) -> i32 = "ConvertSecurityDescriptorToStringSecurityDescriptorW";
+    @target(os = "windows")
+    priv fn win_get_security_info(
+        handle: u64,
+        obj_type: u32,
+        sec_info: u32,
+        mut owner: u64,
+        group: Option<WinPtr>,
+        mut dacl: u64,
+        mut sacl: u64,
+        mut sd: u64,
+    ) -> u32 = "GetSecurityInfo";
+    @target(os = "windows")
+    priv fn win_get_sd_control(sd: Option<WinPtr>, mut control: u16, mut rev: u32) -> i32 = "GetSecurityDescriptorControl";
+    @target(os = "windows")
+    priv fn win_get_sd_dacl(
+        sd: Option<WinPtr>,
+        mut present: i32,
+        mut dacl: u64,
+        mut defaulted: i32,
+    ) -> i32 = "GetSecurityDescriptorDacl";
+    @target(os = "windows")
+    priv fn win_get_acl_information(
+        acl: Option<WinPtr>,
+        mut info: WinAclSizeInfo,
+        info_len: u32,
+        info_class: u32,
+    ) -> i32 = "GetAclInformation";
+    @target(os = "windows")
+    priv fn win_get_ace(acl: Option<WinPtr>, index: u32, mut ace: u64) -> i32 = "GetAce";
+}
+
+/// Linearity proof ensuring `Server` and `Conn` are always disposed via `close(move ...)`
+/// so in-flight overlapped operations are cancelled and drained before buffers are freed.
+priv linear struct PipeGuard {}
+priv fn pipe_guard_open() -> PipeGuard { PipeGuard {} }
+priv fn pipe_guard_close(move g: PipeGuard) { let PipeGuard {} = g }
+
+/// Multi-client named pipe listener.
+/// Must be consumed via `Server.close(move s)`.
+pub struct Server {
+    priv guard: PipeGuard,
+    priv name: str,
+    priv name_u16: Vec<u16>,
+    priv sd: u64,
+    priv h_pending: u64,
+    priv h_accept_ev: u64,
+    priv accept_ov: Vec<u64>,
+    priv accept_in_flight: bool,
+    priv accept_ready: bool,
+    priv write_cap: u64,
+}
+
+/// Full-duplex non-blocking named pipe connection (client or accepted server end).
+/// Must be consumed via `Conn.close(move c)`.
+pub struct Conn {
+    priv guard: PipeGuard,
+    priv h_pipe: u64,
+    priv is_server: bool,
+    priv peer_pid: u32,
+    priv h_read_ev: u64,
+    priv h_write_ev: u64,
+    priv read_ov: Vec<u64>,
+    priv read_buf: Vec<u8>,
+    priv read_pos: u64,
+    priv read_end: u64,
+    priv read_in_flight: bool,
+    priv peer_closed: bool,
+    priv eof_reported: bool,
+    priv pending_read_err: u32,
+    priv write_ov: Vec<u64>,
+    priv write_buf: Vec<u8>,
+    priv write_buf_off: u64,
+    priv write_buf_end: u64,
+    priv write_in_flight: bool,
+    priv write_queue: std.bytes.Bytes,
+    priv write_queue_off: u64,
+    priv write_cap: u64,
+    priv write_closed: bool,
+}
+
+/// Readiness wait set collecting a `Server` and any number of `Conn`s so an event loop can sleep
+/// without busy polling.
+///
+/// Safety rule: every `Server` and `Conn` added to a `WaitSet` must remain open until `wait`
+/// returns. Call `clear()` before reusing across loop iterations.
+pub struct WaitSet {
+    priv handles: Vec<u64>,
+    priv ready_now: bool,
+}
+
+/// Returns the current Windows user's SID string (e.g. `S-1-5-21-...`).
+/// Fails `Error.Unsupported` off Windows.
+pub fn current_user_sid() -> str needs { Sys } fails { Error } {
+    if std.os.target_os() != 2u8 {
+        fail .Unsupported
+    }
+    win_current_user_sid()?
+}
+
+/// Returns the default per-user, per-integrity-level pipe name
+/// `\\.\pipe\bloodterm-<user SID>-<integrity RID>-v<protocol_version>`.
+/// Fails `Error.Unsupported` off Windows.
+pub fn default_name(protocol_version: u32) -> str needs { Sys } fails { Error } {
+    if std.os.target_os() != 2u8 {
+        fail .Unsupported
+    }
+    let (sid, rid): (str, u32) = win_current_user_sid_and_rid()?
+    format_default_name(sid, rid, protocol_version)
+}
+
+/// Creates a named pipe listener for `name` with `FILE_FLAG_FIRST_PIPE_INSTANCE`,
+/// `PIPE_REJECT_REMOTE_CLIENTS`, non-inheritable handles, a protected DACL granting access only
+/// to the current user's SID, and a mandatory integrity label at the caller's own level blocking
+/// lower-integrity reads and writes (`NWNR`). Fails `Error.AlreadyExists` if the pipe name is
+/// already taken, or `Error.Unsupported` off Windows.
+pub fn Server.listen(name: str) -> Server needs { Sys } fails { Error } {
+    if std.os.target_os() != 2u8 {
+        fail .Unsupported
+    }
+    validate_pipe_name(name)?
+    win_server_listen(name)?
+}
+
+/// Returns the pipe name this listener serves.
+pub fn Server.name(s: Server) -> str { s.name.clone() }
+
+/// Non-blocking accept: returns `.Some(conn)` if a client has connected, or `.None` if no client
+/// is waiting. Immediately arms a fresh pipe instance so additional clients can connect while
+/// existing ones remain active. Verifies the connecting client matches both the current user SID
+/// and token integrity level.
+pub fn Server.try_accept(mut s: Server) -> Option<Conn> needs { Sys } fails { Error } {
+    if std.os.target_os() != 2u8 {
+        fail .Unsupported
+    }
+    win_server_try_accept(mut s)?
+}
+
+/// Cancels any pending accept, waits synchronously for kernel completion, closes all handles, and
+/// frees the security descriptor and buffers.
+pub fn Server.close(move s: Server) needs { Sys } {
+    win_server_close(move s)
+}
+
+/// Connects to named pipe `name`, waiting up to `timeout` while the pipe does not yet exist or
+/// all server instances are busy. Opens with `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`
+/// and verifies that the server process matches both the current user SID and token integrity
+/// level before returning.
+pub fn connect(name: str, timeout: std.time.Duration) -> Conn needs { Sys } fails { Error } {
+    if std.os.target_os() != 2u8 {
+        fail .Unsupported
+    }
+    validate_pipe_name(name)?
+    win_connect(name, timeout)?
+}
+
+/// Non-blocking read appending available bytes into `into`.
+/// Distinguishes new bytes (`ReadStatus.Data`), nothing ready yet (`ReadStatus.Empty`), and peer
+/// close (`ReadStatus.Closed`, reported only after all remaining buffered bytes are read).
+pub fn Conn.read(mut c: Conn, mut into: std.bytes.Bytes) -> ReadStatus needs { Sys } fails { Error } {
+    if std.os.target_os() != 2u8 {
+        fail .Unsupported
+    }
+    win_conn_read(mut c, mut into)?
+}
+
+/// Non-blocking write that accepts `bytes` if `pending_len() + bytes.len() <= write_cap()` and
+/// immediately starts or continues overlapped transmission. Returns `WriteStatus.QueueFull`
+/// without queuing partial bytes when the cap would be exceeded; never blocks on a stalled peer.
+pub fn Conn.write(mut c: Conn, bytes: [u8]) -> WriteStatus needs { Sys } fails { Error } {
+    if std.os.target_os() != 2u8 {
+        fail .Unsupported
+    }
+    win_conn_write(mut c, bytes)?
+}
+
+/// Non-blocking write progress pump: reaps any completed overlapped write chunk and submits the
+/// next queued chunk without blocking. Call after `WaitSet.wait` wakes or whenever draining pending
+/// bytes.
+pub fn Conn.flush(mut c: Conn) needs { Sys } fails { Error } {
+    if std.os.target_os() != 2u8 {
+        fail .Unsupported
+    }
+    win_conn_pump_write(mut c)?
+}
+
+/// Total bytes currently queued or in-flight waiting to finish writing to the pipe.
+pub fn Conn.pending_len(c: Conn) -> u64 {
+    (c.write_buf_end - c.write_buf_off) + win_queue_len(c.write_queue, c.write_queue_off)
+}
+
+/// Current write queue cap in bytes for this connection.
+pub fn Conn.write_cap(c: Conn) -> u64 { c.write_cap }
+
+/// Sets the outbound write queue cap in bytes (values below 1 are clamped to 1).
+pub fn Conn.set_write_cap(mut c: Conn, cap: u64) {
+    c.write_cap = if cap == 0u64 { 1u64 } else { cap }
+}
+
+/// OS process ID of the remote peer (server PID on a client connection, client PID on an accepted
+/// server connection).
+pub fn Conn.peer_pid(c: Conn) -> u32 { c.peer_pid }
+
+/// Cancels any in-flight overlapped read and write, waits synchronously until the kernel completes
+/// both IRPs, closes all handles, and only then releases buffers and `OVERLAPPED` storage.
+///
+/// Queued outbound bytes that have not been flushed are discarded on close; callers that need the
+/// last message delivered must call `Conn.flush` until `Conn.pending_len() == 0` before closing.
+pub fn Conn.close(move c: Conn) needs { Sys } {
+    win_conn_close(move c)
+}
+
+/// Creates an empty `WaitSet`.
+pub fn WaitSet.new() -> WaitSet {
+    WaitSet {
+        handles: Vec.with_capacity<u64>(16u64),
+        ready_now: false,
+    }
+}
+
+/// Clears all registered servers and connections from the wait set without releasing its buffer.
+pub fn WaitSet.clear(mut w: WaitSet) {
+    w.handles.clear()
+    w.ready_now = false
+}
+
+/// Registers `s` so `wait` wakes when a client connects, or immediately if a client is already
+/// waiting or the server needs `try_accept` called to re-arm.
+pub fn WaitSet.add_server(mut w: WaitSet, s: Server) {
+    if s.accept_ready || (!s.accept_in_flight && win_handle_valid(s.h_pending)) {
+        w.ready_now = true
+    } else if s.accept_in_flight && win_handle_valid(s.h_accept_ev) {
+        w.handles.push(s.h_accept_ev)
+    }
+}
+
+/// Registers `c` so `wait` wakes when bytes arrive, the peer closes, or an in-flight write finishes
+/// so `flush()` can submit the next chunk.
+pub fn WaitSet.add_conn(mut w: WaitSet, c: Conn) {
+    if c.read_pos < c.read_end || (c.peer_closed && !c.eof_reported) || c.pending_read_err != 0u32 {
+        w.ready_now = true
+    } else if c.read_in_flight && win_handle_valid(c.h_read_ev) {
+        w.handles.push(c.h_read_ev)
+    }
+    if !c.write_closed {
+        if c.write_in_flight && win_handle_valid(c.h_write_ev) {
+            w.handles.push(c.h_write_ev)
+        } else if c.pending_len() > 0u64 {
+            w.ready_now = true
+        }
+    }
+}
+
+/// Sleeps until any registered server or connection becomes ready or `timeout` elapses, without
+/// busy polling. Fails `Error.Invalid` if more than 64 Windows wait handles are registered, or
+/// `Error.Unsupported` off Windows.
+pub fn WaitSet.wait(w: WaitSet, timeout: std.time.Duration) -> WaitOutcome needs { Sys } fails { Error } {
+    if std.os.target_os() != 2u8 {
+        fail .Unsupported
+    }
+    win_wait_set(w, timeout)?
+}
+
+/// Starts `program` with `args` as a detached background process in `program`'s own folder: no
+/// console window, no inherited handles, and survives the parent exiting. `program` must be an
+/// absolute path to an existing executable file (no PATH or extension search). Returns the child's
+/// OS process ID.
+///
+/// If the parent is inside a Windows Job Object that kills its children on close, attempts
+/// `CREATE_BREAKAWAY_FROM_JOB` and fails `Error.BreakawayDenied` if the job forbids breakaway.
+/// Fails `Error.Unsupported` off Windows.
+pub fn spawn_detached(program: str, args: [str]) -> u32 needs { Sys } fails { Error } {
+    if std.os.target_os() != 2u8 {
+        fail .Unsupported
+    }
+    win_spawn_detached(program, args)?
+}

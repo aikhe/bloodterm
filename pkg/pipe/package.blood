@@ -1,0 +1,72 @@
+/// `pipe`: pure-Blood Windows named pipe transport and detached process launcher (`namespace pipe`).
+/// Moves raw bytes over overlapped byte-mode named pipes with per-user DACL and mandatory integrity
+/// label isolation, peer user SID + integrity RID verification on both sides, bounded non-blocking
+/// write queues, a multi-connection wait helper, and detached background process spawning with Job
+/// Object breakaway handling. On macOS, Linux, and Wasm every operation compiles cleanly and fails
+/// with `Error.Unsupported`.
+Package {
+    name: "pipe"
+    src: "."
+    caps: []
+    test_caps: []
+    deps: []
+    ffi: Ffi {
+        symbols: [
+            "GetLastError",
+            "CloseHandle",
+            "SetHandleInformation",
+            "GetHandleInformation",
+            "GetCurrentProcess",
+            "GetCurrentProcessId",
+            "GetTickCount64",
+            "Sleep",
+            "CreateEventW",
+            "SetEvent",
+            "ResetEvent",
+            "WaitForSingleObject",
+            "WaitForMultipleObjects",
+            "CreateNamedPipeW",
+            "ConnectNamedPipe",
+            "DisconnectNamedPipe",
+            "WaitNamedPipeW",
+            "GetNamedPipeServerProcessId",
+            "GetNamedPipeClientProcessId",
+            "CreateFileW",
+            "ReadFile",
+            "WriteFile",
+            "GetOverlappedResult",
+            "CancelIoEx",
+            "OpenProcess",
+            "TerminateProcess",
+            "CreateProcessW",
+            "GetFileAttributesW",
+            "IsProcessInJob",
+            "QueryInformationJobObject",
+            "GetProcessTimes",
+            "LocalFree",
+            "lstrlenW",
+            "WideCharToMultiByte",
+            "OpenProcessToken",
+            "GetTokenInformation",
+            "IsValidSid",
+            "GetLengthSid",
+            "CopySid",
+            "EqualSid",
+            "ConvertSidToStringSidW",
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+            "ConvertSecurityDescriptorToStringSecurityDescriptorW",
+            "GetSecurityInfo",
+            "GetSecurityDescriptorControl",
+            "GetSecurityDescriptorDacl",
+            "GetAclInformation",
+            "GetAce",
+        ]
+        windows: Link {
+            libs: ["advapi32"]
+        }
+    }
+    batches: [
+        Batch { name: "pipe", include: ["pkg/pipe/*.blood"], exclude: ["pkg/pipe/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/pipe/*_tests.blood"] }
+    ]
+}

@@ -1,0 +1,797 @@
+/// Focused tests for `pkg/pipe`: pure cross-platform helpers plus Windows named pipe,
+/// overlapped I/O, backpressure, cancellation, wait-set, DACL + mandatory integrity label,
+/// rapid disconnect-before-accept resilience, and detached spawn tests.
+namespace pipe
+
+priv const TEST_PROCESS_TERMINATE: u32 = 0x0001u32
+priv const TEST_SYNCHRONIZE: u32 = 0x0010_0000u32
+
+priv fn is_windows() -> bool { std.os.target_os() == 2u8 }
+
+/// Builds a unique per-test pipe name (never the default `bloodterm` name).
+priv fn unique_pipe_name(tag: str) -> str needs { Sys } {
+    let pid: u32 = if is_windows() { Sys.win_get_current_process_id() } else { 0u32 }
+    let seq: u64 = std.sync.next_unique_id()
+    let t: u64 = std.perf.now_ns() & 0xFFFF_FFFFu64
+    "\\\\.\\pipe\\bloodpipe-test-${tag}-${pid}-${seq}-${t}"
+}
+
+/// Polls `server.try_accept()` using `WaitSet` until a client is accepted or `timeout_ms` elapses.
+priv fn accept_within(mut s: Server, timeout_ms: u64) -> Conn needs { Sys } fails { Error } {
+    let deadline: u64 = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    let w: WaitSet = WaitSet.new()
+    loop {
+        if s.try_accept()? is .Some(conn) {
+            break move conn
+        }
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline {
+            fail .Os { code: WIN_WAIT_TIMEOUT, detail: "accept_within timed out" }
+        }
+        w.clear()
+        w.add_server(s)
+        let rem_ns: u64 = deadline - now
+        let _ = w.wait(std.time.nanos(rem_ns))?
+    }
+}
+
+/// Pumps writes and reads on a pair of connected endpoints until `receiver` collects `payload.len`
+/// bytes (handles transfers much larger than the 64 KiB pipe buffer without blocking).
+priv fn transfer_all(
+    mut sender: Conn,
+    mut receiver: Conn,
+    payload: [u8],
+    timeout_ms: u64,
+) -> std.bytes.Bytes needs { Sys } fails { Error } {
+    let total: u64 = payload.len
+    let sent: u64 = 0u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
+    let w: WaitSet = WaitSet.new()
+    let deadline: u64 = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    loop {
+        while sent < total {
+            let rem: u64 = total - sent
+            let step: u64 = if rem > 32768u64 { 32768u64 } else { rem }
+            match sender.write(payload[sent..(sent + step)])? {
+                .Accepted => { sent += step },
+                .QueueFull => break,
+            }
+        }
+        sender.flush()?
+
+        loop {
+            match receiver.read(mut out)? {
+                .Data(_) => continue,
+                .Empty => break,
+                .Closed => break,
+            }
+        }
+
+        if out.len() >= total && sent >= total && sender.pending_len() == 0u64 {
+            break move out
+        }
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline {
+            fail .Os { code: WIN_WAIT_TIMEOUT, detail: "transfer_all timed out" }
+        }
+        w.clear()
+        w.add_conn(sender)
+        w.add_conn(receiver)
+        let _ = w.wait(std.time.nanos(deadline - now))?
+    }
+}
+
+/// Terminates and waits for a process ID started by a test (never touches any other PID).
+priv fn stop_test_pid(pid: u32) needs { Sys } {
+    if !is_windows() || pid == 0u32 {
+        return
+    }
+    let h: u64 = Sys.win_open_process(
+        TEST_PROCESS_TERMINATE | TEST_SYNCHRONIZE | WIN_PROCESS_QUERY_LIMITED_INFO,
+        0i32,
+        pid,
+    )
+    if !win_handle_valid(h) {
+        return
+    }
+    defer win_close_handle_quiet(h)
+    let _ = Sys.win_terminate_process(win_opt_ptr(h), 1u32)
+    let _ = Sys.win_wait_for_single_object(h, 5000u32)
+}
+
+priv fn pid_is_running(pid: u32) -> bool needs { Sys } {
+    if !is_windows() || pid == 0u32 {
+        return false
+    }
+    let h: u64 = Sys.win_open_process(TEST_SYNCHRONIZE | WIN_PROCESS_QUERY_LIMITED_INFO, 0i32, pid)
+    if !win_handle_valid(h) {
+        return false
+    }
+    defer win_close_handle_quiet(h)
+    Sys.win_wait_for_single_object(h, 0u32) == WIN_WAIT_TIMEOUT
+}
+
+priv fn process_cpu_100ns() -> u64 needs { Sys } {
+    if !is_windows() {
+        return 0u64
+    }
+    let create: u64 = 0u64
+    let exit: u64 = 0u64
+    let kernel: u64 = 0u64
+    let user: u64 = 0u64
+    if Sys.win_get_process_times(Sys.win_get_current_process(), mut create, mut exit, mut kernel, mut user) != 0i32 {
+        kernel + user
+    } else {
+        0u64
+    }
+}
+
+/// Builds a synthetic 12-byte binary `S-1-16-<rid>` mandatory label SID for offline tests.
+priv fn make_il_sid(rid: u32) -> Vec<u8> {
+    [
+        1u8, 1u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 16u8,
+        (rid & 0xFFu32).to_u8(),
+        ((rid >> 8u32) & 0xFFu32).to_u8(),
+        ((rid >> 16u32) & 0xFFu32).to_u8(),
+        ((rid >> 24u32) & 0xFFu32).to_u8(),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Portable pure unit tests (run on every OS)
+// ---------------------------------------------------------------------------
+
+test "pure helpers: default name, SDDL with mandatory label, integrity RID, peer comparison, and program dir" {
+    assert format_default_name("S-1-5-21-100-200-1001", 8192u32, 1u32) == "\\\\.\\pipe\\bloodterm-S-1-5-21-100-200-1001-8192-v1"
+    assert format_default_name("S-1-5-21-1-2-3", 12288u32, 42u32) == "\\\\.\\pipe\\bloodterm-S-1-5-21-1-2-3-12288-v42"
+    assert build_user_only_sddl("S-1-5-21-1-2-3", 8192u32) == "O:S-1-5-21-1-2-3D:P(A;;GA;;;S-1-5-21-1-2-3)S:(ML;;NWNR;;;S-1-16-8192)"
+
+    // Integrity RID binary SID parsing (Low 4096, Medium 8192, High 12288, System 16384).
+    assert parse_integrity_rid(make_il_sid(4096u32).view_of()) == .Some(4096u32)
+    assert parse_integrity_rid(make_il_sid(8192u32).view_of()) == .Some(8192u32)
+    assert parse_integrity_rid(make_il_sid(12288u32).view_of()) == .Some(12288u32)
+    assert parse_integrity_rid(make_il_sid(16384u32).view_of()) == .Some(16384u32)
+    let bad_auth: Vec<u8> = [1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, 0u8, 32u8, 0u8, 0u8]
+    assert parse_integrity_rid(bad_auth.view_of()) is .None
+    let bad_len: Vec<u8> = [1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 16u8]
+    assert parse_integrity_rid(bad_len.view_of()) is .None
+
+    // Peer identity comparison requires BOTH same user SID AND same integrity RID.
+    let sid_a: Vec<u8> = [1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, 1u8, 0u8, 0u8, 0u8]
+    let sid_b: Vec<u8> = [1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8, 2u8, 0u8, 0u8, 0u8]
+    assert peer_identity_matches(sid_a.view_of(), 8192u32, sid_a.view_of(), 8192u32)
+    assert !peer_identity_matches(sid_a.view_of(), 8192u32, sid_a.view_of(), 12288u32) // normal vs elevated
+    assert !peer_identity_matches(sid_a.view_of(), 8192u32, sid_a.view_of(), 4096u32)  // medium vs low
+    assert !peer_identity_matches(sid_a.view_of(), 8192u32, sid_b.view_of(), 8192u32)  // different users
+    assert !peer_identity_matches([], 8192u32, [], 8192u32)
+
+    assert is_valid_sid_text("S-1-5-21-100-200-1001")
+    assert !is_valid_sid_text("")
+    assert !is_valid_sid_text("S-")
+    assert !is_valid_sid_text("S-1-5-evil)")
+    assert !is_valid_sid_text("X-1-5-21")
+
+    assert sddl_dacl_is_single_user_allow("D:P(A;;FA;;;S-1-5-21-1-2-3)", "S-1-5-21-1-2-3")
+    assert sddl_dacl_is_single_user_allow("D:P(A;;GA;;;S-1-5-21-1-2-3)", "S-1-5-21-1-2-3")
+    assert !sddl_dacl_is_single_user_allow("D:P(A;;GA;;;WD)", "S-1-5-21-1-2-3")
+    assert !sddl_dacl_is_single_user_allow("D:P(A;;GA;;;S-1-5-21-1-2-3)(A;;GA;;;SY)", "S-1-5-21-1-2-3")
+    assert !sddl_dacl_is_single_user_allow("D:(A;;GA;;;S-1-5-21-1-2-3)", "S-1-5-21-1-2-3")
+
+    assert sddl_label_is_nwnr("S:AI(ML;;NWNR;;;ME)")
+    assert sddl_label_is_nwnr("S:(ML;;NWNR;;;S-1-16-8192)")
+    assert !sddl_label_is_nwnr("S:AI(ML;;NW;;;ME)")
+    assert !sddl_label_is_nwnr("S:AI(ML;;NWNR;;;ME)(ML;;NWNR;;;HI)")
+
+    // Program folder extraction requires an absolute file path.
+    assert win_program_dir("C:\\Windows\\System32\\PING.EXE") == .Some("C:\\Windows\\System32")
+    assert win_program_dir("C:\\app.exe") == .Some("C:\\")
+    assert win_program_dir("\\\\?\\C:\\dir\\app.exe") == .Some("\\\\?\\C:\\dir")
+    assert win_program_dir("\\\\?\\C:\\app.exe") == .Some("\\\\?\\C:\\")
+    assert win_program_dir("\\\\srv\\share\\sub\\app.exe") == .Some("\\\\srv\\share\\sub")
+    assert win_program_dir("\\\\srv\\share\\app.exe") == .Some("\\\\srv\\share\\")
+    assert win_program_dir("") is .None
+    assert win_program_dir("ping.exe") is .None
+    assert win_program_dir(".\\ping.exe") is .None
+    assert win_program_dir("C:ping.exe") is .None
+    assert win_program_dir("C:\\Windows\\System32\\") is .None
+    assert win_program_dir("C:\\Windows\\..") is .None
+    assert win_program_dir("\\\\?\\C:/dir/app.exe") is .None
+
+    assert duration_to_win_ms(std.time.millis(-5i64)) == 0u32
+    assert duration_to_win_ms(std.time.millis(0i64)) == 0u32
+    assert duration_to_win_ms(std.time.nanos(1u64)) == 1u32
+    assert duration_to_win_ms(std.time.millis(250i64)) == 250u32
+
+    assert decide_breakaway_plan(false, false, 0u32) == .NoJob
+    assert decide_breakaway_plan(true, true, WIN_JOB_LIMIT_KILL_ON_JOB_CLOSE) == .RequireBreakaway
+    assert decide_breakaway_plan(true, true, WIN_JOB_LIMIT_KILL_ON_JOB_CLOSE | WIN_JOB_LIMIT_BREAKAWAY_OK) == .RequireBreakaway
+    assert decide_breakaway_plan(true, true, WIN_JOB_LIMIT_KILL_ON_JOB_CLOSE | WIN_JOB_LIMIT_SILENT_BREAKAWAY_OK) == .PreferBreakaway
+    assert decide_breakaway_plan(true, false, 0u32) == .RequireBreakaway
+    assert decide_breakaway_plan(true, true, 0u32) == .PreferBreakaway
+
+    let bad_empty: bool = try { validate_pipe_name("")?; false } catch { err => err is Error.Invalid(_) }
+    let bad_prefix: bool = try { validate_pipe_name("foo")?; false } catch { err => err is Error.Invalid(_) }
+    let bad_bare: bool = try { validate_pipe_name("\\\\.\\pipe\\")?; false } catch { err => err is Error.Invalid(_) }
+    let bad_nul: bool = try { validate_pipe_name("\\\\.\\pipe\\a\0b")?; false } catch { err => err is Error.Invalid(_) }
+    validate_pipe_name("\\\\.\\pipe\\ok-1")?
+    assert bad_empty && bad_prefix && bad_bare && bad_nul
+}
+
+test "non-Windows returns Error.Unsupported cleanly" {
+    if is_windows() { return }
+    provide { Sys } {
+        let e1: bool = try { let _ = default_name(1u32)?; false } catch { err => err is Error.Unsupported }
+        let e2: bool = try {
+            let s: Server = Server.listen("\\\\.\\pipe\\x")?
+            Server.close(move s)
+            false
+        } catch { err => err is Error.Unsupported }
+        let e3: bool = try {
+            let c: Conn = connect("\\\\.\\pipe\\x", std.time.millis(10i64))?
+            Conn.close(move c)
+            false
+        } catch { err => err is Error.Unsupported }
+        let e4: bool = try { let _ = spawn_detached("/bin/true", [])?; false } catch { err => err is Error.Unsupported }
+        let w: WaitSet = WaitSet.new()
+        let e5: bool = try { let _ = w.wait(std.time.millis(1i64))?; false } catch { err => err is Error.Unsupported }
+        assert e1 && e2 && e3 && e4 && e5
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live Windows integration tests
+// ---------------------------------------------------------------------------
+
+test "default_name formats per-user SID and integrity RID pipe name without touching default pipe" {
+    if !is_windows() { return }
+    provide { Sys } {
+        let (sid, rid): (str, u32) = win_current_user_sid_and_rid()?
+        assert is_valid_sid_text(sid)
+        assert rid > 0u32
+        assert current_user_sid()? == sid
+        let name: str = default_name(3u32)?
+        assert name == "\\\\.\\pipe\\bloodterm-${sid}-${rid}-v3"
+    }
+}
+
+test "round trip both ways including transfer larger than the 64 KiB pipe buffer" {
+    if !is_windows() { return }
+    provide { Sys } {
+        let name: str = unique_pipe_name("roundtrip")
+        let server: Server = Server.listen(name)?
+        defer Server.close(move server)
+
+        // Non-blocking try_accept returns None when no client has connected yet.
+        match server.try_accept()? {
+            .None => (),
+            .Some(unexpected) => {
+                Conn.close(move unexpected)
+                assert false
+            },
+        }
+
+        let client: Conn = connect(name, std.time.millis(2000i64))?
+        defer Conn.close(move client)
+        let srv_conn: Conn = accept_within(mut server, 2000u64)?
+        defer Conn.close(move srv_conn)
+
+        assert client.peer_pid() == Sys.win_get_current_process_id()
+        assert srv_conn.peer_pid() == Sys.win_get_current_process_id()
+
+        let empty_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert srv_conn.read(mut empty_buf)? == .Empty
+        assert client.read(mut empty_buf)? == .Empty
+        assert empty_buf.len() == 0u64
+
+        let got_srv: std.bytes.Bytes = transfer_all(mut client, mut srv_conn, b"hello server!", 3000u64)?
+        assert std.text.from_utf8_lossy(got_srv.view_of()) == "hello server!"
+        let got_cli: std.bytes.Bytes = transfer_all(mut srv_conn, mut client, b"hello client!", 3000u64)?
+        assert std.text.from_utf8_lossy(got_cli.view_of()) == "hello client!"
+
+        // Large transfer (> 4x the 64 KiB kernel pipe buffer) both ways: 300 KiB.
+        let big_len: u64 = 307_200u64
+        let c2s: Vec<u8> = Vec.with_capacity<u8>(big_len)
+        let s2c: Vec<u8> = Vec.with_capacity<u8>(big_len)
+        for i in 0u64..big_len {
+            c2s.push(((i * 31u64 + 7u64) & 0xFFu64).to_u8())
+            s2c.push(((i * 17u64 + 131u64) & 0xFFu64).to_u8())
+        }
+        let recv_srv: std.bytes.Bytes = transfer_all(mut client, mut srv_conn, c2s.view_of(), 5000u64)?
+        assert recv_srv.len() == big_len
+        for i in 0u64..big_len {
+            assert recv_srv.byte(i) == c2s[i]
+        }
+        let recv_cli: std.bytes.Bytes = transfer_all(mut srv_conn, mut client, s2c.view_of(), 5000u64)?
+        assert recv_cli.len() == big_len
+        for i in 0u64..big_len {
+            assert recv_cli.byte(i) == s2c[i]
+        }
+    }
+}
+
+test "server accepts two clients concurrently and exchanges independent streams" {
+    if !is_windows() { return }
+    provide { Sys } {
+        let name: str = unique_pipe_name("two-clients")
+        let server: Server = Server.listen(name)?
+        defer Server.close(move server)
+
+        let c1: Conn = connect(name, std.time.millis(2000i64))?
+        defer Conn.close(move c1)
+        let s1: Conn = accept_within(mut server, 2000u64)?
+        defer Conn.close(move s1)
+
+        let c2: Conn = connect(name, std.time.millis(2000i64))?
+        defer Conn.close(move c2)
+        let s2: Conn = accept_within(mut server, 2000u64)?
+        defer Conn.close(move s2)
+
+        let r1: std.bytes.Bytes = transfer_all(mut c1, mut s1, b"from-client-1", 3000u64)?
+        let r2: std.bytes.Bytes = transfer_all(mut c2, mut s2, b"from-client-2", 3000u64)?
+        assert std.text.from_utf8_lossy(r1.view_of()) == "from-client-1"
+        assert std.text.from_utf8_lossy(r2.view_of()) == "from-client-2"
+
+        let b1: std.bytes.Bytes = transfer_all(mut s1, mut c1, b"reply-1", 3000u64)?
+        let b2: std.bytes.Bytes = transfer_all(mut s2, mut c2, b"reply-2", 3000u64)?
+        assert std.text.from_utf8_lossy(b1.view_of()) == "reply-1"
+        assert std.text.from_utf8_lossy(b2.view_of()) == "reply-2"
+    }
+}
+
+test "second listener on the same pipe name fails with AlreadyExists" {
+    if !is_windows() { return }
+    provide { Sys } {
+        let name: str = unique_pipe_name("dup-listen")
+        let s1: Server = Server.listen(name)?
+        defer Server.close(move s1)
+
+        let got_exists: bool = try {
+            let s2: Server = Server.listen(name)?
+            Server.close(move s2)
+            false
+        } catch {
+            err => err is Error.AlreadyExists,
+        }
+        assert got_exists
+    }
+}
+
+test "connecting with no server fails NotFound within the time limit" {
+    if !is_windows() { return }
+    provide { Sys } {
+        let name: str = unique_pipe_name("no-server")
+        let t0: u64 = std.perf.now_ns()
+        let got_not_found: bool = try {
+            let c: Conn = connect(name, std.time.millis(120i64))?
+            Conn.close(move c)
+            false
+        } catch {
+            err => err is Error.NotFound,
+        }
+        let elapsed_ms: u64 = (std.perf.now_ns() - t0) / 1_000_000u64
+        assert got_not_found
+        assert elapsed_ms >= 80u64 && elapsed_ms < 2000u64
+
+        let t1: u64 = std.perf.now_ns()
+        let got_immediate: bool = try {
+            let c: Conn = connect(name, std.time.millis(0i64))?
+            Conn.close(move c)
+            false
+        } catch {
+            err => err is Error.NotFound,
+        }
+        let imm_ms: u64 = (std.perf.now_ns() - t1) / 1_000_000u64
+        assert got_immediate && imm_ms < 500u64
+    }
+}
+
+test "connecting to a busy single-instance pipe fails Busy within the time limit" {
+    if !is_windows() { return }
+    provide { Sys } {
+        let name: str = unique_pipe_name("busy-pipe")
+        let name_u16: Vec<u16> = std.sys.utf8_to_utf16_nul(name)
+        let sd: u64 = win_alloc_user_only_sd()?
+        defer win_local_free_quiet(sd)
+        let sa: [u64; 3] = [WIN_SA_BYTES, sd, 0u64]
+        let h_srv: u64 = Sys.win_create_named_pipe_w(
+            name_u16.view_of(),
+            WIN_PIPE_ACCESS_DUPLEX | WIN_FILE_FLAG_OVERLAPPED | WIN_FILE_FLAG_FIRST_PIPE_INSTANCE,
+            WIN_PIPE_TYPE_BYTE | WIN_PIPE_READMODE_BYTE | WIN_PIPE_WAIT | WIN_PIPE_REJECT_REMOTE_CLIENTS,
+            1u32,
+            WIN_PIPE_BUF_SIZE,
+            WIN_PIPE_BUF_SIZE,
+            0u32,
+            .Some(sa[0u64..3u64]),
+        )
+        let _keep: u64 = name_u16.len()
+        assert win_handle_valid(h_srv)
+        defer win_close_handle_quiet(h_srv)
+
+        let c1: Conn = connect(name, std.time.millis(1000i64))?
+        defer Conn.close(move c1)
+
+        let t0: u64 = std.perf.now_ns()
+        let got_busy: bool = try {
+            let c2: Conn = connect(name, std.time.millis(120i64))?
+            Conn.close(move c2)
+            false
+        } catch {
+            err => err is Error.Busy,
+        }
+        let elapsed_ms: u64 = (std.perf.now_ns() - t0) / 1_000_000u64
+        assert got_busy
+        assert elapsed_ms >= 80u64 && elapsed_ms < 2000u64
+    }
+}
+
+test "peer closing is reported as Closed only after remaining bytes are read" {
+    if !is_windows() { return }
+    provide { Sys } {
+        let name: str = unique_pipe_name("eof-after-data")
+        let server: Server = Server.listen(name)?
+        defer Server.close(move server)
+
+        let payload_len: u64 = 49_152u64
+        let payload: Vec<u8> = Vec.with_capacity<u8>(payload_len)
+        for i in 0u64..payload_len {
+            payload.push(((i * 13u64 + 5u64) & 0xFFu64).to_u8())
+        }
+        let srv_conn: Conn = {
+            let client: Conn = connect(name, std.time.millis(2000i64))?
+            defer Conn.close(move client)
+            let sc: Conn = accept_within(mut server, 2000u64)?
+            errdefer Conn.close(move sc)
+
+            assert client.write(payload.view_of())? == .Accepted
+            client.flush()?
+            assert client.pending_len() == 0u64
+            move sc
+        }
+        defer Conn.close(move srv_conn)
+
+        let got: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload_len)
+        let saw_closed: bool = false
+        let w: WaitSet = WaitSet.new()
+        let deadline: u64 = std.perf.now_ns() + 3_000_000_000u64
+        loop {
+            match srv_conn.read(mut got)? {
+                .Data(_) => continue,
+                .Closed => {
+                    saw_closed = true
+                    break
+                },
+                .Empty => {
+                    let now: u64 = std.perf.now_ns()
+                    assert now < deadline
+                    w.clear()
+                    w.add_conn(srv_conn)
+                    let _ = w.wait(std.time.nanos(deadline - now))?
+                },
+            }
+        }
+        assert saw_closed
+        assert got.len() == payload_len
+        for i in 0u64..payload_len {
+            assert got.byte(i) == payload[i]
+        }
+        assert srv_conn.read(mut got)? == .Closed
+    }
+}
+
+test "peer that never reads hits write cap without blocking and closing with pending writes is safe" {
+    if !is_windows() { return }
+    provide { Sys } {
+        let name: str = unique_pipe_name("backpressure-close")
+        let server: Server = Server.listen(name)?
+        defer Server.close(move server)
+
+        let chunk: Vec<u8> = Vec.filled<u8>(32_768u64, 0x5Au8)
+        {
+            let client: Conn = connect(name, std.time.millis(2000i64))?
+            defer Conn.close(move client)
+            let srv_conn: Conn = accept_within(mut server, 2000u64)?
+            defer Conn.close(move srv_conn)
+
+            client.set_write_cap(196_608u64)
+            let t0: u64 = std.perf.now_ns()
+            let hit_full: bool = false
+            for _ in 0u64..32u64 {
+                match client.write(chunk.view_of())? {
+                    .Accepted => (),
+                    .QueueFull => {
+                        hit_full = true
+                        break
+                    },
+                }
+            }
+            let elapsed_ms: u64 = (std.perf.now_ns() - t0) / 1_000_000u64
+            assert hit_full
+            assert elapsed_ms < 1000u64
+            assert client.pending_len() > 0u64
+            assert client.pending_len() <= client.write_cap()
+            client.flush()?
+            assert client.pending_len() > 0u64
+        }
+
+        // Repeat rapid pending-write + close cycles to stress CancelIoEx + GetOverlappedResult.
+        for _ in 0u64..4u64 {
+            let c_rep: Conn = connect(name, std.time.millis(2000i64))?
+            defer Conn.close(move c_rep)
+            let s_rep: Conn = accept_within(mut server, 2000u64)?
+            defer Conn.close(move s_rep)
+            c_rep.set_write_cap(196_608u64)
+            for _ in 0u64..16u64 {
+                if c_rep.write(chunk.view_of())? == .QueueFull { break }
+            }
+            assert c_rep.pending_len() > 0u64
+        }
+    }
+}
+
+test "wait helper wakes promptly on data and on timeout with near-zero idle CPU" {
+    if !is_windows() { return }
+    provide { Sys } {
+        let name: str = unique_pipe_name("wait-helper")
+        let server: Server = Server.listen(name)?
+        defer Server.close(move server)
+
+        let client: Conn = connect(name, std.time.millis(2000i64))?
+        defer Conn.close(move client)
+        let srv_conn: Conn = accept_within(mut server, 2000u64)?
+        defer Conn.close(move srv_conn)
+
+        let w: WaitSet = WaitSet.new()
+
+        let cpu0: u64 = process_cpu_100ns()
+        let wall0: u64 = std.perf.now_ns()
+        w.clear()
+        w.add_server(server)
+        w.add_conn(srv_conn)
+        w.add_conn(client)
+        assert w.wait(std.time.millis(250i64))? == .TimedOut
+        let wall_ms: u64 = (std.perf.now_ns() - wall0) / 1_000_000u64
+        let cpu_ms: u64 = (process_cpu_100ns() - cpu0) / 10_000u64
+        assert wall_ms >= 200u64 && wall_ms < 2000u64
+        assert cpu_ms < 50u64
+
+        assert client.write(b"ping")? == .Accepted
+        let wake0: u64 = std.perf.now_ns()
+        w.clear()
+        w.add_conn(srv_conn)
+        assert w.wait(std.time.millis(3000i64))? == .Ready
+        let wake_ms: u64 = (std.perf.now_ns() - wake0) / 1_000_000u64
+        assert wake_ms < 500u64
+
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        assert srv_conn.read(mut buf)? == .Data(4u64)
+        assert std.text.from_utf8_lossy(buf.view_of()) == "ping"
+    }
+}
+
+test "pipe DACL contains only current user, mandatory label enforces NWNR at current integrity RID, and handles are non-inheritable" {
+    if !is_windows() { return }
+    provide { Sys } {
+        let name: str = unique_pipe_name("dacl-label-check")
+        let server: Server = Server.listen(name)?
+        defer Server.close(move server)
+
+        assert win_pipe_security_only_current_user(server.h_pending)
+        let srv_flags: u32 = 0u32
+        assert Sys.win_get_handle_information(server.h_pending, mut srv_flags) != 0i32
+        assert (srv_flags & WIN_HANDLE_FLAG_INHERIT) == 0u32
+
+        let client: Conn = connect(name, std.time.millis(2000i64))?
+        defer Conn.close(move client)
+        let srv_conn: Conn = accept_within(mut server, 2000u64)?
+        defer Conn.close(move srv_conn)
+
+        assert win_pipe_security_only_current_user(client.h_pipe)
+        assert win_pipe_security_only_current_user(srv_conn.h_pipe)
+        let cli_flags: u32 = 0u32
+        assert Sys.win_get_handle_information(client.h_pipe, mut cli_flags) != 0i32
+        assert (cli_flags & WIN_HANDLE_FLAG_INHERIT) == 0u32
+    }
+}
+
+test "server never goes deaf after burst of clients connecting and closing immediately" {
+    if !is_windows() { return }
+    provide { Sys } {
+        let name: str = unique_pipe_name("disconnect-storm")
+        let name_u16: Vec<u16> = std.sys.utf8_to_utf16_nul(name)
+        let server: Server = Server.listen(name)?
+        defer Server.close(move server)
+
+        let open_flags: u32 = WIN_FILE_FLAG_OVERLAPPED | WIN_SECURITY_SQOS_PRESENT | WIN_SECURITY_IDENTIFICATION
+
+        // 1. Rapidly connect and immediately close 40 clients, interleaving try_accept so both
+        //    ERROR_NO_DATA on ConnectNamedPipe and disconnect-before-accept on GetOverlappedResult
+        //    are exercised.
+        for i in 0u64..40u64 {
+            let h: u64 = Sys.win_create_file_w(
+                name_u16.view_of(),
+                WIN_GENERIC_READ | WIN_GENERIC_WRITE,
+                0u32,
+                .None,
+                WIN_OPEN_EXISTING,
+                open_flags,
+                0u64,
+            )
+            if win_handle_valid(h) {
+                win_close_handle_quiet(h)
+            }
+            if i % 3u64 == 0u64 {
+                if server.try_accept()? is .Some(short_lived) {
+                    Conn.close(move short_lived)
+                }
+            }
+        }
+        let _keep: u64 = name_u16.len()
+
+        // Drain any already-connected short-lived handles.
+        for _ in 0u64..45u64 {
+            match server.try_accept()? {
+                .Some(c) => Conn.close(move c),
+                .None => break,
+            }
+        }
+
+        // 2. Also simulate an unarmed server state directly (neither in_flight nor ready):
+        //    WaitSet.add_server must report Ready so the loop wakes and try_accept re-arms.
+        if server.accept_in_flight {
+            win_cancel_and_wait(server.h_pending, mut server.accept_ov, server.h_accept_ev)
+            server.accept_in_flight = false
+            server.accept_ready = false
+        }
+        let w: WaitSet = WaitSet.new()
+        w.add_server(server)
+        assert w.wait(std.time.millis(0i64))? == .Ready
+        // Calling try_accept re-arms the listener cleanly.
+        if server.try_accept()? is .Some(c) {
+            Conn.close(move c)
+        }
+
+        // 3. A normal client must still connect and round-trip bytes afterwards.
+        let good_client: Conn = connect(name, std.time.millis(2000i64))?
+        defer Conn.close(move good_client)
+        let good_srv: Conn = accept_within(mut server, 2000u64)?
+        defer Conn.close(move good_srv)
+
+        let got: std.bytes.Bytes = transfer_all(mut good_client, mut good_srv, b"still-listening", 3000u64)?
+        assert std.text.from_utf8_lossy(got.view_of()) == "still-listening"
+        let reply: std.bytes.Bytes = transfer_all(mut good_srv, mut good_client, b"alive-and-well", 3000u64)?
+        assert std.text.from_utf8_lossy(reply.view_of()) == "alive-and-well"
+    }
+}
+
+test "spawn_detached requires an absolute existing file, handles job breakaway, and starts non-inheriting children" {
+    if !is_windows() { return }
+    provide { Sys } {
+        // Reject empty, bare, relative, directory, and batch paths with Error.Invalid.
+        let bad_empty: bool = try { let _ = spawn_detached("", [])?; false } catch { err => err is Error.Invalid(_) }
+        let bad_bare: bool = try { let _ = spawn_detached("ping.exe", [])?; false } catch { err => err is Error.Invalid(_) }
+        let bad_rel: bool = try { let _ = spawn_detached(".\\ping.exe", [])?; false } catch { err => err is Error.Invalid(_) }
+        let bad_dir: bool = try { let _ = spawn_detached("C:\\Windows\\System32", [])?; false } catch { err => err is Error.Invalid(_) }
+        let bad_bat: bool = try { let _ = spawn_detached("C:\\Windows\\System32\\evil.bat", [])?; false } catch { err => err is Error.Invalid(_) }
+        let missing: bool = try {
+            let _ = spawn_detached("C:\\Windows\\System32\\definitely-no-such-bloodpipe-bin.exe", [])?
+            false
+        } catch { err => err is Error.NotFound }
+        assert bad_empty && bad_bare && bad_rel && bad_dir && bad_bat && missing
+
+        let (in_job, query_ok, limit_flags): (bool, bool, u32) = win_query_current_job()
+        let breakaway_forbidden: bool = in_job && (
+            !query_ok
+                || ((limit_flags & WIN_JOB_LIMIT_KILL_ON_JOB_CLOSE) != 0u32
+                    && (limit_flags & (WIN_JOB_LIMIT_BREAKAWAY_OK | WIN_JOB_LIMIT_SILENT_BREAKAWAY_OK)) == 0u32)
+        )
+
+        if breakaway_forbidden {
+            // Inside a non-breakaway KILL_ON_JOB_CLOSE job (e.g. `blood test`'s process runner),
+            // spawn_detached must attempt breakaway and report Error.BreakawayDenied clearly.
+            let got_denied: bool = try {
+                let pid: u32 = spawn_detached("C:\\Windows\\System32\\PING.EXE", ["-n", "15", "127.0.0.1"])?
+                stop_test_pid(pid)
+                false
+            } catch {
+                err => err is Error.BreakawayDenied,
+            }
+            assert got_denied
+
+            // Verify CreateProcessW helper (CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
+            // bInheritHandles=FALSE, cwd=program's folder) starts a running non-inheriting child.
+            let inherit_name: str = unique_pipe_name("no-inherit-injob")
+            let s_inh: Server = Server.listen(inherit_name)?
+            defer Server.close(move s_inh)
+            let app_u16: Vec<u16> = std.sys.utf8_to_utf16_nul("C:\\Windows\\System32\\PING.EXE")
+            let cmd_u16: Vec<u16> = win_build_cmd_utf16("C:\\Windows\\System32\\PING.EXE", ["-n", "15", "127.0.0.1"])?
+            let cwd_u16: Vec<u16> = std.sys.utf8_to_utf16_nul("C:\\Windows\\System32")
+            let (a_inh, inh_child_pid): (Conn, u32) = {
+                let c_inh: Conn = connect(inherit_name, std.time.millis(2000i64))?
+                defer Conn.close(move c_inh)
+                let sc: Conn = accept_within(mut s_inh, 2000u64)?
+                errdefer Conn.close(move sc)
+                assert Sys.win_set_handle_information(c_inh.h_pipe, WIN_HANDLE_FLAG_INHERIT, WIN_HANDLE_FLAG_INHERIT) != 0i32
+                let spawned: Result<u32, u32> = win_try_create_process(
+                    app_u16.view_of(),
+                    cmd_u16.view_of(),
+                    cwd_u16.view_of(),
+                    WIN_CREATE_NO_WINDOW | WIN_CREATE_NEW_PROCESS_GROUP,
+                )
+                let .Ok(pid) = spawned else { assert false; (move sc, 0u32) }
+                assert pid > 0u32 && pid != Sys.win_get_current_process_id()
+                assert pid_is_running(pid)
+                (move sc, pid)
+            }
+            defer Conn.close(move a_inh)
+            defer stop_test_pid(inh_child_pid)
+            let w: WaitSet = WaitSet.new()
+            let drain_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            let saw_eof: bool = false
+            let dl: u64 = std.perf.now_ns() + 2_000_000_000u64
+            loop {
+                match a_inh.read(mut drain_buf)? {
+                    .Closed => { saw_eof = true; break },
+                    .Data(_) => continue,
+                    .Empty => {
+                        let now: u64 = std.perf.now_ns()
+                        if now >= dl { break }
+                        w.clear()
+                        w.add_conn(a_inh)
+                        let _ = w.wait(std.time.nanos(dl - now))?
+                    },
+                }
+            }
+            assert saw_eof
+            assert pid_is_running(inh_child_pid)
+            return
+        }
+
+        // Outside a non-breakaway killing job: spawn_detached launches directly.
+        let direct_pid: u32 = spawn_detached(
+            "C:\\Windows\\System32\\PING.EXE",
+            ["-n", "15", "127.0.0.1"],
+        )?
+        defer stop_test_pid(direct_pid)
+        assert direct_pid > 0u32 && direct_pid != Sys.win_get_current_process_id()
+        assert pid_is_running(direct_pid)
+
+        let inherit_name: str = unique_pipe_name("no-inherit")
+        let s_inh: Server = Server.listen(inherit_name)?
+        defer Server.close(move s_inh)
+        let (a_inh, inh_child_pid): (Conn, u32) = {
+            let c_inh: Conn = connect(inherit_name, std.time.millis(2000i64))?
+            defer Conn.close(move c_inh)
+            let sc: Conn = accept_within(mut s_inh, 2000u64)?
+            errdefer Conn.close(move sc)
+            assert Sys.win_set_handle_information(c_inh.h_pipe, WIN_HANDLE_FLAG_INHERIT, WIN_HANDLE_FLAG_INHERIT) != 0i32
+            let pid: u32 = spawn_detached(
+                "C:\\Windows\\System32\\PING.EXE",
+                ["-n", "15", "127.0.0.1"],
+            )?
+            assert pid_is_running(pid)
+            (move sc, pid)
+        }
+        defer Conn.close(move a_inh)
+        defer stop_test_pid(inh_child_pid)
+        let w: WaitSet = WaitSet.new()
+        let drain_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let saw_eof: bool = false
+        let dl: u64 = std.perf.now_ns() + 2_000_000_000u64
+        loop {
+            match a_inh.read(mut drain_buf)? {
+                .Closed => { saw_eof = true; break },
+                .Data(_) => continue,
+                .Empty => {
+                    let now: u64 = std.perf.now_ns()
+                    if now >= dl { break }
+                    w.clear()
+                    w.add_conn(a_inh)
+                    let _ = w.wait(std.time.nanos(dl - now))?
+                },
+            }
+        }
+        assert saw_eof
+        assert pid_is_running(inh_child_pid)
+    }
+}

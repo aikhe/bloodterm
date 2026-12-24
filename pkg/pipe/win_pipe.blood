@@ -1,0 +1,1655 @@
+/// Pure-Blood Windows named pipe and detached spawn implementation for `pkg/pipe`
+/// (`std.os.target_os() == 2u8`).
+///
+/// Overlapped memory safety invariant:
+/// - `Server.accept_ov`, `Conn.read_ov`, `Conn.read_buf`, `Conn.write_ov`, and `Conn.write_buf`
+///   are fixed-size heap-backed `Vec`s allocated once at handle creation and never resized,
+///   cleared, or reallocated. Moving `Server` or `Conn` moves only the 24-byte `Vec` header; the
+///   heap backing pointer passed to Win32 never changes.
+/// - Resizable `Conn.write_queue` is never passed directly to `WriteFile`; chunks are copied into
+///   pinned `Conn.write_buf` only while `write_in_flight == false`.
+/// - `Server` and `Conn` are structurally linear via `PipeGuard`, so every handle must be closed
+///   through `Server.close` / `Conn.close`. Both cancel every in-flight IRP (`CancelIoEx`), wait
+///   synchronously for kernel completion (`GetOverlappedResult(..., TRUE)` plus confirming
+///   `OVERLAPPED.Internal != STATUS_PENDING`), close OS handles, and pin the `Vec`s alive past
+///   the calls before returning.
+namespace pipe
+
+/// Non-null Win32 pointer/handle crossing `Sys` as LLVM `ptr`, matching `std.rt.WinPtr`.
+@derive(Copy)
+@repr(transparent)
+priv struct WinPtr {
+    priv addr: u64,
+}
+
+priv fn win_opt_ptr(addr: u64) -> Option<WinPtr> {
+    if addr == 0u64 { .None } else { .Some(WinPtr { addr }) }
+}
+
+priv fn win_ptr_raw(opt: Option<WinPtr>) -> u64 {
+    match opt {
+        .Some(p) => p.addr,
+        .None => 0u64,
+    }
+}
+
+/// Nullable `LPDWORD` out-parameter cell matching `std.rt.WinU32Out`.
+@derive(Copy)
+@repr(C)
+priv struct WinU32Out {
+    value: u32,
+}
+
+/// Win64 `PROCESS_INFORMATION` (24 bytes), matching `std.rt.WinProcessInformation`.
+@derive(Copy)
+@repr(C)
+priv struct WinProcessInfo {
+    h_process: u64,
+    h_thread: u64,
+    process_id: u32,
+    thread_id: u32,
+}
+
+/// Win32 `ACL_SIZE_INFORMATION` (12 bytes) returned by `GetAclInformation(..., AclSizeInformation)`.
+@derive(Copy)
+@repr(C)
+priv struct WinAclSizeInfo {
+    ace_count: u32,
+    acl_bytes_in_use: u32,
+    acl_bytes_free: u32,
+}
+
+priv const WIN_INVALID_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+priv const WIN_INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFFu32
+priv const WIN_FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010u32
+
+priv const WIN_PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003u32
+priv const WIN_FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000u32
+priv const WIN_FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000u32
+priv const WIN_PIPE_TYPE_BYTE: u32 = 0x0000_0000u32
+priv const WIN_PIPE_READMODE_BYTE: u32 = 0x0000_0000u32
+priv const WIN_PIPE_WAIT: u32 = 0x0000_0000u32
+priv const WIN_PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008u32
+priv const WIN_PIPE_UNLIMITED_INSTANCES: u32 = 255u32
+priv const WIN_PIPE_BUF_SIZE: u32 = 65536u32
+priv const WIN_IO_CHUNK: u64 = 65536u64
+
+priv const WIN_GENERIC_READ: u32 = 0x8000_0000u32
+priv const WIN_GENERIC_WRITE: u32 = 0x4000_0000u32
+priv const WIN_OPEN_EXISTING: u32 = 3u32
+priv const WIN_SECURITY_SQOS_PRESENT: u32 = 0x0010_0000u32
+priv const WIN_SECURITY_IDENTIFICATION: u32 = 0x0001_0000u32
+
+priv const WIN_HANDLE_FLAG_INHERIT: u32 = 0x0000_0001u32
+priv const WIN_SA_BYTES: u64 = 24u64
+priv const WIN_OVERLAPPED_U64S: u64 = 4u64
+priv const WIN_OVERLAPPED_HEVENT_IDX: u64 = 3u64
+priv const WIN_STATUS_PENDING: u64 = 0x0000_0103u64
+
+priv const WIN_WAIT_OBJECT_0: u32 = 0u32
+priv const WIN_WAIT_ABANDONED_0: u32 = 0x0000_0080u32
+priv const WIN_WAIT_TIMEOUT: u32 = 258u32
+priv const WIN_WAIT_FAILED: u32 = 0xFFFF_FFFFu32
+priv const WIN_MAXIMUM_WAIT_OBJECTS: u64 = 64u64
+priv const WIN_WAIT_MAX_MS: u32 = 0x7FFF_FFFFu32
+
+priv const WIN_ERROR_FILE_NOT_FOUND: u32 = 2u32
+priv const WIN_ERROR_PATH_NOT_FOUND: u32 = 3u32
+priv const WIN_ERROR_ACCESS_DENIED: u32 = 5u32
+priv const WIN_ERROR_GEN_FAILURE: u32 = 31u32
+priv const WIN_ERROR_HANDLE_EOF: u32 = 38u32
+priv const WIN_ERROR_BROKEN_PIPE: u32 = 109u32
+priv const WIN_ERROR_ALREADY_EXISTS: u32 = 183u32
+priv const WIN_ERROR_PIPE_BUSY: u32 = 231u32
+priv const WIN_ERROR_NO_DATA: u32 = 232u32
+priv const WIN_ERROR_PIPE_NOT_CONNECTED: u32 = 233u32
+priv const WIN_ERROR_PIPE_CONNECTED: u32 = 535u32
+priv const WIN_ERROR_IO_INCOMPLETE: u32 = 996u32
+priv const WIN_ERROR_IO_PENDING: u32 = 997u32
+
+priv const WIN_TOKEN_QUERY: u32 = 0x0008u32
+priv const WIN_TOKEN_USER_CLASS: u32 = 1u32
+priv const WIN_TOKEN_INTEGRITY_LEVEL_CLASS: u32 = 25u32
+priv const WIN_TOKEN_INFO_BYTES: u64 = 512u64
+priv const WIN_PROCESS_QUERY_LIMITED_INFO: u32 = 0x1000u32
+priv const WIN_SDDL_REVISION_1: u32 = 1u32
+priv const WIN_SE_KERNEL_OBJECT: u32 = 6u32
+priv const WIN_OWNER_SECURITY_INFO: u32 = 0x0000_0001u32
+priv const WIN_DACL_SECURITY_INFO: u32 = 0x0000_0004u32
+priv const WIN_LABEL_SECURITY_INFO: u32 = 0x0000_0010u32
+priv const WIN_SE_DACL_PROTECTED: u16 = 0x1000u16
+priv const WIN_ACL_SIZE_INFO_CLASS: u32 = 2u32
+priv const WIN_CP_UTF8: u32 = 65001u32
+
+priv const WIN_CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200u32
+priv const WIN_CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000u32
+priv const WIN_CREATE_NO_WINDOW: u32 = 0x0800_0000u32
+priv const WIN_SI_BYTES: u64 = 104u64
+priv const WIN_JOB_EXTENDED_LIMIT_INFO: u32 = 9u32
+priv const WIN_JOB_EXT_BYTES: u32 = 144u32
+priv const WIN_JOB_LIMIT_BREAKAWAY_OK: u32 = 0x0000_0800u32
+priv const WIN_JOB_LIMIT_SILENT_BREAKAWAY_OK: u32 = 0x0000_1000u32
+priv const WIN_JOB_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000u32
+priv const WIN_MAX_CMDLINE_U16: u64 = 32767u64
+
+priv const WIN_CONNECT_NOT_FOUND_SLICE_MS: u64 = 15u64
+priv const WIN_ARM_ACCEPT_RETRIES: u64 = 16u64
+priv const WIN_CANCEL_WAIT_SLICE_MS: u32 = 1000u32
+priv const WIN_CANCEL_WAIT_MAX_ITERS: u64 = 30u64
+
+// ---------------------------------------------------------------------------
+// Pure offline-testable helpers (run on every OS)
+// ---------------------------------------------------------------------------
+
+priv fn win_handle_valid(h: u64) -> bool {
+    h != 0u64 && h != WIN_INVALID_HANDLE
+}
+
+priv fn has_nul(s: str) -> bool {
+    std.text.find_byte_in(s, 0u64, s.len(), 0u8) < s.len()
+}
+
+/// Validates that `name` is a local Windows named pipe path (`\\.\pipe\<non-empty>`), free of NUL.
+priv fn validate_pipe_name(name: str) fails { Error } {
+    if !name.starts_with("\\\\.\\pipe\\") || name.len() <= 9u64 || has_nul(name) {
+        fail .Invalid("pipe name must start with \\\\.\\pipe\\ and be non-empty")
+    }
+}
+
+/// Formats `\\.\pipe\bloodterm-<sid>-<integrity_rid>-v<protocol_version>`.
+priv fn format_default_name(sid: str, integrity_rid: u32, protocol_version: u32) -> str {
+    "\\\\.\\pipe\\bloodterm-${sid}-${integrity_rid}-v${protocol_version}"
+}
+
+/// Builds a protected SDDL granting access only to `user_sid` (no Everyone, Anonymous, SYSTEM,
+/// or Administrators) plus a mandatory label at `integrity_rid` blocking lower-integrity reads
+/// and writes (`NWNR`).
+priv fn build_user_only_sddl(user_sid: str, integrity_rid: u32) -> str {
+    "O:${user_sid}D:P(A;;GA;;;${user_sid})S:(ML;;NWNR;;;S-1-16-${integrity_rid})"
+}
+
+/// Returns true iff `s` is a valid Windows text SID (`S-` followed by digits and `-`).
+priv fn is_valid_sid_text(s: str) -> bool {
+    if s.len() < 4u64 || !s.starts_with("S-") {
+        return false
+    }
+    for i in 2u64..s.len() {
+        let b: u8 = s.byte(i)
+        let ok: bool = b == '-' || (b >= '0' && b <= '9')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Decodes a little-endian `u32` from `buf[off..off+4]`.
+priv fn win_load_u32_le(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
+/// Decodes a little-endian `u64` from `buf[off..off+8]`.
+priv fn win_load_u64_le(buf: [u8], off: u64) -> u64 {
+    buf[off].to_u64()
+        | (buf[off + 1u64].to_u64() << 8u64)
+        | (buf[off + 2u64].to_u64() << 16u64)
+        | (buf[off + 3u64].to_u64() << 24u64)
+        | (buf[off + 4u64].to_u64() << 32u64)
+        | (buf[off + 5u64].to_u64() << 40u64)
+        | (buf[off + 6u64].to_u64() << 48u64)
+        | (buf[off + 7u64].to_u64() << 56u64)
+}
+
+/// Extracts the integrity RID from a binary `S-1-16-<RID>` mandatory label SID
+/// (`Revision = 1`, `SubAuthorityCount = 1`, `IdentifierAuthority = {0,0,0,0,0,16}`).
+priv fn parse_integrity_rid(sid: [u8]) -> Option<u32> {
+    if sid.len != 12u64 {
+        return .None
+    }
+    if sid[0] != 1u8 || sid[1] != 1u8 {
+        return .None
+    }
+    if sid[2] != 0u8 || sid[3] != 0u8 || sid[4] != 0u8 || sid[5] != 0u8 || sid[6] != 0u8 || sid[7] != 16u8 {
+        return .None
+    }
+    .Some(win_load_u32_le(sid, 8u64))
+}
+
+/// Pure peer-identity comparison requiring both identical user SID bytes and identical integrity
+/// RID. Mirrors `win_pid_same_user_and_integrity` for offline testing.
+priv fn peer_identity_matches(mine_sid: [u8], mine_rid: u32, peer_sid: [u8], peer_rid: u32) -> bool {
+    if mine_rid != peer_rid || mine_sid.len == 0u64 || mine_sid.len != peer_sid.len {
+        return false
+    }
+    for i in 0u64..mine_sid.len {
+        if mine_sid[i] != peer_sid[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Converts a `Duration` to a bounded Win32 millisecond wait (`0` for non-positive, ceiling
+/// rounded for positive durations so sub-millisecond waits never become 0, capped below INFINITE).
+priv fn duration_to_win_ms(d: std.time.Duration) -> u32 {
+    if d.ns <= 0i64 {
+        return 0u32
+    }
+    let ns: u64 = d.ns.to_u64()
+    let ms: u64 = (ns / 1_000_000u64) + (if ns % 1_000_000u64 > 0u64 { 1u64 } else { 0u64 })
+    let cap: u64 = WIN_WAIT_MAX_MS.to_u64()
+    if ms > cap { WIN_WAIT_MAX_MS } else { ms.to_u32() }
+}
+
+priv fn win_is_pipe_closed_err(gle: u32) -> bool {
+    gle == WIN_ERROR_BROKEN_PIPE
+        || gle == WIN_ERROR_HANDLE_EOF
+        || gle == WIN_ERROR_NO_DATA
+        || gle == WIN_ERROR_PIPE_NOT_CONNECTED
+}
+
+priv fn win_fill_overlapped(mut ov: Vec<u64>, h_event: u64) {
+    ov[0] = 0u64
+    ov[1] = 0u64
+    ov[2] = 0u64
+    ov[WIN_OVERLAPPED_HEVENT_IDX] = h_event
+}
+
+priv fn win_queue_len(queue: std.bytes.Bytes, off: u64) -> u64 {
+    let total: u64 = queue.len()
+    if off >= total { 0u64 } else { total - off }
+}
+
+priv fn win_queue_compact(mut queue: std.bytes.Bytes, mut off: u64) {
+    let total: u64 = queue.len()
+    if off >= total {
+        if total > 0u64 { queue.clear() }
+        off = 0u64
+    } else if off > 0u64 && off >= total - off {
+        let rem: u64 = total - off
+        queue.copy_within(0u64, off, rem)
+        queue.truncate(rem)
+        off = 0u64
+    }
+}
+
+/// Policy decision for `spawn_detached` when the parent may be inside a Win32 Job Object.
+@derive(std.Eq, std.Show, Copy)
+priv enum BreakawayPlan {
+    /// Not in a job: launch directly without `CREATE_BREAKAWAY_FROM_JOB`.
+    NoJob,
+    /// In a job that kills children (or whose limits could not be queried): try breakaway and fail
+    /// `Error.BreakawayDenied` on `ERROR_ACCESS_DENIED`.
+    RequireBreakaway,
+    /// In a job that does not kill children (or allows silent breakaway): try breakaway first and
+    /// fall back to launching without breakaway on `ERROR_ACCESS_DENIED`.
+    PreferBreakaway,
+}
+
+priv fn decide_breakaway_plan(in_job: bool, query_ok: bool, limit_flags: u32) -> BreakawayPlan {
+    if !in_job {
+        .NoJob
+    } else if !query_ok {
+        .RequireBreakaway
+    } else if (limit_flags & WIN_JOB_LIMIT_SILENT_BREAKAWAY_OK) != 0u32 {
+        .PreferBreakaway
+    } else if (limit_flags & WIN_JOB_LIMIT_KILL_ON_JOB_CLOSE) != 0u32 {
+        .RequireBreakaway
+    } else {
+        .PreferBreakaway
+    }
+}
+
+priv fn win_ads_end(path: str) -> u64 {
+    let wp: std.path.WinPrefix = std.path.parse_win_prefix(path)
+    std.text.find_byte_in(path, wp.prefix_end, path.len(), 58u8)
+}
+
+priv fn win_has_ads_colon(path: str) -> bool {
+    win_ads_end(path) < path.len()
+}
+
+priv fn win_is_disallowed_batch(path: str) -> bool {
+    let end: u64 = win_ads_end(path)
+    if end < path.len() {
+        std.sys.win_is_batch_extension(path[0u64..end])
+    } else {
+        std.sys.win_is_batch_extension(path)
+    }
+}
+
+/// Validates that `program` is a fully-qualified absolute Windows file path (`DriveAbs`, `Unc`,
+/// `VerbatimDrive`, or `VerbatimUnc`, with a non-empty file leaf) and returns its parent folder
+/// to use as the detached child's working directory.
+priv fn win_program_dir(program: str) -> Option<str> {
+    if program.len() == 0u64 || has_nul(program) {
+        return .None
+    }
+    let wp: std.path.WinPrefix = std.path.parse_win_prefix(program)
+    let is_abs: bool = match wp.kind {
+        std.path.WinPrefixKind.DriveAbs
+        | std.path.WinPrefixKind.Unc
+        | std.path.WinPrefixKind.VerbatimDrive
+        | std.path.WinPrefixKind.VerbatimUnc => true,
+        _ => false,
+    }
+    if !is_abs || wp.root_end >= program.len() {
+        return .None
+    }
+    if program.starts_with("\\\\?\\") && program.contains("/") {
+        return .None
+    }
+    let last_sep: u64 = wp.root_end
+    let found_sep: bool = false
+    for i in wp.root_end..program.len() {
+        let b: u8 = program.byte(i)
+        if b == '\\' || b == '/' {
+            last_sep = i
+            found_sep = true
+        }
+    }
+    let leaf_start: u64 = if found_sep { last_sep + 1u64 } else { wp.root_end }
+    if leaf_start >= program.len() {
+        return .None
+    }
+    let leaf: str = program[leaf_start..program.len()]
+    if leaf == "." || leaf == ".." {
+        return .None
+    }
+    if found_sep {
+        .Some(program[0u64..last_sep].clone())
+    } else {
+        .Some(program[0u64..wp.root_end].clone())
+    }
+}
+
+priv fn win_build_cmd_utf16(program: str, args: [str]) -> Vec<u16> fails { Error } {
+    if std.text.find_byte_in(program, 0u64, program.len(), 34u8) < program.len() {
+        fail .Invalid("program path must not contain quotes")
+    }
+    let cmd: std.sys.Command = std.sys.command(program)
+    cmd.args = Vec.with_capacity<str>(args.len)
+    for i in 0u64..args.len {
+        cmd.args.push(args[i].clone())
+    }
+    let cmd_str: str = std.sys.win_command_line_for(cmd)
+    let cmd_u16: Vec<u16> = std.sys.utf8_to_utf16_nul(cmd_str)
+    if cmd_u16.len() == 0u64 || cmd_u16.len() > WIN_MAX_CMDLINE_U16 {
+        fail .Invalid("command line is empty or exceeds Win32 limit")
+    }
+    cmd_u16
+}
+
+/// Checks whether an SDDL DACL string grants access solely via one ALLOW ACE to `user_sid`.
+priv fn sddl_dacl_is_single_user_allow(sddl: str, user_sid: str) -> bool {
+    if !sddl.starts_with("D:P(A;;") {
+        return false
+    }
+    let suffix: str = ";;;${user_sid})"
+    if !sddl.ends_with(suffix) {
+        return false
+    }
+    let open_count: u64 = 0u64
+    let close_count: u64 = 0u64
+    for i in 0u64..sddl.len() {
+        let b: u8 = sddl.byte(i)
+        if b == '(' { open_count += 1u64 }
+        if b == ')' { close_count += 1u64 }
+    }
+    open_count == 1u64 && close_count == 1u64
+}
+
+/// Checks whether a `LABEL_SECURITY_INFORMATION` SDDL string contains a single mandatory label
+/// ACE blocking lower-integrity writes and reads (`(ML;;NWNR;;;...)`).
+priv fn sddl_label_is_nwnr(sddl: str) -> bool {
+    if !sddl.starts_with("S:") || !sddl.contains("(ML;;NWNR;;;") || !sddl.ends_with(")") {
+        return false
+    }
+    let open_count: u64 = 0u64
+    let close_count: u64 = 0u64
+    for i in 0u64..sddl.len() {
+        let b: u8 = sddl.byte(i)
+        if b == '(' { open_count += 1u64 }
+        if b == ')' { close_count += 1u64 }
+    }
+    open_count == 1u64 && close_count == 1u64
+}
+
+// ---------------------------------------------------------------------------
+// Target-guarded Win32 helpers (`std.os.target_os() == 2u8`)
+// ---------------------------------------------------------------------------
+
+priv fn win_close_handle_quiet(h: u64) needs { Sys } {
+    if std.os.target_os() == 2u8 && win_handle_valid(h) {
+        let _ = Sys.win_close_handle(h)
+    }
+}
+
+priv fn win_local_free_quiet(mem: u64) needs { Sys } {
+    if std.os.target_os() == 2u8 && mem != 0u64 {
+        let _ = Sys.win_local_free(mem)
+    }
+}
+
+priv fn win_os_err(gle: u32, detail: str) -> Error {
+    if gle == WIN_ERROR_FILE_NOT_FOUND || gle == WIN_ERROR_PATH_NOT_FOUND {
+        .NotFound
+    } else if gle == WIN_ERROR_ACCESS_DENIED {
+        .PermissionDenied
+    } else if gle == WIN_ERROR_PIPE_BUSY {
+        .Busy
+    } else if win_is_pipe_closed_err(gle) {
+        .Closed
+    } else {
+        .Os { code: gle, detail: detail.clone() }
+    }
+}
+
+priv fn win_last_err(detail: str) -> Error needs { Sys } {
+    if std.os.target_os() != 2u8 {
+        return .Unsupported
+    }
+    win_os_err(Sys.win_get_last_error(), detail)
+}
+
+/// Converts a Win32 NUL-terminated `LPWSTR` pointer into a Blood `str` using `lstrlenW` and
+/// `WideCharToMultiByte` (zero `unsafe`).
+priv fn win_wide_ptr_to_str(ptr: Option<WinPtr>, detail: str) -> str needs { Sys } fails { Error } {
+    if std.os.target_os() != 2u8 {
+        fail .Unsupported
+    }
+    if win_ptr_raw(ptr) == 0u64 {
+        fail .Os { code: WIN_ERROR_GEN_FAILURE, detail: detail.clone() }
+    }
+    let n_i32: i32 = Sys.win_lstrlen_w(ptr)
+    if n_i32 <= 0i32 {
+        return ""
+    }
+    let none_buf: Option<[u8]> = .None
+    let need: i32 = Sys.win_wide_to_utf8(
+        WIN_CP_UTF8, 0u32, ptr, n_i32, mut none_buf, 0i32, .None, .None,
+    )
+    if need <= 0i32 {
+        fail win_last_err(detail)
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.resize(need.to_u64(), 0u8)
+    let wrote: i32 = {
+        let tail: Option<[u8]> = .Some(buf.slice_mut(0u64, need.to_u64()))
+        Sys.win_wide_to_utf8(
+            WIN_CP_UTF8, 0u32, ptr, n_i32, mut tail, need, .None, .None,
+        )
+    }
+    if wrote <= 0i32 {
+        fail win_last_err(detail)
+    }
+    std.text.from_utf8_lossy(buf.view_of()[0u64..wrote.to_u64()])
+}
+
+/// Copies a valid binary SID from a raw Win32 `PSID` pointer into a Blood `Vec<u8>`.
+priv fn win_copy_sid_from_ptr(sid_addr: u64) -> Option<Vec<u8>> needs { Sys } {
+    if std.os.target_os() != 2u8 || sid_addr == 0u64 {
+        return .None
+    }
+    let ptr: Option<WinPtr> = win_opt_ptr(sid_addr)
+    if Sys.win_is_valid_sid(ptr) == 0i32 {
+        return .None
+    }
+    let sid_len: u32 = Sys.win_get_length_sid(ptr)
+    if sid_len < 8u32 || sid_len > 68u32 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.filled<u8>(sid_len.to_u64(), 0u8)
+    let ok: i32 = {
+        let dst: [u8] = out.slice_mut(0u64, sid_len.to_u64())
+        Sys.win_copy_sid(sid_len, mut dst, ptr)
+    }
+    if ok == 0i32 {
+        return .None
+    }
+    .Some(out)
+}
+
+/// Queries a `SID_AND_ATTRIBUTES`-headed token info class (`TokenUser` or `TokenIntegrityLevel`)
+/// on an already-open token handle and returns a copy of its binary SID.
+priv fn win_token_sid_bytes(h_token: u64, info_class: u32) -> Option<Vec<u8>> needs { Sys } {
+    if std.os.target_os() != 2u8 || !win_handle_valid(h_token) {
+        return .None
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(WIN_TOKEN_INFO_BYTES, 0u8)
+    let ret_len: u32 = 0u32
+    let ok: i32 = {
+        let slice: [u8] = buf.slice_mut(0u64, WIN_TOKEN_INFO_BYTES)
+        Sys.win_get_token_information(
+            h_token,
+            info_class,
+            mut slice,
+            WIN_TOKEN_INFO_BYTES.to_u32(),
+            mut ret_len,
+        )
+    }
+    if ok == 0i32 || ret_len.to_u64() < 24u64 || ret_len.to_u64() > WIN_TOKEN_INFO_BYTES {
+        return .None
+    }
+    // Both TOKEN_USER and TOKEN_MANDATORY_LABEL store PSID at offset 0 pointing inside `buf`.
+    let sid_addr: u64 = win_load_u64_le(buf.view_of(), 0u64)
+    let out: Option<Vec<u8>> = win_copy_sid_from_ptr(sid_addr)
+    let _keep: u64 = buf.len()
+    out
+}
+
+/// Extracts `(user_sid_bytes, integrity_rid)` for an open process handle `h_proc`.
+/// Fails closed (`.None`) if either `TokenUser` or `TokenIntegrityLevel` cannot be read.
+priv fn win_proc_identity(h_proc: Option<WinPtr>) -> Option<(Vec<u8>, u32)> needs { Sys } {
+    if std.os.target_os() != 2u8 || win_ptr_raw(h_proc) == 0u64 {
+        return .None
+    }
+    let h_token: u64 = 0u64
+    if Sys.win_open_process_token(h_proc, WIN_TOKEN_QUERY, mut h_token) == 0i32 || !win_handle_valid(h_token) {
+        return .None
+    }
+    defer win_close_handle_quiet(h_token)
+    let .Some(user_sid) = win_token_sid_bytes(h_token, WIN_TOKEN_USER_CLASS) else { return .None }
+    let .Some(il_sid) = win_token_sid_bytes(h_token, WIN_TOKEN_INTEGRITY_LEVEL_CLASS) else { return .None }
+    let .Some(rid) = parse_integrity_rid(il_sid.view_of()) else { return .None }
+    .Some((move user_sid, rid))
+}
+
+priv fn win_sid_bytes_to_str(sid: [u8]) -> str needs { Sys } fails { Error } {
+    if std.os.target_os() != 2u8 {
+        fail .Unsupported
+    }
+    let wide_addr: u64 = 0u64
+    if Sys.win_convert_sid_to_string_sid_w(sid, mut wide_addr) == 0i32 || wide_addr == 0u64 {
+        fail win_last_err("ConvertSidToStringSidW")
+    }
+    defer win_local_free_quiet(wide_addr)
+    let s: str = win_wide_ptr_to_str(win_opt_ptr(wide_addr), "ConvertSidToStringSidW")?
+    if !is_valid_sid_text(s) {
+        fail .Os { code: WIN_ERROR_GEN_FAILURE, detail: "ConvertSidToStringSidW(invalid)" }
+    }
+    s
+}
+
+priv fn win_current_user_sid_and_rid() -> (str, u32) needs { Sys } fails { Error } {
+    if std.os.target_os() != 2u8 {
+        fail .Unsupported
+    }
+    let .Some((sid, rid)) = win_proc_identity(Sys.win_get_current_process()) else {
+        fail win_last_err("GetTokenInformation(TokenUser/TokenIntegrityLevel)")
+    }
+    let s: str = win_sid_bytes_to_str(sid.view_of())?
+    let _keep: u64 = sid.len()
+    (s, rid)
+}
+
+priv fn win_current_user_sid() -> str needs { Sys } fails { Error } {
+    let (s, _): (str, u32) = win_current_user_sid_and_rid()?
+    s
+}
+
+/// Allocates a `LocalFree`-owned self-relative security descriptor granting access strictly to
+/// the current user's SID with a protected DACL and a mandatory integrity label at the caller's
+/// own integrity RID blocking lower-integrity reads and writes (`NWNR`).
+priv fn win_alloc_user_only_sd() -> u64 needs { Sys } fails { Error } {
+    if std.os.target_os() != 2u8 {
+        fail .Unsupported
+    }
+    let (user_sid, rid): (str, u32) = win_current_user_sid_and_rid()?
+    let sddl_u16: Vec<u16> = std.sys.utf8_to_utf16_nul(build_user_only_sddl(user_sid, rid))
+    let sd: u64 = 0u64
+    let ok: i32 = Sys.win_sddl_to_sd(sddl_u16.view_of(), WIN_SDDL_REVISION_1, mut sd, .None)
+    let _keep: u64 = sddl_u16.len()
+    if ok == 0i32 || sd == 0u64 {
+        fail win_last_err("ConvertStringSecurityDescriptorToSecurityDescriptorW")
+    }
+    sd
+}
+
+/// Returns `true` iff process `pid` can be opened with `PROCESS_QUERY_LIMITED_INFORMATION` and
+/// both its `TokenUser` SID (`EqualSid`) and `TokenIntegrityLevel` RID match the current process.
+/// Fails closed on any error or mismatch (blocks cross-user and cross-elevation connections).
+priv fn win_pid_same_user_and_integrity(pid: u32) -> bool needs { Sys } {
+    if std.os.target_os() != 2u8 || pid == 0u32 {
+        return false
+    }
+    let h_proc: u64 = Sys.win_open_process(WIN_PROCESS_QUERY_LIMITED_INFO, 0i32, pid)
+    if !win_handle_valid(h_proc) {
+        return false
+    }
+    defer win_close_handle_quiet(h_proc)
+    let .Some((mine_sid, mine_rid)) = win_proc_identity(Sys.win_get_current_process()) else { return false }
+    let .Some((peer_sid, peer_rid)) = win_proc_identity(win_opt_ptr(h_proc)) else { return false }
+    let ok: bool = mine_rid == peer_rid && Sys.win_equal_sid(mine_sid.view_of(), peer_sid.view_of()) != 0i32
+    let _keep: u64 = mine_sid.len() + peer_sid.len()
+    ok
+}
+
+/// Verifies that an open named pipe handle's security descriptor has:
+/// 1. Owner SID equal to the current user SID.
+/// 2. Protected (`SE_DACL_PROTECTED`), non-defaulted DACL with exactly 1 ALLOW ACE solely for the
+///    current user SID.
+/// 3. Mandatory integrity label SACL (`LABEL_SECURITY_INFORMATION`) with exactly 1 `ML` ACE with
+///    `NWNR` policy at the caller's exact integrity RID (`S-1-16-<RID>`).
+/// Used by security tests.
+priv fn win_pipe_security_only_current_user(h_pipe: u64) -> bool needs { Sys } {
+    if std.os.target_os() != 2u8 || !win_handle_valid(h_pipe) {
+        return false
+    }
+    let .Some((mine_sid, mine_rid)) = win_proc_identity(Sys.win_get_current_process()) else { return false }
+    let mine_str_res: Result<str, Error> = try { win_sid_bytes_to_str(mine_sid.view_of())? }
+    let .Ok(mine_str) = mine_str_res else { return false }
+
+    let owner_addr: u64 = 0u64
+    let dacl_addr: u64 = 0u64
+    let sacl_addr: u64 = 0u64
+    let sd_addr: u64 = 0u64
+    let rc: u32 = Sys.win_get_security_info(
+        h_pipe,
+        WIN_SE_KERNEL_OBJECT,
+        WIN_OWNER_SECURITY_INFO | WIN_DACL_SECURITY_INFO | WIN_LABEL_SECURITY_INFO,
+        mut owner_addr,
+        .None,
+        mut dacl_addr,
+        mut sacl_addr,
+        mut sd_addr,
+    )
+    if sd_addr == 0u64 {
+        return false
+    }
+    defer win_local_free_quiet(sd_addr)
+    if rc != 0u32 || owner_addr == 0u64 || dacl_addr == 0u64 || sacl_addr == 0u64 {
+        return false
+    }
+
+    // 1. Owner SID must equal current user SID.
+    let .Some(owner_sid) = win_copy_sid_from_ptr(owner_addr) else { return false }
+    if Sys.win_equal_sid(owner_sid.view_of(), mine_sid.view_of()) == 0i32 {
+        return false
+    }
+
+    // 2. DACL must be protected (SE_DACL_PROTECTED), present, non-null, and non-defaulted.
+    let ctrl: u16 = 0u16
+    let rev: u32 = 0u32
+    if Sys.win_get_sd_control(win_opt_ptr(sd_addr), mut ctrl, mut rev) == 0i32 {
+        return false
+    }
+    if (ctrl & WIN_SE_DACL_PROTECTED) == 0u16 {
+        return false
+    }
+    let present: i32 = 0i32
+    let listed_dacl: u64 = 0u64
+    let defaulted: i32 = 0i32
+    if Sys.win_get_sd_dacl(win_opt_ptr(sd_addr), mut present, mut listed_dacl, mut defaulted) == 0i32 {
+        return false
+    }
+    if present == 0i32 || defaulted != 0i32 || listed_dacl != dacl_addr {
+        return false
+    }
+
+    // 3. DACL must contain exactly 1 ACE whose trustee SID (at byte offset 8) equals current user.
+    let dacl_info: WinAclSizeInfo = WinAclSizeInfo { ace_count: 0u32, acl_bytes_in_use: 0u32, acl_bytes_free: 0u32 }
+    if Sys.win_get_acl_information(win_opt_ptr(dacl_addr), mut dacl_info, 12u32, WIN_ACL_SIZE_INFO_CLASS) == 0i32 {
+        return false
+    }
+    if dacl_info.ace_count != 1u32 {
+        return false
+    }
+    let ace_addr: u64 = 0u64
+    if Sys.win_get_ace(win_opt_ptr(dacl_addr), 0u32, mut ace_addr) == 0i32 || ace_addr == 0u64 {
+        return false
+    }
+    let .Some(ace_sid) = win_copy_sid_from_ptr(ace_addr + 8u64) else { return false }
+    if Sys.win_equal_sid(ace_sid.view_of(), mine_sid.view_of()) == 0i32 {
+        return false
+    }
+
+    // 4. DACL SDDL confirms single ALLOW ACE for current user only.
+    let dacl_sddl_addr: u64 = 0u64
+    if Sys.win_sd_to_sddl(
+        win_opt_ptr(sd_addr),
+        WIN_SDDL_REVISION_1,
+        WIN_DACL_SECURITY_INFO,
+        mut dacl_sddl_addr,
+        .None,
+    ) == 0i32 || dacl_sddl_addr == 0u64 {
+        return false
+    }
+    defer win_local_free_quiet(dacl_sddl_addr)
+    let dacl_sddl_res: Result<str, Error> = try { win_wide_ptr_to_str(win_opt_ptr(dacl_sddl_addr), "DACL SDDL")? }
+    let .Ok(dacl_sddl_str) = dacl_sddl_res else { return false }
+    if !sddl_dacl_is_single_user_allow(dacl_sddl_str, mine_str) {
+        return false
+    }
+
+    // 5. Mandatory label SACL must contain exactly 1 ACE at our exact integrity RID with NWNR.
+    let sacl_info: WinAclSizeInfo = WinAclSizeInfo { ace_count: 0u32, acl_bytes_in_use: 0u32, acl_bytes_free: 0u32 }
+    if Sys.win_get_acl_information(win_opt_ptr(sacl_addr), mut sacl_info, 12u32, WIN_ACL_SIZE_INFO_CLASS) == 0i32 {
+        return false
+    }
+    if sacl_info.ace_count != 1u32 {
+        return false
+    }
+    let ml_ace_addr: u64 = 0u64
+    if Sys.win_get_ace(win_opt_ptr(sacl_addr), 0u32, mut ml_ace_addr) == 0i32 || ml_ace_addr == 0u64 {
+        return false
+    }
+    let .Some(ml_sid) = win_copy_sid_from_ptr(ml_ace_addr + 8u64) else { return false }
+    let .Some(label_rid) = parse_integrity_rid(ml_sid.view_of()) else { return false }
+    if label_rid != mine_rid {
+        return false
+    }
+
+    let label_sddl_addr: u64 = 0u64
+    if Sys.win_sd_to_sddl(
+        win_opt_ptr(sd_addr),
+        WIN_SDDL_REVISION_1,
+        WIN_LABEL_SECURITY_INFO,
+        mut label_sddl_addr,
+        .None,
+    ) == 0i32 || label_sddl_addr == 0u64 {
+        return false
+    }
+    defer win_local_free_quiet(label_sddl_addr)
+    let label_sddl_res: Result<str, Error> = try { win_wide_ptr_to_str(win_opt_ptr(label_sddl_addr), "LABEL SDDL")? }
+    let .Ok(label_sddl_str) = label_sddl_res else { return false }
+
+    let _keep: u64 = mine_sid.len() + owner_sid.len() + ace_sid.len() + ml_sid.len()
+    sddl_label_is_nwnr(label_sddl_str)
+}
+
+// ---------------------------------------------------------------------------
+// Overlapped cancellation & completion draining (core memory-safety routine)
+// ---------------------------------------------------------------------------
+
+/// Cancels a single in-flight overlapped operation on `h_pipe` and blocks until the kernel
+/// finishes the IRP (either aborted, broken, or completed), guaranteeing neither `ov` nor the
+/// associated I/O buffer will ever be touched again after return.
+priv fn win_cancel_and_wait(h_pipe: u64, mut ov: Vec<u64>, h_event: u64) needs { Sys } {
+    if std.os.target_os() != 2u8 || !win_handle_valid(h_pipe) {
+        return
+    }
+    {
+        let ov_s: [u64] = ov.slice_mut(0u64, WIN_OVERLAPPED_U64S)
+        let _ = Sys.win_cancel_io_ex(h_pipe, mut ov_s)
+    }
+    let transferred: u32 = 0u32
+    {
+        let ov_s: [u64] = ov.slice_mut(0u64, WIN_OVERLAPPED_U64S)
+        let _ = Sys.win_get_overlapped_result(h_pipe, mut ov_s, mut transferred, 1i32)
+    }
+    // Belt-and-suspenders: if OVERLAPPED.Internal still reads STATUS_PENDING, wait on h_event.
+    if win_handle_valid(h_event) {
+        for _ in 0u64..WIN_CANCEL_WAIT_MAX_ITERS {
+            if ov[0] != WIN_STATUS_PENDING {
+                break
+            }
+            let _ = Sys.win_wait_for_single_object(h_event, WIN_CANCEL_WAIT_SLICE_MS)
+            let ov_s: [u64] = ov.slice_mut(0u64, WIN_OVERLAPPED_U64S)
+            let _ = Sys.win_get_overlapped_result(h_pipe, mut ov_s, mut transferred, 0i32)
+        }
+    }
+    let _keep: u64 = ov.len()
+}
+
+// ---------------------------------------------------------------------------
+// Server (multi-instance overlapped byte-mode named pipe listener)
+// ---------------------------------------------------------------------------
+
+priv fn win_create_pipe_instance(name_u16: [u16], sd: u64, first: bool) -> u64 needs { Sys } fails { Error } {
+    if std.os.target_os() != 2u8 {
+        fail .Unsupported
+    }
+    let open_mode: u32 = WIN_PIPE_ACCESS_DUPLEX
+        | WIN_FILE_FLAG_OVERLAPPED
+        | (if first { WIN_FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0u32 })
+    let pipe_mode: u32 = WIN_PIPE_TYPE_BYTE
+        | WIN_PIPE_READMODE_BYTE
+        | WIN_PIPE_WAIT
+        | WIN_PIPE_REJECT_REMOTE_CLIENTS
+    // Win64 SECURITY_ATTRIBUTES (24 bytes): nLength=24, lpSecurityDescriptor=sd, bInheritHandle=0.
+    let sa: [u64; 3] = [WIN_SA_BYTES, sd, 0u64]
+    let h: u64 = Sys.win_create_named_pipe_w(
+        name_u16,
+        open_mode,
+        pipe_mode,
+        WIN_PIPE_UNLIMITED_INSTANCES,
+        WIN_PIPE_BUF_SIZE,
+        WIN_PIPE_BUF_SIZE,
+        0u32,
+        .Some(sa[0u64..3u64]),
+    )
+    if !win_handle_valid(h) {
+        let gle: u32 = Sys.win_get_last_error()
+        if first && (gle == WIN_ERROR_ACCESS_DENIED || gle == WIN_ERROR_PIPE_BUSY || gle == WIN_ERROR_ALREADY_EXISTS) {
+            fail .AlreadyExists
+        }
+        fail win_os_err(gle, "CreateNamedPipeW")
+    }
+    let _ = Sys.win_set_handle_information(h, WIN_HANDLE_FLAG_INHERIT, 0u32)
+    h
+}
+
+/// Arms overlapped `ConnectNamedPipe` on `h_pipe` using `ov` and `h_event`.
+/// Handles clients that connect and immediately close before `ConnectNamedPipe` runs
+/// (`ERROR_NO_DATA`, `ERROR_BROKEN_PIPE`, `ERROR_PIPE_NOT_CONNECTED`) by calling
+/// `DisconnectNamedPipe` and retrying up to `WIN_ARM_ACCEPT_RETRIES` times.
+/// Returns `(in_flight, ready_now)`; if retries are exhausted on rapid disconnect storms, returns
+/// `(false, false)` with `h_event` signaled so the next `try_accept` retries without going deaf.
+priv fn win_arm_accept(h_pipe: u64, mut ov: Vec<u64>, h_event: u64) -> (bool, bool) needs { Sys } fails { Error } {
+    if std.os.target_os() != 2u8 {
+        fail .Unsupported
+    }
+    for _ in 0u64..WIN_ARM_ACCEPT_RETRIES {
+        if Sys.win_reset_event(h_event) == 0i32 {
+            fail win_last_err("ResetEvent(accept)")
+        }
+        win_fill_overlapped(mut ov, h_event)
+        let ok: i32 = {
+            let ov_s: [u64] = ov.slice_mut(0u64, WIN_OVERLAPPED_U64S)
+            Sys.win_connect_named_pipe(h_pipe, mut ov_s)
+        }
+        if ok != 0i32 {
+            let _ = Sys.win_set_event(h_event)
+            return (false, true)
+        }
+        let gle: u32 = Sys.win_get_last_error()
+        if gle == WIN_ERROR_IO_PENDING {
+            return (true, false)
+        } else if gle == WIN_ERROR_PIPE_CONNECTED {
+            let _ = Sys.win_set_event(h_event)
+            return (false, true)
+        } else if win_is_pipe_closed_err(gle) {
+            let _ = Sys.win_disconnect_named_pipe(h_pipe)
+            continue
+        } else {
+            let _ = Sys.win_set_event(h_event)
+            fail win_os_err(gle, "ConnectNamedPipe")
+        }
+    }
+    let _ = Sys.win_set_event(h_event)
+    (false, false)
+}
+
+priv fn win_server_listen(name: str) -> Server needs { Sys } fails { Error } {
+    if std.os.target_os() != 2u8 {
+        fail .Unsupported
+    }
+    let name_u16: Vec<u16> = std.sys.utf8_to_utf16_nul(name)
+    let sd: u64 = win_alloc_user_only_sd()?
+    let h_pending: u64 = 0u64
+    let h_accept_ev: u64 = 0u64
+    let accept_ov: Vec<u64> = [0u64, 0u64, 0u64, 0u64]
+    let armed: bool = false
+    errdefer {
+        if armed && win_handle_valid(h_pending) {
+            win_cancel_and_wait(h_pending, mut accept_ov, h_accept_ev)
+        }
+        win_close_handle_quiet(h_pending)
+        win_close_handle_quiet(h_accept_ev)
+        win_local_free_quiet(sd)
+        let _keep_d: u64 = accept_ov.len()
+    }
+    h_pending = win_create_pipe_instance(name_u16.view_of(), sd, true)?
+    h_accept_ev = Sys.win_create_event_w(.None, 1i32, 0i32, .None)
+    if !win_handle_valid(h_accept_ev) {
+        fail win_last_err("CreateEventW(accept)")
+    }
+    let (in_flight, ready): (bool, bool) = win_arm_accept(h_pending, mut accept_ov, h_accept_ev)?
+    armed = in_flight
+
+    Server {
+        guard: pipe_guard_open(),
+        name: name.clone(),
+        name_u16,
+        sd,
+        h_pending,
+        h_accept_ev,
+        accept_ov,
+        accept_in_flight: in_flight,
+        accept_ready: ready,
+        write_cap: DEFAULT_WRITE_CAP,
+    }
+}
+
+priv fn win_server_try_accept(mut s: Server) -> Option<Conn> needs { Sys } fails { Error } {
+    if std.os.target_os() != 2u8 {
+        fail .Unsupported
+    }
+    // Re-arm whenever a previous re-arm left the listener neither in-flight nor ready.
+    if !s.accept_in_flight && !s.accept_ready {
+        let (in_flight, ready): (bool, bool) = win_arm_accept(s.h_pending, mut s.accept_ov, s.h_accept_ev)?
+        s.accept_in_flight = in_flight
+        s.accept_ready = ready
+    }
+    if s.accept_in_flight {
+        let dummy: u32 = 0u32
+        let ok: i32 = {
+            let ov_s: [u64] = s.accept_ov.slice_mut(0u64, WIN_OVERLAPPED_U64S)
+            Sys.win_get_overlapped_result(s.h_pending, mut ov_s, mut dummy, 0i32)
+        }
+        if ok != 0i32 {
+            s.accept_in_flight = false
+            s.accept_ready = true
+        } else {
+            let gle: u32 = Sys.win_get_last_error()
+            if gle == WIN_ERROR_IO_INCOMPLETE {
+                return .None
+            }
+            s.accept_in_flight = false
+            if win_is_pipe_closed_err(gle) {
+                // Client disconnected before accept completed; recycle this instance and re-arm.
+                let _ = Sys.win_disconnect_named_pipe(s.h_pending)
+                let (in_flight, ready): (bool, bool) = win_arm_accept(s.h_pending, mut s.accept_ov, s.h_accept_ev)?
+                s.accept_in_flight = in_flight
+                s.accept_ready = ready
+                if !s.accept_ready {
+                    return .None
+                }
+            } else {
+                // Leave unarmed (accept_in_flight=false, accept_ready=false) so WaitSet wakes and
+                // the next try_accept re-arms instead of leaving the listener deaf.
+                let _ = Sys.win_set_event(s.h_accept_ev)
+                fail win_os_err(gle, "GetOverlappedResult(accept)")
+            }
+        }
+    }
+    if !s.accept_ready {
+        return .None
+    }
+
+    // Create the replacement listening instance BEFORE handing out the connected handle so the
+    // pipe name never drops to zero instances between accepts.
+    let next_h: u64 = win_create_pipe_instance(s.name_u16.view_of(), s.sd, false)?
+    let client_h: u64 = s.h_pending
+    s.h_pending = next_h
+    s.accept_ready = false
+    s.accept_in_flight = false
+
+    // Never drop the already-accepted client if re-arming the replacement instance fails; leave the
+    // server unarmed so WaitSet.add_server reports ready and the next try_accept retries re-arming.
+    let arm_res: Result<(bool, bool), Error> = try {
+        win_arm_accept(s.h_pending, mut s.accept_ov, s.h_accept_ev)?
+    }
+    match arm_res {
+        .Ok((in_flight, ready)) => {
+            s.accept_in_flight = in_flight
+            s.accept_ready = ready
+        },
+        .Err(_) => {
+            let _ = Sys.win_set_event(s.h_accept_ev)
+        },
+    }
+
+    // Verify connecting client matches both current user SID and token integrity level.
+    let client_pid: u32 = 0u32
+    if Sys.win_get_named_pipe_client_pid(client_h, mut client_pid) == 0i32 || !win_pid_same_user_and_integrity(client_pid) {
+        let _ = Sys.win_disconnect_named_pipe(client_h)
+        win_close_handle_quiet(client_h)
+        fail .PeerMismatch
+    }
+
+    let conn: Conn = win_conn_from_handle(client_h, true, client_pid, s.write_cap)?
+    .Some(move conn)
+}
+
+priv fn win_server_close(move s: Server) needs { Sys } {
+    if std.os.target_os() == 2u8 {
+        if s.accept_in_flight && win_handle_valid(s.h_pending) {
+            win_cancel_and_wait(s.h_pending, mut s.accept_ov, s.h_accept_ev)
+        }
+        win_close_handle_quiet(s.h_pending)
+        win_close_handle_quiet(s.h_accept_ev)
+        win_local_free_quiet(s.sd)
+    }
+    let _keep: u64 = s.accept_ov.len() + s.name_u16.len()
+    pipe_guard_close(move s.guard)
+}
+
+// ---------------------------------------------------------------------------
+// Client connect (bounded wait + SQOS identification + server SID/IL check)
+// ---------------------------------------------------------------------------
+
+priv fn win_connect(name: str, timeout: std.time.Duration) -> Conn needs { Sys } fails { Error } {
+    if std.os.target_os() != 2u8 {
+        fail .Unsupported
+    }
+    let name_u16: Vec<u16> = std.sys.utf8_to_utf16_nul(name)
+    let budget_ms: u64 = duration_to_win_ms(timeout).to_u64()
+    let start_ms: u64 = Sys.win_get_tick_count64()
+    let deadline_ms: u64 = std.u64.saturating_add(start_ms, budget_ms)
+    let flags: u32 = WIN_FILE_FLAG_OVERLAPPED | WIN_SECURITY_SQOS_PRESENT | WIN_SECURITY_IDENTIFICATION
+
+    let h_pipe: u64 = loop {
+        let h: u64 = Sys.win_create_file_w(
+            name_u16.view_of(),
+            WIN_GENERIC_READ | WIN_GENERIC_WRITE,
+            0u32,
+            .None,
+            WIN_OPEN_EXISTING,
+            flags,
+            0u64,
+        )
+        if win_handle_valid(h) {
+            break h
+        }
+        let gle: u32 = Sys.win_get_last_error()
+        if gle == WIN_ERROR_PIPE_BUSY {
+            let now: u64 = Sys.win_get_tick_count64()
+            if now >= deadline_ms {
+                fail .Busy
+            }
+            let rem: u64 = deadline_ms - now
+            let wait_ms: u32 = if rem > WIN_WAIT_MAX_MS.to_u64() {
+                WIN_WAIT_MAX_MS
+            } else if rem == 0u64 {
+                1u32
+            } else {
+                rem.to_u32()
+            }
+            let _ = Sys.win_wait_named_pipe_w(name_u16.view_of(), wait_ms)
+            continue
+        }
+        if gle == WIN_ERROR_FILE_NOT_FOUND {
+            let now: u64 = Sys.win_get_tick_count64()
+            if now >= deadline_ms {
+                fail .NotFound
+            }
+            let rem: u64 = deadline_ms - now
+            let step: u64 = if rem < WIN_CONNECT_NOT_FOUND_SLICE_MS { rem } else { WIN_CONNECT_NOT_FOUND_SLICE_MS }
+            Sys.win_sleep(if step == 0u64 { 1u32 } else { step.to_u32() })
+            continue
+        }
+        fail win_os_err(gle, "CreateFileW")
+    }
+    let _keep: u64 = name_u16.len()
+
+    let _ = Sys.win_set_handle_information(h_pipe, WIN_HANDLE_FLAG_INHERIT, 0u32)
+
+    // Verify server process matches both current user SID and token integrity level before returning.
+    let server_pid: u32 = 0u32
+    if Sys.win_get_named_pipe_server_pid(h_pipe, mut server_pid) == 0i32 || !win_pid_same_user_and_integrity(server_pid) {
+        win_close_handle_quiet(h_pipe)
+        fail .PeerMismatch
+    }
+
+    win_conn_from_handle(h_pipe, false, server_pid, DEFAULT_WRITE_CAP)?
+}
+
+// ---------------------------------------------------------------------------
+// Connection (overlapped full-duplex non-blocking reads & bounded writes)
+// ---------------------------------------------------------------------------
+
+priv fn win_conn_from_handle(
+    h_pipe: u64,
+    is_server: bool,
+    peer_pid: u32,
+    write_cap: u64,
+) -> Conn needs { Sys } fails { Error } {
+    if std.os.target_os() != 2u8 {
+        fail .Unsupported
+    }
+    let h_read_ev: u64 = 0u64
+    let h_write_ev: u64 = 0u64
+    let keep_pipe: u64 = h_pipe
+    defer {
+        win_close_handle_quiet(h_read_ev)
+        win_close_handle_quiet(h_write_ev)
+        win_close_handle_quiet(keep_pipe)
+    }
+    h_read_ev = Sys.win_create_event_w(.None, 1i32, 0i32, .None)
+    if !win_handle_valid(h_read_ev) {
+        fail win_last_err("CreateEventW(read)")
+    }
+    h_write_ev = Sys.win_create_event_w(.None, 1i32, 0i32, .None)
+    if !win_handle_valid(h_write_ev) {
+        fail win_last_err("CreateEventW(write)")
+    }
+    let out_read_ev: u64 = h_read_ev
+    let out_write_ev: u64 = h_write_ev
+    h_read_ev = 0u64
+    h_write_ev = 0u64
+    keep_pipe = 0u64
+
+    let c: Conn = Conn {
+        guard: pipe_guard_open(),
+        h_pipe,
+        is_server,
+        peer_pid,
+        h_read_ev: out_read_ev,
+        h_write_ev: out_write_ev,
+        read_ov: [0u64, 0u64, 0u64, out_read_ev],
+        read_buf: Vec.filled<u8>(WIN_IO_CHUNK, 0u8),
+        read_pos: 0u64,
+        read_end: 0u64,
+        read_in_flight: false,
+        peer_closed: false,
+        eof_reported: false,
+        pending_read_err: 0u32,
+        write_ov: [0u64, 0u64, 0u64, out_write_ev],
+        write_buf: Vec.filled<u8>(WIN_IO_CHUNK, 0u8),
+        write_buf_off: 0u64,
+        write_buf_end: 0u64,
+        write_in_flight: false,
+        write_queue: std.bytes.Bytes.new(),
+        write_queue_off: 0u64,
+        write_cap: if write_cap == 0u64 { DEFAULT_WRITE_CAP } else { write_cap },
+        write_closed: false,
+    }
+    win_conn_arm_read(mut c)
+    c
+}
+
+/// Issues an overlapped `ReadFile` into `c.read_buf` whenever no read is in flight, no staged
+/// bytes remain, and EOF has not been seen. Never loses previously read bytes; any non-EOF error
+/// is recorded in `c.pending_read_err` for the next `Conn.read`.
+priv fn win_conn_arm_read(mut c: Conn) needs { Sys } {
+    if std.os.target_os() != 2u8 {
+        return
+    }
+    if c.read_in_flight || c.read_pos < c.read_end || c.peer_closed || c.pending_read_err != 0u32 {
+        return
+    }
+    let _ = Sys.win_reset_event(c.h_read_ev)
+    win_fill_overlapped(mut c.read_ov, c.h_read_ev)
+    let none_out: Option<WinU32Out> = .None
+    let ok: i32 = {
+        let buf_s: [u8] = c.read_buf.slice_mut(0u64, WIN_IO_CHUNK)
+        let ov_s: [u64] = c.read_ov.slice_mut(0u64, WIN_OVERLAPPED_U64S)
+        Sys.win_read_file(
+            win_opt_ptr(c.h_pipe),
+            mut buf_s,
+            WIN_IO_CHUNK.to_u32(),
+            mut none_out,
+            mut ov_s,
+        )
+    }
+    if ok != 0i32 {
+        let transferred: u32 = 0u32
+        let gor_ok: i32 = {
+            let ov_s: [u64] = c.read_ov.slice_mut(0u64, WIN_OVERLAPPED_U64S)
+            Sys.win_get_overlapped_result(c.h_pipe, mut ov_s, mut transferred, 1i32)
+        }
+        if gor_ok != 0i32 {
+            if transferred > 0u32 {
+                c.read_pos = 0u64
+                c.read_end = transferred.to_u64()
+            } else {
+                c.peer_closed = true
+            }
+        } else {
+            let gle: u32 = Sys.win_get_last_error()
+            if win_is_pipe_closed_err(gle) {
+                c.peer_closed = true
+            } else {
+                c.pending_read_err = if gle != 0u32 { gle } else { WIN_ERROR_GEN_FAILURE }
+            }
+        }
+        let _ = Sys.win_set_event(c.h_read_ev)
+    } else {
+        let gle: u32 = Sys.win_get_last_error()
+        if gle == WIN_ERROR_IO_PENDING {
+            c.read_in_flight = true
+        } else if win_is_pipe_closed_err(gle) {
+            c.peer_closed = true
+            let _ = Sys.win_set_event(c.h_read_ev)
+        } else {
+            c.pending_read_err = if gle != 0u32 { gle } else { WIN_ERROR_GEN_FAILURE }
+            let _ = Sys.win_set_event(c.h_read_ev)
+        }
+    }
+}
+
+priv fn win_conn_read(mut c: Conn, mut into: std.bytes.Bytes) -> ReadStatus needs { Sys } fails { Error } {
+    if std.os.target_os() != 2u8 {
+        fail .Unsupported
+    }
+    // 1. Reap in-flight overlapped read if complete.
+    if c.read_in_flight {
+        let transferred: u32 = 0u32
+        let ok: i32 = {
+            let ov_s: [u64] = c.read_ov.slice_mut(0u64, WIN_OVERLAPPED_U64S)
+            Sys.win_get_overlapped_result(c.h_pipe, mut ov_s, mut transferred, 0i32)
+        }
+        if ok != 0i32 {
+            c.read_in_flight = false
+            if transferred > 0u32 {
+                c.read_pos = 0u64
+                c.read_end = transferred.to_u64()
+            } else {
+                c.peer_closed = true
+            }
+        } else {
+            let gle: u32 = Sys.win_get_last_error()
+            if gle == WIN_ERROR_IO_INCOMPLETE {
+                return .Empty
+            }
+            c.read_in_flight = false
+            if win_is_pipe_closed_err(gle) {
+                c.peer_closed = true
+            } else {
+                let _ = Sys.win_reset_event(c.h_read_ev)
+                fail win_os_err(gle, "GetOverlappedResult(read)")
+            }
+        }
+    }
+
+    // 2. Deliver any staged bytes before reporting EOF or deferred errors.
+    if c.read_pos < c.read_end {
+        let n: u64 = c.read_end - c.read_pos
+        into.push_bytes(c.read_buf.view_of()[c.read_pos..c.read_end])
+        c.read_pos = 0u64
+        c.read_end = 0u64
+        if !c.peer_closed {
+            win_conn_arm_read(mut c)
+        }
+        return .Data(n)
+    }
+
+    // 3. Surface any deferred error from a previous re-arm.
+    if c.pending_read_err != 0u32 {
+        let gle: u32 = c.pending_read_err
+        c.pending_read_err = 0u32
+        let _ = Sys.win_reset_event(c.h_read_ev)
+        fail win_os_err(gle, "ReadFile")
+    }
+
+    // 4. Report peer close once all remaining bytes have been consumed.
+    if c.peer_closed {
+        c.eof_reported = true
+        let _ = Sys.win_reset_event(c.h_read_ev)
+        return .Closed
+    }
+
+    // 5. Fallback: arm a read if none was active, and check if it completed synchronously.
+    win_conn_arm_read(mut c)
+    if c.read_pos < c.read_end {
+        let n: u64 = c.read_end - c.read_pos
+        into.push_bytes(c.read_buf.view_of()[c.read_pos..c.read_end])
+        c.read_pos = 0u64
+        c.read_end = 0u64
+        if !c.peer_closed {
+            win_conn_arm_read(mut c)
+        }
+        return .Data(n)
+    }
+    if c.pending_read_err != 0u32 {
+        let gle: u32 = c.pending_read_err
+        c.pending_read_err = 0u32
+        let _ = Sys.win_reset_event(c.h_read_ev)
+        fail win_os_err(gle, "ReadFile")
+    }
+    if c.peer_closed {
+        c.eof_reported = true
+        let _ = Sys.win_reset_event(c.h_read_ev)
+        return .Closed
+    }
+    .Empty
+}
+
+priv fn win_conn_clear_write_state(mut c: Conn) needs { Sys } {
+    c.write_in_flight = false
+    c.write_buf_off = 0u64
+    c.write_buf_end = 0u64
+    c.write_queue.clear()
+    c.write_queue_off = 0u64
+    c.write_closed = true
+    if std.os.target_os() == 2u8 && win_handle_valid(c.h_write_ev) {
+        let _ = Sys.win_reset_event(c.h_write_ev)
+    }
+}
+
+/// Reaps a completed in-flight overlapped write (non-blocking) and submits further chunks from
+/// `c.write_buf` / `c.write_queue` until either empty or `ERROR_IO_PENDING`. Handles partial
+/// byte-mode writes cleanly.
+priv fn win_conn_pump_write(mut c: Conn) needs { Sys } fails { Error } {
+    if std.os.target_os() != 2u8 {
+        fail .Unsupported
+    }
+    if c.write_closed {
+        fail .Closed
+    }
+    if c.write_in_flight {
+        let transferred: u32 = 0u32
+        let ok: i32 = {
+            let ov_s: [u64] = c.write_ov.slice_mut(0u64, WIN_OVERLAPPED_U64S)
+            Sys.win_get_overlapped_result(c.h_pipe, mut ov_s, mut transferred, 0i32)
+        }
+        if ok == 0i32 {
+            let gle: u32 = Sys.win_get_last_error()
+            if gle == WIN_ERROR_IO_INCOMPLETE {
+                return
+            }
+            win_conn_clear_write_state(mut c)
+            fail win_os_err(gle, "GetOverlappedResult(write)")
+        }
+        c.write_in_flight = false
+        let n: u64 = transferred.to_u64()
+        if n == 0u64 && c.write_buf_end > c.write_buf_off {
+            win_conn_clear_write_state(mut c)
+            fail .Closed
+        }
+        c.write_buf_off += n
+        if c.write_buf_off >= c.write_buf_end {
+            c.write_buf_off = 0u64
+            c.write_buf_end = 0u64
+        }
+    }
+
+    let none_out: Option<WinU32Out> = .None
+    loop {
+        // Shift any unwritten partial-write tail to the front of pinned `write_buf`.
+        if c.write_buf_off > 0u64 && c.write_buf_off < c.write_buf_end {
+            let rem: u64 = c.write_buf_end - c.write_buf_off
+            for i in 0u64..rem {
+                c.write_buf[i] = c.write_buf[c.write_buf_off + i]
+            }
+            c.write_buf_off = 0u64
+            c.write_buf_end = rem
+        } else if c.write_buf_off >= c.write_buf_end {
+            c.write_buf_off = 0u64
+            c.write_buf_end = 0u64
+        }
+
+        // Top up `write_buf` from `write_queue`.
+        let q_avail: u64 = win_queue_len(c.write_queue, c.write_queue_off)
+        if q_avail > 0u64 && c.write_buf_end < WIN_IO_CHUNK {
+            let room: u64 = WIN_IO_CHUNK - c.write_buf_end
+            let take: u64 = if q_avail < room { q_avail } else { room }
+            let src: [u8] = c.write_queue.view_of()
+            for i in 0u64..take {
+                c.write_buf[c.write_buf_end + i] = src[c.write_queue_off + i]
+            }
+            c.write_buf_end += take
+            c.write_queue_off += take
+            win_queue_compact(mut c.write_queue, mut c.write_queue_off)
+        }
+
+        if c.write_buf_end == 0u64 {
+            let _ = Sys.win_reset_event(c.h_write_ev)
+            break
+        }
+
+        let _ = Sys.win_reset_event(c.h_write_ev)
+        win_fill_overlapped(mut c.write_ov, c.h_write_ev)
+        let to_write: u64 = c.write_buf_end
+        let ok: i32 = {
+            let ov_s: [u64] = c.write_ov.slice_mut(0u64, WIN_OVERLAPPED_U64S)
+            Sys.win_write_file(
+                win_opt_ptr(c.h_pipe),
+                c.write_buf.view_of()[0u64..to_write],
+                to_write.to_u32(),
+                mut none_out,
+                mut ov_s,
+            )
+        }
+        if ok != 0i32 {
+            let transferred: u32 = 0u32
+            let gor_ok: i32 = {
+                let ov_s: [u64] = c.write_ov.slice_mut(0u64, WIN_OVERLAPPED_U64S)
+                Sys.win_get_overlapped_result(c.h_pipe, mut ov_s, mut transferred, 1i32)
+            }
+            if gor_ok == 0i32 {
+                let gle: u32 = Sys.win_get_last_error()
+                win_conn_clear_write_state(mut c)
+                fail win_os_err(gle, "GetOverlappedResult(write_sync)")
+            }
+            let n: u64 = transferred.to_u64()
+            if n == 0u64 {
+                win_conn_clear_write_state(mut c)
+                fail .Closed
+            }
+            c.write_buf_off = n
+            if c.write_buf_off >= c.write_buf_end {
+                c.write_buf_off = 0u64
+                c.write_buf_end = 0u64
+            }
+            continue
+        }
+        let gle: u32 = Sys.win_get_last_error()
+        if gle == WIN_ERROR_IO_PENDING {
+            c.write_in_flight = true
+            break
+        }
+        win_conn_clear_write_state(mut c)
+        fail win_os_err(gle, "WriteFile")
+    }
+}
+
+priv fn win_conn_write(mut c: Conn, bytes: [u8]) -> WriteStatus needs { Sys } fails { Error } {
+    if std.os.target_os() != 2u8 {
+        fail .Unsupported
+    }
+    if c.write_closed {
+        fail .Closed
+    }
+    // Reap any completed write before checking cap so freed space is immediately usable.
+    if c.write_in_flight || c.pending_len() > 0u64 {
+        win_conn_pump_write(mut c)?
+    }
+    if bytes.len == 0u64 {
+        return .Accepted
+    }
+    let cur: u64 = c.pending_len()
+    if cur > c.write_cap || bytes.len > c.write_cap - cur {
+        return .QueueFull
+    }
+    c.write_queue.push_bytes(bytes)
+    win_conn_pump_write(mut c)?
+    .Accepted
+}
+
+priv fn win_conn_close(move c: Conn) needs { Sys } {
+    if std.os.target_os() == 2u8 {
+        if c.read_in_flight && win_handle_valid(c.h_pipe) {
+            win_cancel_and_wait(c.h_pipe, mut c.read_ov, c.h_read_ev)
+        }
+        if c.write_in_flight && win_handle_valid(c.h_pipe) {
+            win_cancel_and_wait(c.h_pipe, mut c.write_ov, c.h_write_ev)
+        }
+        win_close_handle_quiet(c.h_pipe)
+        win_close_handle_quiet(c.h_read_ev)
+        win_close_handle_quiet(c.h_write_ev)
+    }
+    // Pin overlapped structs and buffers past CancelIoEx, GetOverlappedResult, and CloseHandle.
+    let _keep: u64 = c.read_ov.len() + c.read_buf.len() + c.write_ov.len() + c.write_buf.len()
+    pipe_guard_close(move c.guard)
+}
+
+// ---------------------------------------------------------------------------
+// WaitSet (`WaitForMultipleObjects`, zero busy polling)
+// ---------------------------------------------------------------------------
+
+priv fn win_wait_set(w: WaitSet, timeout: std.time.Duration) -> WaitOutcome needs { Sys } fails { Error } {
+    if std.os.target_os() != 2u8 {
+        fail .Unsupported
+    }
+    if w.ready_now {
+        return .Ready
+    }
+    let count: u64 = w.handles.len()
+    if count > WIN_MAXIMUM_WAIT_OBJECTS {
+        fail .Invalid("WaitSet exceeds Windows limit of 64 handles")
+    }
+    let timeout_ms: u32 = duration_to_win_ms(timeout)
+    if count == 0u64 {
+        if timeout_ms > 0u32 {
+            Sys.win_sleep(timeout_ms)
+        }
+        return .TimedOut
+    }
+    let res: u32 = Sys.win_wait_for_multiple_objects(
+        count.to_u32(),
+        w.handles.view_of(),
+        0i32,
+        timeout_ms,
+    )
+    if res == WIN_WAIT_TIMEOUT {
+        .TimedOut
+    } else if res == WIN_WAIT_FAILED {
+        fail win_last_err("WaitForMultipleObjects")
+    } else if (res >= WIN_WAIT_OBJECT_0 && res < WIN_WAIT_OBJECT_0 + count.to_u32())
+        || (res >= WIN_WAIT_ABANDONED_0 && res < WIN_WAIT_ABANDONED_0 + count.to_u32())
+    {
+        .Ready
+    } else {
+        fail win_last_err("WaitForMultipleObjects")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Detached background process spawning with Job Object breakaway handling
+// ---------------------------------------------------------------------------
+
+/// Verifies `app_u16` refers to an existing non-directory file (`NotFound` or `Invalid` otherwise).
+priv fn win_require_existing_file(app_u16: [u16]) needs { Sys } fails { Error } {
+    if std.os.target_os() != 2u8 {
+        fail .Unsupported
+    }
+    let attrs: u32 = Sys.win_get_file_attributes_w(app_u16)
+    if attrs == WIN_INVALID_FILE_ATTRIBUTES {
+        let gle: u32 = Sys.win_get_last_error()
+        if gle == WIN_ERROR_ACCESS_DENIED {
+            fail .PermissionDenied
+        }
+        fail .NotFound
+    }
+    if (attrs & WIN_FILE_ATTRIBUTE_DIRECTORY) != 0u32 {
+        fail .Invalid("program path must refer to a file, not a directory")
+    }
+}
+
+priv fn win_try_create_process(
+    app_u16: [u16],
+    cmd_u16_src: [u16],
+    cwd_u16: [u16],
+    flags: u32,
+) -> Result<u32, u32> needs { Sys } {
+    if std.os.target_os() != 2u8 {
+        return .Err(0u32)
+    }
+    // CreateProcessW may mutate lpCommandLine in place; copy into a fresh mutable buffer per call.
+    let cmd_buf: Vec<u16> = Vec.with_capacity<u16>(cmd_u16_src.len)
+    for i in 0u64..cmd_u16_src.len {
+        cmd_buf.push(cmd_u16_src[i])
+    }
+    let si: [u64; 13] = [0u64; 13]
+    si[0] = WIN_SI_BYTES
+    let pi: WinProcessInfo = WinProcessInfo {
+        h_process: 0u64,
+        h_thread: 0u64,
+        process_id: 0u32,
+        thread_id: 0u32,
+    }
+    let ok: i32 = {
+        let cmd_mut: [u16] = cmd_buf.slice_mut(0u64, cmd_buf.len())
+        Sys.win_create_process_w(
+            .Some(app_u16),
+            mut cmd_mut,
+            .None,
+            .None,
+            0i32,
+            flags,
+            .None,
+            .Some(cwd_u16),
+            si[0u64..13u64],
+            mut pi,
+        )
+    }
+    let _keep: u64 = cmd_buf.len() + app_u16.len + cwd_u16.len
+    if ok == 0i32 {
+        return .Err(Sys.win_get_last_error())
+    }
+    win_close_handle_quiet(pi.h_thread)
+    win_close_handle_quiet(pi.h_process)
+    .Ok(pi.process_id)
+}
+
+/// Reports `(in_job, query_ok, limit_flags)` for the calling process's current Win32 Job Object.
+priv fn win_query_current_job() -> (bool, bool, u32) needs { Sys } {
+    if std.os.target_os() != 2u8 {
+        return (false, false, 0u32)
+    }
+    let in_job_i32: i32 = 0i32
+    let in_job_ok: i32 = Sys.win_is_process_in_job(Sys.win_get_current_process(), 0u64, mut in_job_i32)
+    let in_job: bool = in_job_ok != 0i32 && in_job_i32 != 0i32
+    if !in_job {
+        return (false, true, 0u32)
+    }
+    let job_info: Vec<u64> = Vec.filled<u64>(18u64, 0u64)
+    let q: i32 = {
+        let s: [u64] = job_info.slice_mut(0u64, 18u64)
+        Sys.win_query_information_job_object(0u64, WIN_JOB_EXTENDED_LIMIT_INFO, mut s, WIN_JOB_EXT_BYTES, .None)
+    }
+    let limit_flags: u32 = if q != 0i32 { (job_info[2] & 0xFFFF_FFFFu64).to_u32() } else { 0u32 }
+    let _keep_ji: u64 = job_info.len()
+    (true, q != 0i32, limit_flags)
+}
+
+priv fn win_spawn_detached(program: str, args: [str]) -> u32 needs { Sys } fails { Error } {
+    if std.os.target_os() != 2u8 {
+        fail .Unsupported
+    }
+    if program.len() == 0u64 || has_nul(program) || win_is_disallowed_batch(program) || win_has_ads_colon(program) {
+        fail .Invalid("invalid or disallowed program path")
+    }
+    let .Some(prog_dir) = win_program_dir(program) else {
+        fail .Invalid("program path must be an absolute file path")
+    }
+    for i in 0u64..args.len {
+        if has_nul(args[i]) {
+            fail .Invalid("argument contains NUL byte")
+        }
+    }
+    let app_u16: Vec<u16> = std.sys.utf8_to_utf16_nul(program)
+    win_require_existing_file(app_u16.view_of())?
+    let cmd_u16: Vec<u16> = win_build_cmd_utf16(program, args)?
+    let cwd_u16: Vec<u16> = std.sys.utf8_to_utf16_nul(prog_dir)
+
+    let base_flags: u32 = WIN_CREATE_NO_WINDOW | WIN_CREATE_NEW_PROCESS_GROUP
+    let (in_job, query_ok, limit_flags): (bool, bool, u32) = win_query_current_job()
+    let plan: BreakawayPlan = decide_breakaway_plan(in_job, query_ok, limit_flags)
+    let pid: u32 = match plan {
+        .NoJob => match win_try_create_process(app_u16.view_of(), cmd_u16.view_of(), cwd_u16.view_of(), base_flags) {
+            .Ok(p) => p,
+            .Err(gle) => fail win_os_err(gle, "CreateProcessW"),
+        },
+        .RequireBreakaway => match win_try_create_process(
+            app_u16.view_of(),
+            cmd_u16.view_of(),
+            cwd_u16.view_of(),
+            base_flags | WIN_CREATE_BREAKAWAY_FROM_JOB,
+        ) {
+            .Ok(p) => p,
+            .Err(gle) => {
+                if gle == WIN_ERROR_ACCESS_DENIED {
+                    fail .BreakawayDenied
+                }
+                fail win_os_err(gle, "CreateProcessW")
+            },
+        },
+        .PreferBreakaway => match win_try_create_process(
+            app_u16.view_of(),
+            cmd_u16.view_of(),
+            cwd_u16.view_of(),
+            base_flags | WIN_CREATE_BREAKAWAY_FROM_JOB,
+        ) {
+            .Ok(p) => p,
+            .Err(gle) => {
+                if gle == WIN_ERROR_ACCESS_DENIED {
+                    match win_try_create_process(app_u16.view_of(), cmd_u16.view_of(), cwd_u16.view_of(), base_flags) {
+                        .Ok(p2) => p2,
+                        .Err(gle2) => fail win_os_err(gle2, "CreateProcessW"),
+                    }
+                } else {
+                    fail win_os_err(gle, "CreateProcessW")
+                }
+            },
+        },
+    }
+    let _keep: u64 = app_u16.len() + cmd_u16.len() + cwd_u16.len()
+    pid
+}
