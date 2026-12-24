@@ -1689,6 +1689,138 @@ priv const bt_FACE_REG_CUSTOM: u8 = ui.FACE_USER + 3u8
 priv const bt_RESIZE_FLUSH_NS: u64 = 100_000_000u64
 priv const bt_IDLE_POLL_MS: u64 = 250u64
 priv const bt_PALETTE_MAX_QUERY_BYTES: u64 = 128u64
+priv const bt_ECHO_WAIT_NS: u64 = 6_000_000u64
+
+@derive(Copy, Eq)
+priv struct BtEchoWait {
+    pane: Option<PaneId> = .None,
+    wait_until_ns: u64 = 0u64,
+    flood_hold_until_ns: u64 = 0u64,
+    arrived: bool = false,
+}
+
+@derive(Copy, Eq)
+priv struct BtInputEffect {
+    visual_dirty: bool = false,
+    pty_tx_pane: Option<PaneId> = .None,
+}
+
+/// Arms short echo polling and a bounded flood-only hold after sending input bytes to `pane`.
+/// An existing flood hold deadline is never extended so rapid un-echoed input cannot stall output.
+priv fn bt_echo_wait_arm(ew: BtEchoWait, pane: PaneId, now_ns: u64) -> BtEchoWait {
+    let wait_until: u64 = now_ns.saturating_add(bt_ECHO_WAIT_NS)
+    let hold_until: u64 = if ew.flood_hold_until_ns > 0u64 {
+        ew.flood_hold_until_ns
+    } else {
+        wait_until
+    }
+    BtEchoWait {
+        pane: .Some(pane),
+        wait_until_ns: wait_until,
+        flood_hold_until_ns: hold_until,
+        arrived: ew.arrived,
+    }
+}
+
+/// Marks the awaited echo as arrived when PTY output lands on the waiting pane within the wait window.
+priv fn bt_echo_wait_on_output(ew: BtEchoWait, pane: PaneId, now_ns: u64) -> BtEchoWait {
+    if ew.pane == .Some(pane) && now_ns < ew.wait_until_ns {
+        BtEchoWait {
+            pane: .None,
+            wait_until_ns: 0u64,
+            flood_hold_until_ns: 0u64,
+            arrived: true,
+        }
+    } else {
+        ew
+    }
+}
+
+/// Clears flood hold and delivered-echo state after presenting a frame; preserves an unexpired
+/// echo wait if the present happened before the echo arrived (e.g. cursor blink reset).
+priv fn bt_echo_wait_on_present(ew: BtEchoWait, now_ns: u64) -> BtEchoWait {
+    if ew.arrived || now_ns >= ew.wait_until_ns {
+        BtEchoWait {}
+    } else {
+        BtEchoWait {
+            pane: ew.pane,
+            wait_until_ns: ew.wait_until_ns,
+            flood_hold_until_ns: 0u64,
+            arrived: false,
+        }
+    }
+}
+
+priv fn bt_echo_wait_is_active(ew: BtEchoWait, now_ns: u64) -> bool {
+    (ew.pane is .Some(_)) && now_ns < ew.wait_until_ns
+}
+
+/// Decides whether a window should step and present on this tick.
+priv fn bt_should_present_now(
+    offscreen: bool,
+    chrome_dirty: bool,
+    active_pane_dirty: bool,
+    other_pane_dirty: bool,
+    submit_pending: bool,
+    has_presented: bool,
+    last_present_ns: u64,
+    ew: BtEchoWait,
+    now_ns: u64,
+) -> bool {
+    let any_pane_dirty: bool = active_pane_dirty || other_pane_dirty
+    let need_draw: bool = chrome_dirty || any_pane_dirty || (offscreen && !has_presented)
+    if !need_draw && !submit_pending {
+        return false
+    }
+    if offscreen || chrome_dirty || submit_pending || !has_presented {
+        return true
+    }
+    if ew.arrived && active_pane_dirty {
+        return true
+    }
+    if !active_pane_dirty && other_pane_dirty && ew.flood_hold_until_ns > 0u64 && now_ns < ew.flood_hold_until_ns {
+        return false
+    }
+    dm_elapsed_ns(last_present_ns, now_ns) >= dm_MIN_FRAME_NS
+}
+
+/// Returns the next present deadline for dirty panes in the active tab, or `.None` when clean.
+/// `.Some(0u64)` means a frame is due immediately.
+priv fn bt_pane_present_deadline_ns(
+    active_pane_dirty: bool,
+    other_pane_dirty: bool,
+    has_presented: bool,
+    last_present_ns: u64,
+    ew: BtEchoWait,
+    now_ns: u64,
+) -> Option<u64> {
+    if !active_pane_dirty && !other_pane_dirty {
+        return .None
+    }
+    if !has_presented || (ew.arrived && active_pane_dirty) {
+        return .Some(0u64)
+    }
+    let pace_dl: u64 = last_present_ns.saturating_add(dm_MIN_FRAME_NS)
+    if !active_pane_dirty && other_pane_dirty && ew.flood_hold_until_ns > now_ns && ew.flood_hold_until_ns > pace_dl {
+        return .Some(ew.flood_hold_until_ns)
+    }
+    .Some(pace_dl)
+}
+
+/// On Windows with inline PTYs, `MsgWaitForMultipleObjectsEx` quantizes non-zero timeouts to the
+/// ~15.6 ms system clock tick. Use non-blocking window poll plus high-resolution 1 ms sleep only
+/// while actively draining saturated PTY bursts, awaiting a recent key echo, or pacing a dirty pane.
+priv fn bt_should_use_short_win_poll(
+    is_windows: bool,
+    has_inline_locals: bool,
+    wait_ms: u64,
+    pipe_saturated: bool,
+    any_echo_wait_active: bool,
+    any_pane_waiting: bool,
+) -> bool {
+    is_windows && has_inline_locals && wait_ms > 0u64
+        && (pipe_saturated || any_echo_wait_active || any_pane_waiting)
+}
 
 priv const bt_SCROLLBACK_PRESETS: [u64; 10] = [
     0u64,
@@ -1765,6 +1897,7 @@ priv struct BtWin {
     input_dirty: bool = false,
     has_presented: bool = false,
     last_present_ns: u64 = 0u64,
+    echo_wait: BtEchoWait = BtEchoWait {},
 }
 
 priv struct BtApp {
@@ -1798,6 +1931,7 @@ priv struct BtApp {
     inline_locals: Vec<BtInlineLocal>,
     ev_buf: buf<ui.engine.HostEvent>,
     rx_buf: std.bytes.Bytes,
+    pty_tx_seq: u64 = 0u64,
 }
 
 /// Records the first natural exit code of the initial `--cmd` pane (ignoring interactive shells
@@ -2354,6 +2488,7 @@ priv fn bt_send_pty_bytes(
     if mux_id == 0u64 || bytes.len() == 0u64 {
         return
     }
+    app.pty_tx_seq += 1u64
     if bt_mux_is_active(mux) {
         bt_mux_send_cmd(mux, BtMuxCmd.Send { mux_id, bytes: move bytes })
     } else if bt_find_inline_idx(app.inline_locals.view_of(), mux_id) is .Some(idx) {
@@ -3491,7 +3626,7 @@ priv fn bt_request_quit(
     mut app: BtApp,
     mux: view BtMux,
     now_ns: u64,
-) needs { ui.WindowHost, desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
+) needs { ui.WindowHost, desktop.Host, pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
     if app.quitting || bt_any_win_confirming_quit(app.wins.view_of()) {
         return
     }
@@ -3589,7 +3724,7 @@ priv fn bt_show_quick_terminal(
     quick_id: u64,
     mux: view BtMux,
     now_ns: u64,
-) needs { ui.WindowHost, desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
+) needs { ui.WindowHost, desktop.Host, pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), quick_id) else { return }
     app.wins[wi].prev_app_pid = app.wins[wi].sh.launch_prev_pid()
     bt_position_quick_window(mut app.wins[wi])
@@ -4808,9 +4943,9 @@ priv fn bt_forward_ev_to_pane(
     ime_text: str,
     mux: view BtMux,
     now_ns: u64,
-) needs { ui.WindowHost, desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
-    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
-    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane_id) else { return }
+) -> BtInputEffect needs { ui.WindowHost, desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return BtInputEffect {} }
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane_id) else { return BtInputEffect {} }
     let ev_mono: ui.engine.HostEvent = ui.engine.HostEvent { t_ns: now_ns, ..ev }
     let inp_opt: Option<ui.terminal.PaneInput> = bt_translate_pane_ev(
         mut app.wins[wi],
@@ -4822,12 +4957,42 @@ priv fn bt_forward_ev_to_pane(
         ime_text,
     )
     if inp_opt is .Some(inp) {
+        let tx_before: u64 = app.pty_tx_seq
+        let was_dirty: bool = app.wins[wi].model.panes[pi].state.dirty
+        let was_snap_dirty: bool = app.wins[wi].model.panes[pi].state.snap_dirty
+        let was_model_dirty: bool = app.wins[wi].model.dirty
+        app.wins[wi].model.panes[pi].state.dirty = false
+        app.wins[wi].model.dirty = false
         let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
         app.wins[wi].model.panes[pi].state.handle_input(inp, now_ns, mut actions)
         if actions.len() > 0u64 {
             bt_dispatch_pane_actions(mut app, win_id, pane_id, mut actions, mux, now_ns, true, true)
         }
+        let visual_dirty: bool = false
+        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
+            if app.wins[wi2].model.dirty {
+                visual_dirty = true
+            }
+            if was_model_dirty {
+                app.wins[wi2].model.dirty = true
+            }
+            if bt_find_pane_idx(app.wins[wi2].model.panes.view_of(), pane_id) is .Some(pi2) {
+                if app.wins[wi2].model.panes[pi2].state.dirty
+                    || (!was_snap_dirty && app.wins[wi2].model.panes[pi2].state.snap_dirty)
+                {
+                    visual_dirty = true
+                }
+                if was_dirty {
+                    app.wins[wi2].model.panes[pi2].state.dirty = true
+                }
+            }
+        }
+        return BtInputEffect {
+            visual_dirty,
+            pty_tx_pane: if app.pty_tx_seq != tx_before { .Some(pane_id) } else { .None },
+        }
     }
+    BtInputEffect {}
 }
 
 priv fn bt_handle_overlay_event(
@@ -5012,9 +5177,10 @@ priv fn bt_handle_host_event(
     ime_text: str,
     mux: view BtMux,
     now_ns: u64,
-) -> bool needs { ui.WindowHost, desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+) -> BtInputEffect needs { ui.WindowHost, desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let vis_only: BtInputEffect = BtInputEffect { visual_dirty: true, pty_tx_pane: .None }
     if ev.kind == dm_EV_PTY_WAKE {
-        return false
+        return BtInputEffect {}
     }
     if ev.kind == bt_UI_EV_REOPEN {
         if !bt_has_standard_win(app.wins.view_of()) {
@@ -5036,22 +5202,22 @@ priv fn bt_handle_host_event(
                 i += 1u64
             }
         }
-        return true
+        return vis_only
     }
     if ev.kind == ui.engine.EV_HOTKEY {
         if ev.a > 0i32 && ev.a.to_u64() == bt_QUICK_HOTKEY_ID {
             bt_toggle_quick_terminal(mut app, mux, now_ns)
         }
-        return true
+        return vis_only
     }
-    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return BtInputEffect {} }
     if ev.kind == ui.engine.EV_QUIT {
         if (ev.mods & bt_UI_QUIT_APP) != 0u32 {
             if app.quitting || bt_any_win_confirming_quit(app.wins.view_of()) || app.quit_prompted_this_tick {
-                return true
+                return vis_only
             }
             if ev.a != 0i32 && ev.a == app.last_quit_token {
-                return true
+                return vis_only
             }
             app.last_quit_token = ev.a
             app.quit_prompted_this_tick = true
@@ -5065,7 +5231,7 @@ priv fn bt_handle_host_event(
         } else {
             bt_request_close_window(mut app, win_id, mux)
         }
-        return true
+        return vis_only
     }
     if ev.kind == ui.engine.EV_RESIZE {
         let w: f32 = ev.a.to_f32() / 16.0
@@ -5093,14 +5259,14 @@ priv fn bt_handle_host_event(
             bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
             bt_drain_win_msgs(mut app, win_id, mux, now_ns)
         }
-        return true
+        return vis_only
     }
     if ev.kind == ui.engine.EV_FOCUS {
         app.wins[wi].model.is_focused = true
         app.wins[wi].ime_has_state = false
         app.focused_win_id = win_id
         bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
-        return true
+        return vis_only
     }
     if ev.kind == ui.engine.EV_BLUR {
         app.wins[wi].model.is_focused = false
@@ -5114,7 +5280,7 @@ priv fn bt_handle_host_event(
                 bt_hide_quick_terminal(mut app, win_id, mux, now_ns)
             }
         }
-        return true
+        return vis_only
     }
     if app.wins[wi].dragging {
         if ev.kind == ui.engine.EV_MOVE {
@@ -5136,32 +5302,73 @@ priv fn bt_handle_host_event(
                     }
                 }
             }
-            return true
+            return vis_only
         }
         if ev.kind == ui.engine.EV_UP {
             app.wins[wi].dragging = false
             app.wins[wi].drag_split = .None
             app.wins[wi].model.dirty = true
-            return true
+            return vis_only
         }
     }
     if !(app.wins[wi].model.overlay is BtOverlay.None) {
         if ev.kind == ui.engine.EV_MODS {
             bt_sync_tracker_mods(mut app.wins[wi].tracker, ev, app.platform)
-            return false
+            return BtInputEffect {}
         }
         bt_handle_overlay_event(mut app, win_id, ev, ime_text, mux, now_ns)
-        return true
+        return vis_only
     }
     let bar_h: f32 = bt_chrome_bar_height(app.wins[wi].model)
     if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT {
         match km_match_event_full(app.keymap, ev, app.platform) {
             .Matched(action) => {
+                if (action is BtAction.SendText(_)) || (action is BtAction.Paste) {
+                    let tx_before: u64 = app.pty_tx_seq
+                    let act_pid: Option<PaneId> = ly_active_pane(app.wins[wi].model.ws)
+                    let was_model_dirty: bool = app.wins[wi].model.dirty
+                    let was_pane_dirty: bool = false
+                    let was_snap_dirty: bool = false
+                    if act_pid is .Some(pid) {
+                        if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) is .Some(pi) {
+                            was_pane_dirty = app.wins[wi].model.panes[pi].state.dirty
+                            was_snap_dirty = app.wins[wi].model.panes[pi].state.snap_dirty
+                            app.wins[wi].model.panes[pi].state.dirty = false
+                        }
+                    }
+                    app.wins[wi].model.dirty = false
+                    bt_exec_action(mut app, win_id, action, mux, now_ns)
+                    let visual: bool = false
+                    if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
+                        if app.wins[wi2].model.dirty {
+                            visual = true
+                        }
+                        if was_model_dirty {
+                            app.wins[wi2].model.dirty = true
+                        }
+                        if act_pid is .Some(pid) {
+                            if bt_find_pane_idx(app.wins[wi2].model.panes.view_of(), pid) is .Some(pi2) {
+                                if app.wins[wi2].model.panes[pi2].state.dirty
+                                    || (!was_snap_dirty && app.wins[wi2].model.panes[pi2].state.snap_dirty)
+                                {
+                                    visual = true
+                                }
+                                if was_pane_dirty {
+                                    app.wins[wi2].model.panes[pi2].state.dirty = true
+                                }
+                            }
+                        }
+                    }
+                    return BtInputEffect {
+                        visual_dirty: visual,
+                        pty_tx_pane: if app.pty_tx_seq != tx_before { act_pid } else { .None },
+                    }
+                }
                 bt_exec_action(mut app, win_id, action, mux, now_ns)
-                return true
+                return vis_only
             }
             .Consumed => {
-                return true
+                return BtInputEffect {}
             }
             .Unmatched => {}
         }
@@ -5176,16 +5383,16 @@ priv fn bt_handle_host_event(
                         && (ev.a == ui.engine.HOST_KEY_ENTER || ev.a == ui.engine.HOST_KEY_SPACE)
                     {
                         bt_close_pane_force(mut app, win_id, pid, mux, now_ns)
-                        return true
+                        return vis_only
                     }
                 }
             }
             let rect: LyRect = bt_pane_rect_for(app.wins[wi].model, pid)
             let lx: f32 = app.wins[wi].pointer_x - rect.x
             let ly: f32 = app.wins[wi].pointer_y - rect.y
-            bt_forward_ev_to_pane(mut app, win_id, pid, ev, lx, ly, ime_text, mux, now_ns)
+            return bt_forward_ev_to_pane(mut app, win_id, pid, ev, lx, ly, ime_text, mux, now_ns)
         }
-        return true
+        return BtInputEffect {}
     }
     if ev.kind == ui.engine.EV_TEXT || ev.kind == ui.engine.EV_COMMIT || ev.kind == ui.engine.EV_PREEDIT
         || ev.kind == ui.engine.EV_KEY_UP || ev.kind == ui.engine.EV_MODS
@@ -5194,9 +5401,9 @@ priv fn bt_handle_host_event(
             let rect: LyRect = bt_pane_rect_for(app.wins[wi].model, pid)
             let lx: f32 = app.wins[wi].pointer_x - rect.x
             let ly: f32 = app.wins[wi].pointer_y - rect.y
-            bt_forward_ev_to_pane(mut app, win_id, pid, ev, lx, ly, ime_text, mux, now_ns)
+            return bt_forward_ev_to_pane(mut app, win_id, pid, ev, lx, ly, ime_text, mux, now_ns)
         }
-        return ev.kind != ui.engine.EV_MODS
+        return BtInputEffect {}
     }
     if ev.kind == ui.engine.EV_DOWN {
         let px: f32 = ev.a.to_f32() / 16.0
@@ -5210,7 +5417,7 @@ priv fn bt_handle_host_event(
             let _ = bt_scene_input(mut app.wins[wi], ev, px, py)
             app.wins[wi].model.dirty = true
             bt_drain_win_msgs(mut app, win_id, mux, now_ns)
-            return true
+            return vis_only
         }
         let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)
         let res: LyLayoutResult = ly_compute_rects(app.wins[wi].model.ws, bounds, BT_DIVIDER_PT)
@@ -5220,22 +5427,28 @@ priv fn bt_handle_host_event(
             app.wins[wi].drag_dir = div.dir
             app.wins[wi].drag_container_start = div.container_start
             app.wins[wi].drag_container_span = div.container_span
-            return true
+            return vis_only
         }
         if bt_hit_pane(res.panes.view_of(), px, py) is .Some(pr) {
             let cur_active: Option<PaneId> = ly_active_pane(app.wins[wi].model.ws)
+            let focus_changed: bool = false
             if cur_active != .Some(pr.pane) {
                 if ly_focus_pane(mut app.wins[wi].model.ws, pr.pane) {
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                    focus_changed = true
                 }
             }
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
                 app.wins[wi2].pane_drag_active = true
             }
             let shifted: ui.engine.HostEvent = bt_shift_ev_xy(ev, pr.rect.x, pr.rect.y)
-            bt_forward_ev_to_pane(mut app, win_id, pr.pane, shifted, px - pr.rect.x, py - pr.rect.y, ime_text, mux, now_ns)
+            let eff: BtInputEffect = bt_forward_ev_to_pane(mut app, win_id, pr.pane, shifted, px - pr.rect.x, py - pr.rect.y, ime_text, mux, now_ns)
+            return BtInputEffect {
+                visual_dirty: focus_changed || eff.visual_dirty,
+                pty_tx_pane: eff.pty_tx_pane,
+            }
         }
-        return true
+        return BtInputEffect {}
     }
     if ev.kind == ui.engine.EV_MOVE {
         let px: f32 = ev.a.to_f32() / 16.0
@@ -5247,16 +5460,18 @@ priv fn bt_handle_host_event(
             if ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
                 let rect: LyRect = bt_pane_rect_for(app.wins[wi].model, pid)
                 let shifted: ui.engine.HostEvent = bt_shift_ev_xy(ev, rect.x, rect.y)
-                bt_forward_ev_to_pane(mut app, win_id, pid, shifted, px - rect.x, py - rect.y, ime_text, mux, now_ns)
+                return bt_forward_ev_to_pane(mut app, win_id, pid, shifted, px - rect.x, py - rect.y, ime_text, mux, now_ns)
             }
-            return true
+            return BtInputEffect {}
         }
         let in_bar: bool = bar_h > 0.0 && py < bar_h
         let bar_pressed: bool = app.wins[wi].bar_press_active
+        let bar_dirty: bool = false
         if in_bar || bar_pressed || app.wins[wi].last_ptr_in_bar {
             app.wins[wi].last_ptr_in_bar = in_bar
             let _ = bt_scene_input(mut app.wins[wi], ev, px, py)
             app.wins[wi].model.dirty = true
+            bar_dirty = true
             bt_drain_win_msgs(mut app, win_id, mux, now_ns)
         }
         if !in_bar && !bar_pressed {
@@ -5266,12 +5481,16 @@ priv fn bt_handle_host_event(
                     let res: LyLayoutResult = ly_compute_rects(app.wins[wi2].model.ws, bounds, BT_DIVIDER_PT)
                     if bt_hit_pane(res.panes.view_of(), px, py) is .Some(pr) {
                         let shifted: ui.engine.HostEvent = bt_shift_ev_xy(ev, pr.rect.x, pr.rect.y)
-                        bt_forward_ev_to_pane(mut app, win_id, pr.pane, shifted, px - pr.rect.x, py - pr.rect.y, ime_text, mux, now_ns)
+                        let eff: BtInputEffect = bt_forward_ev_to_pane(mut app, win_id, pr.pane, shifted, px - pr.rect.x, py - pr.rect.y, ime_text, mux, now_ns)
+                        return BtInputEffect {
+                            visual_dirty: bar_dirty || eff.visual_dirty,
+                            pty_tx_pane: eff.pty_tx_pane,
+                        }
                     }
                 }
             }
         }
-        return false
+        return BtInputEffect { visual_dirty: bar_dirty, pty_tx_pane: .None }
     }
     if ev.kind == ui.engine.EV_UP {
         let px: f32 = ev.a.to_f32() / 16.0
@@ -5284,18 +5503,18 @@ priv fn bt_handle_host_event(
             let _ = bt_scene_input(mut app.wins[wi], ev, px, py)
             app.wins[wi].model.dirty = true
             bt_drain_win_msgs(mut app, win_id, mux, now_ns)
-            return true
+            return vis_only
         }
         if app.wins[wi].pane_drag_active {
             app.wins[wi].pane_drag_active = false
             if ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
                 let rect: LyRect = bt_pane_rect_for(app.wins[wi].model, pid)
                 let shifted: ui.engine.HostEvent = bt_shift_ev_xy(ev, rect.x, rect.y)
-                bt_forward_ev_to_pane(mut app, win_id, pid, shifted, px - rect.x, py - rect.y, ime_text, mux, now_ns)
+                return bt_forward_ev_to_pane(mut app, win_id, pid, shifted, px - rect.x, py - rect.y, ime_text, mux, now_ns)
             }
-            return true
+            return BtInputEffect {}
         }
-        return false
+        return BtInputEffect {}
     }
     if ev.kind == ui.engine.EV_SCROLL {
         let px: f32 = app.wins[wi].pointer_x
@@ -5318,13 +5537,12 @@ priv fn bt_handle_host_event(
                 }
             }
             if target_opt is .Some(pr) {
-                bt_forward_ev_to_pane(mut app, win_id, pr.pane, ev, px - pr.rect.x, py - pr.rect.y, ime_text, mux, now_ns)
-                return true
+                return bt_forward_ev_to_pane(mut app, win_id, pr.pane, ev, px - pr.rect.x, py - pr.rect.y, ime_text, mux, now_ns)
             }
         }
-        return false
+        return BtInputEffect {}
     }
-    false
+    BtInputEffect {}
 }
 
 priv fn bt_sync_cursor_and_ime(mut win: BtWin, update_ime: bool) needs { ui.WindowHost } {
@@ -5442,22 +5660,27 @@ priv fn bt_step_present_window(
     now_ns: u64,
     offscreen: bool,
     force_draw: bool,
-) needs { ui.WindowHost } {
+) needs { ui.WindowHost, std.sys.Clock } {
     if !win.sh.is_open() {
         return
     }
+    let active_pid: Option<PaneId> = ly_active_pane(win.model.ws)
     let any_pane_dirty: bool = false
+    let active_pane_dirty: bool = false
+    let other_pane_dirty: bool = false
     let i: u64 = 0u64
     while i < win.model.panes.len() {
         if bt_pane_in_active_tab(win.model.ws, win.model.panes[i].id) {
-            if win.model.panes[i].state.has_pending_snapshot() {
-                win.model.panes[i].state.flush_snapshot()
-            }
-            if win.model.panes[i].state.has_pending_media_sync() {
-                win.model.panes[i].state.sync_gpu_media(mut win.sh)
-            }
-            if win.model.panes[i].state.dirty {
+            if win.model.panes[i].state.dirty
+                || win.model.panes[i].state.has_pending_snapshot()
+                || win.model.panes[i].state.has_pending_media_sync()
+            {
                 any_pane_dirty = true
+                if active_pid == .Some(win.model.panes[i].id) {
+                    active_pane_dirty = true
+                } else {
+                    other_pane_dirty = true
+                }
             }
         }
         i += 1u64
@@ -5465,11 +5688,30 @@ priv fn bt_step_present_window(
     let submit_pending: bool = win.sh.has_pending_submit()
     let chrome_dirty: bool = win.model.dirty || win.input_dirty || win.first_frame || win.pending_show || force_draw
     let need_draw: bool = chrome_dirty || any_pane_dirty || (offscreen && !win.has_presented)
-    if !need_draw && !submit_pending {
+    if !bt_should_present_now(
+        offscreen,
+        chrome_dirty,
+        active_pane_dirty,
+        other_pane_dirty,
+        submit_pending,
+        win.has_presented,
+        win.last_present_ns,
+        win.echo_wait,
+        now_ns,
+    ) {
         return
     }
-    if !offscreen && !chrome_dirty && !submit_pending && win.has_presented && dm_elapsed_ns(win.last_present_ns, now_ns) < dm_MIN_FRAME_NS {
-        return
+    let fi: u64 = 0u64
+    while fi < win.model.panes.len() {
+        if bt_pane_in_active_tab(win.model.ws, win.model.panes[fi].id) {
+            if win.model.panes[fi].state.has_pending_snapshot() {
+                win.model.panes[fi].state.flush_snapshot()
+            }
+            if win.model.panes[fi].state.has_pending_media_sync() {
+                win.model.panes[fi].state.sync_gpu_media(mut win.sh)
+            }
+        }
+        fi += 1u64
     }
     let kind: ui.engine.FrameKind = ui.engine.FrameKind.Idle
     let announce: Option<str> = .None
@@ -5504,8 +5746,10 @@ priv fn bt_step_present_window(
         } else {
             let _ = win.sh.present(mut win.scene, kind, win.scene.wants_frame())
         }
-        win.last_present_ns = now_ns
+        let pres_end_ns: u64 = if offscreen { now_ns } else { std.sys.Clock.now() }
+        win.last_present_ns = pres_end_ns
         win.has_presented = true
+        win.echo_wait = bt_echo_wait_on_present(win.echo_wait, pres_end_ns)
         if !offscreen && !win.sh.has_pending_submit() {
             let k: u64 = 0u64
             while k < win.model.panes.len() {
@@ -5646,6 +5890,8 @@ priv fn bt_apply_mux_events(
                         if ly_set_unread(mut app.wins[wi].model.ws, pane_id, true) {
                             app.wins[wi].model.dirty = true
                         }
+                    } else {
+                        app.wins[wi].echo_wait = bt_echo_wait_on_output(app.wins[wi].echo_wait, pane_id, now_ns)
                     }
                     if actions.len() > 0u64 {
                         bt_dispatch_pane_actions(mut app, win_id, pane_id, mut actions, mux, now_ns, false, false)
@@ -5744,7 +5990,9 @@ priv fn bt_win_wait_ms(w: BtWin, now_ns: u64, cur_wait: u64) -> u64 {
     if w.model.toast.len() > 0u64 && w.toast_until_ns > 0u64 {
         wait = dm_clamp_deadline_ms(wait, now_ns, .Some(w.toast_until_ns))
     }
-    let pane_dirty: bool = false
+    let active_pid: Option<PaneId> = ly_active_pane(w.model.ws)
+    let active_pane_dirty: bool = false
+    let other_pane_dirty: bool = false
     let pi: u64 = 0u64
     while pi < w.model.panes.len() {
         let in_active: bool = bt_pane_in_active_tab(w.model.ws, w.model.panes[pi].id)
@@ -5753,19 +6001,28 @@ priv fn bt_win_wait_ms(w: BtWin, now_ns: u64, cur_wait: u64) -> u64 {
                 || w.model.panes[pi].state.has_pending_snapshot()
                 || w.model.panes[pi].state.has_pending_media_sync())
         {
-            pane_dirty = true
+            if active_pid == .Some(w.model.panes[pi].id) {
+                active_pane_dirty = true
+            } else {
+                other_pane_dirty = true
+            }
         }
-        wait = dm_clamp_deadline_ms(wait, now_ns, w.model.panes[pi].state.next_tick_deadline_ns(now_ns))
-        if in_active {
-            wait = dm_clamp_deadline_ms(wait, now_ns, w.model.panes[pi].state.next_animation_deadline_ns())
+        if !dm_should_defer_snapshot_tick(w.model.panes[pi].state) {
+            wait = dm_clamp_deadline_ms(wait, now_ns, w.model.panes[pi].state.next_tick_deadline_ns(now_ns))
+            if in_active {
+                wait = dm_clamp_deadline_ms(wait, now_ns, w.model.panes[pi].state.next_animation_deadline_ns())
+            }
         }
         pi += 1u64
     }
-    if pane_dirty {
-        if !w.has_presented {
+    if bt_pane_present_deadline_ns(active_pane_dirty, other_pane_dirty, w.has_presented, w.last_present_ns, w.echo_wait, now_ns) is .Some(dl) {
+        if dl == 0u64 {
             return 0u64
         }
-        wait = dm_clamp_deadline_ms(wait, now_ns, .Some(w.last_present_ns.saturating_add(dm_MIN_FRAME_NS)))
+        wait = dm_clamp_deadline_ms(wait, now_ns, .Some(dl))
+    }
+    if bt_echo_wait_is_active(w.echo_wait, now_ns) {
+        wait = dm_clamp_deadline_ms(wait, now_ns, .Some(w.echo_wait.wait_until_ns))
     }
     wait
 }
@@ -5947,34 +6204,90 @@ priv fn bt_run_app_inner(
         if app.inline_locals.len() > 0u64 {
             bt_poll_inline_locals(mut app, now_ns, mut mux_events)
         }
+        let pty_rx_bytes: u64 = 0u64
         if mux_events.len() > 0u64 {
+            let oi: u64 = 0u64
+            while oi < mux_events.len() {
+                if mux_events[oi] is BtMuxEvent.Output { bytes, .. } {
+                    pty_rx_bytes = pty_rx_bytes.saturating_add(bytes.len())
+                }
+                oi += 1u64
+            }
             bt_apply_mux_events(mut app, move mux_events, mux, now_ns)
         }
         bt_reconcile_hotkey_and_liveness(mut app, mux, now_ns)
         if app.quitting || app.wins.len() == 0u64 {
             break
         }
-        let wait_ms: u64 = bt_compute_wait_ms(app, std.sys.Clock.now())
+        let poll0_ns: u64 = std.sys.Clock.now()
+        let wait_ms: u64 = bt_compute_wait_ms(app, poll0_ns)
+        let any_echo_wait: bool = false
+        let any_pane_waiting: bool = false
+        if (std.os.target() is .Windows) && app.inline_locals.len() > 0u64 && wait_ms > 0u64 {
+            let swi: u64 = 0u64
+            while swi < app.wins.len() {
+                if bt_echo_wait_is_active(app.wins[swi].echo_wait, poll0_ns) {
+                    any_echo_wait = true
+                }
+                let spi: u64 = 0u64
+                while spi < app.wins[swi].model.panes.len() {
+                    if bt_pane_in_active_tab(app.wins[swi].model.ws, app.wins[swi].model.panes[spi].id)
+                        && (app.wins[swi].model.panes[spi].state.dirty
+                            || app.wins[swi].model.panes[spi].state.has_pending_snapshot()
+                            || app.wins[swi].model.panes[spi].state.has_pending_media_sync())
+                    {
+                        any_pane_waiting = true
+                        break
+                    }
+                    spi += 1u64
+                }
+                swi += 1u64
+            }
+        }
+        let pipe_saturated: bool = pty_rx_bytes >= dm_WORKER_BATCH_BYTES
+        let short_poll: bool = bt_should_use_short_win_poll(
+            std.os.target() is .Windows,
+            app.inline_locals.len() > 0u64,
+            wait_ms,
+            pipe_saturated,
+            any_echo_wait,
+            any_pane_waiting,
+        )
         let polled: Vec<(u64, Vec<(ui.engine.HostEvent, str)>)> = Vec.new<(u64, Vec<(ui.engine.HostEvent, str)>)>()
-        bt_poll_all_windows(mut app, wait_ms, mut polled)
+        if short_poll {
+            bt_poll_all_windows(mut app, 0u64, mut polled)
+            if polled.len() == 0u64 && !pipe_saturated {
+                std.sys.Clock.sleep(std.time.millis(1i64))
+            }
+        } else {
+            bt_poll_all_windows(mut app, wait_ms, mut polled)
+        }
         let ev_now_ns: u64 = std.sys.Clock.now()
         for pair in move polled {
             let (wid, evs) = move pair
-            let win_had_input: bool = false
+            let win_visual_dirty: bool = false
+            let win_pty_tx_pane: Option<PaneId> = .None
             for item in move evs {
                 if app.quitting {
                     break
                 }
                 let (ev, ime_text) = move item
-                if bt_handle_host_event(mut app, wid, ev, ime_text, mux, ev_now_ns) {
-                    win_had_input = true
+                let eff: BtInputEffect = bt_handle_host_event(mut app, wid, ev, ime_text, mux, ev_now_ns)
+                if eff.visual_dirty {
+                    win_visual_dirty = true
+                }
+                if eff.pty_tx_pane is .Some(pid) {
+                    win_pty_tx_pane = .Some(pid)
                 }
             }
             if !app.quitting {
                 bt_drain_win_msgs(mut app, wid, mux, ev_now_ns)
                 if bt_find_win_idx(app.wins.view_of(), wid) is .Some(wi) {
-                    if win_had_input {
+                    if win_visual_dirty {
                         app.wins[wi].input_dirty = true
+                    }
+                    if win_pty_tx_pane is .Some(pid) {
+                        app.wins[wi].echo_wait = bt_echo_wait_arm(app.wins[wi].echo_wait, pid, ev_now_ns)
                     }
                     bt_sync_cursor_and_ime(mut app.wins[wi], false)
                 }
