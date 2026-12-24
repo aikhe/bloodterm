@@ -2,7 +2,7 @@
 
 A Windows-first terminal with sessions that outlive the window. Written in [Blood](https://github.com/anomalyco/blood).
 
-Early development, for Windows 10 and 11. The app started from Blood's own terminal, bterm, and still looks like it.
+Early development, tested on Windows 10 so far. The app started from Blood's own terminal, bterm, and still looks like it.
 
 ## What works
 
