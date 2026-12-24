@@ -402,4 +402,8 @@ pub layer Host.Memory: Host, MemoryDesktopCtrl {
     fn maximize_window(_window: u64) {}
 
     fn window_overhang(_window: u64) -> f32 { 0.0 }
+
+    fn font_families() -> Vec<str> { [] }
+
+    fn font_file(_family: str, _weight: u32, _italic: bool) -> Option<str> { .None }
 }

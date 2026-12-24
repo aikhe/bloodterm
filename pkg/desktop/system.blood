@@ -104,6 +104,12 @@ pub extern service DesktopSys {
 
     @target(os = "windows")
     fn window_overhang(window: u64) -> f32 = "blood_ui_desktop_window_overhang"
+
+    @target(os = "windows")
+    fn font_families(mut out: [u8]) -> u64 = "blood_ui_desktop_font_families"
+
+    @target(os = "windows")
+    fn font_file(family: [u8], weight: u32, italic: u32, mut out: [u8]) -> u64 = "blood_ui_desktop_font_file"
 }
 
 priv fn status_to_error(code: i32) -> Error {
@@ -394,6 +400,24 @@ pub layer Host.Live: Host needs { DesktopSys } {
 
     fn window_overhang(window: u64) -> f32 {
         if std.os.target() is .Windows { DesktopSys.window_overhang(window) } else { 0.0 }
+    }
+
+    fn font_families() -> Vec<str> {
+        if !(std.os.target() is .Windows) { return [] }
+        let raw = std.bytes.Bytes.zeroed(65536u64)
+        let dst: [u8] = raw.slice_mut(0u64, 65536u64)
+        let n: u64 = DesktopSys.font_families(mut dst)
+        let all: Vec<u8> = raw.into_vec()
+        try { decode_nul_paths(all[0u64..n])? } catch { _ => [] }
+    }
+
+    fn font_file(family: str, weight: u32, italic: bool) -> Option<str> {
+        if !(std.os.target() is .Windows) { return .None }
+        let raw = std.bytes.Bytes.zeroed(4096u64)
+        let dst: [u8] = raw.slice_mut(0u64, 4096u64)
+        let n: u64 = DesktopSys.font_file(family, weight, if italic { 1u32 } else { 0u32 }, mut dst)
+        let all: Vec<u8> = raw.into_vec()
+        try { Option<str>.Some(decode_single_utf8(all[0u64..n], "font file")?) } catch { _ => .None }
     }
 
     fn minimize_window(window: u64) {

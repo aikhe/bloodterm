@@ -110,6 +110,14 @@ void blood_ui_desktop_window_maximize(uint64_t window);
  * otherwise 0. The app must start its content below them. */
 float blood_ui_desktop_window_overhang(uint64_t window);
 
+/* Writes the installed fixed-width font families to `out`, separated by NUL. Returns the length. Windows only. */
+uint64_t blood_ui_desktop_font_families(uint8_t *out, uint64_t cap);
+/* Writes the path of the font file closest to `weight` (100 to 900). Returns 0 when the family is not
+ * installed, has no real italic, or shares its file with other fonts. Windows only. */
+uint64_t blood_ui_desktop_font_file(
+    const uint8_t *family, uint64_t family_len, uint32_t weight, uint32_t italic, uint8_t *out, uint64_t cap
+);
+
 int32_t blood_ui_desktop_set_dock_badge(uint32_t has_label, const uint8_t *label, uint64_t label_len);
 
 /* Opens a validated `https://`, `http://`, or `mailto:` URL in the OS handler without a shell.

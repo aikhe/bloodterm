@@ -2,6 +2,15 @@
 /// Ghostty import, canonical TOML round-trip, and keybind text unescaping.
 namespace bloodterm
 
+test "font_weight takes a name, a WezTerm name or a number" {
+    let .Ok(load) = cfg_parse_toml("font_weight = \"DemiBold\"\n") else { assert false; return }
+    assert load.config.font_weight == 600u32 && load.warnings.is_empty()
+    assert cfg_render_toml(load.config).contains("font_weight = \"semibold\"")
+    assert cfg_parse_weight("medium") == .Some(500u32) && cfg_parse_weight("300") == .Some(300u32)
+    let .Ok(bad) = cfg_parse_toml("font_weight = 450\n") else { assert false; return }
+    assert bad.config.font_weight == 400u32 && bad.warnings.len() == 1u64
+}
+
 test "cfg_default sets expected field defaults and field scopes" {
     let cfg: BtConfig = cfg_default()
     assert cfg.theme == "Blood Dark"

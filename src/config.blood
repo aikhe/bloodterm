@@ -32,6 +32,7 @@ priv struct BtConfig {
     theme: str = "Blood Dark",
     title_bar: bool = false,
     font_family: str = "",
+    font_weight: u32 = 400u32,
     font_size: f32 = 13.0,
     line_height: f32 = 1.0,
     cell_width: f32 = 1.0,
@@ -201,6 +202,26 @@ priv fn cfg_parse_ghostty_f32(raw: str, key: str, lo: f64, hi: f64, mut warnings
     }
 }
 
+/// Font weights from 100 to 900, in steps of 100.
+priv const CFG_WEIGHT_NAMES: [str; 9] = ["thin", "extralight", "light", "regular", "medium", "semibold", "bold", "extrabold", "black"]
+
+priv fn cfg_weight_name(weight: u32) -> str {
+    let i: u64 = (weight / 100u32).to_u64()
+    if i >= 1u64 && i <= 9u64 { CFG_WEIGHT_NAMES[i - 1u64].clone() } else { "regular" }
+}
+
+/// Reads a weight by name or number. Also takes the names WezTerm uses, such as `DemiBold`.
+priv fn cfg_parse_weight(raw: str) -> Option<u32> {
+    let name: str = raw.trim().clone()
+    for i in 0u64..9u64 {
+        let weight: u32 = (i.to_u32() + 1u32) * 100u32
+        if name.eq_ignore_ascii_case(CFG_WEIGHT_NAMES[i]) || name == "${weight}" { return .Some(weight) }
+    }
+    if name.eq_ignore_ascii_case("demilight") { return .Some(300u32) }
+    if name.eq_ignore_ascii_case("normal") || name.eq_ignore_ascii_case("book") { return .Some(400u32) }
+    if name.eq_ignore_ascii_case("demibold") { .Some(600u32) } else { .None }
+}
+
 priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str, val: toml.Value) {
     match key {
         "theme" => match val {
@@ -210,6 +231,17 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
         "font_family" => match val {
             .Str(v) => cfg.font_family = v.clone(),
             _ => warnings.push("invalid value for font_family: expected string"),
+        },
+        "font_weight" => {
+            let weight: Option<u32> = match val {
+                .Str(v) => cfg_parse_weight(v),
+                .Int(n) => cfg_parse_weight("${n}"),
+                _ => .None,
+            }
+            match weight {
+                .Some(w) => cfg.font_weight = w,
+                .None => warnings.push("invalid value for font_weight: expected a name such as medium, or 100 to 900"),
+            }
         },
         "font_size" => if cfg_parse_toml_f32(val, key, 6.0, 72.0, mut warnings) is .Some(v) {
             cfg.font_size = v
@@ -897,6 +929,7 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         theme,
         title_bar,
         font_family,
+        font_weight,
         font_size,
         line_height,
         cell_width,
@@ -925,6 +958,7 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         theme: d_theme,
         title_bar: d_title_bar,
         font_family: d_font_family,
+        font_weight: d_font_weight,
         font_size: d_font_size,
         line_height: d_line_height,
         cell_width: d_cell_width,
@@ -958,6 +992,9 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
     }
     if include_defaults || font_family != d_font_family {
         cfg_push_kv_str(mut out, "font_family", font_family)
+    }
+    if include_defaults || font_weight != d_font_weight {
+        cfg_push_kv_str(mut out, "font_weight", cfg_weight_name(font_weight))
     }
     if include_defaults || !cfg_f32_eq(font_size, d_font_size) {
         cfg_push_kv_f32(mut out, "font_size", font_size)

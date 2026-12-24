@@ -134,6 +134,11 @@ pub service Host {
     /// Points of a window from `adopt_window` that are hidden above the screen, because it is maximized
     /// without its title bar. Content must start below them.
     fn window_overhang(window: u64) -> f32
+    /// Lists the installed fixed-width font families. Empty where only the names in the config are known.
+    fn font_families() -> Vec<str>
+    /// Returns the file of the installed font closest to `weight` (100 to 900), or `.None` when the
+    /// family is missing or has no real italic. Only Windows supports it.
+    fn font_file(family: str, weight: u32, italic: bool) -> Option<str>
 }
 
 /// Opens a file or directory picker through the active `Host`.

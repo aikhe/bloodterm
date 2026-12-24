@@ -7,6 +7,8 @@ priv const BT_TABBAR_H_PT: f32 = 38.0
 priv const BT_DIVIDER_PT: f32 = 1.0
 priv const BT_DIVIDER_HIT_SLOP_PT: f32 = 3.0
 
+priv const CH_WEIGHT_LABELS: [str; 9] = ["Thin", "Extra light", "Light", "Regular", "Medium", "Semibold", "Bold", "Extra bold", "Black"]
+
 priv const BT_FONT_PRESETS: [str; 8] = [
     "",
     "Cascadia Mono",
@@ -97,6 +99,7 @@ priv enum BtMsg {
     RecordKey(BtAction),
     PickTheme(u64),
     StepFontSize(i32),
+    StepFontWeight(i32),
     StepLineHeight(i32),
     StepCellWidth(i32),
     StepPadX(i32),
@@ -116,7 +119,7 @@ priv enum BtMsg {
     TogglePersistSessions,
     ToggleBellVisual,
     ToggleBellHaptic,
-    PickFontPreset(u64),
+    PickFont(u64),
     PickHotkeyPreset(u64),
     ImportGhostty,
     RevealConfig,
@@ -183,6 +186,8 @@ priv struct BtWinModel {
     dirty: bool,
     pending_msgs: Vec<BtMsg>,
     config_is_default: bool = true,
+    /// Fonts to pick from in Settings. Empty until the Text page opens, and where fonts can't be listed.
+    fonts: Vec<str> = [],
     /// Handle from `desktop.Host.adopt_window`, or 0 when the system title bar can't be hidden.
     frame: u64 = 0u64,
     /// Points of the bar hidden above the screen while maximized.
@@ -1087,8 +1092,20 @@ priv fn ch_set_choice(mut v: ui.View<BtMsg>, pal: ChPalette, label: str, selecte
 @derive(Copy)
 priv enum ChChoices { Theme, Font }
 
+/// The fonts to pick from. The first one, `""`, is the default font.
+priv fn ch_font_choices(m: BtWinModel) -> Vec<str> {
+    let out: Vec<str> = [""]
+    if m.fonts.is_empty() {
+        for i in 1u64..BT_FONT_PRESETS.len() { out.push(BT_FONT_PRESETS[i].clone()) }
+    } else {
+        for i in 0u64..m.fonts.len() { out.push(m.fonts[i].clone()) }
+    }
+    out
+}
+
 priv fn ch_set_choices(m: BtWinModel, pal: ChPalette, kind: ChChoices, columns: u64, mut v: ui.View<BtMsg>) {
-    let total = match kind { .Theme => BT_THEME_NAMES.len(), .Font => BT_FONT_PRESETS.len() }
+    let fonts = ch_font_choices(m)
+    let total = match kind { .Theme => BT_THEME_NAMES.len(), .Font => fonts.len() }
     let rows = (total + columns - 1u64) / columns
     v.col("choices", ui.Box {}) { mut v =>
         for row in 0..rows {
@@ -1102,8 +1119,8 @@ priv fn ch_set_choices(m: BtWinModel, pal: ChPalette, kind: ChChoices, columns: 
                                 // Compares colors, so a light/dark pair or a command-line theme is marked too.
                                 .Theme => ch_set_choice(mut v, pal, BT_THEME_NAMES[i],
                                     bt_theme_or_default(BT_THEME_NAMES[i], .Dark) == m.theme, .PickTheme(i)),
-                                .Font => ch_set_choice(mut v, pal, ch_font_label(BT_FONT_PRESETS[i]),
-                                    m.cfg.font_family.trim().eq_ignore_ascii_case(BT_FONT_PRESETS[i]), .PickFontPreset(i)),
+                                .Font => ch_set_choice(mut v, pal, ch_font_label(fonts[i]),
+                                    m.cfg.font_family.trim().eq_ignore_ascii_case(fonts[i]), .PickFont(i)),
                             }
                         }
                     }
@@ -1172,6 +1189,9 @@ priv fn bt_settings_look(m: BtWinModel, pal: ChPalette, width: f32, mut v: ui.Vi
 
 priv fn bt_settings_text(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
     ch_set_stepper(mut v, "font_size", pal, "Size", ch_fmt_pt(m.cfg.font_size), .StepFontSize(-1), .StepFontSize(1))
+    if m.platform is ui.terminal.HostPlatform.Other {
+        ch_set_stepper(mut v, "font_weight", pal, "Weight", CH_WEIGHT_LABELS[(m.cfg.font_weight / 100u32 - 1u32).to_u64()], .StepFontWeight(-1), .StepFontWeight(1))
+    }
     ch_set_stepper(mut v, "line_height", pal, "Line height", ch_fmt_ratio(m.cfg.line_height), .StepLineHeight(-1), .StepLineHeight(1))
     ch_set_stepper(mut v, "cell_width", pal, "Letter width", ch_fmt_ratio(m.cfg.cell_width), .StepCellWidth(-1), .StepCellWidth(1))
     ch_set_stepper(mut v, "pad_x", pal, "Side padding", ch_fmt_pt(m.cfg.padding_x), .StepPadX(-1), .StepPadX(1))

@@ -45,6 +45,8 @@ Settings live in `%APPDATA%\bloodterm\config.toml`.
 
 - `shell`: the shell for new panes, as a path or a program on `PATH`, such as `"cmd.exe"` or `"pwsh"`. Windows PowerShell by default.
 - `projects`: a folder with your projects, such as `"~/code"`, to find them from any tab. Projects beside the one you are in are always found.
+- `font_family`: any installed fixed-width font, such as `"JetBrainsMono Nerd Font"`. Settings > Text lists them.
+- `font_weight`: `"thin"` to `"black"`, or `100` to `900`. `font_size`, `line_height` and `cell_width` set the spacing.
 - `title_bar`: shows the Windows title bar above the tabs. Off by default, so the tabs take its place.
 - `persist_sessions`: keeps shells running after the window closes. On by default.
 

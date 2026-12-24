@@ -1866,6 +1866,7 @@ priv struct BtWin {
     bold_italic_face: u8,
     fonts_bound: bool = false,
     bound_font_family: str,
+    bound_font_weight: u32 = 400u32,
     bound_font_features: str = "",
     bound_font_features_raw: str = "",
     ime_scratch: buf<u8>,
@@ -2237,11 +2238,41 @@ priv fn bt_apply_font_features(mut win: BtWin, csv: str) -> bool needs { ui.Wind
     all_ok
 }
 
-priv fn bt_bind_window_fonts(mut win: BtWin, cfg: BtConfig, now_ns: u64) -> bool needs { ui.WindowHost } {
+/// Loads one weight and style of an installed font into `slot`. Blood only finds upright fonts in four
+/// weights by name, so any other one is loaded from its file.
+priv fn bt_bind_windows_face(mut sh: ui.Window, slot: u8, family: str, weight: u32, italic: bool) -> bool needs { ui.WindowHost, desktop.Host } {
+    let step: u8 = if weight <= 400u32 { 0u8 } else if weight == 500u32 { 1u8 } else if weight == 600u32 { 2u8 } else { 3u8 }
+    if italic || weight < 400u32 || weight > 700u32 {
+        if desktop.Host.font_file(family, weight, italic) is .Some(file) && sh.font(slot, file, step) { return true }
+        if italic { return false }
+    }
+    sh.font(slot, family, step)
+}
+
+/// Loads the four styles of `want`, or of a font that comes with Windows when it is missing. Returns the
+/// name of the font in use.
+priv fn bt_bind_windows_fonts(mut win: BtWin, want: str, weight: u32) -> str needs { ui.WindowHost, desktop.Host } {
+    let used = ""
+    for family in [want.clone(), "Cascadia Mono", "Consolas"] {
+        if !family.is_empty() && bt_bind_windows_face(mut win.sh, bt_FACE_REG_CUSTOM, family, weight, false) {
+            used = family.clone()
+            break
+        }
+    }
+    let bold_weight: u32 = std.num.min(std.num.max(weight + 300u32, 700u32), 900u32)
+    let (bold, italic, bold_italic) = (ui.FACE_USER, ui.FACE_USER + 1u8, ui.FACE_USER + 2u8)
+    win.reg_face = if used.is_empty() { ui.FACE_MONO } else { bt_FACE_REG_CUSTOM }
+    win.bold_face = if bt_bind_windows_face(mut win.sh, bold, used, bold_weight, false) { bold } else { win.reg_face }
+    win.italic_face = if bt_bind_windows_face(mut win.sh, italic, used, weight, true) { italic } else { win.reg_face }
+    win.bold_italic_face = if bt_bind_windows_face(mut win.sh, bold_italic, used, bold_weight, true) { bold_italic } else { win.bold_face }
+    used
+}
+
+priv fn bt_bind_window_fonts(mut win: BtWin, cfg: BtConfig, now_ns: u64) -> bool needs { ui.WindowHost, desktop.Host } {
     let want: str = cfg.font_family.trim()
     let (want_raw, valid_csv, rejected_count) = bt_filter_font_features(cfg.font_features.view_of())
     let is_macos: bool = win.model.platform is ui.terminal.HostPlatform.MacOs
-    let fam_same: bool = win.fonts_bound && win.bound_font_family == want
+    let fam_same: bool = win.fonts_bound && win.bound_font_family == want && win.bound_font_weight == cfg.font_weight
     let raw_changed: bool = !win.fonts_bound || win.bound_font_features_raw != want_raw
     let feat_same: bool = if is_macos && !valid_csv.is_empty() {
         win.fonts_bound && !raw_changed && win.bound_font_features == valid_csv
@@ -2259,7 +2290,15 @@ priv fn bt_bind_window_fonts(mut win: BtWin, cfg: BtConfig, now_ns: u64) -> bool
     }
     if !fam_same {
         win.bound_font_family = want.clone()
-        if want.len() > 0u64 {
+        win.bound_font_weight = cfg.font_weight
+        if std.os.target() is .Windows {
+            let used = bt_bind_windows_fonts(mut win, want, cfg.font_weight)
+            if !want.is_empty() && used != want {
+                win.model.toast = "Can't find the font ${want}, using ${used} instead"
+                win.toast_until_ns = now_ns.saturating_add(bt_TOAST_NS)
+                win.model.dirty = true
+            }
+        } else if want.len() > 0u64 {
             let reg: u8 = if win.sh.font(bt_FACE_REG_CUSTOM, want, 0u8) { bt_FACE_REG_CUSTOM } else { ui.FACE_MONO }
             let bold: u8 = if win.sh.font(ui.FACE_USER, want, 3u8) { ui.FACE_USER } else { dm_try_bind_bold(mut win.sh) }
             let italic: u8 = if reg == ui.FACE_MONO {
@@ -2860,7 +2899,7 @@ priv fn bt_apply_config_to_win(
     is_headless: bool,
     force_remeasure: bool,
     now_ns: u64,
-) -> bool needs { ui.WindowHost } {
+) -> bool needs { ui.WindowHost, desktop.Host } {
     let font_changed: bool = bt_bind_window_fonts(mut win, cfg, now_ns)
     let do_measure: bool = force_remeasure || font_changed
     let metrics: ui.terminal.CellMetrics = if do_measure {
@@ -4612,6 +4651,7 @@ priv fn bt_reload_config(
             || next_cfg.padding_x != app.cfg.padding_x
             || next_cfg.padding_y != app.cfg.padding_y
             || next_cfg.font_family != app.cfg.font_family
+            || next_cfg.font_weight != app.cfg.font_weight
         app.cfg = move next_cfg
         app.keymap = km_build(app.platform, app.cfg.keys.view_of())
         bt_refresh_palette_entries_all(mut app)
@@ -4706,6 +4746,14 @@ priv fn bt_show_settings(mut win: BtWin, tab: BtSettingsTab) {
     win.model.settings = .Some(tab)
     win.model.recording = .None
     win.model.dirty = true
+}
+
+/// Finds the installed fonts when the Text page is open. The first time can take half a second.
+priv fn bt_list_fonts(mut win: BtWin) needs { desktop.Host } {
+    if win.model.overlay is BtOverlay.Settings { tab } && tab is .Text {
+        win.model.fonts = desktop.Host.font_families()
+        win.model.fonts.sort()
+    }
 }
 
 /// Goes back to the terminal but keeps the Settings tab.
@@ -5061,6 +5109,7 @@ priv fn bt_exec_action(
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 bt_clear_pending_clipboard_if_overlay(mut app, wi)
                 bt_open_settings(mut app.wins[wi])
+                bt_list_fonts(mut app.wins[wi])
                 bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
             }
         }
@@ -5155,6 +5204,7 @@ priv fn bt_handle_msg(
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 bt_clear_pending_clipboard_if_overlay(mut app, wi)
                 bt_show_settings(mut app.wins[wi], tab)
+                bt_list_fonts(mut app.wins[wi])
             }
         }
         .RecordKey(action) => {
@@ -5325,9 +5375,21 @@ priv fn bt_handle_msg(
             bt_persist_field(mut app, win_id, "bell_haptic", raw, false, now_ns)
             bt_apply_config_all(mut app, mux, now_ns, false)
         }
-        .PickFontPreset(idx) => {
-            if idx < BT_FONT_PRESETS.len() {
-                let fam: str = BT_FONT_PRESETS[idx].clone()
+        .StepFontWeight(dir) => {
+            let next: u32 = if dir < 0i32 { std.num.max(app.cfg.font_weight - 100u32, 100u32) } else { std.num.min(app.cfg.font_weight + 100u32, 900u32) }
+            if next != app.cfg.font_weight {
+                app.cfg.font_weight = next
+                bt_persist_field(mut app, win_id, "font_weight", cfg_weight_name(next), true, now_ns)
+                bt_apply_config_all(mut app, mux, now_ns, true)
+            }
+        }
+        .PickFont(idx) => {
+            let fonts: Vec<str> = match bt_find_win_idx(app.wins.view_of(), win_id) {
+                .Some(wi) => ch_font_choices(app.wins[wi].model),
+                .None => [],
+            }
+            if idx < fonts.len() {
+                let fam: str = fonts[idx].clone()
                 app.cfg.font_family = fam.clone()
                 bt_persist_field(mut app, win_id, "font_family", fam, true, now_ns)
                 bt_apply_config_all(mut app, mux, now_ns, true)
