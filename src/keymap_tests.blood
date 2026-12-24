@@ -399,6 +399,33 @@ test "km_match_event_full consumes blocked repeats and explicit unbinds, and mat
     assert km_match_event_full(km_other, ctrl_alt_text, other) == BtKeyMatch.Unmatched
 }
 
+test "km_late_shift turns Ctrl+P into the search shortcut only when Shift follows in time" {
+    let other: ui.terminal.HostPlatform = .Other
+    let km: BtKeymap = km_default(other)
+    let ctrl_p = kmt_key_ev(KMT_MOD_PRIMARY, 112i32)
+    let shift_late = ui.engine.HostEvent { kind: ui.engine.EV_MODS, mods: KMT_MOD_PRIMARY | KMT_MOD_SHIFT, a: 0i32, b: 0i32, t_ns: 0u64 }
+    let released = ui.engine.HostEvent { mods: 0u32, ..shift_late }
+    let tick = ui.engine.HostEvent { kind: ui.engine.EV_TICK, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 }
+    let held: Option<BtHeldKey> = .None
+
+    assert km_late_shift(mut held, km, other, 1u64, ctrl_p, true, 0u64).is_empty()
+    let opened = km_late_shift(mut held, km, other, 1u64, shift_late, true, 1u64)
+    assert opened.len() == 2u64 && (held is .None)
+    assert km_match_event(km, opened[1u64], other) == .Some(BtAction.OpenPalette)
+
+    // Without Shift the shell gets the key: at once when another key or a release follows, else in time.
+    assert km_late_shift(mut held, km, other, 1u64, ctrl_p, true, 0u64).is_empty()
+    let plain = km_late_shift(mut held, km, other, 1u64, released, true, 1u64)
+    assert plain.len() == 2u64 && plain[0u64].kind == ui.engine.EV_KEY && plain[0u64].mods == KMT_MOD_PRIMARY
+    assert km_late_shift(mut held, km, other, 1u64, ctrl_p, true, 0u64).is_empty()
+    assert km_late_shift(mut held, km, other, 1u64, tick, true, 1u64).len() == 1u64
+    assert km_late_shift(mut held, km, other, 1u64, tick, true, KM_LATE_SHIFT_NS).len() == 2u64
+
+    // Closing a pane and keys without a shortcut never wait.
+    assert !km_waits_for_shift(km, kmt_key_ev(KMT_MOD_PRIMARY, 119i32), other)
+    assert !km_waits_for_shift(km, kmt_key_ev(KMT_MOD_PRIMARY, 97i32), other)
+}
+
 test "km_format_chord_display and km_palette_entries_for reflect custom bindings and unbinds" {
     let mac: ui.terminal.HostPlatform = ui.terminal.HostPlatform.MacOs
     let other: ui.terminal.HostPlatform = ui.terminal.HostPlatform.Other

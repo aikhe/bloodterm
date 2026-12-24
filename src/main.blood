@@ -1928,6 +1928,7 @@ priv struct BtApp {
     hotkey_raw: str,
     hotkey_needs_sync: bool = false,
     last_cfg_poll_ns: u64 = 0u64,
+    held_key: Option<BtHeldKey> = .None,
     last_quit_token: i32 = 0i32,
     quit_prompted_this_tick: bool = false,
     quitting: bool = false,
@@ -6719,6 +6720,9 @@ priv fn bt_compute_wait_ms(app: BtApp, now_ns: u64) -> u64 {
     if !app.cfg_store.path.is_empty() {
         wait = dm_clamp_deadline_ms(wait, now_ns, .Some(app.last_cfg_poll_ns.saturating_add(bt_CONFIG_POLL_NS)))
     }
+    if app.held_key is .Some(held) {
+        wait = dm_clamp_deadline_ms(wait, now_ns, .Some(held.until_ns))
+    }
     wait
 }
 
@@ -7638,6 +7642,10 @@ priv fn bt_run_app_inner(
             bt_poll_all_windows(mut app, wait_ms, mut polled)
         }
         let ev_now_ns: u64 = std.sys.Clock.now()
+        if app.held_key is .Some(held) && ev_now_ns >= held.until_ns {
+            let tick = ui.engine.HostEvent { kind: ui.engine.EV_TICK, mods: 0u32, a: 0i32, b: 0i32, t_ns: ev_now_ns }
+            polled.push((held.win_id, [(tick, "")]))
+        }
         for pair in move polled {
             let (wid, evs) = move pair
             let win_visual_dirty: bool = false
@@ -7646,13 +7654,19 @@ priv fn bt_run_app_inner(
                 if app.quitting {
                     break
                 }
-                let (ev, ime_text) = move item
-                let eff: BtInputEffect = bt_handle_host_event(mut app, wid, ev, ime_text, mux, ev_now_ns)
-                if eff.visual_dirty {
-                    win_visual_dirty = true
+                let (raw_ev, ime_text) = move item
+                let can_hold: bool = match bt_find_win_idx(app.wins.view_of(), wid) {
+                    .Some(wi) => app.wins[wi].model.overlay is BtOverlay.None,
+                    .None => false,
                 }
-                if eff.pty_tx_pane is .Some(pid) {
-                    win_pty_tx_pane = .Some(pid)
+                for ev in km_late_shift(mut app.held_key, app.keymap, app.platform, wid, raw_ev, can_hold, ev_now_ns) {
+                    let eff: BtInputEffect = bt_handle_host_event(mut app, wid, ev, ime_text, mux, ev_now_ns)
+                    if eff.visual_dirty {
+                        win_visual_dirty = true
+                    }
+                    if eff.pty_tx_pane is .Some(pid) {
+                        win_pty_tx_pane = .Some(pid)
+                    }
                 }
             }
             if !app.quitting {

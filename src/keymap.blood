@@ -679,6 +679,67 @@ priv fn km_match_event(
     }
 }
 
+priv const KM_LATE_SHIFT_NS: u64 = 80_000_000u64
+priv const KM_HOST_SHIFT: u32 = 2u32
+
+/// A Ctrl+key press that waits for a late Shift.
+@derive(Copy)
+priv struct BtHeldKey {
+    win_id: u64,
+    ev: ui.engine.HostEvent,
+    until_ns: u64,
+}
+
+/// Returns `true` when `ev` is a plain Ctrl+key press that Shift would turn into a harmless shortcut.
+/// Shortcuts that close something are left out, so a late Shift never triggers them.
+priv fn km_waits_for_shift(km: BtKeymap, ev: ui.engine.HostEvent, platform: ui.terminal.HostPlatform) -> bool {
+    if platform is .MacOs || ev.kind != ui.engine.EV_KEY || (ev.mods & ui.engine.MOD_REPEAT) != 0u32 { return false }
+    let mods: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods, platform)
+    if !mods.ctrl || mods.alt || mods.shift || mods.super_key { return false }
+    if !(km_match_event_full(km, ev, platform) is .Unmatched) { return false }
+    match km_match_event(km, ui.engine.HostEvent { mods: ev.mods | KM_HOST_SHIFT, ..ev }, platform) {
+        .Some(.OpenPalette | .OpenFind | .NewTab | .NewWindow | .SplitRight | .SplitDown | .Copy | .Paste) => true,
+        _ => false,
+    }
+}
+
+/// A fast Ctrl+Shift+key press often lands the key just before Shift. This holds such a press for a
+/// moment and returns the events to handle now, in order. `EV_TICK` releases it when the time is up.
+priv fn km_late_shift(
+    mut held: Option<BtHeldKey>,
+    km: BtKeymap,
+    platform: ui.terminal.HostPlatform,
+    win_id: u64,
+    ev: ui.engine.HostEvent,
+    can_hold: bool,
+    now_ns: u64,
+) -> Vec<ui.engine.HostEvent> {
+    let out = Vec.new<ui.engine.HostEvent>()
+    if held is .Some(h) && h.win_id == win_id {
+        let decides: bool = match ev.kind {
+            ui.engine.EV_TICK => now_ns >= h.until_ns,
+            ui.engine.EV_KEY | ui.engine.EV_TEXT | ui.engine.EV_MODS | ui.engine.EV_DOWN | ui.engine.EV_BLUR
+            | ui.engine.EV_PREEDIT | ui.engine.EV_COMMIT | ui.engine.EV_QUIT => true,
+            _ => false,
+        }
+        if decides {
+            held = .None
+            if ev.kind == ui.engine.EV_MODS && ev.mods == (h.ev.mods | KM_HOST_SHIFT) {
+                out.push(ev)
+                out.push(ui.engine.HostEvent { mods: ev.mods, ..h.ev })
+                return out
+            }
+            out.push(h.ev)
+        }
+    }
+    if can_hold && (held is .None) && km_waits_for_shift(km, ev, platform) {
+        held = .Some(BtHeldKey { win_id, ev, until_ns: now_ns.saturating_add(KM_LATE_SHIFT_NS) })
+    } else {
+        out.push(ev)
+    }
+    out
+}
+
 priv fn km_key_to_macos_vk(key: i32) -> Option<u32> {
     if key == ui.engine.HOST_KEY_TAB { return .Some(48u32) }
     if key == ui.engine.HOST_KEY_SPACE { return .Some(49u32) }
