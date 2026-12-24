@@ -92,6 +92,11 @@ priv const WIN_WAIT_TIMEOUT: u32 = 258u32
 priv const WIN_WAIT_FAILED: u32 = 0xFFFF_FFFFu32
 priv const WIN_MAXIMUM_WAIT_OBJECTS: u64 = 64u64
 priv const WIN_WAIT_MAX_MS: u32 = 0x7FFF_FFFFu32
+priv const WIN_WAIT_INFINITE: u32 = 0xFFFF_FFFFu32
+priv const WIN_HIGH_RES_WAIT_CUTOFF_NS: i64 = 15_000_000i64
+priv const WIN_CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002u32
+priv const WIN_TIMER_ALL_ACCESS: u32 = 0x001F_0003u32
+priv const WIN_ERROR_INVALID_PARAMETER: u32 = 87u32
 
 priv const WIN_ERROR_FILE_NOT_FOUND: u32 = 2u32
 priv const WIN_ERROR_PATH_NOT_FOUND: u32 = 3u32
@@ -1463,6 +1468,11 @@ priv fn win_conn_close(move c: Conn) needs { Sys } {
 // WaitSet (`WaitForMultipleObjects`, zero busy polling)
 // ---------------------------------------------------------------------------
 
+priv fn win_high_res_due_ticks(ns: u64) -> i64 {
+    let ticks: u64 = (ns / 100u64) + (if ns % 100u64 > 0u64 { 1u64 } else { 0u64 })
+    0i64 - ticks.to_i64()
+}
+
 priv fn win_wait_set(w: WaitSet, timeout: std.time.Duration) -> WaitOutcome needs { Sys } fails { Error } {
     if std.os.target_os() != 2u8 {
         fail .Unsupported
@@ -1473,6 +1483,54 @@ priv fn win_wait_set(w: WaitSet, timeout: std.time.Duration) -> WaitOutcome need
     let count: u64 = w.handles.len()
     if count > WIN_MAXIMUM_WAIT_OBJECTS {
         fail .Invalid("WaitSet exceeds Windows limit of 64 handles")
+    }
+    // For short positive timeouts (< 15 ms), pair the pipe events with a high-resolution waitable
+    // timer so WaitForMultipleObjects beats the 15.6 ms system clock tick while still waking
+    // immediately on any pipe event.
+    if timeout.ns > 0i64 && timeout.ns < WIN_HIGH_RES_WAIT_CUTOFF_NS && count < WIN_MAXIMUM_WAIT_OBJECTS {
+        let h_timer: u64 = Sys.win_create_waitable_timer_ex_w(
+            .None,
+            .None,
+            WIN_CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            WIN_TIMER_ALL_ACCESS,
+        )
+        if !win_handle_valid(h_timer) && Sys.win_get_last_error() == WIN_ERROR_INVALID_PARAMETER {
+            h_timer = Sys.win_create_waitable_timer_ex_w(.None, .None, 0u32, WIN_TIMER_ALL_ACCESS)
+        }
+        if win_handle_valid(h_timer) {
+            defer win_close_handle_quiet(h_timer)
+            let due: i64 = win_high_res_due_ticks(timeout.ns.to_u64())
+            if Sys.win_set_waitable_timer(h_timer, mut due, 0i32, .None, .None, 0i32) != 0i32 {
+                if count == 0u64 {
+                    let r0: u32 = Sys.win_wait_for_single_object(h_timer, WIN_WAIT_INFINITE)
+                    if r0 == WIN_WAIT_OBJECT_0 {
+                        return .TimedOut
+                    }
+                } else {
+                    let all: [u64; 64] = [0u64; 64]
+                    for i in 0u64..count {
+                        all[i] = w.handles[i]
+                    }
+                    all[count] = h_timer
+                    let res_hr: u32 = Sys.win_wait_for_multiple_objects(
+                        (count + 1u64).to_u32(),
+                        all[0u64..(count + 1u64)],
+                        0i32,
+                        WIN_WAIT_INFINITE,
+                    )
+                    if res_hr == WIN_WAIT_OBJECT_0 + count.to_u32() {
+                        return .TimedOut
+                    } else if (res_hr >= WIN_WAIT_OBJECT_0 && res_hr < WIN_WAIT_OBJECT_0 + count.to_u32())
+                        || (res_hr >= WIN_WAIT_ABANDONED_0 && res_hr < WIN_WAIT_ABANDONED_0 + count.to_u32())
+                    {
+                        let _ = Sys.win_cancel_waitable_timer(h_timer)
+                        return .Ready
+                    } else {
+                        fail win_last_err("WaitForMultipleObjects")
+                    }
+                }
+            }
+        }
     }
     let timeout_ms: u32 = duration_to_win_ms(timeout)
     if count == 0u64 {
@@ -1498,6 +1556,16 @@ priv fn win_wait_set(w: WaitSet, timeout: std.time.Duration) -> WaitOutcome need
     } else {
         fail win_last_err("WaitForMultipleObjects")
     }
+}
+
+priv fn win_set_current_dir(path: str) -> bool needs { Sys } {
+    if std.os.target_os() != 2u8 || path.len() == 0u64 || has_nul(path) {
+        return false
+    }
+    let wide: Vec<u16> = std.sys.utf8_to_utf16_nul(path)
+    let ok: i32 = Sys.win_set_current_directory_w(wide.view_of())
+    let _keep: u64 = wide.len()
+    ok != 0i32
 }
 
 // ---------------------------------------------------------------------------

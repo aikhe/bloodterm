@@ -566,6 +566,14 @@ test "wait helper wakes promptly on data and on timeout with near-zero idle CPU"
         let buf: std.bytes.Bytes = std.bytes.Bytes.new()
         assert srv_conn.read(mut buf)? == .Data(4u64)
         assert std.text.from_utf8_lossy(buf.view_of()) == "ping"
+
+        // Short positive wait (< 15 ms) uses high-res timer so it beats the 15.6 ms tick floor.
+        let hr0: u64 = std.perf.now_ns()
+        w.clear()
+        w.add_conn(srv_conn)
+        assert w.wait(std.time.millis(1i64))? == .TimedOut
+        let hr_ms: u64 = (std.perf.now_ns() - hr0) / 1_000_000u64
+        assert hr_ms < 12u64
     }
 }
 

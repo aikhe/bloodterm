@@ -110,6 +110,26 @@ pub shareable extern service Sys {
         timeout_ms: u32,
     ) -> u32 = "WaitForMultipleObjects";
     @target(os = "windows")
+    priv fn win_create_waitable_timer_ex_w(
+        sec_attrs: Option<WinPtr>,
+        name: Option<WinPtr>,
+        flags: u32,
+        access: u32,
+    ) -> u64 = "CreateWaitableTimerExW";
+    @target(os = "windows")
+    priv fn win_set_waitable_timer(
+        handle: u64,
+        mut due_time: i64,
+        period: i32,
+        completion: Option<WinPtr>,
+        arg: Option<WinPtr>,
+        resume: i32,
+    ) -> i32 = "SetWaitableTimer";
+    @target(os = "windows")
+    priv fn win_cancel_waitable_timer(handle: u64) -> i32 = "CancelWaitableTimer";
+    @target(os = "windows")
+    priv fn win_set_current_directory_w(@ptr path: [u16]) -> i32 = "SetCurrentDirectoryW";
+    @target(os = "windows")
     priv fn win_create_named_pipe_w(
         @ptr name: [u16],
         open_mode: u32,
@@ -523,6 +543,18 @@ pub fn WaitSet.wait(w: WaitSet, timeout: std.time.Duration) -> WaitOutcome needs
         fail .Unsupported
     }
     win_wait_set(w, timeout)?
+}
+
+/// Returns the number of Windows wait handles currently registered in `w`.
+pub fn WaitSet.len(w: WaitSet) -> u64 { w.handles.len() }
+
+/// Changes the calling process's working directory on Windows (returns `false` on error or off
+/// Windows). Used by the background session host so it never locks the folder it was launched from.
+pub fn set_current_dir(path: str) -> bool needs { Sys } {
+    if std.os.target_os() != 2u8 {
+        return false
+    }
+    win_set_current_dir(path)
 }
 
 /// Starts `program` with `args` as a detached background process in `program`'s own folder: no

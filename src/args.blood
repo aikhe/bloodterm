@@ -39,6 +39,8 @@ priv struct DmArgs {
     cwd: Option<str> = .None,
     screenshot: Option<str>,
     headless_mode: DmHeadlessMode = .Terminal,
+    session_host: bool = false,
+    session_pipe: Option<str> = .None,
     show_help: bool,
     show_version: bool = false,
     error: Option<str>,
@@ -107,6 +109,8 @@ priv fn dm_parse_args(words: Vec<str>) -> DmArgs {
     let cwd: Option<str> = .None
     let screenshot: Option<str> = .None
     let headless_mode: DmHeadlessMode = .Terminal
+    let session_host: bool = false
+    let session_pipe: Option<str> = .None
     let show_help: bool = false
     let show_version: bool = false
     let error: Option<str> = .None
@@ -212,6 +216,18 @@ priv fn dm_parse_args(words: Vec<str>) -> DmArgs {
             } else {
                 error = .Some("invalid value for --headless-mode (expected terminal, settings, palette, or splits)")
             }
+        } else if arg == "--session-host" {
+            session_host = true
+            i += 1u64
+        } else if arg == "--session-pipe" {
+            if i + 1u64 >= n {
+                error = .Some("missing value for --session-pipe")
+            } else if words[i + 1u64].is_empty() {
+                error = .Some("empty value for --session-pipe")
+            } else {
+                session_pipe = .Some(words[i + 1u64].clone())
+                i += 2u64
+            }
         } else if arg.starts_with("-psn_") {
             i += 1u64
         } else {
@@ -230,6 +246,9 @@ priv fn dm_parse_args(words: Vec<str>) -> DmArgs {
     if (error is .None) && has_auth_env && !(mode is DmMode.Remote { .. }) {
         error = .Some("--auth-env requires --ws")
     }
+    if (error is .None) && (session_pipe is .Some(_)) && !session_host {
+        error = .Some("--session-pipe requires --session-host")
+    }
     // Parse errors take precedence over `-h`/`--help` regardless of flag order so
     // `--help --bogus` and `--bogus --help` both exit 2 and `show_help`/`error` stay exclusive.
     if error is .Some(_) {
@@ -246,6 +265,8 @@ priv fn dm_parse_args(words: Vec<str>) -> DmArgs {
         cwd,
         screenshot,
         headless_mode,
+        session_host,
+        session_pipe,
         show_help,
         show_version,
         error,

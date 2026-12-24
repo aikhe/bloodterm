@@ -23,7 +23,7 @@ A named pipe, one per Windows user, privilege level and protocol version. The ho
 
 Each frame is a 4-byte little-endian payload length, a 1-byte type, then the payload. The length does not count the 5 header bytes. Frames over 1 MiB in total are refused. Larger shell data is split; a saved layout must fit in one frame.
 
-List, Spawn, Attach, Detach, Close and SetLayout carry a request number, and their replies repeat it.
+List, Spawn, Attach, Detach, Close and SetLayout carry a request number. Sessions, Spawned and Failed repeat it. A successful Attach is answered by the Snapshot itself; Detach, Close and SetLayout answer only when they fail.
 
 | From window | Meaning |
 | --- | --- |
@@ -56,6 +56,17 @@ List, Spawn, Attach, Detach, Close and SetLayout carry a request number, and the
 - Only the attached window answers terminal queries. The host answers them while nobody is attached, so programs do not hang.
 - An exit code is kept until a window sends AckExit, so it is reported exactly once.
 - An unknown message type or a bad length ends that connection, never the host.
+- Requests sent just before a window exits still count, even though their replies can no longer be delivered.
+- Input waiting for one shell is limited to 4 MiB. A message that does not fit is dropped whole.
+- A window that takes nothing for 5 seconds is disconnected. It must connect and attach again by itself, for example after the PC wakes from sleep.
+
+## Waiting
+
+Windows cannot signal when a shell prints, so the host checks: every 0.5 ms for 100 ms after typing or output, otherwise every 20 ms. Messages from a window wake it at once. With no sessions it only sleeps.
+
+## Limits
+
+Sessions end when the user signs out or Windows shuts down. The host has no window, so it gets no warning first.
 
 ## Limits of a snapshot
 

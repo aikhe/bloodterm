@@ -6499,6 +6499,28 @@ priv fn dm_run(parsed: DmArgs) -> u8
 
 /// Executable entry point (`blood build --dev bloodterm.main -o /tmp/bloodterm`).
 pub fn main() -> u8 {
+    // Internal background session host mode returns before any window, GPU, font, or config work.
+    let host_rc: Option<u8> = provide {
+        std.sys.SystemEnv,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.os.Libc,
+        pty.PtySys,
+        pipe.Sys,
+    } {
+        let words: Vec<str> = std.os.args()
+        let parsed: DmArgs = dm_parse_args(words)
+        if (parsed.error is .None) && !parsed.show_help && !parsed.show_version && parsed.session_host {
+            .Some(sh_run_cli(parsed.session_pipe))
+        } else {
+            .None
+        }
+    }
+    if host_rc is .Some(rc) {
+        return rc
+    }
     provide {
         std.sys.SystemEnv,
         std.sys.FsSys,

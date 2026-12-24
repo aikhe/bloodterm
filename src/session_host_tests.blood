@@ -1,0 +1,1447 @@
+/// Focused unit and end-to-end tests for `session_host.blood`, plus a small test client
+/// (`ShTestClient`) kept strictly in the `.Test` batch (never shipped in `bloodterm.main`).
+namespace bloodterm
+
+// ---------------------------------------------------------------------------
+// Small test client (not shipped in bloodterm.main)
+// ---------------------------------------------------------------------------
+
+priv struct ShTestClient {
+    conn: pipe.Conn,
+    dec: SpDecoder,
+    rx_buf: std.bytes.Bytes,
+    tx_buf: std.bytes.Bytes,
+    queued: Vec<SpHostMsg>,
+    queued_head: u64,
+    closed: bool,
+}
+
+priv fn sht_is_windows() -> bool { std.os.target_os() == 2u8 }
+
+priv fn sht_unique_pipe(tag: str) -> str needs { std.sys.Process } {
+    let pid: u64 = std.sys.Process.pid().to_u64()
+    let seq: u64 = std.sync.next_unique_id()
+    let t: u64 = std.perf.now_ns() & 0xFFFF_FFFFu64
+    "\\\\.\\pipe\\bt-sh-test-${tag}-${pid}-${seq}-${t}"
+}
+
+priv fn sht_pipe_short_name(full_name: str) -> str {
+    if full_name.starts_with("\\\\.\\pipe\\") {
+        full_name[9u64..full_name.len()].clone()
+    } else {
+        full_name.clone()
+    }
+}
+
+priv fn sht_close(move c: ShTestClient) needs { pipe.Sys } {
+    let ShTestClient { conn, .. } = move c
+    pipe.Conn.close(move conn)
+}
+
+priv fn sht_connect_raw(pipe_name: str, timeout_ms: u64) -> ShTestClient needs { pipe.Sys } fails { pipe.Error } {
+    let conn: pipe.Conn = pipe.connect(pipe_name, std.time.millis(timeout_ms.to_i64()))?
+    ShTestClient {
+        conn: move conn,
+        dec: sp_decoder_new(),
+        rx_buf: std.bytes.Bytes.with_capacity(65_536u64),
+        tx_buf: std.bytes.Bytes.with_capacity(4096u64),
+        queued: Vec.new<SpHostMsg>(),
+        queued_head: 0u64,
+        closed: false,
+    }
+}
+
+priv fn sht_send_raw(mut c: ShTestClient, bytes: [u8], timeout_ms: u64) -> bool needs { pipe.Sys } {
+    let deadline: u64 = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    let sent: u64 = 0u64
+    let w: pipe.WaitSet = pipe.WaitSet.new()
+    loop {
+        while sent < bytes.len() {
+            let rem: u64 = bytes.len() - sent
+            let step: u64 = if rem > 65_536u64 { 65_536u64 } else { rem }
+            let wr: Result<pipe.WriteStatus, pipe.Error> = try {
+                .Ok(c.conn.write(bytes[sent..(sent + step)])?)
+            } catch {
+                err => .Err(err),
+            }
+            match wr {
+                .Ok(.Accepted) => { sent += step },
+                .Ok(.QueueFull) => { break },
+                .Err(_) => { c.closed = true; return false },
+            }
+        }
+        let flush_ok: bool = try { c.conn.flush()?; true } catch { _ => false }
+        if !flush_ok {
+            c.closed = true
+            return false
+        }
+        if sent >= bytes.len() && c.conn.pending_len() == 0u64 {
+            return true
+        }
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline {
+            return false
+        }
+        w.clear()
+        w.add_conn(c.conn)
+        let _ = try { let _ = w.wait(std.time.nanos(deadline - now))?; true } catch { _ => false }
+    }
+}
+
+priv fn sht_send(mut c: ShTestClient, msg: SpClientMsg, timeout_ms: u64) -> bool needs { pipe.Sys } {
+    c.tx_buf.clear()
+    if sp_encode_client(msg, mut c.tx_buf) is .Err(_) {
+        return false
+    }
+    let copy: std.bytes.Bytes = std.bytes.Bytes.with_capacity(c.tx_buf.len())
+    copy.push_bytes(c.tx_buf.view_of())
+    sht_send_raw(mut c, copy.view_of(), timeout_ms)
+}
+
+priv fn sht_take_queued(mut c: ShTestClient, idx: u64) -> SpHostMsg {
+    let .Some(msg) = c.queued.try_remove(idx) else {
+        return .Exited { session_id: 0u64, exit_code: 0i32 }
+    }
+    move msg
+}
+
+/// Reads the next message directly from the pipe/decoder without touching `c.queued`.
+priv fn sht_recv_pipe_msg(mut c: ShTestClient, timeout_ms: u64) -> Option<SpHostMsg> needs { pipe.Sys } {
+    let deadline: u64 = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    let w: pipe.WaitSet = pipe.WaitSet.new()
+    loop {
+        match sp_decoder_next_host(mut c.dec) {
+            .Ok(.Some(msg)) => { return .Some(move msg) },
+            .Ok(.None) => {},
+            .Err(_) => { c.closed = true; return .None },
+        }
+        if c.closed {
+            return .None
+        }
+        c.rx_buf.clear()
+        let r: Result<pipe.ReadStatus, pipe.Error> = try {
+            .Ok(c.conn.read(mut c.rx_buf)?)
+        } catch {
+            err => .Err(err),
+        }
+        match r {
+            .Ok(.Data(_)) => {
+                sp_decoder_push(mut c.dec, c.rx_buf.view_of())
+                continue
+            },
+            .Ok(.Closed) | .Err(_) => {
+                c.closed = true
+                return .None
+            },
+            .Ok(.Empty) => {},
+        }
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline {
+            return .None
+        }
+        w.clear()
+        w.add_conn(c.conn)
+        let _ = try { let _ = w.wait(std.time.nanos(deadline - now))?; true } catch { _ => false }
+    }
+}
+
+priv fn sht_recv_msg(mut c: ShTestClient, timeout_ms: u64) -> Option<SpHostMsg> needs { pipe.Sys } {
+    if c.queued.len() > 0u64 {
+        return .Some(sht_take_queued(mut c, 0u64))
+    }
+    sht_recv_pipe_msg(mut c, timeout_ms)
+}
+
+priv fn sht_wait_closed(mut c: ShTestClient, timeout_ms: u64) -> bool needs { pipe.Sys } {
+    let deadline: u64 = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    let w: pipe.WaitSet = pipe.WaitSet.new()
+    loop {
+        if c.closed {
+            return true
+        }
+        c.rx_buf.clear()
+        let r: Result<pipe.ReadStatus, pipe.Error> = try {
+            .Ok(c.conn.read(mut c.rx_buf)?)
+        } catch {
+            err => .Err(err),
+        }
+        match r {
+            .Ok(.Closed) | .Err(_) => {
+                c.closed = true
+                return true
+            },
+            .Ok(.Data(_)) => { continue },
+            .Ok(.Empty) => {},
+        }
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline {
+            return false
+        }
+        w.clear()
+        w.add_conn(c.conn)
+        let _ = try { let _ = w.wait(std.time.nanos(deadline - now))?; true } catch { _ => false }
+    }
+}
+
+priv fn sht_connect(pipe_name: str, timeout_ms: u64) -> ShTestClient needs { pipe.Sys } fails { pipe.Error } {
+    let c: ShTestClient = sht_connect_raw(pipe_name, timeout_ms)?
+    let ok: bool = sht_send(mut c, .Hello { version: SP_PROTOCOL_VERSION }, timeout_ms)
+    if !ok {
+        sht_close(move c)
+        fail .Closed
+    }
+    match sht_recv_msg(mut c, timeout_ms) {
+        .Some(.Welcome { version, .. }) => {
+            if version != SP_PROTOCOL_VERSION {
+                sht_close(move c)
+                fail .Invalid("unexpected welcome version")
+            }
+            move c
+        },
+        _ => {
+            sht_close(move c)
+            fail .Closed
+        },
+    }
+}
+
+priv fn sht_spawn(
+    mut c: ShTestClient,
+    request_id: u64,
+    program: str,
+    args: Vec<str>,
+    folder: str,
+    size: SpTermSize,
+    timeout_ms: u64,
+) -> Option<u64> needs { pipe.Sys } {
+    if !sht_send(mut c, .Spawn(SpSpawnReq {
+        request_id,
+        program: program.clone(),
+        args: args.clone(),
+        folder: folder.clone(),
+        env: Vec.new<SpEnvVar>(),
+        size,
+    }), timeout_ms) {
+        return .None
+    }
+    let qi: u64 = 0u64
+    while qi < c.queued.len() {
+        let is_match: bool = match c.queued[qi] {
+            .Spawned { request_id: rid, .. } => rid == request_id,
+            .Failed { request_id: rid, .. } => rid == request_id,
+            _ => false,
+        }
+        if is_match {
+            match sht_take_queued(mut c, qi) {
+                .Spawned { session_id, .. } => { return .Some(session_id) },
+                _ => { return .None },
+            }
+        }
+        qi += 1u64
+    }
+    let deadline: u64 = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    loop {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline { return .None }
+        let rem_ms: u64 = (deadline - now) / 1_000_000u64 + 1u64
+        let .Some(msg) = sht_recv_pipe_msg(mut c, rem_ms) else { return .None }
+        match move msg {
+            .Spawned { request_id: rid, session_id } if rid == request_id => { return .Some(session_id) },
+            .Failed { request_id: rid, .. } if rid == request_id => { return .None },
+            other => { c.queued.push(move other) },
+        }
+    }
+}
+
+priv fn sht_list(mut c: ShTestClient, request_id: u64, timeout_ms: u64) -> Option<Vec<SpSessionInfo>> needs { pipe.Sys } {
+    if !sht_send(mut c, .List { request_id }, timeout_ms) {
+        return .None
+    }
+    let qi: u64 = 0u64
+    while qi < c.queued.len() {
+        let is_match: bool = match c.queued[qi] {
+            .Sessions { request_id: rid, .. } => rid == request_id,
+            .Failed { request_id: rid, .. } => rid == request_id,
+            _ => false,
+        }
+        if is_match {
+            match sht_take_queued(mut c, qi) {
+                .Sessions { sessions, .. } => { return .Some(move sessions) },
+                _ => { return .None },
+            }
+        }
+        qi += 1u64
+    }
+    let deadline: u64 = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    loop {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline { return .None }
+        let rem_ms: u64 = (deadline - now) / 1_000_000u64 + 1u64
+        let .Some(msg) = sht_recv_pipe_msg(mut c, rem_ms) else { return .None }
+        match move msg {
+            .Sessions { request_id: rid, sessions } if rid == request_id => { return .Some(move sessions) },
+            .Failed { request_id: rid, .. } if rid == request_id => { return .None },
+            other => { c.queued.push(move other) },
+        }
+    }
+}
+
+priv fn sht_make_term(rows: u64, cols: u64, sb_lines: u64) -> vt.Terminal {
+    let sb: vt.Scrollback = if sb_lines == 0u64 { .Disabled } else { .Lines(sb_lines) }
+    vt.Terminal.with_config(vt.Config {
+        size: vt.GridSize.new(rows, cols),
+        scrollback: sb,
+        color_scheme: .Dark,
+    })
+}
+
+priv fn sht_term_visible_text(term: vt.Terminal) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let r: u64 = 0u64
+    while r < term.rows() {
+        out.push_str(term.row_text(r))
+        out.push_byte('\n')
+        r += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn sht_feed_output_with_replies(
+    mut c: ShTestClient,
+    session_id: u64,
+    mut term: vt.Terminal,
+    data: [u8],
+) needs { pipe.Sys } {
+    if data.len() == 0u64 {
+        return
+    }
+    term.feed(data)
+    let evs: Vec<vt.Event> = Vec.new<vt.Event>()
+    term.drain_events(mut evs)
+    for ev in move evs {
+        if ev is .Reply(bytes) {
+            if bytes.len() > 0u64 {
+                let _ = sht_send(mut c, .Input { session_id, data: bytes.into_vec() }, 2000u64)
+            }
+        }
+    }
+}
+
+priv fn sht_term_all_text(term: vt.Terminal) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sb: u64 = term.scrollback_len()
+    let i: u64 = 0u64
+    while i < sb {
+        out.push_str(term.scrollback_row_text(i))
+        out.push_byte('\n')
+        i += 1u64
+    }
+    let r: u64 = 0u64
+    while r < term.rows() {
+        out.push_str(term.row_text(r))
+        out.push_byte('\n')
+        r += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Sends `Attach`, streams all `Snapshot` chunks into `term` until `more == false`, and returns
+/// `(snapshot_bytes, snapshot_chunk_count)`.
+priv fn sht_attach_snapshot(
+    mut c: ShTestClient,
+    request_id: u64,
+    session_id: u64,
+    mut term: vt.Terminal,
+    timeout_ms: u64,
+) -> Option<(u64, u64)> needs { pipe.Sys } {
+    if !sht_send(mut c, .Attach { request_id, session_id }, timeout_ms) {
+        return .None
+    }
+    let deadline: u64 = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    let total_bytes: u64 = 0u64
+    let chunks: u64 = 0u64
+    let qi: u64 = 0u64
+    while qi < c.queued.len() {
+        let is_match: bool = match c.queued[qi] {
+            .Snapshot { session_id: sid, .. } => sid == session_id,
+            .Failed { request_id: rid, .. } => rid == request_id,
+            _ => false,
+        }
+        if is_match {
+            match sht_take_queued(mut c, qi) {
+                .Snapshot { more, data, .. } => {
+                    total_bytes += data.len()
+                    chunks += 1u64
+                    if data.len() > 0u64 {
+                        term.feed(data.view_of())
+                        let evs: Vec<vt.Event> = Vec.new<vt.Event>()
+                        term.drain_events(mut evs)
+                    }
+                    if !more { return .Some((total_bytes, chunks)) }
+                },
+                _ => { return .None },
+            }
+        } else {
+            qi += 1u64
+        }
+    }
+    loop {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline { return .None }
+        let rem_ms: u64 = (deadline - now) / 1_000_000u64 + 1u64
+        let .Some(msg) = sht_recv_pipe_msg(mut c, rem_ms) else { return .None }
+        match move msg {
+            .Snapshot { session_id: sid, more, data } if sid == session_id => {
+                total_bytes += data.len()
+                chunks += 1u64
+                if data.len() > 0u64 {
+                    term.feed(data.view_of())
+                    let evs: Vec<vt.Event> = Vec.new<vt.Event>()
+                    term.drain_events(mut evs)
+                }
+                if !more {
+                    return .Some((total_bytes, chunks))
+                }
+            },
+            .Failed { request_id: rid, .. } if rid == request_id => { return .None },
+            other => { c.queued.push(move other) },
+        }
+    }
+}
+
+priv fn sht_send_input_str(mut c: ShTestClient, session_id: u64, text: str, timeout_ms: u64) -> bool needs { pipe.Sys } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    b.push_str(text)
+    sht_send(mut c, .Input { session_id, data: b.into_vec() }, timeout_ms)
+}
+
+priv fn sht_wait_text(
+    mut c: ShTestClient,
+    session_id: u64,
+    mut term: vt.Terminal,
+    needle: str,
+    timeout_ms: u64,
+) -> bool needs { pipe.Sys } {
+    // First consume any already-queued Output frames for `session_id`.
+    let qi: u64 = 0u64
+    while qi < c.queued.len() {
+        let is_out: bool = match c.queued[qi] {
+            .Output { session_id: sid, .. } => sid == session_id,
+            _ => false,
+        }
+        if is_out {
+            if sht_take_queued(mut c, qi) is .Output { data, .. } {
+                sht_feed_output_with_replies(mut c, session_id, mut term, data.view_of())
+            }
+        } else {
+            qi += 1u64
+        }
+    }
+    if sht_term_visible_text(term).contains(needle) || sht_term_all_text(term).contains(needle) {
+        return true
+    }
+    let deadline: u64 = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    loop {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline { return false }
+        let rem_ms: u64 = (deadline - now) / 1_000_000u64 + 1u64
+        let .Some(msg) = sht_recv_pipe_msg(mut c, rem_ms) else { return false }
+        match move msg {
+            .Output { session_id: sid, data } if sid == session_id => {
+                if data.len() > 0u64 {
+                    sht_feed_output_with_replies(mut c, session_id, mut term, data.view_of())
+                    if sht_term_visible_text(term).contains(needle) {
+                        return true
+                    }
+                }
+            },
+            other => { c.queued.push(move other) },
+        }
+    }
+}
+
+priv fn sht_drain_until_exit(
+    mut c: ShTestClient,
+    session_id: u64,
+    mut term: vt.Terminal,
+    timeout_ms: u64,
+) -> Option<i32> needs { pipe.Sys } {
+    let qi: u64 = 0u64
+    while qi < c.queued.len() {
+        let is_match: bool = match c.queued[qi] {
+            .Output { session_id: sid, .. } => sid == session_id,
+            .Exited { session_id: sid, .. } => sid == session_id,
+            _ => false,
+        }
+        if is_match {
+            match sht_take_queued(mut c, qi) {
+                .Output { data, .. } => {
+                    sht_feed_output_with_replies(mut c, session_id, mut term, data.view_of())
+                },
+                .Exited { exit_code, .. } => { return .Some(exit_code) },
+                _ => {},
+            }
+        } else {
+            qi += 1u64
+        }
+    }
+    let deadline: u64 = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    loop {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline { return .None }
+        let rem_ms: u64 = (deadline - now) / 1_000_000u64 + 1u64
+        let .Some(msg) = sht_recv_pipe_msg(mut c, rem_ms) else { return .None }
+        match move msg {
+            .Output { session_id: sid, data } if sid == session_id => {
+                sht_feed_output_with_replies(mut c, session_id, mut term, data.view_of())
+            },
+            .Exited { session_id: sid, exit_code } if sid == session_id => {
+                return .Some(exit_code)
+            },
+            .Password { .. } => {},
+            other => { c.queued.push(move other) },
+        }
+    }
+}
+
+priv fn sht_count_occurrences(haystack: str, needle: str) -> u64 {
+    if needle.is_empty() { return 0u64 }
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos + needle.len() <= haystack.len() {
+        let found: Option<u64> = try {
+            .Some(haystack.find_from(needle, pos)?)
+        } catch {
+            NotFound { .. } => .None,
+        }
+        match found {
+            .Some(idx) => {
+                count += 1u64
+                pos = idx + needle.len()
+            },
+            .None => { break },
+        }
+    }
+    count
+}
+
+priv fn sht_pad4(n: u64) -> str {
+    let out: str = std.text.with_capacity(4u64)
+    if n < 10u64 {
+        out.push("000")
+    } else if n < 100u64 {
+        out.push("00")
+    } else if n < 1000u64 {
+        out.push("0")
+    }
+    std.text.push_u64(mut out, n)
+    out
+}
+
+priv fn sht_set_stop(stop: view std.sync.Shared<std.sync.Atomic<u32>>) {
+    stop.with(|a: std.sync.Atomic<u32>| -> () { a.store(1u32, std.sync.Ordering.Release) })
+}
+
+// ---------------------------------------------------------------------------
+// Pure unit tests (run on every OS)
+// ---------------------------------------------------------------------------
+
+test "sh pure helpers: exit code mapping, snapshot slicing, backpressure, stall clock, and timeouts" {
+    assert sh_exit_status_to_i32(.Exited(0u32)) == 0i32
+    assert sh_exit_status_to_i32(.Exited(42u32)) == 42i32
+    assert sh_exit_status_to_i32(.Signaled(9u32)) == 137i32
+    assert sh_exit_status_to_i32(.Signaled(15u32)) == 143i32
+    assert sh_exit_status_to_i32(.Unknown) == 1i32
+
+    assert sh_is_timed_out(100u64, 150u64, 50u64)
+    assert !sh_is_timed_out(100u64, 149u64, 50u64)
+    assert !sh_is_timed_out(100u64, 90u64, 50u64)
+
+    assert sh_clamp_wait_ns(1000u64, 100u64, 150u64) == 50u64
+    assert sh_clamp_wait_ns(20u64, 100u64, 150u64) == 20u64
+    assert sh_clamp_wait_ns(1000u64, 200u64, 150u64) == 0u64
+
+    // Snapshot slicing: empty, exact multiple, and multi-piece, plus cap-aware piece sizing.
+    assert sh_snapshot_piece_for_cap(pipe.DEFAULT_WRITE_CAP) == SH_SNAPSHOT_PIECE
+    assert sh_snapshot_piece_for_cap(262_144u64) == 131_072u64
+    assert sh_output_piece_for_cap(pipe.DEFAULT_WRITE_CAP) == SH_OUTPUT_PIECE
+    assert sh_output_piece_for_cap(65_536u64) == 32_768u64
+    assert sh_next_snapshot_slice(0u64, 0u64, 262_144u64) == (0u64, false)
+    assert sh_next_snapshot_slice(100u64, 0u64, 262_144u64) == (100u64, false)
+    assert sh_next_snapshot_slice(262_144u64, 0u64, 262_144u64) == (262_144u64, false)
+    assert sh_next_snapshot_slice(262_145u64, 0u64, 262_144u64) == (262_144u64, true)
+    assert sh_next_snapshot_slice(262_145u64, 262_144u64, 262_144u64) == (1u64, false)
+
+    // Backpressure: unattached always reads; attached respects held cap and client queue headroom.
+    assert sh_can_read_shell(false, true, 999_999u64, 524_288u64, 2_097_152u64, 2_097_152u64)
+    assert sh_can_read_shell(true, true, 0u64, 524_288u64, 2_097_152u64, 2_097_152u64)
+    assert !sh_can_read_shell(true, true, 524_288u64, 524_288u64, 0u64, 2_097_152u64)
+    assert sh_can_read_shell(true, false, 0u64, 524_288u64, 0u64, 2_097_152u64)
+    assert !sh_can_read_shell(true, false, 0u64, 524_288u64, 2_050_000u64, 2_097_152u64)
+    assert !sh_can_read_shell(true, false, 524_288u64, 524_288u64, 0u64, 2_097_152u64)
+
+    // Stall clock: clears when idle, starts on first stalled tick, resets on forward progress.
+    assert sh_update_stall_clock(.Some(10u64), false, false, 50u64) is .None
+    assert sh_update_stall_clock(.None, true, false, 50u64) == .Some(50u64)
+    assert sh_update_stall_clock(.Some(50u64), true, false, 90u64) == .Some(50u64)
+    assert sh_update_stall_clock(.Some(50u64), true, true, 90u64) == .Some(90u64)
+
+    // Shell integration applies to default shell and interactive shells without custom args.
+    assert sh_should_use_shell_integration("", 0u64)
+    assert sh_should_use_shell_integration("powershell.exe", 0u64)
+    assert sh_should_use_shell_integration("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", 0u64)
+    assert !sh_should_use_shell_integration("powershell.exe", 2u64)
+    assert !sh_should_use_shell_integration("whoami.exe", 0u64)
+
+    // Folder normalization decodes OSC 7 file:// URIs to local Windows paths.
+    assert sh_normalize_session_folder("file://localhost/C:/Users/me/proj", true, "HOST") == "C:\\Users\\me\\proj"
+    assert sh_normalize_session_folder("C:\\Users\\me\\proj", true, "HOST") == "C:\\Users\\me\\proj"
+}
+
+// ---------------------------------------------------------------------------
+// Live Windows end-to-end tests with real shells on unique pipe names
+// ---------------------------------------------------------------------------
+
+test "sh e2e: start shell, type, see output, two sessions at once, and resize" {
+    if !sht_is_windows() { return }
+    provide {
+        std.sys.SystemEnv,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.os.Libc,
+        pty.PtySys,
+        pipe.Sys,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let pipe_name: str = sht_unique_pipe("basic-two-resize")
+        let stop: std.sync.Shared<std.sync.Atomic<u32>> = std.sync.Shared.new_atomic<u32>(0u32)
+        defer std.sync.Shared.release_atomic<u32>(move stop)
+        let cfg: ShConfig = ShConfig { idle_timeout_ns: 2_000_000_000u64 }
+
+        let host_env: ShEnv = sh_capture_env()
+        scope {
+            let host_task = fork {
+                sh_run_host_stoppable(pipe_name, cfg, host_env, .Some(stop.share()))
+            }
+            defer {
+                sht_set_stop(stop)
+                let _ = std.tasks.Task.join_ok(move host_task)
+            }
+
+            let c: ShTestClient = sht_connect(pipe_name, 5000u64)?
+            defer sht_close(move c)
+
+            // Spawn two concurrent cmd.exe shells.
+            let sz1: SpTermSize = SpTermSize { rows: 24u16, cols: 80u16 }
+            let .Some(s1) = sht_spawn(mut c, 1u64, "cmd.exe", [], "", sz1, 10000u64) else { assert false; return }
+            let .Some(s2) = sht_spawn(mut c, 2u64, "cmd.exe", [], "", sz1, 10000u64) else { assert false; return }
+            assert s1 != s2
+
+            let t1: vt.Terminal = sht_make_term(24u64, 80u64, 1000u64)
+            let t2: vt.Terminal = sht_make_term(24u64, 80u64, 1000u64)
+            assert sht_attach_snapshot(mut c, 3u64, s1, mut t1, 5000u64) is .Some(_)
+            assert sht_attach_snapshot(mut c, 4u64, s2, mut t2, 5000u64) is .Some(_)
+
+            // Type into both sessions independently and verify both echo their distinct markers.
+            assert sht_send_input_str(mut c, s1, "echo SESS_ONE_OK\r", 3000u64)
+            assert sht_send_input_str(mut c, s2, "echo SESS_TWO_OK\r", 3000u64)
+            assert sht_wait_text(mut c, s1, mut t1, "SESS_ONE_OK", 10000u64)
+            assert sht_wait_text(mut c, s2, mut t2, "SESS_TWO_OK", 10000u64)
+
+            // Resize session 1 and confirm List reflects the new size and shell continues working.
+            let sz_big: SpTermSize = SpTermSize { rows: 35u16, cols: 112u16 }
+            assert sht_send(mut c, .Resize { session_id: s1, size: sz_big }, 3000u64)
+            t1.resize_with_pixels(vt.GridSize.new(35u64, 112u64), .None)
+            let .Some(list) = sht_list(mut c, 5u64, 5000u64) else { assert false; return }
+            assert list.len() == 2u64
+            let saw_resized: bool = false
+            for info in list {
+                if info.id == s1 {
+                    assert info.size.rows == 35u16 && info.size.cols == 112u16
+                    saw_resized = true
+                }
+            }
+            assert saw_resized
+
+            assert sht_send_input_str(mut c, s1, "echo AFTER_RESIZE_OK\r", 3000u64)
+            assert sht_wait_text(mut c, s1, mut t1, "AFTER_RESIZE_OK", 10000u64)
+
+            // Close both sessions cleanly.
+            assert sht_send(mut c, .Close { request_id: 6u64, session_id: s1 }, 3000u64)
+            assert sht_send(mut c, .Close { request_id: 7u64, session_id: s2 }, 3000u64)
+            let .Some(after_close) = sht_list(mut c, 8u64, 5000u64) else { assert false; return }
+            assert after_close.len() == 0u64
+        }
+    }
+}
+
+test "sh e2e: exit code arrives once, including when shell exits while nobody is attached" {
+    if !sht_is_windows() { return }
+    provide {
+        std.sys.SystemEnv,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.os.Libc,
+        pty.PtySys,
+        pipe.Sys,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let pipe_name: str = sht_unique_pipe("exit-once")
+        let stop: std.sync.Shared<std.sync.Atomic<u32>> = std.sync.Shared.new_atomic<u32>(0u32)
+        defer std.sync.Shared.release_atomic<u32>(move stop)
+        let cfg: ShConfig = ShConfig { idle_timeout_ns: 2_000_000_000u64 }
+
+        let host_env: ShEnv = sh_capture_env()
+        scope {
+            let host_task = fork {
+                sh_run_host_stoppable(pipe_name, cfg, host_env, .Some(stop.share()))
+            }
+            defer {
+                sht_set_stop(stop)
+                let _ = std.tasks.Task.join_ok(move host_task)
+            }
+
+            // 1. Shell exits while NOBODY is attached; exit code 42 is preserved until AckExit.
+            let c1: ShTestClient = sht_connect(pipe_name, 5000u64)?
+            let sz: SpTermSize = SpTermSize { rows: 24u16, cols: 80u16 }
+            let .Some(sid) = sht_spawn(
+                mut c1,
+                1u64,
+                "cmd.exe",
+                ["/c", "echo UNATTACHED_LINE && exit 42"],
+                "",
+                sz,
+                10000u64,
+            ) else { sht_close(move c1); assert false; return }
+
+            // Poll List until the unattached shell reaches Exited(42).
+            let dl: u64 = std.perf.now_ns() + 10_000_000_000u64
+            let saw_exited_in_list: bool = false
+            loop {
+                let .Some(infos) = sht_list(mut c1, 2u64, 3000u64) else { break }
+                if infos.len() == 1u64 && infos[0u64].state == .Exited(42i32) {
+                    saw_exited_in_list = true
+                    break
+                }
+                if std.perf.now_ns() >= dl { break }
+                std.sys.Clock.sleep(std.time.millis(20i64))
+            }
+            assert saw_exited_in_list
+
+            // Client 1 attaches, gets Snapshot + Exited(42), then disconnects WITHOUT AckExit.
+            let t1: vt.Terminal = sht_make_term(24u64, 80u64, 1000u64)
+            assert sht_attach_snapshot(mut c1, 3u64, sid, mut t1, 5000u64) is .Some(_)
+            assert sht_term_all_text(t1).contains("UNATTACHED_LINE")
+            assert sht_drain_until_exit(mut c1, sid, mut t1, 5000u64) == .Some(42i32)
+            sht_close(move c1)
+
+            // Client 2 attaches -> STILL gets Exited(42) because Client 1 died before AckExit.
+            let c2: ShTestClient = sht_connect(pipe_name, 5000u64)?
+            defer sht_close(move c2)
+            let t2: vt.Terminal = sht_make_term(24u64, 80u64, 1000u64)
+            assert sht_attach_snapshot(mut c2, 1u64, sid, mut t2, 5000u64) is .Some(_)
+            assert sht_term_all_text(t2).contains("UNATTACHED_LINE")
+            assert sht_drain_until_exit(mut c2, sid, mut t2, 5000u64) == .Some(42i32)
+
+            // Client 2 sends AckExit -> session is removed so exit code is never delivered again.
+            assert sht_send(mut c2, .AckExit { session_id: sid }, 3000u64)
+            let .Some(after_ack) = sht_list(mut c2, 2u64, 5000u64) else { assert false; return }
+            assert after_ack.len() == 0u64
+        }
+    }
+}
+
+test "sh e2e: sessions closed right before the client leaves are really closed" {
+    if !sht_is_windows() { return }
+    provide {
+        std.sys.SystemEnv,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.os.Libc,
+        pty.PtySys,
+        pipe.Sys,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let pipe_name: str = sht_unique_pipe("lastwords")
+        let stop: std.sync.Shared<std.sync.Atomic<u32>> = std.sync.Shared.new_atomic<u32>(0u32)
+        defer std.sync.Shared.release_atomic<u32>(move stop)
+        let cfg: ShConfig = ShConfig { idle_timeout_ns: 2_000_000_000u64 }
+
+        let host_env: ShEnv = sh_capture_env()
+        scope {
+            let host_task = fork {
+                sh_run_host_stoppable(pipe_name, cfg, host_env, .Some(stop.share()))
+            }
+            defer {
+                sht_set_stop(stop)
+                let _ = std.tasks.Task.join_ok(move host_task)
+            }
+
+            let watcher: ShTestClient = sht_connect(pipe_name, 5000u64)?
+            defer sht_close(move watcher)
+            let sz: SpTermSize = SpTermSize { rows: 24u16, cols: 80u16 }
+
+            // Attached sessions make the host write replies to a client that has already gone.
+            let c: ShTestClient = sht_connect(pipe_name, 5000u64)?
+            let ids: Vec<u64> = Vec.new<u64>()
+            for i in 0u64..3u64 {
+                let .Some(sid) = sht_spawn(mut c, i + 1u64, "cmd.exe", [], "", sz, 10000u64) else { assert false; return }
+                let t: vt.Terminal = sht_make_term(24u64, 80u64, 100u64)
+                assert sht_attach_snapshot(mut c, i + 10u64, sid, mut t, 5000u64) is .Some(_)
+                ids.push(sid)
+            }
+            for i in 0u64..3u64 {
+                assert sht_send(mut c, .Close { request_id: i + 20u64, session_id: ids[i] }, 3000u64)
+            }
+            sht_close(move c)
+
+            let left: u64 = 3u64
+            let dl: u64 = std.perf.now_ns() + 5_000_000_000u64
+            while left > 0u64 && std.perf.now_ns() < dl {
+                let .Some(sessions) = sht_list(mut watcher, 1u64, 2000u64) else { break }
+                left = sessions.len()
+            }
+            assert left == 0u64
+        }
+    }
+}
+
+test "sh e2e: takeover notifies first client with Detached(TakenOver)" {
+    if !sht_is_windows() { return }
+    provide {
+        std.sys.SystemEnv,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.os.Libc,
+        pty.PtySys,
+        pipe.Sys,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let pipe_name: str = sht_unique_pipe("takeover")
+        let stop: std.sync.Shared<std.sync.Atomic<u32>> = std.sync.Shared.new_atomic<u32>(0u32)
+        defer std.sync.Shared.release_atomic<u32>(move stop)
+        let cfg: ShConfig = ShConfig { idle_timeout_ns: 2_000_000_000u64 }
+
+        let host_env: ShEnv = sh_capture_env()
+        scope {
+            let host_task = fork {
+                sh_run_host_stoppable(pipe_name, cfg, host_env, .Some(stop.share()))
+            }
+            defer {
+                sht_set_stop(stop)
+                let _ = std.tasks.Task.join_ok(move host_task)
+            }
+
+            let c1: ShTestClient = sht_connect(pipe_name, 5000u64)?
+            defer sht_close(move c1)
+            let c2: ShTestClient = sht_connect(pipe_name, 5000u64)?
+            defer sht_close(move c2)
+
+            let sz: SpTermSize = SpTermSize { rows: 24u16, cols: 80u16 }
+            let .Some(sid) = sht_spawn(mut c1, 1u64, "cmd.exe", [], "", sz, 10000u64) else { assert false; return }
+            let t1: vt.Terminal = sht_make_term(24u64, 80u64, 1000u64)
+            assert sht_attach_snapshot(mut c1, 2u64, sid, mut t1, 5000u64) is .Some(_)
+            assert sht_send_input_str(mut c1, sid, "echo BEFORE_TAKEOVER\r", 3000u64)
+            assert sht_wait_text(mut c1, sid, mut t1, "BEFORE_TAKEOVER", 10000u64)
+
+            // Client 2 attaches -> takes over session and gets Snapshot; Client 1 gets Detached(TakenOver).
+            let t2: vt.Terminal = sht_make_term(24u64, 80u64, 1000u64)
+            assert sht_attach_snapshot(mut c2, 1u64, sid, mut t2, 5000u64) is .Some(_)
+            assert sht_term_all_text(t2).contains("BEFORE_TAKEOVER")
+
+            let saw_taken_over: bool = false
+            let dl: u64 = std.perf.now_ns() + 5_000_000_000u64
+            while std.perf.now_ns() < dl {
+                let .Some(msg) = sht_recv_msg(mut c1, 1000u64) else { break }
+                if msg is .Detached { session_id: d_sid, reason: .TakenOver } && d_sid == sid {
+                    saw_taken_over = true
+                    break
+                }
+            }
+            assert saw_taken_over
+
+            // Session continues serving Client 2.
+            assert sht_send_input_str(mut c2, sid, "echo OWNED_BY_C2\r", 3000u64)
+            assert sht_wait_text(mut c2, sid, mut t2, "OWNED_BY_C2", 10000u64)
+            assert sht_send(mut c2, .Close { request_id: 2u64, session_id: sid }, 3000u64)
+        }
+    }
+}
+
+test "sh e2e: garbage bytes, wrong version, non-Hello first, and silent client do not disturb others" {
+    if !sht_is_windows() { return }
+    provide {
+        std.sys.SystemEnv,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.os.Libc,
+        pty.PtySys,
+        pipe.Sys,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let pipe_name: str = sht_unique_pipe("bad-clients")
+        let stop: std.sync.Shared<std.sync.Atomic<u32>> = std.sync.Shared.new_atomic<u32>(0u32)
+        defer std.sync.Shared.release_atomic<u32>(move stop)
+        let cfg: ShConfig = ShConfig {
+            idle_timeout_ns: 2_000_000_000u64,
+            hello_timeout_ns: 600_000_000u64,
+        }
+
+        let host_env: ShEnv = sh_capture_env()
+        scope {
+            let host_task = fork {
+                sh_run_host_stoppable(pipe_name, cfg, host_env, .Some(stop.share()))
+            }
+            defer {
+                sht_set_stop(stop)
+                let _ = std.tasks.Task.join_ok(move host_task)
+            }
+
+            // Healthy client with a live shell must remain completely undisturbed.
+            let good: ShTestClient = sht_connect(pipe_name, 5000u64)?
+            defer sht_close(move good)
+            let sz: SpTermSize = SpTermSize { rows: 24u16, cols: 80u16 }
+            let .Some(sid) = sht_spawn(mut good, 1u64, "cmd.exe", [], "", sz, 10000u64) else { assert false; return }
+            let term: vt.Terminal = sht_make_term(24u64, 80u64, 1000u64)
+            assert sht_attach_snapshot(mut good, 2u64, sid, mut term, 5000u64) is .Some(_)
+
+            // 1. Garbage bytes -> disconnected cleanly.
+            let bad_garbage: ShTestClient = sht_connect_raw(pipe_name, 3000u64)?
+            let _ = sht_send_raw(mut bad_garbage, [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x99u8, 1u8, 2u8], 2000u64)
+            assert sht_wait_closed(mut bad_garbage, 3000u64)
+            sht_close(move bad_garbage)
+
+            // 2. Wrong protocol version -> Failed(VersionMismatch) flushed, then disconnected.
+            let bad_ver: ShTestClient = sht_connect_raw(pipe_name, 3000u64)?
+            assert sht_send(mut bad_ver, .Hello { version: 999u32 }, 2000u64)
+            match sht_recv_msg(mut bad_ver, 3000u64) {
+                .Some(.Failed { code: .VersionMismatch, .. }) => {},
+                _ => { sht_close(move bad_ver); assert false; return },
+            }
+            assert sht_wait_closed(mut bad_ver, 3000u64)
+            sht_close(move bad_ver)
+
+            // 3. Non-Hello first message -> Failed(InvalidRequest) with request_id flushed, then disconnected.
+            let bad_first: ShTestClient = sht_connect_raw(pipe_name, 3000u64)?
+            assert sht_send(mut bad_first, .List { request_id: 77u64 }, 2000u64)
+            match sht_recv_msg(mut bad_first, 3000u64) {
+                .Some(.Failed { request_id: 77u64, code: .InvalidRequest, .. }) => {},
+                _ => { sht_close(move bad_first); assert false; return },
+            }
+            assert sht_wait_closed(mut bad_first, 3000u64)
+            sht_close(move bad_first)
+
+            // 4. Silent client that never says Hello -> dropped after hello_timeout_ns.
+            let silent: ShTestClient = sht_connect_raw(pipe_name, 3000u64)?
+            assert sht_wait_closed(mut silent, 3000u64)
+            sht_close(move silent)
+
+            // Healthy client and its shell still work with zero disruption.
+            assert sht_send_input_str(mut good, sid, "echo STILL_HEALTHY\r", 3000u64)
+            assert sht_wait_text(mut good, sid, mut term, "STILL_HEALTHY", 10000u64)
+            assert sht_send(mut good, .Close { request_id: 3u64, session_id: sid }, 3000u64)
+        }
+    }
+}
+
+test "sh e2e: idle host exits on its own and second host on same pipe exits immediately" {
+    if !sht_is_windows() { return }
+    provide {
+        std.sys.SystemEnv,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.os.Libc,
+        pty.PtySys,
+        pipe.Sys,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let pipe_name: str = sht_unique_pipe("idle-and-dup")
+        let cfg: ShConfig = ShConfig { idle_timeout_ns: 700_000_000u64 }
+
+        let host_env: ShEnv = sh_capture_env()
+        let rc1: u8 = SH_EXIT_ERROR
+        let dup_rc: u8 = SH_EXIT_ERROR
+        let dup_ms: u64 = 0u64
+        let idle_ms: u64 = 0u64
+        let connected: bool = false
+        scope {
+            let host_task = fork {
+                sh_run_host(pipe_name, cfg, host_env)
+            }
+
+            // Connect once to prove host 1 is serving, and keep it open while testing host 2.
+            let c_res: Result<ShTestClient, pipe.Error> = try {
+                .Ok(sht_connect(pipe_name, 5000u64)?)
+            } catch {
+                err => .Err(err),
+            }
+            if move c_res is .Ok(c) {
+                connected = true
+                // A second host on the exact same pipe name must exit immediately with SH_EXIT_ALREADY_RUNNING.
+                let t0: u64 = std.perf.now_ns()
+                dup_rc = sh_run_host(pipe_name, cfg, host_env)
+                dup_ms = (std.perf.now_ns() - t0) / 1_000_000u64
+
+                // Disconnect the only client; host 1 has 0 sessions and 0 clients and must leave on its own.
+                let idle_t0: u64 = std.perf.now_ns()
+                sht_close(move c)
+                rc1 = std.tasks.Task.join_ok(move host_task)
+                idle_ms = (std.perf.now_ns() - idle_t0) / 1_000_000u64
+            } else {
+                rc1 = std.tasks.Task.join_ok(move host_task)
+            }
+        }
+        assert connected
+        assert dup_rc == SH_EXIT_ALREADY_RUNNING
+        assert dup_ms < 1000u64
+        assert rc1 == SH_EXIT_OK
+        assert idle_ms >= 500u64 && idle_ms < 4000u64
+    }
+}
+
+test "sh e2e: stalled client stops reading during flood; host stays responsive and recovers" {
+    if !sht_is_windows() { return }
+    provide {
+        std.sys.SystemEnv,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.os.Libc,
+        pty.PtySys,
+        pipe.Sys,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let pipe_name: str = sht_unique_pipe("stalled-flood")
+        let stop: std.sync.Shared<std.sync.Atomic<u32>> = std.sync.Shared.new_atomic<u32>(0u32)
+        defer std.sync.Shared.release_atomic<u32>(move stop)
+        let cfg: ShConfig = ShConfig {
+            idle_timeout_ns: 3_000_000_000u64,
+            stall_timeout_ns: 1_200_000_000u64,
+            client_write_cap: 262_144u64,
+            held_output_cap: 131_072u64,
+        }
+
+        let host_env: ShEnv = sh_capture_env()
+        scope {
+            let host_task = fork {
+                sh_run_host_stoppable(pipe_name, cfg, host_env, .Some(stop.share()))
+            }
+            defer {
+                sht_set_stop(stop)
+                let _ = std.tasks.Task.join_ok(move host_task)
+            }
+
+            let stalled: ShTestClient = sht_connect(pipe_name, 5000u64)?
+            defer sht_close(move stalled)
+            let healthy: ShTestClient = sht_connect(pipe_name, 5000u64)?
+            defer sht_close(move healthy)
+
+            let sz: SpTermSize = SpTermSize { rows: 24u16, cols: 100u16 }
+            let .Some(s_flood) = sht_spawn(
+                mut stalled,
+                1u64,
+                "powershell.exe",
+                [
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-Command",
+                    r"1..3500 | ForEach-Object { Write-Output ('FLOOD_' + $_ + '_' + ('X' * 120)) }; Write-Output 'FLOOD_DONE'; exit 0",
+                ],
+                "",
+                sz,
+                10000u64,
+            ) else { assert false; return }
+
+            // Attach stalled client, read only the initial Snapshot, then STOP reading completely.
+            let t_stalled: vt.Terminal = sht_make_term(24u64, 100u64, 1000u64)
+            assert sht_attach_snapshot(mut stalled, 2u64, s_flood, mut t_stalled, 5000u64) is .Some(_)
+
+            // Meanwhile healthy client spawns its own shell and stays completely responsive.
+            let .Some(s_ok) = sht_spawn(mut healthy, 1u64, "cmd.exe", [], "", sz, 10000u64) else { assert false; return }
+            let t_ok: vt.Terminal = sht_make_term(24u64, 100u64, 1000u64)
+            assert sht_attach_snapshot(mut healthy, 2u64, s_ok, mut t_ok, 5000u64) is .Some(_)
+            assert sht_send_input_str(mut healthy, s_ok, "echo OTHER_CLIENT_FAST\r", 3000u64)
+            assert sht_wait_text(mut healthy, s_ok, mut t_ok, "OTHER_CLIENT_FAST", 10000u64)
+
+            // Wait for the host to disconnect `stalled` and resume draining `s_flood` to completion.
+            let dl: u64 = std.perf.now_ns() + 20_000_000_000u64
+            let flood_finished: bool = false
+            while std.perf.now_ns() < dl {
+                let .Some(infos) = sht_list(mut healthy, 3u64, 3000u64) else { break }
+                for info in infos {
+                    if info.id == s_flood && info.state == .Exited(0i32) {
+                        flood_finished = true
+                    }
+                }
+                if flood_finished { break }
+                std.sys.Clock.sleep(std.time.millis(50i64))
+            }
+            assert flood_finished
+
+            // Stalled client's pipe was closed by the host (after draining any kernel-buffered bytes).
+            assert sht_wait_closed(mut stalled, 5000u64)
+
+            // A fresh client can attach to `s_flood` and observe FLOOD_DONE + Exited(0).
+            let c3: ShTestClient = sht_connect(pipe_name, 5000u64)?
+            defer sht_close(move c3)
+            let t3: vt.Terminal = sht_make_term(24u64, 100u64, 10000u64)
+            assert sht_attach_snapshot(mut c3, 1u64, s_flood, mut t3, 5000u64) is .Some(_)
+            assert sht_term_all_text(t3).contains("FLOOD_DONE")
+            assert sht_drain_until_exit(mut c3, s_flood, mut t3, 5000u64) == .Some(0i32)
+            assert sht_send(mut c3, .AckExit { session_id: s_flood }, 3000u64)
+            assert sht_send(mut healthy, .Close { request_id: 4u64, session_id: s_ok }, 3000u64)
+        }
+    }
+}
+
+test "sh e2e: snapshot larger than 2 MiB streams in pieces while shell is still printing" {
+    if !sht_is_windows() { return }
+    provide {
+        std.sys.SystemEnv,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.os.Libc,
+        pty.PtySys,
+        pipe.Sys,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let pipe_name: str = sht_unique_pipe("big-snapshot")
+        let stop: std.sync.Shared<std.sync.Atomic<u32>> = std.sync.Shared.new_atomic<u32>(0u32)
+        defer std.sync.Shared.release_atomic<u32>(move stop)
+        // Use the real 2 MiB default write cap so the snapshot truly exceeds the pipe queue.
+        let cfg: ShConfig = ShConfig {
+            scrollback_lines: 10_000u64,
+            idle_timeout_ns: 3_000_000_000u64,
+            client_write_cap: pipe.DEFAULT_WRITE_CAP,
+        }
+
+        let host_env: ShEnv = sh_capture_env()
+        scope {
+            let host_task = fork {
+                sh_run_host_stoppable(pipe_name, cfg, host_env, .Some(stop.share()))
+            }
+            defer {
+                sht_set_stop(stop)
+                let _ = std.tasks.Task.join_ok(move host_task)
+            }
+
+            let c1: ShTestClient = sht_connect(pipe_name, 5000u64)?
+            defer sht_close(move c1)
+
+            // Emit 5500 styled lines (~550B VT snapshot bytes each => ~3.0 MiB snapshot > 2 MiB),
+            // signal SNAP_READY, then continue printing 80 live tail lines while client 2 attaches.
+            let ps_cmd: str = r##"$e=[char]27; $seg="${e}[38;2;255;120;40mAAAA${e}[38;2;40;220;180mBBBB${e}[38;2;180;80;255mCCCC${e}[38;2;220;220;60mDDDD${e}[38;2;90;160;255mEEEE${e}[38;2;255;90;150mFFFF${e}[0m"; $sb=[Text.StringBuilder]::new(1048576); for($i=1;$i -le 5500;$i++){ [void]$sb.Append("SNAP_").Append($i.ToString('D4')).Append('_').Append($seg).Append($seg).Append($seg).Append($seg).Append("`n"); if(($i % 200) -eq 0){ [Console]::Write($sb.ToString()); $sb.Clear()|Out-Null } }; if($sb.Length -gt 0){ [Console]::Write($sb.ToString()) }; [Console]::WriteLine('SNAP_READY'); for($j=1;$j -le 80;$j++){ [Console]::WriteLine('TAIL_' + $j.ToString('D4')); Start-Sleep -Milliseconds 15 }; exit 0"##
+            let sz: SpTermSize = SpTermSize { rows: 24u16, cols: 160u16 }
+            let .Some(sid) = sht_spawn(
+                mut c1,
+                1u64,
+                "powershell.exe",
+                ["-NoLogo", "-NoProfile", "-Command", ps_cmd],
+                "",
+                sz,
+                10000u64,
+            ) else { assert false; return }
+
+            // Watch on c1 until SNAP_READY appears, then detach so c2 attaches mid-tail with > 2 MiB snapshot.
+            let t1: vt.Terminal = sht_make_term(24u64, 160u64, 10_000u64)
+            assert sht_attach_snapshot(mut c1, 2u64, sid, mut t1, 5000u64) is .Some(_)
+            assert sht_wait_text(mut c1, sid, mut t1, "SNAP_READY", 25000u64)
+            assert sht_send(mut c1, .Detach { request_id: 3u64, session_id: sid }, 3000u64)
+
+            let c2: ShTestClient = sht_connect(pipe_name, 5000u64)?
+            defer sht_close(move c2)
+            let t2: vt.Terminal = sht_make_term(24u64, 160u64, 10_000u64)
+            let .Some((snap_bytes, snap_chunks)) = sht_attach_snapshot(mut c2, 1u64, sid, mut t2, 15000u64) else {
+                assert false
+                return
+            }
+            assert snap_bytes > pipe.DEFAULT_WRITE_CAP
+            assert snap_chunks >= 8u64
+
+            assert sht_drain_until_exit(mut c2, sid, mut t2, 15000u64) == .Some(0i32)
+            let full_text: str = sht_term_all_text(t2)
+            assert full_text.contains("SNAP_0001_")
+            assert full_text.contains("SNAP_5500_")
+            assert full_text.contains("SNAP_READY")
+
+            // Verify every single live tail line printed during and after snapshot arrived once.
+            let j: u64 = 1u64
+            while j <= 80u64 {
+                let tag: str = std.text.concat("TAIL_", sht_pad4(j))
+                assert sht_count_occurrences(full_text, tag) == 1u64
+                j += 1u64
+            }
+            assert sht_send(mut c2, .AckExit { session_id: sid }, 3000u64)
+        }
+    }
+}
+
+test "sh e2e: PowerShell with folder tracking reports its folder in Sessions" {
+    if !sht_is_windows() { return }
+    provide {
+        std.sys.SystemEnv,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.os.Libc,
+        pty.PtySys,
+        pipe.Sys,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-sh-cwd-")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)?; true } catch { _ => false } }
+        let sub: str = std.text.concat(tmp.path(), "\\nested")
+        std.sys.Fs.make_dir_all(sub)?
+
+        let pipe_name: str = sht_unique_pipe("ps-folder")
+        let stop: std.sync.Shared<std.sync.Atomic<u32>> = std.sync.Shared.new_atomic<u32>(0u32)
+        defer std.sync.Shared.release_atomic<u32>(move stop)
+        let cfg: ShConfig = ShConfig { idle_timeout_ns: 3_000_000_000u64 }
+
+        let host_env: ShEnv = sh_capture_env()
+        scope {
+            let host_task = fork {
+                sh_run_host_stoppable(pipe_name, cfg, host_env, .Some(stop.share()))
+            }
+            defer {
+                sht_set_stop(stop)
+                let _ = std.tasks.Task.join_ok(move host_task)
+            }
+
+            let c: ShTestClient = sht_connect(pipe_name, 5000u64)?
+            defer sht_close(move c)
+
+            // Spawn interactive PowerShell (empty args => host stages OSC 9;9 folder hook).
+            let sz: SpTermSize = SpTermSize { rows: 24u16, cols: 120u16 }
+            let .Some(sid) = sht_spawn(mut c, 1u64, "powershell.exe", [], tmp.path(), sz, 10000u64) else {
+                assert false
+                return
+            }
+            let term: vt.Terminal = sht_make_term(24u64, 120u64, 1000u64)
+            assert sht_attach_snapshot(mut c, 2u64, sid, mut term, 5000u64) is .Some(_)
+            assert sht_wait_text(mut c, sid, mut term, ">", 15000u64)
+
+            // Change directory inside PowerShell and verify Sessions reports the new folder.
+            let cd_cmd: str = std.text.concat("Set-Location '", std.text.concat(sub, "'\r"))
+            assert sht_send_input_str(mut c, sid, cd_cmd, 3000u64)
+
+            let dl: u64 = std.perf.now_ns() + 15_000_000_000u64
+            let updated: bool = false
+            while std.perf.now_ns() < dl {
+                if sht_recv_msg(mut c, 50u64) is .Some(.Output { session_id: osid, data }) && osid == sid {
+                    sht_feed_output_with_replies(mut c, sid, mut term, data.view_of())
+                }
+                let .Some(infos) = sht_list(mut c, 3u64, 3000u64) else { break }
+                if infos.len() == 1u64 && std.text.eq_ignore_ascii_case(infos[0u64].folder, sub) {
+                    updated = true
+                    break
+                }
+            }
+            assert updated
+            assert sht_send(mut c, .Close { request_id: 4u64, session_id: sid }, 3000u64)
+        }
+    }
+}
+
+test "sh e2e: killed client process mid-output; new client attaches with same PID and every line once" {
+    if !sht_is_windows() { return }
+    provide {
+        std.sys.SystemEnv,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.os.Libc,
+        pty.PtySys,
+        pipe.Sys,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let pipe_name: str = sht_unique_pipe("kill-client")
+        let short_name: str = sht_pipe_short_name(pipe_name)
+        let stop: std.sync.Shared<std.sync.Atomic<u32>> = std.sync.Shared.new_atomic<u32>(0u32)
+        defer std.sync.Shared.release_atomic<u32>(move stop)
+        let cfg: ShConfig = ShConfig { idle_timeout_ns: 3_000_000_000u64 }
+
+        let host_env: ShEnv = sh_capture_env()
+        scope {
+            let host_task = fork {
+                sh_run_host_stoppable(pipe_name, cfg, host_env, .Some(stop.share()))
+            }
+            defer {
+                sht_set_stop(stop)
+                let _ = std.tasks.Task.join_ok(move host_task)
+            }
+
+            // First confirm host is listening, then launch a separate PowerShell OS process that
+            // connects to the pipe, spawns a numbered-loop PowerShell shell, attaches, waits until
+            // line 25 is visible, prints READY:<sid>:<pid>, and blocks until we kill it by PID.
+            let probe: ShTestClient = sht_connect(pipe_name, 5000u64)?
+            sht_close(move probe)
+
+            let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bt-sh-kill-")?
+            defer { let _ = try { std.r#test.TempDir.close(move tmp)?; true } catch { _ => false } }
+            let ready_file: str = std.text.concat(tmp.path(), "\\ready.txt")
+            let ps_client_script: str = std.text.concat(
+                std.text.concat(r"$pipeName = '", short_name),
+                std.text.concat(r"'; $readyFile = '", std.text.concat(ready_file, r##"';
+$p = [System.IO.Pipes.NamedPipeClientStream]::new('.', $pipeName, [System.IO.Pipes.PipeDirection]::InOut)
+$p.Connect(5000)
+function Send-Frame([byte]$tag, [byte[]]$payload) {
+    $hdr = New-Object byte[] 5
+    [BitConverter]::GetBytes([uint32]$payload.Length).CopyTo($hdr, 0)
+    $hdr[4] = $tag
+    $p.Write($hdr, 0, 5)
+    if ($payload.Length -gt 0) { $p.Write($payload, 0, $payload.Length) }
+    $p.Flush()
+}
+function Read-Exact([int]$n) {
+    $buf = New-Object byte[] $n
+    $got = 0
+    while ($got -lt $n) {
+        $r = $p.Read($buf, $got, $n - $got)
+        if ($r -le 0) { throw 'eof' }
+        $got += $r
+    }
+    $buf
+}
+function Read-Frame() {
+    $hdr = Read-Exact 5
+    $len = [BitConverter]::ToUInt32($hdr, 0)
+    $tag = $hdr[4]
+    $pay = if ($len -gt 0) { Read-Exact ([int]$len) } else { New-Object byte[] 0 }
+    [PSCustomObject]@{ Tag = $tag; Payload = $pay }
+}
+function Push-Str([System.IO.MemoryStream]$ms, [string]$s) {
+    $b = [Text.Encoding]::UTF8.GetBytes($s)
+    $lenB = [BitConverter]::GetBytes([uint32]$b.Length)
+    $ms.Write($lenB, 0, 4)
+    if ($b.Length -gt 0) { $ms.Write($b, 0, $b.Length) }
+}
+# 1. Hello(v1)
+Send-Frame 0x01 ([BitConverter]::GetBytes([uint32]1))
+$w = Read-Frame
+if ($w.Tag -ne 0x81) { exit 2 }
+# 2. Spawn PowerShell running a numbered loop 1..160
+$ms = [System.IO.MemoryStream]::new()
+$ms.Write([BitConverter]::GetBytes([uint64]1), 0, 8)
+Push-Str $ms 'powershell.exe'
+$argsArr = @('-NoLogo', '-NoProfile', '-Command', "Write-Output ('SHELLPID=' + `$PID); 1..160 | ForEach-Object { Write-Output ('NUM_' + `$_.ToString('D4')); Start-Sleep -Milliseconds 15 }; exit 7")
+$ms.Write([BitConverter]::GetBytes([uint32]$argsArr.Length), 0, 4)
+foreach ($a in $argsArr) { Push-Str $ms $a }
+Push-Str $ms ''
+$ms.Write([BitConverter]::GetBytes([uint32]0), 0, 4)
+$ms.Write([BitConverter]::GetBytes([uint16]24), 0, 2)
+$ms.Write([BitConverter]::GetBytes([uint16]80), 0, 2)
+$ms.Write([BitConverter]::GetBytes([uint32]0), 0, 4)
+$ms.Write([BitConverter]::GetBytes([uint32]0), 0, 4)
+Send-Frame 0x03 ($ms.ToArray())
+$sp = Read-Frame
+if ($sp.Tag -ne 0x83) { exit 3 }
+$sid = [BitConverter]::ToUInt64($sp.Payload, 8)
+# 3. Attach
+$att = New-Object byte[] 16
+[BitConverter]::GetBytes([uint64]2).CopyTo($att, 0)
+[BitConverter]::GetBytes([uint64]$sid).CopyTo($att, 8)
+Send-Frame 0x04 $att
+$acc = ''
+while ($true) {
+    $f = Read-Frame
+    if ($f.Tag -eq 0x85 -or $f.Tag -eq 0x86) {
+        $off = if ($f.Tag -eq 0x85) { 9 } else { 8 }
+        if ($f.Payload.Length -gt $off) {
+            $acc += [Text.Encoding]::UTF8.GetString($f.Payload, $off, $f.Payload.Length - $off)
+        }
+        if ($acc -match 'SHELLPID=(\d+)' -and $acc.Contains('NUM_0025')) {
+            [IO.File]::WriteAllText($readyFile, "$sid`:$($Matches[1])`:$PID")
+            Start-Sleep -Seconds 30
+            break
+        }
+    }
+}
+"##)),
+            )
+            let script_path: str = std.text.concat(tmp.path(), "\\client1.ps1")
+            std.sys.write_text(script_path, ps_client_script)?
+
+            let ready_txt: str = ""
+            let client1_pid: u64 = 0u64
+            scope {
+                let client1_task = fork {
+                    let child_cmd: std.sys.Command = std.sys.command("powershell.exe")
+                    child_cmd.args = ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script_path.clone()]
+                    let _ = try { let _ = std.sys.Process.run_status(child_cmd)?; true } catch { _ => false }
+                }
+                defer {
+                    if client1_pid > 0u64 {
+                        let _ = try { std.sys.Process.kill(client1_pid, std.sys.SIGKILL)?; true } catch { _ => false }
+                    }
+                    std.tasks.Task.join_ok(move client1_task)
+                }
+
+                // Wait for the child client process to report READY (mid-stream after NUM_0025).
+                let dl: u64 = std.perf.now_ns() + 20_000_000_000u64
+                while std.perf.now_ns() < dl {
+                    if std.sys.Fs.exists(ready_file)? {
+                        ready_txt = try { std.sys.Fs.read_text(ready_file)? } catch { _ => "" }
+                        if ready_txt.len() > 0u64 { break }
+                    }
+                    std.sys.Clock.sleep(std.time.millis(20i64))
+                }
+                assert ready_txt.contains(":")
+                let parts0: Vec<str> = ready_txt.trim().split(":")
+                assert parts0.len() == 3u64
+                client1_pid = std.text.parse_u64(parts0[2u64])?
+                assert client1_pid > 0u64
+
+                // Kill client 1 process by its OS PID right in the middle of shell output!
+                std.sys.Process.kill(client1_pid, std.sys.SIGKILL)?
+                client1_pid = 0u64
+            }
+
+            let parts: Vec<str> = ready_txt.trim().split(":")
+            assert parts.len() == 3u64
+            let sid: u64 = std.text.parse_u64(parts[0u64])?
+            let orig_shell_pid: str = parts[1u64].clone()
+            assert orig_shell_pid.len() > 0u64
+
+            // New client connects and attaches to the surviving session.
+            let c2: ShTestClient = sht_connect(pipe_name, 5000u64)?
+            defer sht_close(move c2)
+            let term: vt.Terminal = sht_make_term(24u64, 80u64, 10_000u64)
+            assert sht_attach_snapshot(mut c2, 1u64, sid, mut term, 5000u64) is .Some(_)
+            assert sht_drain_until_exit(mut c2, sid, mut term, 20000u64) == .Some(7i32)
+
+            let full: str = sht_term_all_text(term)
+            assert full.contains(std.text.concat("SHELLPID=", orig_shell_pid))
+
+            // Every single number 1..160 must appear exactly once (nothing lost or repeated).
+            let n: u64 = 1u64
+            while n <= 160u64 {
+                let tag: str = std.text.concat("NUM_", sht_pad4(n))
+                assert sht_count_occurrences(full, tag) == 1u64
+                n += 1u64
+            }
+
+            // Acknowledge exit and verify the session is removed.
+            assert sht_send(mut c2, .AckExit { session_id: sid }, 3000u64)
+            let .Some(after_ack) = sht_list(mut c2, 2u64, 5000u64) else { assert false; return }
+            assert after_ack.len() == 0u64
+        }
+    }
+}

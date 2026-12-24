@@ -1,0 +1,15 @@
+/// Standalone test and measurement client for `bloodterm`'s session host.
+/// Kept as a separate workspace member under `bench/` so it is never shipped in `bloodterm.main`.
+Package {
+    name: "session_client"
+    src: "."
+    entry: "session_client.main"
+    deps: [
+        Dep { name: "bloodterm", source: .Path { path: "../.." }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "pipe", source: .Path { path: "../../pkg/pipe" }, allow_ffi: true }
+        Dep { name: "ui.terminal", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "vt", source: .Blood }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: [] }
+}
