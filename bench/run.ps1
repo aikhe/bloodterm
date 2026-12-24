@@ -545,7 +545,6 @@ try {
     }
     if ($runThroughput) {
         $metricDefs += @{ key = "throughput_ms";         label = "Throughput ($($CorpusMB)MB consumed)"; unit = "ms";   hib = $false }
-        $metricDefs += @{ key = "throughput_mb_s";       label = "Throughput rate";           unit = "MB/s"; hib = $true  }
     }
     if ($runTyping) {
         $metricDefs += @{ key = "typing_idle_p50_ms";    label = "Typing idle p50";           unit = "ms";   hib = $false }
