@@ -28,10 +28,15 @@ priv const CH_MAX_SPLIT_DEPTH: u64 = 64u64
 priv const CH_SPLIT_KEY_OFFSET: u64 = 1_000_000u64
 priv const CH_PALETTE_MAX_ROWS: u64 = 128u64
 priv const CH_TAB_MAX_W_PT: f32 = 220.0
-priv const CH_TAB_H_PT: f32 = 26.0
+priv const CH_TAB_PAD_PT: f32 = 11.0
+priv const CH_TAB_SLOT_PT: f32 = 16.0
 priv const CH_ICON_BTN_PT: f32 = 24.0
-priv const CH_BAR_PAD_PT: f32 = 10.0
-priv const CH_BAR_ACTIONS_W_PT: f32 = 2.0 * CH_ICON_BTN_PT + 2.0
+priv const CH_BAR_PAD_PT: f32 = 7.0
+// The size of the native Windows title bar and its three buttons.
+priv const CH_TITLE_BAR_H_PT: f32 = 32.0
+priv const CH_NATIVE_BUTTONS_W_PT: f32 = 146.0
+// Room beside the tabs that always stays free for moving the window.
+priv const CH_DRAG_MIN_W_PT: f32 = 60.0
 priv const CH_ACCENT: ui.terminal.Srgb = ui.terminal.Srgb { r: 232u8, g: 58u8, b: 68u8 }
 priv const CH_TAB_LABEL_CHARS: u64 = 64u64
 
@@ -89,6 +94,7 @@ priv enum BtMsg {
     StepOpacity(i32),
     StepUnfocusedOpacity(i32),
     ToggleGlass,
+    ToggleTitleBar,
     ToggleCursorBlink,
     StepScrollback(i32),
     ToggleShellIntegration,
@@ -166,6 +172,10 @@ priv struct BtWinModel {
     dirty: bool,
     pending_msgs: Vec<BtMsg>,
     config_is_default: bool = true,
+    /// Handle from `desktop.Host.adopt_window`, or 0 when the system title bar can't be hidden.
+    frame: u64 = 0u64,
+    /// Points of the bar hidden above the screen while maximized.
+    overhang: f32 = 0.0,
 }
 
 /// Compact 8-byte theme snapshot carried across chrome draw helpers.
@@ -190,10 +200,17 @@ priv fn bt_find_pane_idx(panes: [BtPaneEntry], id: PaneId) -> Option<u64> {
     .None
 }
 
+/// Reports whether the tabs take the place of the title bar.
+priv fn bt_owns_title_bar(m: BtWinModel) -> bool {
+    m.frame != 0u64 && !m.cfg.title_bar
+}
+
 /// Returns the logical height in points of the top titlebar / tab bar for `m`.
 priv fn bt_chrome_bar_height(m: BtWinModel) -> f32 {
     if m.is_quick {
         if m.ws.tabs.len() > 1u64 { CH_QUICK_TABBAR_H_PT } else { 0.0 }
+    } else if bt_owns_title_bar(m) {
+        CH_TITLE_BAR_H_PT + m.overhang
     } else if m.top_inset > 0.0 || m.ws.tabs.len() > 1u64 {
         BT_TABBAR_H_PT
     } else {
@@ -226,6 +243,16 @@ priv fn ch_sanitize_title(raw: str) -> str {
     ch_sanitize_title_bounded(raw, dm_TITLE_MAX_BYTES)
 }
 
+/// Returns the last part of a title that is only a path, such as the `C:\\...\\powershell.exe` or
+/// `MINGW64:/c/...` that Windows shells set. Returns `.None` for titles a program chose.
+priv fn ch_path_title(title: str) -> Option<str> {
+    let at: u64 = if title.starts_with("Administrator: ") { 15u64 } else { 0u64 }
+    let is_drive: bool = title.len() > at + 2u64 && title.byte(at + 1u64) == ':' && title.byte(at + 2u64) == '\\'
+    if !is_drive && !title.starts_with("MINGW") && !title.starts_with("MSYS") { return .None }
+    let name = bt_short_cwd(title, "")
+    .Some(if name.ends_with(".exe") { name[0u64..name.len() - 4u64].clone() } else { name })
+}
+
 /// Resolve one bounded label for the native title, tab, accessibility and close sheet.
 priv fn bt_tab_label(m: BtWinModel, tab: LyTab, idx: u64) -> str {
     if tab.title is .Some(t) {
@@ -234,11 +261,13 @@ priv fn bt_tab_label(m: BtWinModel, tab: LyTab, idx: u64) -> str {
     }
     if bt_find_pane_idx(m.panes.view_of(), tab.focused) is .Some(pi) {
         let title = ch_sanitize_title(m.panes[pi].title)
-        if !title.is_empty() && title != dm_DEFAULT_TITLE {
+        let path_name = ch_path_title(title)
+        if !title.is_empty() && title != dm_DEFAULT_TITLE && path_name is .None {
             return ch_truncate_utf8(title, CH_TAB_LABEL_CHARS)
         }
         let cwd = ch_sanitize_title(bt_short_cwd(m.panes[pi].cwd, m.home))
         if !cwd.is_empty() { return ch_truncate_utf8(cwd, CH_TAB_LABEL_CHARS) }
+        if path_name is .Some(name) { return ch_truncate_utf8(name, CH_TAB_LABEL_CHARS) }
     }
     if m.ws.tabs.len() <= 1u64 { return dm_DEFAULT_TITLE.clone() }
     "Tab ${idx + 1}"
@@ -614,133 +643,92 @@ priv fn ch_bar_button(
     }
 }
 
-priv fn ch_draw_bar_actions(mut v: ui.View<BtMsg>, pal: ChPalette) {
-    v.row("bt_bar_actions", ui.Box { w: .Hug, gap: 2.0, align: .Center }) { mut v =>
-        ch_bar_button(mut v, "new_tab", pal, "plus", "New Tab", .NewTab, CH_ICON_BTN_PT, 13.0)
-        ch_bar_button(mut v, "open_settings", pal, "gearshape", "Open Settings", .OpenSettings, CH_ICON_BTN_PT, 14.0)
-    }
-}
-
+/// The bar doubles as the title bar when Windows' own is hidden: tabs, then empty space that moves the
+/// window, then the native window buttons.
 priv fn bt_draw_tab_bar(m: BtWinModel, pal: ChPalette, bar_h: f32, mut v: ui.View<BtMsg>) {
-    let tab_count: u64 = m.ws.tabs.len()
-    let left_pad: f32 = if m.top_inset > 0.0 && !m.is_quick {
-        dm_MAC_TRAFFIC_LIGHT_PAD_PT
-    } else {
-        CH_BAR_PAD_PT
-    }
-    let right_pad: f32 = CH_BAR_PAD_PT
-    let wrap_bg: ui.Color = if tab_count > 1u64 {
-        ch_fg(pal, if pal.is_dark { 0.025 } else { 0.02 })
-    } else {
-        ui.Color.clear()
-    }
-    let wrap_st: ui.StyleId = v.style(ui.Style { bg: .Some(wrap_bg), clip_children: true })
-    let bar_st: ui.StyleId = v.style(ui.Style {
-        pad: ui.Insets { left: left_pad, top: 0.0, right: right_pad, bottom: 0.0 },
-        clip_children: true,
-    })
-    v.col("bt_bar_wrap", ui.Box { style: wrap_st, w: .Fill, h: .Fixed { pt: bar_h } }) { mut v =>
-        v.row("bt_bar", ui.Box { style: bar_st, w: .Fill, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
-            if tab_count <= 1u64 {
-                let right_total: f32 = right_pad + CH_BAR_ACTIONS_W_PT
-                let wide: bool = !std.f32.is_finite(m.win_w) || m.win_w <= 0.0 || m.win_w >= 260.0
-                if wide && left_pad < right_total {
-                    v.spacer("bal_l", .Fixed { pt: right_total - left_pad }, .Fixed { pt: 1.0 })
-                }
-                let raw_label: str = if tab_count == 1u64 {
-                    bt_tab_label(m, m.ws.tabs[0u64], 0u64)
-                } else {
-                    dm_DEFAULT_TITLE.clone()
-                }
-                let shown: str = if m.win_w > 0.0 {
-                    dm_fit_titlebar_label(raw_label, m.win_w)
-                } else {
-                    raw_label
-                }
-                let title_st: ui.StyleId = v.style(ui.Style {
-                    color: .Some(if pal.focused { ch_quiet(pal) } else { ch_muted(pal) }),
-                    font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center),
-                    text_align: .Some(.Center),
-                    text_trim: .Cap,
-                })
-                if shown.len() > 0u64 {
-                    v.text_box("bt_title", shown, .Fill, .Hug, title_st)
-                } else {
-                    v.spacer("bt_title_gap", .Fill, .Fixed { pt: 1.0 })
-                }
-                if wide && left_pad > right_total {
-                    v.spacer("bal_r", .Fixed { pt: left_pad - right_total }, .Fixed { pt: 1.0 })
-                }
-            } else {
-                bt_draw_tab_strip(m, pal, left_pad, right_pad, mut v)
+    let left_pad: f32 = if m.top_inset > 0.0 && !m.is_quick { dm_MAC_TRAFFIC_LIGHT_PAD_PT } else { CH_BAR_PAD_PT }
+    let owns: bool = bt_owns_title_bar(m)
+    let right_w: f32 = if owns { CH_NATIVE_BUTTONS_W_PT } else { CH_BAR_PAD_PT }
+    let bg: Option<ui.Color> = if owns { .Some(ch_bg(pal, bt_effective_bg_alpha(m.cfg))) } else { .None }
+    // Windows' buttons and the window's top border show through the tint.
+    let tint: Option<ui.Color> = if owns { .Some(ch_native_buttons_tint(m.theme.bg, m.is_dark)) } else { .None }
+    let border_h: f32 = if owns { 1.0 } else { 0.0 }
+    v.row("bt_bar", ui.Box { h: .Fixed { pt: bar_h } }) { mut v =>
+        v.col("left", ui.Box { h: .Fill }) { mut v =>
+            v.rect("border", ui.Box { h: .Fixed { pt: border_h }, style: v.style(ui.Style { bg: tint }) })
+            v.decorative()
+            v.row("main", ui.Box {
+                h: .Fill, align: .Center, pad: ui.Insets { left: left_pad, top: m.overhang, right: 0.0, bottom: border_h },
+                style: v.style(ui.Style { bg, clip_children: true }),
+            }) { mut v =>
+                bt_draw_tabs(m, pal, m.win_w - left_pad - right_w - CH_ICON_BTN_PT - CH_DRAG_MIN_W_PT, mut v)
+                ch_bar_button(mut v, "new_tab", pal, "plus", "New Tab", .NewTab, CH_ICON_BTN_PT, 14.0)
+                v.spacer("drag", .Fill, .Fill)
             }
-            ch_draw_bar_actions(mut v, pal)
         }
-        ch_hairline_h(mut v, "bt_bar_line", pal, 0.08)
+        v.rect("native_buttons", ui.Box { w: .Fixed { pt: right_w }, h: .Fill, style: v.style(ui.Style { bg: tint }) })
+        v.decorative()
     }
 }
 
-priv fn bt_draw_tab_strip(
-    m: BtWinModel,
-    pal: ChPalette,
-    left_pad: f32,
-    right_pad: f32,
-    mut v: ui.View<BtMsg>,
-) {
-    let tab_count = m.ws.tabs.len()
-    let active = if pal.is_dark {
-        ui.Color.over_srgb(ch_bg(pal, 1.0), ch_ink(pal), 0.15)
-    } else { ch_white(0.95) }
-    let tab_active_st = v.style(ui.Style {
-        bg: .Some(active),
-        hover_bg: .Some(ui.Color.over_srgb(active, ch_white(1.0), 0.04)),
-        pressed_bg: .Some(ui.Color.over_srgb(active, ch_muted(pal), 0.12)),
-        border: .Some(ch_line(pal, 0.10)), border_w: 0.5,
-        corners: .Squircle, radius: 7.0, clip_children: true,
-        shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: if pal.is_dark { 0.16 } else { 0.09 },
-    })
-    let tab_idle_st = v.style(ui.Style {
-        bg: .Some(ui.Color.clear()),
-        hover_bg: .Some(ch_hover(pal)), pressed_bg: .Some(ch_press(pal)),
-        corners: .Squircle, radius: 7.0, clip_children: true,
-    })
-    let lbl_active_st = ch_text_style(mut v, ch_ink(pal), 12.0, ui.FACE_MEDIUM)
-    let lbl_idle_st = v.style(ui.Style {
+/// The empty part of the bar that moves the window.
+priv fn bt_drag_area_id() -> ui.Id {
+    ui.Id.root().child("bt_root").child("bt_main").child("bt_bar").child("left").child("main").child("drag")
+}
+
+priv fn bt_draw_tabs(m: BtWinModel, pal: ChPalette, room: f32, mut v: ui.View<BtMsg>) {
+    let count: u64 = m.ws.tabs.len()
+    if count == 0u64 { return }
+    let max_w: f32 = ch_clamp_f32(room / count.to_f32(), 34.0, CH_TAB_MAX_W_PT)
+    // Tabs too narrow for a name and a close button keep only the name.
+    let many: bool = count > 1u64 && max_w >= 64.0
+    let active_st = ch_text_style(mut v, if pal.focused { ch_ink(pal) } else { ch_quiet(pal) }, 13.0, ui.FACE_SEMIBOLD)
+    let idle_st = v.style(ui.Style {
         color: .Some(ch_quiet(pal)), hover_color: .Some(ch_ink(pal)), inherit_hover: true,
-        font: ui.Font.sized(12.0, ui.FACE_REGULAR), text_trim: .Cap,
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR), text_trim: .Cap,
     })
-    let strip_w = std.f32.max(0.0, m.win_w - left_pad - right_pad - CH_BAR_ACTIONS_W_PT - 6.0)
-    let tab_w = std.f32.min(CH_TAB_MAX_W_PT, (strip_w + 4.0) / tab_count.to_f32() - 4.0)
-    v.row("bt_tabs", ui.Box {
-        h: .Fill, gap: 4.0, align: .Center, style: v.style(ui.Style { clip_children: true }),
-    }) { mut v =>
-        for i in 0..tab_count {
+    // Fully clear content is hidden from screen readers too.
+    let close_st = v.style(ui.Style { opacity: 0.01, hover_opacity: .Some(1.0), inherit_hover: true })
+    let dot_st = v.style(ui.Style { hover_opacity: .Some(0.0), inherit_hover: true })
+    let label_w: f32 = max_w - 2.0 * CH_TAB_PAD_PT - (if many { CH_TAB_SLOT_PT } else { 0.0 })
+    let chars: u64 = (std.f32.max(label_w, 7.0) / 7.0).to_u64()
+    v.row("bt_tabs", ui.Box { w: .Hug, h: .Fill, max_w: std.f32.max(room, 0.0), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        for i in 0..count {
             let is_active = i == m.ws.active
-            let unread = m.ws.tabs[i].unread && !is_active
             let label = bt_tab_label(m, m.ws.tabs[i], i)
-            let chars = if std.f32.is_finite(m.win_w) && m.win_w > 0.0 {
-                let room = tab_w - (if unread { 54.0 } else { 43.0 })
-                (ch_clamp_f32(room, 7.0, CH_TAB_MAX_W_PT) / 7.0).to_u64()
-            } else {
-                24u64
-            }
             v.row_ix(i, ui.Box {
-                style: if is_active { tab_active_st } else { tab_idle_st },
-                h: .Fixed { pt: CH_TAB_H_PT }, max_w: CH_TAB_MAX_W_PT,
-                pad: ui.Insets { left: 10.0, top: 0.0, right: 5.0, bottom: 0.0 },
-                gap: 5.0, align: .Center,
+                w: .Hug, h: .Fill, max_w, gap: 4.0, align: .Center,
+                pad: ui.Insets { left: CH_TAB_PAD_PT, top: 0.0, right: if many { 2.0 } else { CH_TAB_PAD_PT }, bottom: 0.0 },
             }) { mut v =>
                 v.on_click(BtMsg.SelectTab(i))
                 v.describe(ch_selection(is_active), label)
-                if unread {
-                    ch_dot(mut v, "tab_dot", 6.0, ch_accent(1.0))
+                v.text("tab_lbl", ch_truncate_utf8(label, chars), if is_active { active_st } else { idle_st })
+                if many {
+                    v.stack("slot", ui.Box { w: .Fixed { pt: CH_TAB_SLOT_PT }, h: .Fixed { pt: CH_TAB_SLOT_PT } }) { mut v =>
+                        if m.ws.tabs[i].unread && !is_active {
+                            v.row("unread", ui.Box { h: .Fill, align: .Center, justify: .Center, style: dot_st }) { mut v =>
+                                ch_dot(mut v, "dot", 6.0, ch_ink(pal))
+                            }
+                        }
+                        v.row("close", ui.Box { h: .Fill, style: close_st }) { mut v =>
+                            ch_bar_button(mut v, "tab_close", pal, "xmark", "Close Tab", .CloseTab(i), CH_TAB_SLOT_PT, 10.0)
+                        }
+                    }
                 }
-                v.text_box("tab_lbl", ch_truncate_utf8(label, chars), .Fill, .Hug,
-                    if is_active { lbl_active_st } else { lbl_idle_st })
-                ch_bar_button(mut v, "tab_close", pal, "xmark", "Close Tab", .CloseTab(i), 18.0, 9.0)
             }
         }
     }
+}
+
+/// Room for Windows' own buttons. Windows draws them behind the app over black, or white in light mode,
+/// so this lays down just enough color to turn that into the theme's background.
+priv fn ch_native_buttons_tint(bg: ui.terminal.Srgb, is_dark: bool) -> ui.Color {
+    let low: u8 = if is_dark { 0u8 } else { std.num.min<u8>(bg.r, std.num.min<u8>(bg.g, bg.b)) }
+    let c = ui.Color.srgb(bg.r - low, bg.g - low, bg.b - low, 1.0)
+    let strongest: f32 = std.f32.max(c.r, std.f32.max(c.g, c.b))
+    let a: f32 = std.f32.max(strongest, if is_dark { 0.0 } else { (255u8 - low).to_f32() / 255.0 })
+    if a <= 0.0 { return ui.Color.clear() }
+    ui.Color { r: c.r / a, g: c.g / a, b: c.b / a, a }
 }
 
 priv fn bt_draw_split_node(
@@ -1588,6 +1576,10 @@ priv fn bt_settings_appearance(
             ch_inset_divider(mut v, "before_dim", pal)
             ch_settings_stepper(mut v, "unfocused", pal, "Inactive pane opacity",
                 ch_fmt_pct(m.cfg.unfocused_split_opacity), .StepUnfocusedOpacity(-1), .StepUnfocusedOpacity(1))
+            if m.frame != 0u64 {
+                ch_inset_divider(mut v, "before_title_bar", pal)
+                ch_settings_toggle(mut v, "title_bar", pal, "Windows title bar", m.cfg.title_bar, .ToggleTitleBar)
+            }
         }
     }
 }
@@ -2076,16 +2068,17 @@ priv fn bt_draw_window(m: BtWinModel, mut v: ui.View<BtMsg>) {
     let avail_w: f32 = if std.f32.is_finite(m.win_w) && m.win_w > 0.0 { m.win_w } else { 0.0 }
     let avail_h: f32 = if std.f32.is_finite(m.win_h) && m.win_h > bar_h { m.win_h - bar_h } else { 0.0 }
     let root_alpha: f32 = bt_effective_bg_alpha(m.cfg)
-    let root_st: ui.StyleId = v.style(ui.Style {
-        bg: .Some(ch_bg(pal, root_alpha)),
-        clip_children: true,
-    })
+    // The native window buttons show through the bar, so there the background starts below it.
+    let bg: Option<ui.Color> = .Some(ch_bg(pal, root_alpha))
+    let owns: bool = bt_owns_title_bar(m)
+    let root_st: ui.StyleId = v.style(ui.Style { bg: if owns { .None } else { bg }, clip_children: true })
+    let ws_st: ui.StyleId = v.style(ui.Style { bg: if owns { bg } else { .None } })
     v.stack("bt_root", ui.Box { style: root_st, w: .Fill, h: .Fill }) { mut v =>
         v.col("bt_main", ui.Box.fill()) { mut v =>
             if bar_h > 0.0 {
                 bt_draw_tab_bar(m, pal, bar_h, mut v)
             }
-            v.stack("bt_ws_stack", ui.Box.fill()) { mut v =>
+            v.stack("bt_ws_stack", ui.Box { style: ws_st, w: .Fill, h: .Fill }) { mut v =>
                 bt_draw_workspace(m, pal, avail_w, avail_h, mut v)
                 if m.bell_flash {
                     let bell_st: ui.StyleId = v.style(ui.Style {

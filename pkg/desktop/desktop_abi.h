@@ -91,6 +91,21 @@ void blood_ui_desktop_result_free(uint64_t token);
  * Off-main-thread calls validate/copy synchronously and return immediately upon queueing on the main queue.
  */
 void blood_ui_desktop_use_app_icon(void);
+
+/* Windows only. Lets the app draw in the title bar, beside the window buttons, which stay native. `adopt_window` takes over the newest window
+ * of the calling thread that has a title bar and returns its handle, or 0.
+ *
+ * `window_frame` shows or hides the title bar of an adopted window, keeping the content size. While it
+ * is hidden, the top `bar_h` points between `drag_left` (from the left edge) and `drag_right` (from the
+ * right edge) move the window. Windows draws its buttons in the top right corner, over black in dark
+ * mode and white in light mode, so the app must leave that corner transparent.
+ */
+uint64_t blood_ui_desktop_adopt_window(void);
+void blood_ui_desktop_window_frame(uint64_t window, uint32_t title_bar, float bar_h, float drag_left, float drag_right);
+/* The points of an adopted window hidden above the screen while it is maximized without its title bar,
+ * otherwise 0. The app must start its content below them. */
+float blood_ui_desktop_window_overhang(uint64_t window);
+
 int32_t blood_ui_desktop_set_dock_badge(uint32_t has_label, const uint8_t *label, uint64_t label_len);
 
 /* Opens a validated `https://`, `http://`, or `mailto:` URL in the OS handler without a shell.

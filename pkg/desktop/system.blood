@@ -89,6 +89,15 @@ pub extern service DesktopSys {
 
     @target(os = "macos", os = "linux", os = "windows")
     fn clipboard_write_png(png: [u8]) -> i32 = "blood_ui_desktop_clipboard_write_png"
+
+    @target(os = "windows")
+    fn adopt_window() -> u64 = "blood_ui_desktop_adopt_window"
+
+    @target(os = "windows")
+    fn window_frame(window: u64, title_bar: u32, bar_h: f32, drag_left: f32, drag_right: f32) = "blood_ui_desktop_window_frame"
+
+    @target(os = "windows")
+    fn window_overhang(window: u64) -> f32 = "blood_ui_desktop_window_overhang"
 }
 
 priv fn status_to_error(code: i32) -> Error {
@@ -371,5 +380,19 @@ pub layer Host.Live: Host needs { DesktopSys } {
         if std.os.target() is .Wasm { fail .Unsupported }
         let rc: i32 = DesktopSys.clipboard_write_png(png)
         if rc != DESKTOP_OK { fail status_to_error(rc) }
+    }
+
+    fn adopt_window() -> u64 {
+        if std.os.target() is .Windows { DesktopSys.adopt_window() } else { 0u64 }
+    }
+
+    fn window_overhang(window: u64) -> f32 {
+        if std.os.target() is .Windows { DesktopSys.window_overhang(window) } else { 0.0 }
+    }
+
+    fn set_window_frame(window: u64, frame: WindowFrame) {
+        if std.os.target() is .Windows {
+            DesktopSys.window_frame(window, if frame.title_bar { 1u32 } else { 0u32 }, frame.bar_h, frame.drag_left, frame.drag_right)
+        }
     }
 }

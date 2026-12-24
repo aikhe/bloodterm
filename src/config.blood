@@ -30,6 +30,7 @@ priv struct BtKeybind {
 @derive(Eq, Show)
 priv struct BtConfig {
     theme: str = "Blood Dark",
+    title_bar: bool = false,
     font_family: str = "",
     font_size: f32 = 13.0,
     line_height: f32 = 1.0,
@@ -285,6 +286,9 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
         },
         "shell_integration" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
             cfg.shell_integration = v
+        },
+        "title_bar" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
+            cfg.title_bar = v
         },
         "confirm_close" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
             cfg.confirm_close = v
@@ -888,6 +892,7 @@ priv fn cfg_push_keys_table(mut out: std.bytes.Bytes, keys: [BtKeybind]) {
 priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults: BtConfig) -> str {
     let BtConfig {
         theme,
+        title_bar,
         font_family,
         font_size,
         line_height,
@@ -914,6 +919,7 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
     } = cfg
     let BtConfig {
         theme: d_theme,
+        title_bar: d_title_bar,
         font_family: d_font_family,
         font_size: d_font_size,
         line_height: d_line_height,
@@ -941,6 +947,9 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if include_defaults { 512u64 } else { 128u64 })
     if include_defaults || theme != d_theme {
         cfg_push_kv_str(mut out, "theme", theme)
+    }
+    if include_defaults || title_bar != d_title_bar {
+        cfg_push_kv_bool(mut out, "title_bar", title_bar)
     }
     if include_defaults || font_family != d_font_family {
         cfg_push_kv_str(mut out, "font_family", font_family)

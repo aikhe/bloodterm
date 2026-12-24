@@ -392,4 +392,10 @@ pub layer Host.Memory: Host, MemoryDesktopCtrl {
         })
         if injected is .Some(err) { fail err }
     }
+
+    fn adopt_window() -> u64 { 0u64 }
+
+    fn set_window_frame(_window: u64, _frame: WindowFrame) {}
+
+    fn window_overhang(_window: u64) -> f32 { 0.0 }
 }

@@ -22,6 +22,7 @@
 #endif
 
 #include <windows.h>
+#include <dwmapi.h>
 #include <limits.h>
 #include <objbase.h>
 #include <shellapi.h>
@@ -1354,6 +1355,177 @@ void blood_ui_desktop_use_app_icon(void) {
         (HICON)LoadImageW(app, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED),
     };
     if (icons[0] && icons[1]) (void)EnumThreadWindows(GetCurrentThreadId(), desktop_set_class_icon, (LPARAM)icons);
+}
+
+// ---- Tabs in the title bar ----
+
+#define DESKTOP_FRAME_PROP L"BloodDesktopFrame"
+#define DESKTOP_TOP_RESIZE_PT 5
+
+typedef struct {
+    WNDPROC inner;
+    bool title_bar;
+    bool pointer_left;
+    float bar_h, drag_left, drag_right;
+} desktop_frame_t;
+
+static UINT desktop_window_dpi(HWND hwnd) {
+    UINT dpi = GetDpiForWindow(hwnd);
+    return dpi < 48u ? 96u : dpi;
+}
+
+// The title bar is only ours to hide while the window has one, which it does not in fullscreen.
+static bool desktop_draws_own_bar(HWND hwnd, const desktop_frame_t *f) {
+    return !f->title_bar && (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CAPTION) == WS_CAPTION;
+}
+
+static LRESULT desktop_bar_hit(HWND hwnd, const desktop_frame_t *f, LPARAM lp) {
+    POINT at = { (short)LOWORD(lp), (short)HIWORD(lp) };
+    RECT client;
+    if (!ScreenToClient(hwnd, &at) || !GetClientRect(hwnd, &client)) return HTCLIENT;
+    float scale = (float)desktop_window_dpi(hwnd) / 96.0f;
+    LONG grip = (LONG)(DESKTOP_TOP_RESIZE_PT * scale);
+    if (!IsZoomed(hwnd) && at.y < grip) {
+        if (at.x < grip) return HTTOPLEFT;
+        return at.x >= client.right - grip ? HTTOPRIGHT : HTTOP;
+    }
+    bool drags = (float)at.y < f->bar_h * scale && (float)at.x >= f->drag_left * scale
+        && (float)at.x < (float)client.right - f->drag_right * scale;
+    return drags ? HTCAPTION : HTCLIENT;
+}
+
+// Lets Windows draw its buttons behind the app's bar.
+static void desktop_extend_frame(HWND hwnd, const desktop_frame_t *f) {
+    MARGINS over = { 0, 0, f->title_bar ? 0 : (int)(f->bar_h * (float)desktop_window_dpi(hwnd) / 96.0f), 0 };
+    (void)DwmExtendFrameIntoClientArea(hwnd, &over);
+}
+
+// Leaves a sliver of a maximized window's edge free for a taskbar that hides itself, or the taskbar
+// can't be brought back.
+static void desktop_spare_hidden_taskbar(RECT *area) {
+    MONITORINFO mon = { .cbSize = sizeof(mon) };
+    if (!GetMonitorInfoW(MonitorFromRect(area, MONITOR_DEFAULTTONEAREST), &mon)) return;
+    static const UINT edges[] = { ABE_LEFT, ABE_RIGHT, ABE_BOTTOM };
+    for (size_t i = 0; i < sizeof(edges) / sizeof(edges[0]); i++) {
+        APPBARDATA bar = { .cbSize = sizeof(bar), .uEdge = edges[i], .rc = mon.rcMonitor };
+        if (!SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &bar)) continue;
+        if (edges[i] == ABE_LEFT) area->left += 2;
+        else if (edges[i] == ABE_RIGHT) area->right -= 2;
+        else area->bottom -= 2;
+    }
+}
+
+static LRESULT CALLBACK desktop_frame_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    desktop_frame_t *f = (desktop_frame_t *)GetPropW(hwnd, DESKTOP_FRAME_PROP);
+    if (!f) return DefWindowProcW(hwnd, msg, wp, lp);
+    WNDPROC inner = f->inner;
+    bool own_bar = desktop_draws_own_bar(hwnd, f);
+    LRESULT button = 0;
+    if (own_bar && DwmDefWindowProc(hwnd, msg, wp, lp, &button)) return button;
+    switch (msg) {
+        case WM_NCCALCSIZE: {
+            if (!wp || !own_bar) break;
+            // Keeps the side and bottom resize borders. Windows only runs its buttons when the content
+            // starts at the very top, even while a maximized window hangs over the screen edge.
+            RECT *area = &((NCCALCSIZE_PARAMS *)lp)->rgrc[0];
+            LONG top = area->top;
+            LRESULT res = CallWindowProcW(inner, hwnd, msg, wp, lp);
+            if (res != 0) return res;
+            area->top = top;
+            if (IsZoomed(hwnd)) desktop_spare_hidden_taskbar(area);
+            return 0;
+        }
+        case WM_NCACTIVATE:
+            // Keeps the color behind the buttons the same when the window loses focus.
+            if (own_bar) return DefWindowProcW(hwnd, msg, TRUE, lp);
+            break;
+        case WM_DPICHANGED: {
+            LRESULT res = CallWindowProcW(inner, hwnd, msg, wp, lp);
+            desktop_extend_frame(hwnd, f);
+            return res;
+        }
+        case WM_NCHITTEST: {
+            LRESULT res = CallWindowProcW(inner, hwnd, msg, wp, lp);
+            return res == HTCLIENT && own_bar ? desktop_bar_hit(hwnd, f, lp) : res;
+        }
+        case WM_MOUSEMOVE:
+            f->pointer_left = false;
+            break;
+        case WM_MOUSELEAVE: {
+            // Reports the pointer as outside once, so a hovered tab does not stay lit.
+            LRESULT res = CallWindowProcW(inner, hwnd, msg, wp, lp);
+            if (!f->pointer_left && own_bar) {
+                f->pointer_left = true;
+                (void)CallWindowProcW(inner, hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(-1, -1));
+            }
+            return res;
+        }
+        case WM_NCDESTROY:
+            (void)RemovePropW(hwnd, DESKTOP_FRAME_PROP);
+            free(f);
+            break;
+        default:
+            break;
+    }
+    return CallWindowProcW(inner, hwnd, msg, wp, lp);
+}
+
+static BOOL CALLBACK desktop_find_unadopted(HWND hwnd, LPARAM found) {
+    // Without this style the app's pixels are opaque and would cover the native buttons.
+    bool see_through = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP) != 0;
+    bool has_bar = (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CAPTION) == WS_CAPTION;
+    if (!see_through || !has_bar || GetPropW(hwnd, DESKTOP_FRAME_PROP)) return TRUE;
+    *(HWND *)found = hwnd;
+    return FALSE;
+}
+
+uint64_t blood_ui_desktop_adopt_window(void) {
+    HWND hwnd = NULL;
+    (void)EnumThreadWindows(GetCurrentThreadId(), desktop_find_unadopted, (LPARAM)&hwnd);
+    if (!hwnd) return 0u;
+    desktop_frame_t *f = (desktop_frame_t *)calloc(1u, sizeof(*f));
+    if (!f) return 0u;
+    f->title_bar = true;
+    f->inner = (WNDPROC)GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+    if (!f->inner || !SetPropW(hwnd, DESKTOP_FRAME_PROP, f)) {
+        free(f);
+        return 0u;
+    }
+    (void)SetWindowLongPtrW(hwnd, GWLP_WNDPROC, (LONG_PTR)desktop_frame_proc);
+    return (uint64_t)(uintptr_t)hwnd;
+}
+
+void blood_ui_desktop_window_frame(uint64_t window, uint32_t title_bar, float bar_h, float drag_left, float drag_right) {
+    HWND hwnd = (HWND)(uintptr_t)window;
+    desktop_frame_t *f = hwnd ? (desktop_frame_t *)GetPropW(hwnd, DESKTOP_FRAME_PROP) : NULL;
+    if (!f) return;
+    f->bar_h = bar_h;
+    f->drag_left = drag_left;
+    f->drag_right = drag_right;
+    bool show = title_bar != 0u, was_shown = f->title_bar;
+    f->title_bar = show;
+    desktop_extend_frame(hwnd, f);
+    if (was_shown == show) return;
+    UINT flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+    RECT frame = { 0 }, outer = { 0 };
+    DWORD style = (DWORD)GetWindowLongPtrW(hwnd, GWL_STYLE);
+    DWORD ex_style = (DWORD)GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if (IsZoomed(hwnd) || IsIconic(hwnd) || (style & WS_CAPTION) != WS_CAPTION
+        || !AdjustWindowRectExForDpi(&frame, style, FALSE, ex_style, desktop_window_dpi(hwnd)) || !GetWindowRect(hwnd, &outer)) {
+        flags |= SWP_NOSIZE;
+    }
+    LONG bar = show ? -frame.top : frame.top;
+    (void)SetWindowPos(hwnd, NULL, 0, 0, outer.right - outer.left, outer.bottom - outer.top + bar, flags);
+}
+
+float blood_ui_desktop_window_overhang(uint64_t window) {
+    HWND hwnd = (HWND)(uintptr_t)window;
+    const desktop_frame_t *f = hwnd ? (const desktop_frame_t *)GetPropW(hwnd, DESKTOP_FRAME_PROP) : NULL;
+    RECT outer;
+    MONITORINFO mon = { .cbSize = sizeof(mon) };
+    if (!f || !desktop_draws_own_bar(hwnd, f) || !IsZoomed(hwnd) || !GetWindowRect(hwnd, &outer)
+        || !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mon) || outer.top >= mon.rcMonitor.top) return 0.0f;
+    return (float)(mon.rcMonitor.top - outer.top) * 96.0f / (float)desktop_window_dpi(hwnd);
 }
 
 // ---- Unsupported desktop integrations ----

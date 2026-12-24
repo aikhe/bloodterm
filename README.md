@@ -42,6 +42,7 @@ blood build --dev bloodterm.main -o build\bloodterm.exe
 Settings live in `%APPDATA%\bloodterm\config.toml`.
 
 - `shell`: the shell for new panes, as a path or a program on `PATH`, such as `"cmd.exe"` or `"pwsh"`. Windows PowerShell by default.
+- `title_bar`: shows the Windows title bar above the tabs. Off by default, so the tabs take its place.
 - `persist_sessions`: keeps shells running after the window closes. On by default.
 
 ## License

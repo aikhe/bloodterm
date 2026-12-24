@@ -81,6 +81,44 @@ test "chrome tab labels sanitize each source and fall back through pane title, f
     assert bt_tab_label(m, m.ws.tabs[1], 1) == "Tab 2"
 }
 
+test "chrome tab labels show the folder instead of the path a Windows shell puts in the title" {
+    assert ch_path_title("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe") == .Some("powershell")
+    assert ch_path_title("Administrator: C:\\Windows\\System32\\cmd.exe") == .Some("cmd")
+    assert ch_path_title("MINGW64:/c/work/etch") == .Some("etch")
+    assert ch_path_title("claude") is .None
+    assert ch_path_title("notes.txt (C:\\work) - VIM") is .None
+
+    let m = cht_model()
+    m.panes.push(cht_pane(m.ws.tabs[0].focused))
+    m.panes[0].title = "C:\\Windows\\System32\\cmd.exe"
+    assert bt_tab_label(m, m.ws.tabs[0], 0) == "cmd"
+    m.panes[0].cwd = "C:\\work\\etch"
+    assert bt_tab_label(m, m.ws.tabs[0], 0) == "etch"
+}
+
+test "chrome title bar keeps free space for moving the window however many tabs are open" {
+    let m = cht_model()
+    m.frame = 1u64
+    for _ in 0..30 { let _ = ly_new_tab(mut m.ws) }
+    let scene = ui.Scene.open<BtMsg>(1024u64, m.win_w, m.win_h)
+    defer scene.close()
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
+    let .Some(free) = scene.rect_of(bt_drag_area_id()) else { assert false; return }
+    assert free.x + free.w == m.win_w - CH_NATIVE_BUTTONS_W_PT
+    assert free.w >= CH_DRAG_MIN_W_PT
+}
+
+test "chrome native button tint turns Windows' black or white into the theme background" {
+    let dark = ch_native_buttons_tint(ui.terminal.Srgb { r: 46u8, g: 52u8, b: 64u8 }, true)
+    assert ui.linear_to_srgb_u8(dark.r * dark.a) == 46u8
+    assert ui.linear_to_srgb_u8(dark.b * dark.a) == 64u8
+    let light = ch_native_buttons_tint(ui.terminal.Srgb { r: 239u8, g: 241u8, b: 245u8 }, false)
+    assert ui.linear_to_srgb_u8(light.g * light.a) == 2u8
+    assert (light.a * 255.0 + 0.5).to_u8() == 16u8
+    assert ch_native_buttons_tint(ui.terminal.Srgb { r: 0u8, g: 0u8, b: 0u8 }, true) == ui.Color.clear()
+}
+
 test "chrome tab and accessibility names are bounded even when the source is a long directory or custom title" {
     let m = cht_model()
     let pane = m.ws.tabs[0].focused
@@ -164,6 +202,14 @@ test "chrome height respects the inset, tab count and quick terminal" {
     m.is_quick = false
     m.top_inset = 0.0
     assert bt_chrome_bar_height(m) == 38.0
+
+    let alone = cht_model()
+    alone.frame = 1u64
+    assert bt_chrome_bar_height(alone) == 32.0
+    alone.overhang = 8.0
+    assert bt_chrome_bar_height(alone) == 40.0
+    alone.cfg.title_bar = true
+    assert bt_chrome_bar_height(alone) == 0.0
 }
 
 test "chrome background opacity clamps, uses the glass default and recovers from NaN" {
@@ -339,7 +385,6 @@ test "chrome bar buttons expose accessible labels and long paths/errors keep tra
     let _ = scene.a11y.pack_full(mut bnodes, mut brem, mut bbytes)
     let bspoken = std.text.from_utf8_slice(bbytes.view_of()) ?? ""
     let saw_new: bool = false
-    let saw_settings: bool = false
     let saw_close: bool = false
     for nd in bnodes {
         let lo: u64 = nd.label_at.to_u64()
@@ -348,11 +393,10 @@ test "chrome bar buttons expose accessible labels and long paths/errors keep tra
         if nd.role == 7u8 && ln > 0u64 && lo + ln <= bbytes.len() {
             let lbl = std.text.from_utf8_slice(bbytes.view_of()[lo..lo + ln]) ?? ""
             if lbl == "New Tab" { saw_new = true }
-            if lbl == "Open Settings" { saw_settings = true }
             if lbl == "Close Tab" { saw_close = true }
         }
     }
-    assert saw_new && saw_settings && saw_close
+    assert saw_new && saw_close
     assert bspoken.contains("Permission denied")
 
     // Sweep all 5 Settings tabs at normal and compact widths, plus Confirm overlays.

@@ -1900,6 +1900,7 @@ priv struct BtWin {
     has_presented: bool = false,
     last_present_ns: u64 = 0u64,
     echo_wait: BtEchoWait = BtEchoWait {},
+    applied_frame: desktop.WindowFrame = desktop.WindowFrame {},
 }
 
 priv struct BtApp {
@@ -2912,6 +2913,25 @@ priv fn bt_ws_bounds(m: BtWinModel) -> LyRect {
     LyRect { x: 0.0, y: bar_h, w, h }
 }
 
+/// Hides or shows the Windows title bar to match the setting, and keeps the area that moves the
+/// window lined up with the free space beside the tabs.
+priv fn bt_sync_window_frame(mut win: BtWin) needs { desktop.Host } {
+    if win.model.frame == 0u64 { return }
+    let next: desktop.WindowFrame = match win.scene.rect_of(bt_drag_area_id()) {
+        .Some(area) => desktop.WindowFrame {
+            title_bar: win.model.cfg.title_bar,
+            bar_h: bt_chrome_bar_height(win.model),
+            drag_left: area.x,
+            drag_right: win.model.win_w - area.x - area.w,
+        },
+        .None => desktop.WindowFrame { title_bar: win.model.cfg.title_bar },
+    }
+    if next != win.applied_frame {
+        desktop.Host.set_window_frame(win.model.frame, next)
+        win.applied_frame = next
+    }
+}
+
 priv fn bt_sync_native_title(mut win: BtWin) needs { ui.WindowHost } {
     let raw: str = if win.model.ws.tabs.len() > 0u64 && win.model.ws.active < win.model.ws.tabs.len() {
         bt_tab_label(win.model, win.model.ws.tabs[win.model.ws.active], win.model.ws.active)
@@ -3552,7 +3572,14 @@ priv fn bt_open_window_opt(
 ) -> Option<u64> needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     let (theme, _, is_dark) = bt_resolve_active_theme(app.cfg, app.theme_override)
     let top_inset: f32 = if is_quick { 0.0 } else { dm_top_inset_pt(app.platform, app.is_headless) }
-    let init_bar_h: f32 = if !is_quick && top_inset > 0.0 { BT_TABBAR_H_PT } else { 0.0 }
+    let can_own_bar: bool = !is_quick && !app.is_headless && (std.os.target() is .Windows)
+    let init_bar_h: f32 = if can_own_bar && !app.cfg.title_bar {
+        CH_TITLE_BAR_H_PT
+    } else if !is_quick && top_inset > 0.0 {
+        BT_TABBAR_H_PT
+    } else {
+        0.0
+    }
     let defaults: ui.terminal.CellMetrics = ui.terminal.CellMetrics.default_mono()
     let win_w: f32 = cols.to_f32() * defaults.cell_w + (defaults.pad_x + app.cfg.padding_x) * 2.0
     let win_h: f32 = rows.to_f32() * defaults.cell_h + (defaults.pad_y + app.cfg.padding_y) * 2.0 + init_bar_h
@@ -3638,6 +3665,10 @@ priv fn bt_open_window_opt(
         win.sh.set_logical_size(want_w_u32, want_h_u32)
         win.model.win_w = want_w_u32.to_f32()
         win.model.win_h = want_h_u32.to_f32()
+        if can_own_bar {
+            win.model.frame = desktop.Host.adopt_window()
+            bt_sync_window_frame(mut win)
+        }
         win.scene.input_with(
             mut win.model,
             ui.Input.Resize { width: win.model.win_w, height: win.model.win_h },
@@ -5081,6 +5112,12 @@ priv fn bt_handle_msg(
             bt_persist_field(mut app, win_id, "glass", raw, false, now_ns)
             bt_apply_config_all(mut app, mux, now_ns, false)
         }
+        .ToggleTitleBar => {
+            app.cfg.title_bar = !app.cfg.title_bar
+            let raw: str = if app.cfg.title_bar { "true" } else { "false" }
+            bt_persist_field(mut app, win_id, "title_bar", raw, false, now_ns)
+            bt_apply_config_all(mut app, mux, now_ns, false)
+        }
         .ToggleCursorBlink => {
             app.cfg.cursor_blink = !app.cfg.cursor_blink
             let raw: str = if app.cfg.cursor_blink { "true" } else { "false" }
@@ -5774,6 +5811,7 @@ priv fn bt_handle_host_event(
         if w > 0.0 && h > 0.0 {
             app.wins[wi].model.win_w = w
             app.wins[wi].model.win_h = h
+            app.wins[wi].model.overhang = desktop.Host.window_overhang(app.wins[wi].model.frame)
             let next_scale: f32 = dm_window_scale(app.wins[wi].sh, app.is_headless)
             let cur_scale: f32 = if app.wins[wi].model.panes.len() > 0u64 {
                 app.wins[wi].model.panes[0u64].state.metrics.scale_factor
@@ -7577,6 +7615,7 @@ priv fn bt_run_app_inner(
         for wid in move win_ids {
             if bt_find_win_idx(app.wins.view_of(), wid) is .Some(idx) {
                 bt_step_present_window(mut app.wins[idx], post_ns, false, false)
+                bt_sync_window_frame(mut app.wins[idx])
                 bt_ack_visible_exits(mut app, wid)
             }
             bt_drain_win_msgs(mut app, wid, mux, post_ns)

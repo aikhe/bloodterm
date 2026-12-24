@@ -83,6 +83,17 @@ pub struct Notification {
     identifier: Option<str> = .None,
 }
 
+/// How a window's top edge behaves. Without the system title bar, Windows still draws its buttons in
+/// the top right corner, which the app must leave transparent, and the top `bar_h` points between
+/// `drag_left` (from the left edge) and `drag_right` (from the right edge) move the window.
+@derive(Copy, Eq, Show)
+pub struct WindowFrame {
+    title_bar: bool = true,
+    bar_h: f32 = 0.0,
+    drag_left: f32 = 0.0,
+    drag_right: f32 = 0.0,
+}
+
 /// Capability-gated host service for optional desktop integrations.
 pub service Host {
     /// Opens a file or directory picker. Returns `.None` when the user cancels.
@@ -109,6 +120,14 @@ pub service Host {
     fn clipboard_read_png() -> Option<Vec<u8>> fails { Error }
     /// Writes non-empty PNG bytes (up to `MAX_CLIPBOARD_PNG_BYTES`) to the system clipboard.
     fn clipboard_write_png(png: [u8]) fails { Error }
+    /// Takes over the title bar of the window just opened on this thread. Returns its handle, or 0
+    /// where the system title bar can't be hidden. Only Windows supports it.
+    fn adopt_window() -> u64
+    /// Applies `frame` to a window from `adopt_window`.
+    fn set_window_frame(window: u64, frame: WindowFrame)
+    /// Points of a window from `adopt_window` that are hidden above the screen, because it is maximized
+    /// without its title bar. Content must start below them.
+    fn window_overhang(window: u64) -> f32
 }
 
 /// Opens a file or directory picker through the active `Host`.
