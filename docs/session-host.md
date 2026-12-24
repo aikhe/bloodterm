@@ -10,10 +10,11 @@ The host exits on its own once it has had no sessions and no clients for 10 seco
 
 ## Connection
 
-A named pipe, one per Windows user and protocol version. The host is the only server.
+A named pipe, one per Windows user, privilege level and protocol version. The host is the only server.
 
 - Only the current user may open it, remote clients are rejected, and the host refuses to start if the pipe name is already taken.
-- Before sending anything, the client checks that the pipe's server process runs as the same user.
+- Windows opened as administrator get their own host. A normal program must never reach an administrator shell through the pipe.
+- Both sides check that the other process runs as the same user at the same privilege level before exchanging anything.
 - Reads and writes never block the window. A client that stops reading is disconnected once its queue is full; its shells keep running.
 
 `pkg/pipe` holds the Windows binding and knows nothing about terminals.
