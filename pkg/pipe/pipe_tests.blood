@@ -647,7 +647,7 @@ test "server never goes deaf after burst of clients connecting and closing immed
         // 2. Also simulate an unarmed server state directly (neither in_flight nor ready):
         //    WaitSet.add_server must report Ready so the loop wakes and try_accept re-arms.
         if server.accept_in_flight {
-            win_cancel_and_wait(server.h_pending, mut server.accept_ov, server.h_accept_ev)
+            win_cancel_and_wait(server.h_pending, server.accept_ov_ptr, server.h_accept_ev)
             server.accept_in_flight = false
             server.accept_ready = false
         }
@@ -801,5 +801,131 @@ test "spawn_detached requires an absolute existing file, handles job breakaway, 
         }
         assert saw_eof
         assert pid_is_running(inh_child_pid)
+    }
+}
+
+test "WakeEvent signals and resets WaitSet cleanly via raw handle" {
+    if !is_windows() { return }
+    provide { Sys } {
+        let wake: WakeEvent = WakeEvent.new()?
+        defer WakeEvent.close(move wake)
+        let raw_h: u64 = wake.raw_handle()
+        assert raw_h != 0u64
+
+        // Unsignaled event times out cleanly.
+        let w: WaitSet = WaitSet.new()
+        w.add_wake_handle(raw_h)
+        assert w.wait(std.time.millis(15i64))? == .TimedOut
+
+        // Signal via raw handle wakes WaitSet immediately.
+        signal_raw_wake(raw_h)
+        w.clear()
+        w.add_wake_handle(raw_h)
+        assert w.wait(std.time.millis(0i64))? == .Ready
+
+        // Manual-reset stays signaled until reset_raw_wake, then times out again.
+        w.clear()
+        w.add_wake_handle(raw_h)
+        assert w.wait(std.time.millis(0i64))? == .Ready
+        reset_raw_wake(raw_h)
+        w.clear()
+        w.add_wake_handle(raw_h)
+        assert w.wait(std.time.millis(15i64))? == .TimedOut
+    }
+}
+
+priv enum MvConnEnum {
+    Got { conn: Conn, extra: Vec<u8>, pid: u32 },
+    Nope,
+}
+
+priv struct MvConnStruct {
+    conn: Conn,
+    extra: Vec<u8>,
+    pid: u32,
+}
+
+priv enum MvSrvEnum {
+    Got { srv: Server, extra: Vec<u8> },
+    Nope,
+}
+
+priv struct MvSrvStruct {
+    srv: Server,
+    extra: Vec<u8>,
+}
+
+priv fn mv_wrap_conn_enum(move c: Conn) -> MvConnEnum {
+    let pid: u32 = c.peer_pid()
+    .Got { conn: move c, extra: [1u8, 2u8], pid }
+}
+
+priv fn mv_wrap_conn_struct(move c: Conn) -> MvConnStruct {
+    let pid: u32 = c.peer_pid()
+    MvConnStruct { conn: move c, extra: [3u8, 4u8], pid }
+}
+
+priv fn mv_wrap_srv_enum(move s: Server) -> MvSrvEnum {
+    .Got { srv: move s, extra: [5u8, 6u8] }
+}
+
+priv fn mv_wrap_srv_struct(move s: Server) -> MvSrvStruct {
+    MvSrvStruct { srv: move s, extra: [7u8, 8u8] }
+}
+
+priv fn mv_check_roundtrip(mut srv: Server, mut c: Conn) -> str needs { Sys } fails { Error } {
+    for _ in 0u64..200u64 {
+        if srv.try_accept()? is .Some(s) {
+            defer Conn.close(move s)
+            let _ = s.write(b"ping")?
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            for _ in 0u64..100u64 {
+                if c.read(mut buf)? is .Data(_) {
+                    return std.text.from_utf8_lossy(buf.view_of())
+                }
+                Sys.win_sleep(5u32)
+            }
+            return "NOTHING"
+        }
+        Sys.win_sleep(5u32)
+    }
+    "NO CLIENT"
+}
+
+test "mv enum: Conn and Server keep overlapped I/O intact after multi-field enum move" {
+    if !is_windows() { return }
+    provide { Sys } {
+        let name: str = unique_pipe_name("mv-enum")
+        let srv: Server = match mv_wrap_srv_enum(Server.listen(name)?) {
+            .Got { srv: s, extra } => {
+                let _ = extra.len()
+                move s
+            },
+            .Nope => { assert false; Server.listen(name)? },
+        }
+        defer Server.close(move srv)
+        let c: Conn = match mv_wrap_conn_enum(connect(name, std.time.millis(1000i64))?) {
+            .Got { conn: x, extra, .. } => {
+                let _ = extra.len()
+                move x
+            },
+            .Nope => { assert false; connect(name, std.time.millis(1000i64))? },
+        }
+        defer Conn.close(move c)
+        assert mv_check_roundtrip(mut srv, mut c)? == "ping"
+    }
+}
+
+test "mv struct: Conn and Server keep overlapped I/O intact after struct move" {
+    if !is_windows() { return }
+    provide { Sys } {
+        let name: str = unique_pipe_name("mv-struct")
+        let MvSrvStruct { srv, extra: se } = mv_wrap_srv_struct(Server.listen(name)?)
+        let _ = se.len()
+        defer Server.close(move srv)
+        let MvConnStruct { conn: c, extra: ce, .. } = mv_wrap_conn_struct(connect(name, std.time.millis(1000i64))?)
+        let _ = ce.len()
+        defer Conn.close(move c)
+        assert mv_check_roundtrip(mut srv, mut c)? == "ping"
     }
 }

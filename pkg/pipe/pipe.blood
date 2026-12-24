@@ -143,7 +143,7 @@ pub shareable extern service Sys {
     @target(os = "windows")
     priv fn win_connect_named_pipe(
         h_pipe: u64,
-        @ptr mut overlapped: [u64],
+        overlapped: Option<WinPtr>,
     ) -> i32 = "ConnectNamedPipe";
     @target(os = "windows")
     priv fn win_disconnect_named_pipe(h_pipe: u64) -> i32 = "DisconnectNamedPipe";
@@ -169,30 +169,30 @@ pub shareable extern service Sys {
     @target(os = "windows")
     priv fn win_read_file(
         handle: Option<WinPtr>,
-        @ptr mut buf: [u8],
+        buf: Option<WinPtr>,
         to_read: u32,
         mut bytes_read: Option<WinU32Out>,
-        @ptr mut overlapped: [u64],
+        overlapped: Option<WinPtr>,
     ) -> i32 = "ReadFile";
     @target(os = "windows")
     priv fn win_write_file(
         handle: Option<WinPtr>,
-        @ptr buf: [u8],
+        buf: Option<WinPtr>,
         to_write: u32,
         mut bytes_written: Option<WinU32Out>,
-        @ptr mut overlapped: [u64],
+        overlapped: Option<WinPtr>,
     ) -> i32 = "WriteFile";
     @target(os = "windows")
     priv fn win_get_overlapped_result(
         h_file: u64,
-        @ptr mut overlapped: [u64],
+        overlapped: Option<WinPtr>,
         mut transferred: u32,
         wait: i32,
     ) -> i32 = "GetOverlappedResult";
     @target(os = "windows")
     priv fn win_cancel_io_ex(
         h_file: u64,
-        @ptr mut overlapped: [u64],
+        overlapped: Option<WinPtr>,
     ) -> i32 = "CancelIoEx";
     @target(os = "windows")
     priv fn win_open_process(desired_access: u32, inherit_handle: i32, process_id: u32) -> u64 = "OpenProcess";
@@ -231,6 +231,16 @@ pub shareable extern service Sys {
         mut kernel: u64,
         mut user: u64,
     ) -> i32 = "GetProcessTimes";
+    @target(os = "windows")
+    priv fn win_get_process_heap() -> u64 = "GetProcessHeap";
+    @target(os = "windows")
+    priv fn win_heap_alloc(h_heap: u64, flags: u32, bytes: u64) -> Option<WinPtr> = "HeapAlloc";
+    @target(os = "windows")
+    priv fn win_heap_free(h_heap: u64, flags: u32, mem: Option<WinPtr>) -> i32 = "HeapFree";
+    @target(os = "windows")
+    priv fn win_copy_to_raw(dst: Option<WinPtr>, @ptr src: [u8], len: u64) -> Option<WinPtr> = "memcpy";
+    @target(os = "windows")
+    priv fn win_copy_from_raw(@ptr mut dst: [u8], src: Option<WinPtr>, len: u64) -> Option<WinPtr> = "memmove";
     @target(os = "windows")
     priv fn win_local_free(mem: u64) -> u64 = "LocalFree";
     @target(os = "windows")
@@ -329,7 +339,7 @@ pub struct Server {
     priv sd: u64,
     priv h_pending: u64,
     priv h_accept_ev: u64,
-    priv accept_ov: Vec<u64>,
+    priv accept_ov_ptr: u64,
     priv accept_in_flight: bool,
     priv accept_ready: bool,
     priv write_cap: u64,
@@ -344,16 +354,13 @@ pub struct Conn {
     priv peer_pid: u32,
     priv h_read_ev: u64,
     priv h_write_ev: u64,
-    priv read_ov: Vec<u64>,
-    priv read_buf: Vec<u8>,
+    priv io_mem: u64,
     priv read_pos: u64,
     priv read_end: u64,
     priv read_in_flight: bool,
     priv peer_closed: bool,
     priv eof_reported: bool,
     priv pending_read_err: u32,
-    priv write_ov: Vec<u64>,
-    priv write_buf: Vec<u8>,
     priv write_buf_off: u64,
     priv write_buf_end: u64,
     priv write_in_flight: bool,
@@ -532,6 +539,52 @@ pub fn WaitSet.add_conn(mut w: WaitSet, c: Conn) {
         } else if c.pending_len() > 0u64 {
             w.ready_now = true
         }
+    }
+}
+
+/// Manual-reset Windows event handle that wakes a `WaitSet` from another thread.
+/// Must be consumed via `WakeEvent.close(move e)` after no thread is waiting on or signaling it.
+pub struct WakeEvent {
+    priv guard: PipeGuard,
+    priv h_event: u64,
+}
+
+/// Creates a manual-reset non-inheritable wake event. Fails `Error.Unsupported` off Windows.
+pub fn WakeEvent.new() -> WakeEvent needs { Sys } fails { Error } {
+    if std.os.target_os() != 2u8 {
+        fail .Unsupported
+    }
+    win_wake_event_new()?
+}
+
+/// Returns the raw OS event handle for cross-thread `signal_raw_wake` / `reset_raw_wake` /
+/// `WaitSet.add_wake_handle`.
+pub fn WakeEvent.raw_handle(e: WakeEvent) -> u64 { e.h_event }
+
+/// Closes the underlying OS event handle.
+pub fn WakeEvent.close(move e: WakeEvent) needs { Sys } {
+    win_close_handle_quiet(e.h_event)
+    pipe_guard_close(move e.guard)
+}
+
+/// Signals a raw event handle obtained from `WakeEvent.raw_handle`.
+pub fn signal_raw_wake(h_event: u64) needs { Sys } {
+    if std.os.target_os() == 2u8 && win_handle_valid(h_event) {
+        let _ = Sys.win_set_event(h_event)
+    }
+}
+
+/// Resets a raw event handle obtained from `WakeEvent.raw_handle`.
+pub fn reset_raw_wake(h_event: u64) needs { Sys } {
+    if std.os.target_os() == 2u8 && win_handle_valid(h_event) {
+        let _ = Sys.win_reset_event(h_event)
+    }
+}
+
+/// Registers a raw wake event handle so `wait` wakes when `signal_raw_wake` is called.
+pub fn WaitSet.add_wake_handle(mut w: WaitSet, h_event: u64) {
+    if win_handle_valid(h_event) {
+        w.handles.push(h_event)
     }
 }
 

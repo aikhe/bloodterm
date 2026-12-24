@@ -2,17 +2,18 @@
 /// (`std.os.target_os() == 2u8`).
 ///
 /// Overlapped memory safety invariant:
-/// - `Server.accept_ov`, `Conn.read_ov`, `Conn.read_buf`, `Conn.write_ov`, and `Conn.write_buf`
-///   are fixed-size heap-backed `Vec`s allocated once at handle creation and never resized,
-///   cleared, or reallocated. Moving `Server` or `Conn` moves only the 24-byte `Vec` header; the
-///   heap backing pointer passed to Win32 never changes.
+/// - Blood values (including `Vec` buffers) can be relocated when moved out of multi-field enum
+///   payloads or structs. Every buffer whose address is held by the Windows kernel during an
+///   in-flight overlapped operation (`Server.accept_ov_ptr`, and `Conn.io_mem` holding `read_ov`,
+///   `write_ov`, `read_buf`, and `write_buf`) is therefore allocated on the Win32 process heap
+///   (`HeapAlloc`) and tracked as a plain `u64` address that never moves regardless of how
+///   `Server` or `Conn` is moved.
 /// - Resizable `Conn.write_queue` is never passed directly to `WriteFile`; chunks are copied into
-///   pinned `Conn.write_buf` only while `write_in_flight == false`.
+///   the Win32-heap `write_buf` region only while `write_in_flight == false`.
 /// - `Server` and `Conn` are structurally linear via `PipeGuard`, so every handle must be closed
 ///   through `Server.close` / `Conn.close`. Both cancel every in-flight IRP (`CancelIoEx`), wait
 ///   synchronously for kernel completion (`GetOverlappedResult(..., TRUE)` plus confirming
-///   `OVERLAPPED.Internal != STATUS_PENDING`), close OS handles, and pin the `Vec`s alive past
-///   the calls before returning.
+///   `OVERLAPPED.Internal != STATUS_PENDING`), close OS handles, and only then call `HeapFree`.
 namespace pipe
 
 /// Non-null Win32 pointer/handle crossing `Sys` as LLVM `ptr`, matching `std.rt.WinPtr`.
@@ -82,8 +83,13 @@ priv const WIN_SECURITY_IDENTIFICATION: u32 = 0x0001_0000u32
 
 priv const WIN_HANDLE_FLAG_INHERIT: u32 = 0x0000_0001u32
 priv const WIN_SA_BYTES: u64 = 24u64
-priv const WIN_OVERLAPPED_U64S: u64 = 4u64
-priv const WIN_OVERLAPPED_HEVENT_IDX: u64 = 3u64
+priv const WIN_HEAP_ZERO_MEMORY: u32 = 0x0000_0008u32
+priv const WIN_OVERLAPPED_BYTES: u64 = 32u64
+priv const WIN_OFF_READ_OV: u64 = 0u64
+priv const WIN_OFF_WRITE_OV: u64 = 32u64
+priv const WIN_OFF_READ_BUF: u64 = 64u64
+priv const WIN_OFF_WRITE_BUF: u64 = 64u64 + WIN_IO_CHUNK
+priv const WIN_CONN_IO_BYTES: u64 = 64u64 + WIN_IO_CHUNK + WIN_IO_CHUNK
 priv const WIN_STATUS_PENDING: u64 = 0x0000_0103u64
 
 priv const WIN_WAIT_OBJECT_0: u32 = 0u32
@@ -256,11 +262,63 @@ priv fn win_is_pipe_closed_err(gle: u32) -> bool {
         || gle == WIN_ERROR_PIPE_NOT_CONNECTED
 }
 
-priv fn win_fill_overlapped(mut ov: Vec<u64>, h_event: u64) {
-    ov[0] = 0u64
-    ov[1] = 0u64
-    ov[2] = 0u64
-    ov[WIN_OVERLAPPED_HEVENT_IDX] = h_event
+priv fn win_heap_alloc_zero(bytes: u64) -> u64 needs { Sys } fails { Error } {
+    if std.os.target_os() != 2u8 {
+        fail .Unsupported
+    }
+    let h_heap: u64 = Sys.win_get_process_heap()
+    if h_heap == 0u64 {
+        fail win_last_err("GetProcessHeap")
+    }
+    let addr: u64 = win_ptr_raw(Sys.win_heap_alloc(h_heap, WIN_HEAP_ZERO_MEMORY, bytes))
+    if addr == 0u64 {
+        fail win_os_err(8u32, "HeapAlloc")
+    }
+    addr
+}
+
+priv fn win_heap_free_quiet(addr: u64) needs { Sys } {
+    if std.os.target_os() == 2u8 && addr != 0u64 {
+        let h_heap: u64 = Sys.win_get_process_heap()
+        if h_heap != 0u64 {
+            let _ = Sys.win_heap_free(h_heap, 0u32, win_opt_ptr(addr))
+        }
+    }
+}
+
+priv fn win_fill_overlapped_raw(ov_addr: u64, h_event: u64) needs { Sys } {
+    if std.os.target_os() != 2u8 || ov_addr == 0u64 {
+        return
+    }
+    let raw: [u8; 32] = [0u8; 32]
+    raw[24] = (h_event & 0xFFu64).to_u8()
+    raw[25] = ((h_event >> 8u64) & 0xFFu64).to_u8()
+    raw[26] = ((h_event >> 16u64) & 0xFFu64).to_u8()
+    raw[27] = ((h_event >> 24u64) & 0xFFu64).to_u8()
+    raw[28] = ((h_event >> 32u64) & 0xFFu64).to_u8()
+    raw[29] = ((h_event >> 40u64) & 0xFFu64).to_u8()
+    raw[30] = ((h_event >> 48u64) & 0xFFu64).to_u8()
+    raw[31] = ((h_event >> 56u64) & 0xFFu64).to_u8()
+    let _ = Sys.win_copy_to_raw(win_opt_ptr(ov_addr), raw[0u64..32u64], WIN_OVERLAPPED_BYTES)
+}
+
+priv fn win_read_ov_internal(ov_addr: u64) -> u64 needs { Sys } {
+    if std.os.target_os() != 2u8 || ov_addr == 0u64 {
+        return 0u64
+    }
+    let raw: Vec<u8> = Vec.filled<u8>(8u64, 0u8)
+    {
+        let dst: [u8] = raw.slice_mut(0u64, 8u64)
+        let _ = Sys.win_copy_from_raw(mut dst, win_opt_ptr(ov_addr), 8u64)
+    }
+    raw[0].to_u64()
+        | (raw[1].to_u64() << 8u64)
+        | (raw[2].to_u64() << 16u64)
+        | (raw[3].to_u64() << 24u64)
+        | (raw[4].to_u64() << 32u64)
+        | (raw[5].to_u64() << 40u64)
+        | (raw[6].to_u64() << 48u64)
+        | (raw[7].to_u64() << 56u64)
 }
 
 priv fn win_queue_len(queue: std.bytes.Bytes, off: u64) -> u64 {
@@ -771,33 +829,26 @@ priv fn win_pipe_security_only_current_user(h_pipe: u64) -> bool needs { Sys } {
 // ---------------------------------------------------------------------------
 
 /// Cancels a single in-flight overlapped operation on `h_pipe` and blocks until the kernel
-/// finishes the IRP (either aborted, broken, or completed), guaranteeing neither `ov` nor the
+/// finishes the IRP (either aborted, broken, or completed), guaranteeing neither `ov_addr` nor the
 /// associated I/O buffer will ever be touched again after return.
-priv fn win_cancel_and_wait(h_pipe: u64, mut ov: Vec<u64>, h_event: u64) needs { Sys } {
-    if std.os.target_os() != 2u8 || !win_handle_valid(h_pipe) {
+priv fn win_cancel_and_wait(h_pipe: u64, ov_addr: u64, h_event: u64) needs { Sys } {
+    if std.os.target_os() != 2u8 || !win_handle_valid(h_pipe) || ov_addr == 0u64 {
         return
     }
-    {
-        let ov_s: [u64] = ov.slice_mut(0u64, WIN_OVERLAPPED_U64S)
-        let _ = Sys.win_cancel_io_ex(h_pipe, mut ov_s)
-    }
+    let ov_ptr: Option<WinPtr> = win_opt_ptr(ov_addr)
+    let _ = Sys.win_cancel_io_ex(h_pipe, ov_ptr)
     let transferred: u32 = 0u32
-    {
-        let ov_s: [u64] = ov.slice_mut(0u64, WIN_OVERLAPPED_U64S)
-        let _ = Sys.win_get_overlapped_result(h_pipe, mut ov_s, mut transferred, 1i32)
-    }
+    let _ = Sys.win_get_overlapped_result(h_pipe, ov_ptr, mut transferred, 1i32)
     // Belt-and-suspenders: if OVERLAPPED.Internal still reads STATUS_PENDING, wait on h_event.
     if win_handle_valid(h_event) {
         for _ in 0u64..WIN_CANCEL_WAIT_MAX_ITERS {
-            if ov[0] != WIN_STATUS_PENDING {
+            if win_read_ov_internal(ov_addr) != WIN_STATUS_PENDING {
                 break
             }
             let _ = Sys.win_wait_for_single_object(h_event, WIN_CANCEL_WAIT_SLICE_MS)
-            let ov_s: [u64] = ov.slice_mut(0u64, WIN_OVERLAPPED_U64S)
-            let _ = Sys.win_get_overlapped_result(h_pipe, mut ov_s, mut transferred, 0i32)
+            let _ = Sys.win_get_overlapped_result(h_pipe, ov_ptr, mut transferred, 0i32)
         }
     }
-    let _keep: u64 = ov.len()
 }
 
 // ---------------------------------------------------------------------------
@@ -844,7 +895,7 @@ priv fn win_create_pipe_instance(name_u16: [u16], sd: u64, first: bool) -> u64 n
 /// `DisconnectNamedPipe` and retrying up to `WIN_ARM_ACCEPT_RETRIES` times.
 /// Returns `(in_flight, ready_now)`; if retries are exhausted on rapid disconnect storms, returns
 /// `(false, false)` with `h_event` signaled so the next `try_accept` retries without going deaf.
-priv fn win_arm_accept(h_pipe: u64, mut ov: Vec<u64>, h_event: u64) -> (bool, bool) needs { Sys } fails { Error } {
+priv fn win_arm_accept(h_pipe: u64, ov_addr: u64, h_event: u64) -> (bool, bool) needs { Sys } fails { Error } {
     if std.os.target_os() != 2u8 {
         fail .Unsupported
     }
@@ -852,11 +903,8 @@ priv fn win_arm_accept(h_pipe: u64, mut ov: Vec<u64>, h_event: u64) -> (bool, bo
         if Sys.win_reset_event(h_event) == 0i32 {
             fail win_last_err("ResetEvent(accept)")
         }
-        win_fill_overlapped(mut ov, h_event)
-        let ok: i32 = {
-            let ov_s: [u64] = ov.slice_mut(0u64, WIN_OVERLAPPED_U64S)
-            Sys.win_connect_named_pipe(h_pipe, mut ov_s)
-        }
+        win_fill_overlapped_raw(ov_addr, h_event)
+        let ok: i32 = Sys.win_connect_named_pipe(h_pipe, win_opt_ptr(ov_addr))
         if ok != 0i32 {
             let _ = Sys.win_set_event(h_event)
             return (false, true)
@@ -887,23 +935,24 @@ priv fn win_server_listen(name: str) -> Server needs { Sys } fails { Error } {
     let sd: u64 = win_alloc_user_only_sd()?
     let h_pending: u64 = 0u64
     let h_accept_ev: u64 = 0u64
-    let accept_ov: Vec<u64> = [0u64, 0u64, 0u64, 0u64]
+    let accept_ov_ptr: u64 = 0u64
     let armed: bool = false
     errdefer {
         if armed && win_handle_valid(h_pending) {
-            win_cancel_and_wait(h_pending, mut accept_ov, h_accept_ev)
+            win_cancel_and_wait(h_pending, accept_ov_ptr, h_accept_ev)
         }
         win_close_handle_quiet(h_pending)
         win_close_handle_quiet(h_accept_ev)
+        win_heap_free_quiet(accept_ov_ptr)
         win_local_free_quiet(sd)
-        let _keep_d: u64 = accept_ov.len()
     }
+    accept_ov_ptr = win_heap_alloc_zero(WIN_OVERLAPPED_BYTES)?
     h_pending = win_create_pipe_instance(name_u16.view_of(), sd, true)?
     h_accept_ev = Sys.win_create_event_w(.None, 1i32, 0i32, .None)
     if !win_handle_valid(h_accept_ev) {
         fail win_last_err("CreateEventW(accept)")
     }
-    let (in_flight, ready): (bool, bool) = win_arm_accept(h_pending, mut accept_ov, h_accept_ev)?
+    let (in_flight, ready): (bool, bool) = win_arm_accept(h_pending, accept_ov_ptr, h_accept_ev)?
     armed = in_flight
 
     Server {
@@ -913,7 +962,7 @@ priv fn win_server_listen(name: str) -> Server needs { Sys } fails { Error } {
         sd,
         h_pending,
         h_accept_ev,
-        accept_ov,
+        accept_ov_ptr,
         accept_in_flight: in_flight,
         accept_ready: ready,
         write_cap: DEFAULT_WRITE_CAP,
@@ -926,16 +975,13 @@ priv fn win_server_try_accept(mut s: Server) -> Option<Conn> needs { Sys } fails
     }
     // Re-arm whenever a previous re-arm left the listener neither in-flight nor ready.
     if !s.accept_in_flight && !s.accept_ready {
-        let (in_flight, ready): (bool, bool) = win_arm_accept(s.h_pending, mut s.accept_ov, s.h_accept_ev)?
+        let (in_flight, ready): (bool, bool) = win_arm_accept(s.h_pending, s.accept_ov_ptr, s.h_accept_ev)?
         s.accept_in_flight = in_flight
         s.accept_ready = ready
     }
     if s.accept_in_flight {
         let dummy: u32 = 0u32
-        let ok: i32 = {
-            let ov_s: [u64] = s.accept_ov.slice_mut(0u64, WIN_OVERLAPPED_U64S)
-            Sys.win_get_overlapped_result(s.h_pending, mut ov_s, mut dummy, 0i32)
-        }
+        let ok: i32 = Sys.win_get_overlapped_result(s.h_pending, win_opt_ptr(s.accept_ov_ptr), mut dummy, 0i32)
         if ok != 0i32 {
             s.accept_in_flight = false
             s.accept_ready = true
@@ -948,7 +994,7 @@ priv fn win_server_try_accept(mut s: Server) -> Option<Conn> needs { Sys } fails
             if win_is_pipe_closed_err(gle) {
                 // Client disconnected before accept completed; recycle this instance and re-arm.
                 let _ = Sys.win_disconnect_named_pipe(s.h_pending)
-                let (in_flight, ready): (bool, bool) = win_arm_accept(s.h_pending, mut s.accept_ov, s.h_accept_ev)?
+                let (in_flight, ready): (bool, bool) = win_arm_accept(s.h_pending, s.accept_ov_ptr, s.h_accept_ev)?
                 s.accept_in_flight = in_flight
                 s.accept_ready = ready
                 if !s.accept_ready {
@@ -977,7 +1023,7 @@ priv fn win_server_try_accept(mut s: Server) -> Option<Conn> needs { Sys } fails
     // Never drop the already-accepted client if re-arming the replacement instance fails; leave the
     // server unarmed so WaitSet.add_server reports ready and the next try_accept retries re-arming.
     let arm_res: Result<(bool, bool), Error> = try {
-        win_arm_accept(s.h_pending, mut s.accept_ov, s.h_accept_ev)?
+        win_arm_accept(s.h_pending, s.accept_ov_ptr, s.h_accept_ev)?
     }
     match arm_res {
         .Ok((in_flight, ready)) => {
@@ -1004,13 +1050,14 @@ priv fn win_server_try_accept(mut s: Server) -> Option<Conn> needs { Sys } fails
 priv fn win_server_close(move s: Server) needs { Sys } {
     if std.os.target_os() == 2u8 {
         if s.accept_in_flight && win_handle_valid(s.h_pending) {
-            win_cancel_and_wait(s.h_pending, mut s.accept_ov, s.h_accept_ev)
+            win_cancel_and_wait(s.h_pending, s.accept_ov_ptr, s.h_accept_ev)
         }
         win_close_handle_quiet(s.h_pending)
         win_close_handle_quiet(s.h_accept_ev)
+        win_heap_free_quiet(s.accept_ov_ptr)
         win_local_free_quiet(s.sd)
     }
-    let _keep: u64 = s.accept_ov.len() + s.name_u16.len()
+    let _keep: u64 = s.name_u16.len()
     pipe_guard_close(move s.guard)
 }
 
@@ -1099,10 +1146,12 @@ priv fn win_conn_from_handle(
     }
     let h_read_ev: u64 = 0u64
     let h_write_ev: u64 = 0u64
+    let io_mem: u64 = 0u64
     let keep_pipe: u64 = h_pipe
     defer {
         win_close_handle_quiet(h_read_ev)
         win_close_handle_quiet(h_write_ev)
+        win_heap_free_quiet(io_mem)
         win_close_handle_quiet(keep_pipe)
     }
     h_read_ev = Sys.win_create_event_w(.None, 1i32, 0i32, .None)
@@ -1113,10 +1162,13 @@ priv fn win_conn_from_handle(
     if !win_handle_valid(h_write_ev) {
         fail win_last_err("CreateEventW(write)")
     }
+    io_mem = win_heap_alloc_zero(WIN_CONN_IO_BYTES)?
     let out_read_ev: u64 = h_read_ev
     let out_write_ev: u64 = h_write_ev
+    let out_io_mem: u64 = io_mem
     h_read_ev = 0u64
     h_write_ev = 0u64
+    io_mem = 0u64
     keep_pipe = 0u64
 
     let c: Conn = Conn {
@@ -1126,16 +1178,13 @@ priv fn win_conn_from_handle(
         peer_pid,
         h_read_ev: out_read_ev,
         h_write_ev: out_write_ev,
-        read_ov: [0u64, 0u64, 0u64, out_read_ev],
-        read_buf: Vec.filled<u8>(WIN_IO_CHUNK, 0u8),
+        io_mem: out_io_mem,
         read_pos: 0u64,
         read_end: 0u64,
         read_in_flight: false,
         peer_closed: false,
         eof_reported: false,
         pending_read_err: 0u32,
-        write_ov: [0u64, 0u64, 0u64, out_write_ev],
-        write_buf: Vec.filled<u8>(WIN_IO_CHUNK, 0u8),
         write_buf_off: 0u64,
         write_buf_end: 0u64,
         write_in_flight: false,
@@ -1148,9 +1197,9 @@ priv fn win_conn_from_handle(
     c
 }
 
-/// Issues an overlapped `ReadFile` into `c.read_buf` whenever no read is in flight, no staged
-/// bytes remain, and EOF has not been seen. Never loses previously read bytes; any non-EOF error
-/// is recorded in `c.pending_read_err` for the next `Conn.read`.
+/// Issues an overlapped `ReadFile` into the Win32-heap `read_buf` whenever no read is in flight,
+/// no staged bytes remain, and EOF has not been seen. Never loses previously read bytes; any
+/// non-EOF error is recorded in `c.pending_read_err` for the next `Conn.read`.
 priv fn win_conn_arm_read(mut c: Conn) needs { Sys } {
     if std.os.target_os() != 2u8 {
         return
@@ -1158,26 +1207,21 @@ priv fn win_conn_arm_read(mut c: Conn) needs { Sys } {
     if c.read_in_flight || c.read_pos < c.read_end || c.peer_closed || c.pending_read_err != 0u32 {
         return
     }
+    let ov_addr: u64 = c.io_mem + WIN_OFF_READ_OV
+    let buf_addr: u64 = c.io_mem + WIN_OFF_READ_BUF
     let _ = Sys.win_reset_event(c.h_read_ev)
-    win_fill_overlapped(mut c.read_ov, c.h_read_ev)
+    win_fill_overlapped_raw(ov_addr, c.h_read_ev)
     let none_out: Option<WinU32Out> = .None
-    let ok: i32 = {
-        let buf_s: [u8] = c.read_buf.slice_mut(0u64, WIN_IO_CHUNK)
-        let ov_s: [u64] = c.read_ov.slice_mut(0u64, WIN_OVERLAPPED_U64S)
-        Sys.win_read_file(
-            win_opt_ptr(c.h_pipe),
-            mut buf_s,
-            WIN_IO_CHUNK.to_u32(),
-            mut none_out,
-            mut ov_s,
-        )
-    }
+    let ok: i32 = Sys.win_read_file(
+        win_opt_ptr(c.h_pipe),
+        win_opt_ptr(buf_addr),
+        WIN_IO_CHUNK.to_u32(),
+        mut none_out,
+        win_opt_ptr(ov_addr),
+    )
     if ok != 0i32 {
         let transferred: u32 = 0u32
-        let gor_ok: i32 = {
-            let ov_s: [u64] = c.read_ov.slice_mut(0u64, WIN_OVERLAPPED_U64S)
-            Sys.win_get_overlapped_result(c.h_pipe, mut ov_s, mut transferred, 1i32)
-        }
+        let gor_ok: i32 = Sys.win_get_overlapped_result(c.h_pipe, win_opt_ptr(ov_addr), mut transferred, 1i32)
         if gor_ok != 0i32 {
             if transferred > 0u32 {
                 c.read_pos = 0u64
@@ -1208,17 +1252,32 @@ priv fn win_conn_arm_read(mut c: Conn) needs { Sys } {
     }
 }
 
+priv fn win_conn_copy_staged_read(mut c: Conn, mut into: std.bytes.Bytes) -> u64 needs { Sys } {
+    let n: u64 = c.read_end - c.read_pos
+    let start: u64 = into.len()
+    into.resize(start + n, 0u8)
+    let src_addr: u64 = c.io_mem + WIN_OFF_READ_BUF + c.read_pos
+    {
+        let dst: [u8] = into.slice_mut(start, start + n)
+        let _ = Sys.win_copy_from_raw(mut dst, win_opt_ptr(src_addr), n)
+    }
+    c.read_pos = 0u64
+    c.read_end = 0u64
+    if !c.peer_closed {
+        win_conn_arm_read(mut c)
+    }
+    n
+}
+
 priv fn win_conn_read(mut c: Conn, mut into: std.bytes.Bytes) -> ReadStatus needs { Sys } fails { Error } {
     if std.os.target_os() != 2u8 {
         fail .Unsupported
     }
+    let ov_addr: u64 = c.io_mem + WIN_OFF_READ_OV
     // 1. Reap in-flight overlapped read if complete.
     if c.read_in_flight {
         let transferred: u32 = 0u32
-        let ok: i32 = {
-            let ov_s: [u64] = c.read_ov.slice_mut(0u64, WIN_OVERLAPPED_U64S)
-            Sys.win_get_overlapped_result(c.h_pipe, mut ov_s, mut transferred, 0i32)
-        }
+        let ok: i32 = Sys.win_get_overlapped_result(c.h_pipe, win_opt_ptr(ov_addr), mut transferred, 0i32)
         if ok != 0i32 {
             c.read_in_flight = false
             if transferred > 0u32 {
@@ -1244,14 +1303,7 @@ priv fn win_conn_read(mut c: Conn, mut into: std.bytes.Bytes) -> ReadStatus need
 
     // 2. Deliver any staged bytes before reporting EOF or deferred errors.
     if c.read_pos < c.read_end {
-        let n: u64 = c.read_end - c.read_pos
-        into.push_bytes(c.read_buf.view_of()[c.read_pos..c.read_end])
-        c.read_pos = 0u64
-        c.read_end = 0u64
-        if !c.peer_closed {
-            win_conn_arm_read(mut c)
-        }
-        return .Data(n)
+        return .Data(win_conn_copy_staged_read(mut c, mut into))
     }
 
     // 3. Surface any deferred error from a previous re-arm.
@@ -1272,14 +1324,7 @@ priv fn win_conn_read(mut c: Conn, mut into: std.bytes.Bytes) -> ReadStatus need
     // 5. Fallback: arm a read if none was active, and check if it completed synchronously.
     win_conn_arm_read(mut c)
     if c.read_pos < c.read_end {
-        let n: u64 = c.read_end - c.read_pos
-        into.push_bytes(c.read_buf.view_of()[c.read_pos..c.read_end])
-        c.read_pos = 0u64
-        c.read_end = 0u64
-        if !c.peer_closed {
-            win_conn_arm_read(mut c)
-        }
-        return .Data(n)
+        return .Data(win_conn_copy_staged_read(mut c, mut into))
     }
     if c.pending_read_err != 0u32 {
         let gle: u32 = c.pending_read_err
@@ -1308,8 +1353,8 @@ priv fn win_conn_clear_write_state(mut c: Conn) needs { Sys } {
 }
 
 /// Reaps a completed in-flight overlapped write (non-blocking) and submits further chunks from
-/// `c.write_buf` / `c.write_queue` until either empty or `ERROR_IO_PENDING`. Handles partial
-/// byte-mode writes cleanly.
+/// the Win32-heap `write_buf` / `write_queue` until either empty or `ERROR_IO_PENDING`. Handles
+/// partial byte-mode writes cleanly.
 priv fn win_conn_pump_write(mut c: Conn) needs { Sys } fails { Error } {
     if std.os.target_os() != 2u8 {
         fail .Unsupported
@@ -1317,12 +1362,11 @@ priv fn win_conn_pump_write(mut c: Conn) needs { Sys } fails { Error } {
     if c.write_closed {
         fail .Closed
     }
+    let ov_addr: u64 = c.io_mem + WIN_OFF_WRITE_OV
+    let wbuf_addr: u64 = c.io_mem + WIN_OFF_WRITE_BUF
     if c.write_in_flight {
         let transferred: u32 = 0u32
-        let ok: i32 = {
-            let ov_s: [u64] = c.write_ov.slice_mut(0u64, WIN_OVERLAPPED_U64S)
-            Sys.win_get_overlapped_result(c.h_pipe, mut ov_s, mut transferred, 0i32)
-        }
+        let ok: i32 = Sys.win_get_overlapped_result(c.h_pipe, win_opt_ptr(ov_addr), mut transferred, 0i32)
         if ok == 0i32 {
             let gle: u32 = Sys.win_get_last_error()
             if gle == WIN_ERROR_IO_INCOMPLETE {
@@ -1346,57 +1390,42 @@ priv fn win_conn_pump_write(mut c: Conn) needs { Sys } fails { Error } {
 
     let none_out: Option<WinU32Out> = .None
     loop {
-        // Shift any unwritten partial-write tail to the front of pinned `write_buf`.
-        if c.write_buf_off > 0u64 && c.write_buf_off < c.write_buf_end {
-            let rem: u64 = c.write_buf_end - c.write_buf_off
-            for i in 0u64..rem {
-                c.write_buf[i] = c.write_buf[c.write_buf_off + i]
-            }
-            c.write_buf_off = 0u64
-            c.write_buf_end = rem
-        } else if c.write_buf_off >= c.write_buf_end {
+        if c.write_buf_off >= c.write_buf_end {
             c.write_buf_off = 0u64
             c.write_buf_end = 0u64
         }
-
-        // Top up `write_buf` from `write_queue`.
-        let q_avail: u64 = win_queue_len(c.write_queue, c.write_queue_off)
-        if q_avail > 0u64 && c.write_buf_end < WIN_IO_CHUNK {
-            let room: u64 = WIN_IO_CHUNK - c.write_buf_end
-            let take: u64 = if q_avail < room { q_avail } else { room }
-            let src: [u8] = c.write_queue.view_of()
-            for i in 0u64..take {
-                c.write_buf[c.write_buf_end + i] = src[c.write_queue_off + i]
+        // Refill `write_buf` from `write_queue` only when completely empty (no in-place shift needed).
+        if c.write_buf_end == 0u64 {
+            let q_avail: u64 = win_queue_len(c.write_queue, c.write_queue_off)
+            if q_avail > 0u64 {
+                let take: u64 = if q_avail < WIN_IO_CHUNK { q_avail } else { WIN_IO_CHUNK }
+                let src: [u8] = c.write_queue.view_of()
+                let _ = Sys.win_copy_to_raw(win_opt_ptr(wbuf_addr), src[c.write_queue_off..(c.write_queue_off + take)], take)
+                c.write_buf_off = 0u64
+                c.write_buf_end = take
+                c.write_queue_off += take
+                win_queue_compact(mut c.write_queue, mut c.write_queue_off)
             }
-            c.write_buf_end += take
-            c.write_queue_off += take
-            win_queue_compact(mut c.write_queue, mut c.write_queue_off)
         }
 
-        if c.write_buf_end == 0u64 {
+        if c.write_buf_off >= c.write_buf_end {
             let _ = Sys.win_reset_event(c.h_write_ev)
             break
         }
 
         let _ = Sys.win_reset_event(c.h_write_ev)
-        win_fill_overlapped(mut c.write_ov, c.h_write_ev)
-        let to_write: u64 = c.write_buf_end
-        let ok: i32 = {
-            let ov_s: [u64] = c.write_ov.slice_mut(0u64, WIN_OVERLAPPED_U64S)
-            Sys.win_write_file(
-                win_opt_ptr(c.h_pipe),
-                c.write_buf.view_of()[0u64..to_write],
-                to_write.to_u32(),
-                mut none_out,
-                mut ov_s,
-            )
-        }
+        win_fill_overlapped_raw(ov_addr, c.h_write_ev)
+        let to_write: u64 = c.write_buf_end - c.write_buf_off
+        let ok: i32 = Sys.win_write_file(
+            win_opt_ptr(c.h_pipe),
+            win_opt_ptr(wbuf_addr + c.write_buf_off),
+            to_write.to_u32(),
+            mut none_out,
+            win_opt_ptr(ov_addr),
+        )
         if ok != 0i32 {
             let transferred: u32 = 0u32
-            let gor_ok: i32 = {
-                let ov_s: [u64] = c.write_ov.slice_mut(0u64, WIN_OVERLAPPED_U64S)
-                Sys.win_get_overlapped_result(c.h_pipe, mut ov_s, mut transferred, 1i32)
-            }
+            let gor_ok: i32 = Sys.win_get_overlapped_result(c.h_pipe, win_opt_ptr(ov_addr), mut transferred, 1i32)
             if gor_ok == 0i32 {
                 let gle: u32 = Sys.win_get_last_error()
                 win_conn_clear_write_state(mut c)
@@ -1407,7 +1436,7 @@ priv fn win_conn_pump_write(mut c: Conn) needs { Sys } fails { Error } {
                 win_conn_clear_write_state(mut c)
                 fail .Closed
             }
-            c.write_buf_off = n
+            c.write_buf_off += n
             if c.write_buf_off >= c.write_buf_end {
                 c.write_buf_off = 0u64
                 c.write_buf_end = 0u64
@@ -1450,17 +1479,16 @@ priv fn win_conn_write(mut c: Conn, bytes: [u8]) -> WriteStatus needs { Sys } fa
 priv fn win_conn_close(move c: Conn) needs { Sys } {
     if std.os.target_os() == 2u8 {
         if c.read_in_flight && win_handle_valid(c.h_pipe) {
-            win_cancel_and_wait(c.h_pipe, mut c.read_ov, c.h_read_ev)
+            win_cancel_and_wait(c.h_pipe, c.io_mem + WIN_OFF_READ_OV, c.h_read_ev)
         }
         if c.write_in_flight && win_handle_valid(c.h_pipe) {
-            win_cancel_and_wait(c.h_pipe, mut c.write_ov, c.h_write_ev)
+            win_cancel_and_wait(c.h_pipe, c.io_mem + WIN_OFF_WRITE_OV, c.h_write_ev)
         }
         win_close_handle_quiet(c.h_pipe)
         win_close_handle_quiet(c.h_read_ev)
         win_close_handle_quiet(c.h_write_ev)
+        win_heap_free_quiet(c.io_mem)
     }
-    // Pin overlapped structs and buffers past CancelIoEx, GetOverlappedResult, and CloseHandle.
-    let _keep: u64 = c.read_ov.len() + c.read_buf.len() + c.write_ov.len() + c.write_buf.len()
     pipe_guard_close(move c.guard)
 }
 
@@ -1556,6 +1584,18 @@ priv fn win_wait_set(w: WaitSet, timeout: std.time.Duration) -> WaitOutcome need
     } else {
         fail win_last_err("WaitForMultipleObjects")
     }
+}
+
+priv fn win_wake_event_new() -> WakeEvent needs { Sys } fails { Error } {
+    if std.os.target_os() != 2u8 {
+        fail .Unsupported
+    }
+    let h: u64 = Sys.win_create_event_w(.None, 1i32, 0i32, .None)
+    if !win_handle_valid(h) {
+        fail win_last_err("CreateEventW")
+    }
+    let _ = Sys.win_set_handle_information(h, WIN_HANDLE_FLAG_INHERIT, 0u32)
+    WakeEvent { guard: pipe_guard_open(), h_event: h }
 }
 
 priv fn win_set_current_dir(path: str) -> bool needs { Sys } {
