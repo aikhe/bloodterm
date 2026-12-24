@@ -19,7 +19,7 @@ Package {
     // No C sources of its own: FFI layers come from `pkg/ui/terminal`, `pkg/ui`, `pkg/desktop`,
     // `pkg/pty`, and `std.os.Libc`. `blood_ui_post_event` is bound via a `shareable` service in
     // `main.blood` so the background PTY worker can wake `Window.poll` without sharing `WindowHost`.
-    ffi: Ffi { symbols: ["blood_ui_post_event", "AttachConsole", "_get_osfhandle", "_open", "_dup2"] }
+    ffi: Ffi { symbols: ["blood_ui_post_event", "blood_ui_desktop_use_app_icon", "AttachConsole", "_get_osfhandle", "_open", "_dup2"] }
     batches: [
         Batch { name: "console", include: ["src/console.blood"] }
         Batch { name: "args", include: ["src/args.blood"] }

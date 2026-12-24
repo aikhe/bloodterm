@@ -1,6 +1,7 @@
 # Installs bloodterm for the current user: the app, a Start menu shortcut and the `bloodterm` command.
-#   scripts\install.ps1                          builds first
-#   scripts\install.ps1 -Exe build\bloodterm.exe installs an existing build
+#   scripts\install.ps1                                  builds first
+#   scripts\install.ps1 -Exe build\install\Bloodterm.exe installs an existing build
+# Task Manager shows the name the file was built with, so build it as Bloodterm.exe.
 param(
     [string]$Exe,
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "Programs\bloodterm"),
@@ -8,10 +9,11 @@ param(
     [switch]$SkipPath
 )
 $ErrorActionPreference = "Stop"
+$root = Split-Path $PSScriptRoot
 
 if (-not $Exe) {
-    $root = Split-Path $PSScriptRoot
-    $Exe = Join-Path $root "build\bloodterm-install.exe"
+    $Exe = Join-Path $root "build\install\Bloodterm.exe"
+    New-Item -ItemType Directory -Force (Split-Path $Exe) | Out-Null
     Push-Location $root
     try { blood build --dev bloodterm.main -o $Exe } finally { Pop-Location }
     if ($LASTEXITCODE -ne 0) { throw "The build failed." }
@@ -23,14 +25,43 @@ $subsystem = [BitConverter]::ToInt32($bytes, 0x3C) + 92
 if ($bytes[$subsystem] -notin 2, 3) { throw "$Exe is not a Windows program." }
 $bytes[$subsystem] = 2
 
-# A running bloodterm keeps its file open. Windows allows renaming it, so open shells survive an update.
 $target = Join-Path $InstallDir "bloodterm.exe"
+$new = Join-Path $InstallDir "bloodterm.new.exe"
 New-Item -ItemType Directory -Force $InstallDir | Out-Null
+[IO.File]::WriteAllBytes($new, $bytes)
+
+# Stores the icon in the app. Blood has no option for this either.
+Add-Type -Namespace Bloodterm -Name Resources -MemberDefinition @'
+[DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)]
+public static extern IntPtr BeginUpdateResource(string file, bool deleteExisting);
+[DllImport("kernel32", SetLastError = true)]
+public static extern bool UpdateResource(IntPtr update, IntPtr type, IntPtr name, ushort language, byte[] data, int size);
+[DllImport("kernel32", SetLastError = true)]
+public static extern bool EndUpdateResource(IntPtr update, bool discard);
+'@
+$iconType, $groupType, $language = 3, 14, 1033
+$ico = [IO.File]::ReadAllBytes((Join-Path $root "assets\bloodterm.ico"))
+$count = [BitConverter]::ToUInt16($ico, 4)
+$update = [Bloodterm.Resources]::BeginUpdateResource($new, $false)
+$ok = $update -ne [IntPtr]::Zero
+$group = [Collections.Generic.List[byte]]::new([byte[]]$ico[0..5])
+for ($i = 0; $i -lt $count; $i++) {
+    $entry = 6 + 16 * $i
+    $image = [byte[]]::new([BitConverter]::ToInt32($ico, $entry + 8))
+    [Array]::Copy($ico, [BitConverter]::ToInt32($ico, $entry + 12), $image, 0, $image.Length)
+    $ok = $ok -and [Bloodterm.Resources]::UpdateResource($update, $iconType, $i + 1, $language, $image, $image.Length)
+    $group.AddRange([byte[]]$ico[$entry..($entry + 11)])
+    $group.AddRange([BitConverter]::GetBytes([uint16]($i + 1)))
+}
+$ok = $ok -and [Bloodterm.Resources]::UpdateResource($update, $groupType, 1, $language, $group.ToArray(), $group.Count)
+if (-not ($ok -and [Bloodterm.Resources]::EndUpdateResource($update, $false))) { throw "Could not add the icon." }
+
+# A running bloodterm keeps its file open. Windows allows renaming it, so open shells survive an update.
 Get-ChildItem $InstallDir -Filter "bloodterm.old-*.exe" | Remove-Item -Force -ErrorAction SilentlyContinue
 if (Test-Path -LiteralPath $target) {
     Rename-Item -LiteralPath $target "bloodterm.old-$([guid]::NewGuid().ToString('N')).exe"
 }
-[IO.File]::WriteAllBytes($target, $bytes)
+Rename-Item -LiteralPath $new "bloodterm.exe"
 
 $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $StartMenu "Bloodterm.lnk"))
 $shortcut.TargetPath = $target

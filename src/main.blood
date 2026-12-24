@@ -38,6 +38,8 @@ priv const dm_PTY_POLL_TOKEN: std.sys.Token = std.sys.Token { raw: 1u64 }
 // thread-safe, ABA-guarded `blood_ui_post_event` wake entry directly for the background PTY worker.
 priv shareable extern service DmHostPostSys {
     fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+    @target(os = "windows")
+    fn use_app_icon() = "blood_ui_desktop_use_app_icon"
 }
 
 priv struct DmApp {
@@ -5454,6 +5456,14 @@ priv fn bt_translate_pane_ev(
     )
 }
 
+/// Turns off the keyboard modes that apps such as Neovim ask for. The Windows console drops the key
+/// codes those modes use, so Shift with a letter would type nothing.
+priv fn bt_use_plain_keys(mut pane: ui.terminal.PaneState) {
+    pane.term.modes.modify_other_keys = .Off
+    pane.term.primary.kitty.reset()
+    pane.term.alt.kitty.reset()
+}
+
 priv fn bt_forward_ev_to_pane(
     mut app: BtApp,
     win_id: u64,
@@ -5485,6 +5495,9 @@ priv fn bt_forward_ev_to_pane(
         app.wins[wi].model.panes[pi].state.dirty = false
         app.wins[wi].model.dirty = false
         let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+        if std.os.target() is .Windows {
+            bt_use_plain_keys(mut app.wins[wi].model.panes[pi].state)
+        }
         app.wins[wi].model.panes[pi].state.handle_input(inp, now_ns, mut actions)
         if actions.len() > 0u64 {
             bt_dispatch_pane_actions(mut app, win_id, pane_id, mut actions, mux, now_ns, true, true)
@@ -7386,7 +7399,7 @@ priv fn bt_run_app_inner(
     mut app: BtApp,
     parsed: DmArgs,
     mux: view BtMux,
-) -> u8 needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, ui.terminal.KittyTransferSys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+) -> u8 needs { DmHostPostSys, ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, ui.terminal.KittyTransferSys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     let now0: u64 = std.sys.Clock.now()
     app.last_cfg_poll_ns = now0
     if app.is_demo {
@@ -7400,6 +7413,9 @@ priv fn bt_run_app_inner(
     let .Some(first_id) = bt_open_window_opt(mut app, mux, false, parsed.cols, parsed.rows, init_cwd, init_cmd, false, defer_init_spawn, now0) else {
         dm_write_stderr("bloodterm: failed to open window\n")
         return 1u8
+    }
+    if std.os.target() is .Windows {
+        DmHostPostSys.use_app_icon()
     }
     if bt_find_win_idx(app.wins.view_of(), first_id) is .Some(wi) {
         if !defer_init_spawn && app.initial_cmd.len() > 0u64 && app.wins[wi].model.panes.len() > 0u64 {

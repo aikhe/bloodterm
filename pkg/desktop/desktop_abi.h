@@ -90,6 +90,7 @@ void blood_ui_desktop_result_free(uint64_t token);
 /* Sets (`has_label != 0`) or clears (`has_label == 0` or `label_len == 0`) the dock badge.
  * Off-main-thread calls validate/copy synchronously and return immediately upon queueing on the main queue.
  */
+void blood_ui_desktop_use_app_icon(void);
 int32_t blood_ui_desktop_set_dock_badge(uint32_t has_label, const uint8_t *label, uint64_t label_len);
 
 /* Opens a validated `https://`, `http://`, or `mailto:` URL in the OS handler without a shell.

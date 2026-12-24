@@ -1105,3 +1105,16 @@ test "bt_decode_osc7_cwd decodes Windows OSC 9;9 paths, UNC, spaces, non-ASCII, 
     assert bt_decode_osc7_cwd("C:\\bad\u{0007}path", true, "WORKSTATION") is .None
     assert bt_decode_osc7_cwd("", true, "WORKSTATION") is .None
 }
+
+test "bt_use_plain_keys lets Shift type letters after an app asks for special key codes" {
+    let shift_a: vt.KeyEvent = vt.KeyEvent { key: vt.Key.Char(65u32), mods: vt.KeyMods { shift: true }, text: "A" }
+    for ask in ["\x1b[>4;2m", "\x1b[>9u", "\x1b[?1049h\x1b[>9u"] {
+        let pane: ui.terminal.PaneState = ui.terminal.PaneState.new(4u64, 40u64, .Dark)
+        let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+        pane.feed(ask, 1_000u64, mut actions)
+        actions.clear()
+        assert pane.term.encode_key(shift_a, .None).into_str_lossy() != "A"
+        bt_use_plain_keys(mut pane)
+        assert pane.term.encode_key(shift_a, .None).into_str_lossy() == "A"
+    }
+}

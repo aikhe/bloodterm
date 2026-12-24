@@ -1336,6 +1336,26 @@ int32_t blood_ui_desktop_clipboard_write_png(const uint8_t *png, uint64_t png_le
     return desktop_clipboard_write_hmem(fmt, hmem);
 }
 
+// ---- App icon ----
+
+static BOOL CALLBACK desktop_set_class_icon(HWND hwnd, LPARAM icons) {
+    const HICON *pair = (const HICON *)icons;
+    (void)SetClassLongPtrW(hwnd, GCLP_HICON, (LONG_PTR)pair[0]);
+    (void)SetClassLongPtrW(hwnd, GCLP_HICONSM, (LONG_PTR)pair[1]);
+    return TRUE;
+}
+
+// Shows the icon stored in the executable (resource 1) on this thread's windows, and on later
+// windows of the same class. Does nothing when the executable has no icon.
+void blood_ui_desktop_use_app_icon(void) {
+    HINSTANCE app = GetModuleHandleW(NULL);
+    HICON icons[2] = {
+        (HICON)LoadImageW(app, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_SHARED),
+        (HICON)LoadImageW(app, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED),
+    };
+    if (icons[0] && icons[1]) (void)EnumThreadWindows(GetCurrentThreadId(), desktop_set_class_icon, (LPARAM)icons);
+}
+
 // ---- Unsupported desktop integrations ----
 
 int32_t blood_ui_desktop_set_dock_badge(uint32_t has_label, const uint8_t *label, uint64_t label_len) {
