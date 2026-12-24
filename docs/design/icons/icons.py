@@ -123,13 +123,10 @@ V = [
 ]
 SMALL_POS = dict(size=290, pos=(256, 102), small=True, gloss=False)
 APP = dict(screen="deep", view="36 38 440 440")  # the chosen icon, cropped to fill its square on Windows
-APP_SMALL = {**APP, **SMALL_POS, "view": "40 40 432 432"}
 if __name__ == "__main__":
     for i, (name, kw) in enumerate(V, 1):
         open(f"{HERE}/out/{i:02}.svg", "w").write(icon(**kw))
         s = {**kw, **SMALL_POS}; s["extra"] = ""
         open(f"{HERE}/out/{i:02}s.svg", "w").write(icon(**s))
     open(f"{HERE}/out/app.svg", "w").write(icon(**APP))
-    open(f"{HERE}/out/app-small.svg", "w").write(icon(**APP_SMALL))
-    open(f"{HERE}/out/app-tiny.svg", "w").write(icon(**{**APP_SMALL, "face": "none"}))
     open(f"{HERE}/out/chosen.svg", "w").write(icon(screen="deep"))

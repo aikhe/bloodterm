@@ -8,9 +8,8 @@ subprocess.run([os.environ['BROWSER_EXE'],'--headless=new','--disable-gpu','--al
 im=Image.open(out).convert('RGBA'); print(im.size)
 for i,f in enumerate(fs): im.crop((i%C*S,i//C*S,i%C*S+S,i//C*S+S)).save(f[:-4]+'.png')
 
-# Windows shrinks the largest size for search and previews, so every size uses art that stays clear when small.
 ASSETS=os.path.join(H,'..','..','..','assets')
-SIZES={**{z:'app-small' for z in (256,128,96,64,48,40,32,24,20)},16:'app-tiny'}
-imgs=[Image.open(f'{H}/out/{n}.png').resize((z,z),Image.LANCZOS) for z,n in SIZES.items()]
+SIZES=(256,128,96,64,48,40,32,24,20,16)
+art=Image.open(H+'/out/app.png'); imgs=[art.resize((z,z),Image.LANCZOS) for z in SIZES]
 imgs[0].save(ASSETS+'/bloodterm.ico',sizes=[(z,z) for z in SIZES],append_images=imgs[1:])
 shutil.copy(H+'/out/app.svg',ASSETS+'/bloodterm.svg')
