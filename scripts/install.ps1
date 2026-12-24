@@ -68,6 +68,18 @@ $shortcut.TargetPath = $target
 $shortcut.WorkingDirectory = $env:USERPROFILE
 $shortcut.Save()
 
+# Windows search keeps its own picture of each app and never renews it, so an update would show the old icon.
+$searchIcons = Join-Path $env:LOCALAPPDATA "Packages\Microsoft.Windows.Search_cw5n1h2txyewy\LocalState\AppIconCache"
+$iconName = $target -replace "[^A-Za-z0-9]", "_"
+Get-ChildItem $searchIcons -Recurse -File -Filter $iconName -ErrorAction SilentlyContinue |
+    Remove-Item -Force -ErrorAction SilentlyContinue
+Add-Type -Namespace Bloodterm -Name Shell -MemberDefinition @'
+[DllImport("shell32", CharSet = CharSet.Unicode)]
+public static extern void SHChangeNotify(int change, uint flags, string item, string other);
+'@
+$itemChanged, $byPath = 0x2000, 0x0005
+foreach ($item in $target, $shortcut.FullName) { [Bloodterm.Shell]::SHChangeNotify($itemChanged, $byPath, $item, $null) }
+
 if (-not $SkipPath) {
     # Read unexpanded, so entries such as %LOCALAPPDATA%\... stay as they are.
     $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
