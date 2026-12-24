@@ -1261,7 +1261,7 @@ priv fn dm_run_single(parsed: DmArgs) -> u8
     let now0: u64 = std.sys.Clock.now()
     let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
     let open_tr: Option<DmTransport> = match parsed.cwd {
-        .Some(d) => dm_open_transport_in(parsed.mode, move auth_header, initial_size, d, false, false, mut pane, now0, mut actions),
+        .Some(d) => dm_open_transport_in(parsed.mode, move auth_header, initial_size, d, "", false, false, mut pane, now0, mut actions),
         .None => dm_open_transport(parsed.mode, move auth_header, initial_size, mut pane, now0, mut actions),
     }
     let .Some(transport) = move open_tr else {
@@ -3365,11 +3365,11 @@ priv fn bt_enqueue_hosted_spawn(
     cwd: str,
     cmd: str,
     allow_cwd_fallback: bool,
-) -> bool needs { pipe.Sys, std.sys.Env } {
+) -> bool needs { pipe.Sys, std.sys.Env, std.sys.Fs } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
     let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane_id) else { return false }
     let is_win: bool = std.os.target() is .Windows
-    let shell: str = dm_resolve_local_shell(is_win)
+    let shell: str = dm_resolve_local_shell(app.cfg.shell, cmd, is_win)
     let (program, args): (str, Vec<str>) = sc_build_spawn_cmd(shell, cmd, app.cfg.shell_integration, is_win)
     if app.session is .None {
         return false
@@ -3456,6 +3456,7 @@ priv fn bt_spawn_pane(
         .None,
         size,
         eff_cwd,
+        app.cfg.shell,
         enable_si,
         login_shell,
         mut state,
@@ -3480,6 +3481,7 @@ priv fn bt_spawn_pane(
                 .None,
                 size,
                 "",
+                app.cfg.shell,
                 enable_si,
                 login_shell,
                 mut state,
@@ -7767,8 +7769,11 @@ priv fn bt_run_app(parsed: DmArgs) -> u8
 }
 
 priv fn dm_run(parsed: DmArgs) -> u8
-    needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, ui.terminal.KittyTransferSys, DmHostPostSys, std.tasks.Tasks, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.Log, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { ConsoleSys, ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, ui.terminal.KittyTransferSys, DmHostPostSys, std.tasks.Tasks, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.Log, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
+    if (parsed.error is .Some(_)) || parsed.show_help || parsed.show_version {
+        console_attach_parent()
+    }
     if parsed.error is .Some(msg) {
         dm_write_stderr(std.text.concat("bloodterm: ", std.text.concat(msg, "\n")))
         return 2u8
@@ -7830,6 +7835,7 @@ pub fn main() -> u8 {
         ui.WindowHost,
         desktop.DesktopSys,
         DmHostPostSys,
+        ConsoleSys,
         std.tasks.Tasks = std.tasks.PoolTasks,
     } {
         provide { http.DnsLookup, desktop.Host.Live } {

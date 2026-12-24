@@ -179,6 +179,7 @@ priv fn cfg_clone(cfg: BtConfig) -> BtConfig {
         unfocused_split_opacity: cfg.unfocused_split_opacity,
         option_as_alt: cfg.option_as_alt,
         scrollback_lines: cfg.scrollback_lines,
+        shell: cfg.shell.clone(),
         shell_integration: cfg.shell_integration,
         confirm_close: cfg.confirm_close,
         persist_sessions: cfg.persist_sessions,

@@ -1,0 +1,31 @@
+/// Terminal output for the windowed build, which Windows starts without a console.
+namespace bloodterm
+
+shareable extern service ConsoleSys {
+    @target(os = "windows")
+    fn attach_console(pid: u32) -> i32 = "AttachConsole";
+    @target(os = "windows")
+    fn get_osfhandle(fd: i32) -> i64 = "_get_osfhandle";
+    @target(os = "windows")
+    fn open(@ptr path: [u8], flags: i32, mode: i32) -> i32 = "_open";
+    @target(os = "windows")
+    fn dup2(from: i32, to: i32) -> i32 = "_dup2";
+}
+
+/// Connects output to the terminal that started this process, if there is one. Redirected output
+/// is left alone.
+fn console_attach_parent() needs { ConsoleSys } {
+    let parent: u32 = 0xFFFF_FFFFu32
+    if std.os.target_os() != 2u8 || ConsoleSys.attach_console(parent) == 0i32 {
+        return
+    }
+    let write_binary: i32 = 0x8001i32
+    for fd in [1i32, 2i32] {
+        if ConsoleSys.get_osfhandle(fd) < 0i64 {
+            let screen: i32 = ConsoleSys.open("CONOUT$\0", write_binary, 0i32)
+            if screen >= 0i32 {
+                let _ = ConsoleSys.dup2(screen, fd)
+            }
+        }
+    }
+}

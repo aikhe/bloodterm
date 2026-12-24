@@ -722,7 +722,7 @@ priv fn bt_apply_shell_integration_args(
 priv fn dm_open_transport(mode: DmMode, move auth_header: Option<str>, size: vt.GridSize, mut pane: ui.terminal.PaneState, now_ns: u64, mut actions: Vec<ui.terminal.PaneAction>) -> Option<DmTransport>
     needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, pty.PtySys, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
-    dm_open_transport_in(mode, move auth_header, size, "", false, false, mut pane, now_ns, mut actions)
+    dm_open_transport_in(mode, move auth_header, size, "", "", false, false, mut pane, now_ns, mut actions)
 }
 
 priv fn dm_open_transport_in(
@@ -730,6 +730,7 @@ priv fn dm_open_transport_in(
     move auth_header: Option<str>,
     size: vt.GridSize,
     cwd: str,
+    shell_setting: str,
     enable_shell_integration: bool,
     login_shell: bool,
     mut pane: ui.terminal.PaneState,
@@ -748,7 +749,7 @@ priv fn dm_open_transport_in(
         .Local { command } => {
             dm_zeroize_auth(move auth_header)
             let is_win: bool = std.os.target() is .Windows
-            let shell: str = dm_resolve_local_shell(is_win)
+            let shell: str = dm_resolve_local_shell(shell_setting, command, is_win)
             let shell_cmd: std.sys.Command = dm_local_shell_command(shell, command, is_win)
             let (extra_env, hook) = bt_prepare_shell_env(shell, command, enable_shell_integration, login_shell)
             bt_apply_shell_integration_args(mut shell_cmd, shell, command, is_win, login_shell, hook)

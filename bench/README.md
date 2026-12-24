@@ -27,7 +27,7 @@ Options:
 - `-IdleWaitMs`: idle settle duration for idle memory (default: `5000`).
 - `-Out`: custom JSON output path (defaults to `bench\results\bench-<mode>-<timestamp>.json`, gitignored).
 
-Every run passes a fresh temporary `--config` (`theme = "Blood Dark"`, `cursor_blink = false`, `confirm_close = false`, `shell_integration = false`), forces `SHELL=C:\Windows\System32\cmd.exe`, and owns its launched process tree inside a per-run Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`). Existing user configs (`%APPDATA%`) and unrelated processes are never touched.
+Every run passes a fresh temporary `--config` (`theme = "Blood Dark"`, `cursor_blink = false`, `confirm_close = false`, `shell_integration = false`, `persist_sessions = false`), forces `SHELL=C:\Windows\System32\cmd.exe`, and owns its launched process tree inside a per-run Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`). Existing user configs (`%APPDATA%`) and unrelated processes are never touched.
 
 ## What Each Number Means (and Does Not Include)
 

@@ -59,9 +59,9 @@ pub struct ShEnv {
 }
 
 /// Captures default shell, shell-integration staging root, safe working directory, and local host.
-pub fn sh_capture_env() -> ShEnv needs { std.sys.Env } {
+pub fn sh_capture_env() -> ShEnv needs { std.sys.Env, std.sys.Fs } {
     let is_win: bool = std.os.target() is .Windows
-    let default_shell: str = dm_resolve_local_shell(is_win)
+    let default_shell: str = dm_resolve_local_shell("", "", is_win)
     let integration_root: Option<str> = bt_shell_integration_root()
     let safe_cwd: str = if is_win {
         match std.sys.Env.var_non_empty("SystemRoot") {

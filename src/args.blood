@@ -468,24 +468,34 @@ priv fn dm_parse_trace_interval(raw: Option<str>) -> u64 {
     }
 }
 
-/// Resolves the shell executable for local PTY launches: explicit non-blank `SHELL` wins
-/// (requiring a fully-qualified path on Windows, matching `ComSpec`); otherwise POSIX falls back
-/// to `/bin/sh` and Windows delegates to `std.sys.shell_command_for(.Windows, "")`
-/// (fully-qualified `ComSpec`/`COMSPEC`, then `SystemRoot\\System32\\cmd.exe`, then
-/// `C:\\Windows\\System32\\cmd.exe`).
-priv fn dm_resolve_local_shell(is_windows: bool) -> str needs { std.sys.Env } {
+/// Picks the shell for a new pane: the `shell` setting (a path, or a program on `PATH`), then a
+/// fully-qualified `SHELL`, then Windows PowerShell or `/bin/sh`. A setting that cannot be found is
+/// skipped, so a typo never leaves bloodterm unable to open. On Windows a one-off `command` runs in
+/// cmd by default, because Windows PowerShell does not understand `&&`.
+priv fn dm_resolve_local_shell(setting: str, command: str, is_windows: bool) -> str needs { std.sys.Env, std.sys.Fs } {
+    let flavor: std.path.PathFlavor = if is_windows {
+        std.path.PathFlavor.Windows
+    } else {
+        std.path.PathFlavor.Posix
+    }
+    let wanted: str = std.text.trim(setting)
+    if std.sys.which_for(flavor, wanted, .BinaryOnly) is .Some(found) {
+        return found
+    }
     if std.sys.Env.var("SHELL") is .Some(sv)
         && std.text.trim_view(sv).len() > 0u64
         && (!is_windows || std.path.is_fully_qualified_win(sv))
     {
         return sv
     }
-    let flavor: std.path.PathFlavor = if is_windows {
-        std.path.PathFlavor.Windows
-    } else {
-        std.path.PathFlavor.Posix
+    if !is_windows || command.len() > 0u64 {
+        return std.sys.shell_command_for(flavor, "").program
     }
-    std.sys.shell_command_for(flavor, "").program
+    let root: str = match std.sys.Env.var("SystemRoot") {
+        .Some(r) => if std.path.is_fully_qualified_win(r) { r } else { "C:\\Windows" },
+        .None => "C:\\Windows",
+    }
+    std.path.join_in(flavor, root, "System32\\WindowsPowerShell\\v1.0\\powershell.exe")
 }
 
 priv fn dm_shell_basename(shell: str) -> str {

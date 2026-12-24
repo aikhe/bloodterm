@@ -42,9 +42,10 @@ priv struct BtConfig {
     unfocused_split_opacity: f32 = 0.85,
     option_as_alt: vt.OptionAsAlt = .None,
     scrollback_lines: u64 = 10000u64,
+    shell: str = "",
     shell_integration: bool = true,
     confirm_close: bool = true,
-    persist_sessions: bool = false,
+    persist_sessions: bool = true,
     copy_on_select: bool = false,
     clipboard_write: BtClipboardPolicy = .Allow,
     bell_visual: bool = true,
@@ -71,7 +72,7 @@ priv fn cfg_default() -> BtConfig {
 priv fn cfg_field_scope(path: str) -> BtConfigScope {
     if path == "persist_sessions" {
         .NextLaunch
-    } else if path == "scrollback_lines" || path == "shell_integration" {
+    } else if path == "scrollback_lines" || path == "shell" || path == "shell_integration" {
         .NewPane
     } else {
         .Live
@@ -277,6 +278,10 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
                 }
             },
             _ => warnings.push("invalid value for scrollback_lines: expected integer"),
+        },
+        "shell" => match val {
+            .Str(v) => cfg.shell = v.clone(),
+            _ => warnings.push("invalid value for shell: expected string"),
         },
         "shell_integration" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
             cfg.shell_integration = v
@@ -895,6 +900,7 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         unfocused_split_opacity,
         option_as_alt,
         scrollback_lines,
+        shell,
         shell_integration,
         confirm_close,
         persist_sessions,
@@ -920,6 +926,7 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         unfocused_split_opacity: d_unfocused_split_opacity,
         option_as_alt: d_option_as_alt,
         scrollback_lines: d_scrollback_lines,
+        shell: d_shell,
         shell_integration: d_shell_integration,
         confirm_close: d_confirm_close,
         persist_sessions: d_persist_sessions,
@@ -975,6 +982,9 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
             scrollback_lines
         }
         cfg_push_kv_u64(mut out, "scrollback_lines", sb_lines)
+    }
+    if include_defaults || shell != d_shell {
+        cfg_push_kv_str(mut out, "shell", shell)
     }
     if include_defaults || shell_integration != d_shell_integration {
         cfg_push_kv_bool(mut out, "shell_integration", shell_integration)

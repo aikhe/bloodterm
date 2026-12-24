@@ -115,6 +115,7 @@ test "cfg_clone deep-copies all fields independently" {
         unfocused_split_opacity: 0.75,
         option_as_alt: vt.OptionAsAlt.Left,
         scrollback_lines: 25000u64,
+        shell: "cmd.exe",
         shell_integration: false,
         confirm_close: false,
         persist_sessions: true,

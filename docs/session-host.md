@@ -84,5 +84,5 @@ A Snapshot of 10,000 lines is about 0.9 MB, and longer histories are larger than
 
 1. `pkg/pipe`, and message encoding with session state, side by side.
 2. The host loop, tested with real shells and no window.
-3. The window as a client, behind a `persist_sessions` setting that is off by default.
-4. Turn it on by default once the M2 check passes and typing latency stays within noise.
+3. The window as a client, behind the `persist_sessions` setting.
+4. The setting on by default.

@@ -175,6 +175,7 @@ theme = "Blood Dark"
 cursor_blink = false
 confirm_close = false
 shell_integration = false
+persist_sessions = false
 scrollback_lines = 10000
 "@
 Set-Content -LiteralPath $tmpConfig -Value $cfgContent -Encoding ASCII

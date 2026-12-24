@@ -440,30 +440,48 @@ priv layer DmtShellEnv(vars: Vec<(str, str)>): std.sys.Env {
     fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
     fn hostname() -> str fails { std.sys.IoError } { "test-host" }
 }
-priv fn dmt_shell_with(vars: Vec<(str, str)>, is_windows: bool) -> str {
-    provide { DmtShellEnv(vars.clone()) } { dm_resolve_local_shell(is_windows) }
+priv fn dmt_shell_with(vars: Vec<(str, str)>, is_windows: bool, command: str = "", setting: str = "") -> str needs { std.sys.Fs } {
+    provide { DmtShellEnv(vars.clone()) } { dm_resolve_local_shell(setting, command, is_windows) }
 }
 
-test "dm_resolve_local_shell uses SHELL, ComSpec, SystemRoot, and platform defaults" {
-    assert dmt_shell_with([], false) == "/bin/sh"
-    assert dmt_shell_with([], true) == "C:\\Windows\\System32\\cmd.exe"
-    assert dmt_shell_with([("SHELL", "")], false) == "/bin/sh"
-    assert dmt_shell_with([("SHELL", "")], true) == "C:\\Windows\\System32\\cmd.exe"
-    assert dmt_shell_with([("SHELL", "   \t  ")], false) == "/bin/sh"
-    assert dmt_shell_with([("SHELL", "   \t  ")], true) == "C:\\Windows\\System32\\cmd.exe"
-    // Bare-rooted POSIX and relative SHELL paths fall back on Windows.
-    assert dmt_shell_with([("SHELL", "/usr/bin/bash")], true) == "C:\\Windows\\System32\\cmd.exe"
-    assert dmt_shell_with([("SHELL", "pwsh.exe")], true) == "C:\\Windows\\System32\\cmd.exe"
-    assert dmt_shell_with([("SystemRoot", "D:\\Win")], true) == "D:\\Win\\System32\\cmd.exe"
-    assert dmt_shell_with([("ComSpec", "C:\\Custom\\cmd.exe"), ("SystemRoot", "D:\\Win")], true) == "C:\\Custom\\cmd.exe"
-    assert dmt_shell_with([("COMSPEC", "E:\\Win\\cmd.exe")], true) == "E:\\Win\\cmd.exe"
-    // Empty, whitespace, and relative ComSpec are ignored (matching std.sys.shell_command_for).
-    assert dmt_shell_with([("ComSpec", "")], true) == "C:\\Windows\\System32\\cmd.exe"
-    assert dmt_shell_with([("ComSpec", "   ")], true) == "C:\\Windows\\System32\\cmd.exe"
-    assert dmt_shell_with([("ComSpec", "cmd.exe")], true) == "C:\\Windows\\System32\\cmd.exe"
-    assert dmt_shell_with([("SHELL", "C:\\Program Files\\PowerShell\\7\\pwsh.exe"), ("ComSpec", "C:\\Windows\\System32\\cmd.exe")], true) == "C:\\Program Files\\PowerShell\\7\\pwsh.exe"
-    assert dmt_shell_with([("SHELL", "C:/Program Files/Git/bin/bash.exe")], true) == "C:/Program Files/Git/bin/bash.exe"
-    assert dmt_shell_with([("SHELL", "/bin/zsh")], false) == "/bin/zsh"
+test "dm_resolve_local_shell defaults to PowerShell on Windows and /bin/sh elsewhere" {
+    provide { std.sys.SystemFs } {
+        let ps: str = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+        assert dmt_shell_with([], false) == "/bin/sh"
+        assert dmt_shell_with([], true) == ps
+        assert dmt_shell_with([("ComSpec", "C:\\Custom\\cmd.exe")], true) == ps
+        assert dmt_shell_with([("SystemRoot", "D:\\Win")], true) == "D:\\Win\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+        assert dmt_shell_with([("SystemRoot", "Win")], true) == ps
+        for blank in ["", "   \t  "] {
+            assert dmt_shell_with([("SHELL", blank.clone())], false) == "/bin/sh"
+            assert dmt_shell_with([("SHELL", blank.clone())], true) == ps
+        }
+        // Bare-rooted POSIX and relative SHELL paths fall back on Windows.
+        assert dmt_shell_with([("SHELL", "/usr/bin/bash")], true) == ps
+        assert dmt_shell_with([("SHELL", "pwsh.exe")], true) == ps
+        assert dmt_shell_with([("SHELL", "C:/Program Files/Git/bin/bash.exe")], true) == "C:/Program Files/Git/bin/bash.exe"
+        assert dmt_shell_with([("SHELL", "/bin/zsh")], false) == "/bin/zsh"
+    }
+}
+
+test "dm_resolve_local_shell runs one-off commands in cmd unless a shell is chosen" {
+    provide { std.sys.SystemFs } {
+        assert dmt_shell_with([], true, "a && b") == "C:\\Windows\\System32\\cmd.exe"
+        assert dmt_shell_with([("ComSpec", "C:\\Custom\\cmd.exe")], true, "dir") == "C:\\Custom\\cmd.exe"
+        assert dmt_shell_with([("SHELL", "C:\\bash.exe")], true, "ls") == "C:\\bash.exe"
+    }
+}
+
+test "dm_resolve_local_shell prefers the shell setting and skips one that is missing" {
+    provide { std.sys.SystemFs } {
+        if !(std.os.target() is .Windows) { return }
+        let sys32: str = "C:\\Windows\\System32"
+        let cmd: str = "C:\\Windows\\System32\\cmd.exe"
+        let vars: Vec<(str, str)> = [("SHELL", "C:\\bash.exe"), ("PATH", sys32)]
+        assert std.text.eq_ignore_ascii_case(dmt_shell_with(vars.clone(), true, "", cmd), cmd)
+        assert std.text.eq_ignore_ascii_case(dmt_shell_with(vars.clone(), true, "", " cmd.exe "), cmd)
+        assert dmt_shell_with(vars, true, "", "no-such-shell") == "C:\\bash.exe"
+    }
 }
 
 test "dm_local_shell_command selects cmd raw_win_args, PowerShell, and POSIX switches" {
