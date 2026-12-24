@@ -83,9 +83,14 @@ Get-ChildItem $searchIcons -Recurse -File -Filter $iconName -ErrorAction Silentl
 Add-Type -Namespace Bloodterm -Name Shell -MemberDefinition @'
 [DllImport("shell32", CharSet = CharSet.Unicode)]
 public static extern void SHChangeNotify(int change, uint flags, string item, string other);
+[DllImport("shell32", EntryPoint = "SHChangeNotify")]
+public static extern void NotifyAll(int change, uint flags, IntPtr item, IntPtr other);
 '@
 $itemChanged, $byPath = 0x2000, 0x0005
 foreach ($item in $target, $shortcut.FullName) { [Bloodterm.Shell]::SHChangeNotify($itemChanged, $byPath, $item, $null) }
+# Also renews the taskbar button of an open window.
+$iconsChanged, $flush = 0x08000000, 0x1000
+[Bloodterm.Shell]::NotifyAll($iconsChanged, $flush, [IntPtr]::Zero, [IntPtr]::Zero)
 
 if (-not $SkipPath) {
     # Read unexpanded, so entries such as %LOCALAPPDATA%\... stay as they are.

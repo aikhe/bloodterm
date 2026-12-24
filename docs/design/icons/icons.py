@@ -30,9 +30,9 @@ SCREENS = {  # top, middle, bottom, dots
     "light": ("#ffe9ea", "#ffd0d4", "#ff9aa5", "#dc1f3a"),
 }
 
-def icon(frame="silver", screen="red", drop="pale", face="wink", texture="dots", extra="", size=168, pos=(182, 120), gloss=True, small=False, view="0 0 512 512"):
+def icon(frame="silver", screen="red", drop="pale", face="wink", texture="dots", extra="", size=168, pos=(182, 120), gloss=True, small=False, shadow=True, insets=(50, 71, 88), view="0 0 512 512"):
     ft, fm, fb, rim = FRAMES[frame]; st, sm, sb, dot = SCREENS[screen]
-    outer, ring, glass = ((42, 93), (70, 66), (82, 55)) if small else ((50, 93), (71, 66), (88, 53))
+    outer, ring, glass = ((42, 93), (70, 66), (82, 55)) if small else zip(insets, (93, 66, 53))
     O, R, G = (squircle(i, i, 512-i, 512-i, n) for i, n in (outer, ring, glass))
     cx, top = pos
     fills = {
@@ -75,7 +75,7 @@ def icon(frame="silver", screen="red", drop="pale", face="wink", texture="dots",
 <filter id="sh" x="-20%" y="-20%" width="140%" height="150%"><feDropShadow dy="7" stdDeviation="8" flood-opacity=".42"/></filter>
 <filter id="grain"><feTurbulence type="fractalNoise" baseFrequency=".9" numOctaves="2" seed="4"/><feColorMatrix values="0 0 0 0 .5 0 0 0 0 .5 0 0 0 0 .5 0 0 0 1.4 -.5"/></filter>
 </defs>
-<path d="{O}" fill="url(#f)" {'filter="url(#sh)"' if not small else ''}/>
+<path d="{O}" fill="url(#f)" {'filter="url(#sh)"' if shadow and not small else ''}/>
 {'' if small else '<g clip-path="url(#oc)"><rect width="512" height="512" filter="url(#grain)" opacity=".3"/></g>'}
 <path d="{O}" fill="none" stroke="url(#fr)" stroke-width="3"/>
 <path d="{R}" fill="url(#k)" stroke="#000" stroke-opacity=".55" stroke-width="3"/>
@@ -122,11 +122,18 @@ V = [
  ("Copper", dict(frame="copper", screen="deep")),
 ]
 SMALL_POS = dict(size=290, pos=(256, 102), small=True, gloss=False)
-APP = dict(screen="deep", view="36 38 440 440")  # the chosen icon, cropped to fill its square on Windows
+APP = dict(screen="deep", shadow=False, view="50 50 412 412")  # the chosen icon, cropped to fill its square like other Windows icons
+SMALL_SIZES = (48, 40, 32, 24, 20, 16)
+def app_small(px):
+    """The chosen icon for one small size: no dots, and edges that sit on whole pixels so they stay sharp."""
+    if px == 32: px = 24  # Windows shrinks this one to 24 px for the taskbar
+    dot = 412/px; bezel = round(px/20); ring = max(1, round(px/24)) if px > 16 else 0
+    return {**APP, "texture": "none", "insets": (50, 50 + bezel*dot, 50 + (bezel+ring)*dot)}
 if __name__ == "__main__":
     for i, (name, kw) in enumerate(V, 1):
         open(f"{HERE}/out/{i:02}.svg", "w").write(icon(**kw))
         s = {**kw, **SMALL_POS}; s["extra"] = ""
         open(f"{HERE}/out/{i:02}s.svg", "w").write(icon(**s))
     open(f"{HERE}/out/app.svg", "w").write(icon(**APP))
+    for px in SMALL_SIZES: open(f"{HERE}/out/app-{px}.svg", "w").write(icon(**app_small(px)))
     open(f"{HERE}/out/chosen.svg", "w").write(icon(screen="deep"))
