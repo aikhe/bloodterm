@@ -812,10 +812,14 @@ priv fn cio_save_config(mut store: BtConfigStore, cfg: BtConfig) -> Result<(), s
     cio_write_atomic(mut store, rendered, .Loaded)
 }
 
-/// Persists a single field update via `cfg_apply_edit` for a loaded config (preserving user
+priv fn cio_save_field(mut store: BtConfigStore, cfg: BtConfig, key_path: str, raw_value: str, as_string: bool) -> Result<(), str> needs { std.sys.Fs } {
+    cio_save_edits(mut store, cfg, [.Set { path: key_path.clone(), raw_value: raw_value.clone(), as_string }])
+}
+
+/// Persists field updates via `cfg_apply_edits` for a loaded config (preserving user
 /// comments and formatting), or renders `cfg_render_toml(cfg)` when creating a missing default
 /// config. Refuses to overwrite `.Error` configs, externally modified/removed files, or edit errors.
-priv fn cio_save_field(mut store: BtConfigStore, cfg: BtConfig, key_path: str, raw_value: str, as_string: bool) -> Result<(), str> needs { std.sys.Fs } {
+priv fn cio_save_edits(mut store: BtConfigStore, cfg: BtConfig, ops: [toml.EditOp]) -> Result<(), str> needs { std.sys.Fs } {
     if store.path.is_empty() {
         return .Err("no config path")
     }
@@ -840,7 +844,7 @@ priv fn cio_save_field(mut store: BtConfigStore, cfg: BtConfig, key_path: str, r
     let next_text: str = if (store.status is BtConfigStatus.Default) && disk_missing {
         cfg_render_toml(cfg)
     } else {
-        match cfg_apply_edit(store.raw, key_path, raw_value, as_string) {
+        match cfg_apply_edits(store.raw, ops) {
             .Ok(edited) => edited,
             .Err(msg) => return .Err(msg),
         }

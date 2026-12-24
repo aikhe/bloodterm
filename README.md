@@ -48,6 +48,19 @@ Settings live in `%APPDATA%\bloodterm\config.toml`.
 - `title_bar`: shows the Windows title bar above the tabs. Off by default, so the tabs take its place.
 - `persist_sessions`: keeps shells running after the window closes. On by default.
 
+## Keys
+
+Change any shortcut in Settings > Keys. The `[keys]` table of the config file does the same, and can also add shortcuts that type text:
+
+```toml
+[keys]
+"ctrl+alt+right" = "next_tab"
+"ctrl+shift+g" = 'text:git status\r' # \r presses Enter
+"ctrl+shift+q" = "unbind"            # switches a default shortcut off
+```
+
+`bloodterm +list-actions` prints every action name.
+
 ## License
 
 [MIT](LICENSE). See [NOTICE](NOTICE.md) for the work it builds on.

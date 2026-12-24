@@ -94,6 +94,7 @@ priv enum BtMsg {
     MaximizeWindow,
     CloseWindow,
     SettingsTab(BtSettingsTab),
+    RecordKey(BtAction),
     PickTheme(u64),
     StepFontSize(i32),
     StepLineHeight(i32),
@@ -188,6 +189,10 @@ priv struct BtWinModel {
     overhang: f32 = 0.0,
     /// The page of the open Settings tab. The overlay says whether that tab is in front.
     settings: Option<BtSettingsTab> = .None,
+    config_warning: str = "",
+    key_rows: Vec<BtKeyRow> = [],
+    /// The action waiting for a new shortcut on the Keys page.
+    recording: Option<BtAction> = .None,
 }
 
 /// Compact 8-byte theme snapshot carried across chrome draw helpers.
@@ -1176,16 +1181,25 @@ priv fn bt_settings_text(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
     ch_set_choices(m, pal, .Font, 2u64, mut v)
 }
 
-/// Lists the shortcuts in the order of the search box, with any the user changed.
+/// Lists every action with its shortcuts. Clicking one waits for the new shortcut.
 priv fn bt_settings_keys(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
-    for i in 0..m.palette_entries.len() {
-        if !m.palette_entries[i].shortcut.is_empty() {
-            v.row_ix(i, ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, gap: 20.0, pad: ui.Insets.xy(CH_SET_PAD_PT, 0.0) }) { mut v =>
-                v.text_box("action", m.palette_entries[i].title, .Fill, .Hug, ch_text_style(mut v, ch_ink(pal), 13.0, ui.FACE_REGULAR))
-                v.text("keys", m.palette_entries[i].shortcut, ch_text_style(mut v, ch_quiet(pal), 13.0, ui.FACE_REGULAR))
-            }
-        }
+    v.col("help", ui.Box { pad: ui.Insets { left: CH_SET_PAD_PT, top: 6.0, right: CH_SET_PAD_PT, bottom: 10.0 } }) { mut v =>
+        v.text_box("text", "Click an action, then press its shortcut. Backspace removes it.", .Fill, .Hug,
+            v.style(ui.Style { color: .Some(ch_quiet(pal)), font: ui.Font.sized(13.0, ui.FACE_REGULAR) }))
     }
+    for i in 0..m.key_rows.len() {
+        let action = m.key_rows[i].action
+        let value = if m.recording == .Some(action) {
+            "Press a shortcut"
+        } else if m.key_rows[i].keys.is_empty() {
+            "None"
+        } else {
+            m.key_rows[i].keys.clone()
+        }
+        ch_set_row(mut v, "key${i}", pal, m.key_rows[i].title, value, .RecordKey(action))
+    }
+    v.spacer("gap", .Fill, .Fixed { pt: 16.0 })
+    ch_set_row(mut v, "own", pal, "Add your own in the config file", "", .RevealConfig)
 }
 
 priv fn ch_settings_problem(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
@@ -1193,7 +1207,7 @@ priv fn ch_settings_problem(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>
     let text = if !error.is_empty() {
         "The config file has a problem: ${error}"
     } else if m.config_warn_count > 0u64 {
-        "Some settings in the config file could not be read and were ignored."
+        "Ignored in the config file: ${ch_sanitize_long_middle(m.config_warning, 320u64)}"
     } else {
         return
     }

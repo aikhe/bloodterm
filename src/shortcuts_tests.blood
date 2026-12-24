@@ -1,0 +1,79 @@
+namespace bloodterm
+
+priv const SKT_FILE: str = "# my keys\n[keys]\n\"ctrl+shift+g\" = 'text:git status\\r' # check\n\"ctrl+t\" = \"new_tab\"\n"
+
+priv fn skt_keys(text: str) -> Vec<BtKeybind> {
+    let .Ok(load) = cfg_parse_toml(text) else { assert false; return [] }
+    let BtConfigLoad { config, .. } = move load
+    cfg_clone(config).keys
+}
+
+/// Changes one shortcut and returns the new file, after checking the app reads it back the same.
+priv fn skt_change(text: str, action: BtAction, chord: str) -> str {
+    let keys = skt_keys(text)
+    let next = sk_rebind(keys.view_of(), .Other, action, km_parse_chord(chord, .Other))
+    let .Ok(edited) = cfg_apply_edits(text, sk_edits(keys.view_of(), next.view_of()).view_of()) else { assert false; return "" }
+    let back = skt_keys(edited)
+    assert back.len() == next.len()
+    assert sk_problems(back.view_of(), .Other).is_empty()
+    edited
+}
+
+priv fn skt_action(text: str, chord: str) -> Option<BtAction> {
+    let km = km_build(.Other, skt_keys(text).view_of())
+    let want = km_parse_chord(chord, .Other)
+    for i in 0u64..km.bindings.len() {
+        if want == .Some(km.bindings[i].chord) { break Option.Some(km.bindings[i].action) }
+    } else { Option.None }
+}
+
+test "a new shortcut replaces the old ones, keeps comments, and is taken from the action that had it" {
+    let moved = skt_change(SKT_FILE, .NewTab, "ctrl+shift+o")
+    assert moved.starts_with("# my keys\n") && moved.contains("# check")
+    assert skt_action(moved, "ctrl+shift+o") == .Some(BtAction.NewTab)
+    assert skt_action(moved, "ctrl+t") is .None
+    assert skt_action(moved, "ctrl+shift+t") == .Some(BtAction.Unbound)
+
+    // Going back to the default leaves nothing behind, and the other action gets its default back.
+    let back = skt_change(moved, .NewTab, "ctrl+shift+t")
+    assert !back.contains("new_tab") && !back.contains("unbind")
+    assert skt_action(back, "ctrl+shift+t") == .Some(BtAction.NewTab)
+    assert skt_action(back, "ctrl+shift+o") == .Some(BtAction.SplitRight)
+}
+
+test "shortcuts that type text move with their text, and can be removed" {
+    let moved = skt_change(SKT_FILE, .SendText(0u64), "f5")
+    let km = km_build(.Other, skt_keys(moved).view_of())
+    assert skt_action(moved, "f5") == .Some(BtAction.SendText(0u64)) && km.send_texts[0] == "git status\r"
+    assert skt_action(moved, "ctrl+shift+g") is .None
+    let gone = skt_change(moved, .SendText(0u64), "")
+    assert !gone.contains("git status")
+}
+
+test "shortcuts can be added to a config file without a keys table" {
+    let made = skt_change("theme = \"Nord\"\n", .MoveTabLeft, "ctrl+alt+;")
+    assert made.starts_with("theme = \"Nord\"\n")
+    assert skt_action(made, "ctrl+alt+semicolon") == .Some(BtAction.MoveTabLeft)
+    let rows = sk_rows(km_build(.Other, skt_keys(made).view_of()), .Other)
+    assert (for row in rows { if row.action == BtAction.MoveTabLeft { break row.keys == "Ctrl+Alt+;" } } else { false })
+}
+
+test "sk_problems names shortcuts and actions it does not know" {
+    let bad = sk_problems([
+        BtKeybind { chord: "ctrl+shft+t", action: "new_tab" }, BtKeybind { chord: "ctrl+t", action: "new_tb" },
+        BtKeybind { chord: "ctrl+y", action: "text:hi" },
+    ], .Other)
+    assert bad == ["Unknown shortcut in [keys]: ctrl+shft+t", "Unknown action in [keys]: new_tb"]
+}
+
+priv fn skt_press(mods: u32, key: i32) -> BtRecorded { sk_record(kmt_key_ev(mods, key), .Other) }
+
+test "sk_record takes shortcuts but never a key needed for typing" {
+    let other: ui.terminal.HostPlatform = .Other
+    assert skt_press(0u32, ui.engine.HOST_KEY_ESCAPE) == .Cancel
+    assert skt_press(0u32, ui.engine.HOST_KEY_BACKSPACE) == .Clear
+    assert skt_press(0u32, 97i32) == .NeedsModifier
+    assert skt_press(KMT_MOD_SHIFT, 97i32) == .NeedsModifier
+    assert km_parse_chord("f5", other) is .Some(f5) && skt_press(0u32, ui.engine.HOST_KEY_F5) == .Chord(f5)
+    assert km_parse_chord("ctrl+shift+a", other) is .Some(c) && skt_press(KMT_MOD_PRIMARY | KMT_MOD_SHIFT, 97i32) == .Chord(c)
+}

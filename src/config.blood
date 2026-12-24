@@ -375,15 +375,13 @@ priv fn cfg_parse_toml(src: str) -> Result<BtConfigLoad, str> {
 
 /// Applies one comment-preserving `Set` edit at `path` via `toml.edit`.
 priv fn cfg_apply_edit(src: str, path: str, raw_value: str, as_string: bool) -> Result<str, str> {
-    let ops: Vec<toml.EditOp> = [
-        .Set {
-            path: path.clone(),
-            raw_value: raw_value.clone(),
-            as_string,
-        },
-    ]
+    cfg_apply_edits(src, [.Set { path: path.clone(), raw_value: raw_value.clone(), as_string }])
+}
+
+/// Applies several edits at once, keeping comments and formatting.
+priv fn cfg_apply_edits(src: str, ops: [toml.EditOp]) -> Result<str, str> {
     try {
-        .Ok(toml.edit(src, ops.view_of())?)
+        .Ok(toml.edit(src, ops)?)
     } catch {
         toml.EditError.Parse(e) => .Err(cfg_fmt_parse_error(e.line, e.col, e.msg)),
         toml.EditError.NotFound(p) => .Err(std.text.concat("TOML path not found: ", p)),

@@ -1,0 +1,151 @@
+/// The Keys page of Settings: which shortcuts each action has, and changing them in the `[keys]`
+/// table of the config file (`namespace bloodterm`).
+namespace bloodterm
+
+/// One line of the Keys page: an action and every shortcut that runs it.
+priv struct BtKeyRow {
+    title: str,
+    action: BtAction,
+    keys: str,
+}
+
+priv fn sk_keys(km: BtKeymap, action: BtAction, platform: ui.terminal.HostPlatform) -> str {
+    let out = std.text.with_capacity(24u64)
+    for i in 0u64..km.bindings.len() {
+        if km.bindings[i].action != action { continue }
+        if !out.is_empty() { out.push(", ") }
+        out.push(km_format_chord_display(km.bindings[i].chord, platform))
+    }
+    out
+}
+
+/// Lists every action that can have a shortcut, then the text the user's own shortcuts type.
+priv fn sk_rows(km: BtKeymap, platform: ui.terminal.HostPlatform) -> Vec<BtKeyRow> {
+    let out = [BtKeyRow { title: "Search", action: .OpenPalette, keys: sk_keys(km, .OpenPalette, platform) }]
+    for entry in km_palette_entries_for(platform, km) {
+        if entry.action == BtAction.Unbound { continue }
+        out.push(BtKeyRow { title: entry.title.clone(), action: entry.action, keys: sk_keys(km, entry.action, platform) })
+    }
+    for i in 0u64..9u64 {
+        out.push(BtKeyRow { title: "Go to tab ${i + 1u64}", action: .SelectTab(i), keys: sk_keys(km, .SelectTab(i), platform) })
+    }
+    for i in 0u64..km.send_texts.len() {
+        let keys = sk_keys(km, .SendText(i), platform)
+        if !keys.is_empty() {
+            out.push(BtKeyRow { title: "Type ${ch_sanitize_long_middle(km.send_texts[i], 40u64)}", action: .SendText(i), keys })
+        }
+    }
+    out
+}
+
+/// Names the entries of the `[keys]` table that can't be used.
+priv fn sk_problems(keys: [BtKeybind], platform: ui.terminal.HostPlatform) -> Vec<str> {
+    let texts = Vec.new<str>()
+    let out = Vec.new<str>()
+    for i in 0u64..keys.len() {
+        if km_parse_chord(keys[i].chord, platform) is .None {
+            out.push("Unknown shortcut in [keys]: ${keys[i].chord}")
+        } else if km_parse_action(keys[i].action, mut texts) is .None {
+            out.push("Unknown action in [keys]: ${keys[i].action}")
+        }
+    }
+    out
+}
+
+/// Returns the `[keys]` entries after giving `action` only the shortcut `chord`, or none at all.
+/// The shortcut is taken from any other action that had it, and default shortcuts are switched off by name.
+priv fn sk_rebind(
+    keys: [BtKeybind],
+    platform: ui.terminal.HostPlatform,
+    action: BtAction,
+    chord: Option<BtChord>,
+) -> Vec<BtKeybind> {
+    let texts = Vec.new<str>()
+    let out = Vec.new<BtKeybind>()
+    let used = Vec.new<BtChord>()
+    let name = bt_action_name(action) ?? ""
+    for i in 0u64..keys.len() {
+        if km_parse_chord(keys[i].chord, platform) is .Some(c) {
+            // Text actions are numbered in the order they are read, so read every one of them.
+            if km_parse_action(keys[i].action, mut texts) == .Some(action) {
+                name = keys[i].action.clone()
+                continue
+            }
+            if chord == .Some(c) { continue }
+            used.push(c)
+        }
+        out.push(BtKeybind { chord: keys[i].chord.clone(), action: keys[i].action.clone() })
+    }
+    let is_default = false
+    let defaults = km_default(platform)
+    for i in 0u64..defaults.bindings.len() {
+        let c = defaults.bindings[i].chord
+        if defaults.bindings[i].action != action { continue }
+        if chord == .Some(c) {
+            is_default = true
+        } else if !used.contains(c) && bt_fmt_chord(c) is .Some(text) {
+            out.push(BtKeybind { chord: text, action: "unbind" })
+        }
+    }
+    if !is_default && chord is .Some(c) && bt_fmt_chord(c) is .Some(text) {
+        out.push(BtKeybind { chord: text, action: name })
+    }
+    out
+}
+
+/// The edits that turn the `[keys]` table `from` into `to`, leaving every other line as it is.
+priv fn sk_edits(from: [BtKeybind], to: [BtKeybind]) -> Vec<toml.EditOp> {
+    let ops = Vec.new<toml.EditOp>()
+    for i in 0u64..from.len() {
+        let kept = for j in 0u64..to.len() { if to[j].chord == from[i].chord { break true } } else { false }
+        if !kept { ops.push(.Del { path: sk_path(from[i].chord), if_exists: true }) }
+    }
+    for j in 0u64..to.len() {
+        let same = for i in 0u64..from.len() {
+            if from[i].chord == to[j].chord && from[i].action == to[j].action { break true }
+        } else { false }
+        if !same { ops.push(.Set { path: sk_path(to[j].chord), raw_value: to[j].action.clone(), as_string: true }) }
+    }
+    ops
+}
+
+priv fn sk_path(chord: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    out.push_str("keys.")
+    toml.write_toml_key_seg(mut out, chord)
+    out.into_str_lossy()
+}
+
+/// What a key press means while Settings waits for a new shortcut.
+@derive(Copy, Eq, Show)
+priv enum BtRecorded {
+    Ignore,
+    Cancel,
+    Clear,
+    /// The key would stop working for typing if it became a shortcut on its own.
+    NeedsModifier,
+    Chord(BtChord),
+}
+
+priv fn sk_record(ev: ui.engine.HostEvent, platform: ui.terminal.HostPlatform) -> BtRecorded {
+    if (ev.mods & ui.engine.MOD_REPEAT) != 0u32 { return .Ignore }
+    let mods = ui.terminal.mods_from_host_for(ev.mods, platform)
+    let has_mod = mods.ctrl || mods.alt || mods.super_key
+    // Alt with a letter arrives as text.
+    let code = if ev.kind == ui.engine.EV_KEY {
+        ev.a
+    } else if ev.kind == ui.engine.EV_TEXT && mods.alt && !mods.ctrl {
+        ev.b
+    } else {
+        return if ev.kind == ui.engine.EV_TEXT && !has_mod { .NeedsModifier } else { .Ignore }
+    }
+    if !has_mod && !mods.shift {
+        if code == ui.engine.HOST_KEY_ESCAPE { return .Cancel }
+        if code == ui.engine.HOST_KEY_BACKSPACE || code == ui.engine.HOST_KEY_DELETE || code == 8i32 { return .Clear }
+    }
+    let .Some(key) = km_normalize_host_key(code, mods) else { return .Ignore }
+    let chord = BtChord { key, ctrl: mods.ctrl, alt: mods.alt, shift: mods.shift, super_key: mods.super_key }
+    if bt_fmt_chord(chord) is .None { return .Ignore }
+    if !has_mod && !(key >= ui.engine.HOST_KEY_F1 && key <= ui.engine.HOST_KEY_F12) { return .NeedsModifier }
+    .Chord(chord)
+}

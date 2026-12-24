@@ -3,7 +3,9 @@
 /// keybind formatting with escaping/OOB guards, and TOML config diff/show formatting.
 namespace bloodterm
 
-priv const CLIT_ROUNDTRIP_KEYS: [(str, i32); 40] = [
+priv const CLIT_ROUNDTRIP_KEYS: [(str, i32); 42] = [
+    ("semicolon", 59i32),
+    ("apostrophe", 39i32),
     ("minus", 45i32),
     ("equal", 61i32),
     ("plus", 43i32),
@@ -253,8 +255,6 @@ test "bt_fmt_chord canonicalizes modifiers and keys and round-trips through km_p
     assert bt_fmt_chord(clit_chord(63271i32, true, false, false, false)) is .None
     assert bt_fmt_chord(clit_chord(ui.engine.HOST_KEY_F12 + 1i32, false, false, false, false)) is .None
     assert bt_fmt_chord(clit_chord(ui.engine.HOST_KEY_F1 + 23i32, false, false, false, false)) is .None
-    assert bt_fmt_chord(clit_chord(59i32, false, false, false, false)) is .None
-    assert bt_fmt_chord(clit_chord(39i32, false, false, false, false)) is .None
     assert bt_fmt_chord(clit_chord(1i32, true, false, false, false)) is .None
     assert bt_fmt_chord(clit_chord(0i32, false, false, false, false)) is .None
     assert bt_fmt_chord(clit_chord(0x00E9i32, false, false, false, false)) is .None

@@ -74,6 +74,7 @@ test "dm_parse_args defaults, demo mode, theme, sizing, screenshot, and help" {
     assert help.show_help && (help.error is .None)
     let short_help: DmArgs = dm_parse_args(["-h"])
     assert short_help.show_help && (short_help.error is .None)
+    assert dm_parse_args(["+list-actions"]).list_actions && !dm_parse_args(["+list-actions", "--bogus"]).list_actions
     let usage: str = dm_help_text()
     assert usage.contains("usage: bloodterm [OPTIONS]")
     assert !usage.contains("ui_terminal")
