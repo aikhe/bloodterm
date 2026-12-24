@@ -1205,8 +1205,7 @@ priv fn bt_draw_settings(m: BtWinModel, pal: ChPalette, tab: BtSettingsTab, mut 
     let narrow = m.win_w < 520.0
     let nav_w: f32 = if narrow { 84.0 } else { 120.0 }
     let list_w = ch_clamp_f32(m.win_w - nav_w - 40.0, 120.0, if tab is .Look { 560.0 } else { 440.0 })
-    // Stays readable even when the terminal is almost clear.
-    let bg = ch_bg(pal, std.f32.max(bt_effective_bg_alpha(m.cfg), 0.9))
+    let bg = ch_bg(pal, bt_effective_bg_alpha(m.cfg))
     v.row("bt_settings", ui.Box {
         h: .Fill, gap: if narrow { 8.0 } else { 28.0 }, pad: ui.Insets { left: 8.0, top: 10.0, right: 8.0, bottom: 0.0 },
         style: v.style(ui.Style { bg: .Some(bg), clip_children: true }),
