@@ -510,6 +510,13 @@ priv fn dm_resolve_local_shell(setting: str, command: str, is_windows: bool) -> 
     std.path.join_in(flavor, root, "System32\\WindowsPowerShell\\v1.0\\powershell.exe")
 }
 
+/// Checks if a shell is set in the config but isn't on this computer, so another one starts instead.
+priv fn dm_shell_is_missing(setting: str, is_windows: bool) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let flavor = if is_windows { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
+    let wanted = std.text.trim(setting)
+    !wanted.is_empty() && std.sys.which_for(flavor, wanted, .BinaryOnly) is .None
+}
+
 priv fn dm_shell_basename(shell: str) -> str {
     let i: u64 = shell.len()
     while i > 0u64 {

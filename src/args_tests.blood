@@ -480,7 +480,11 @@ test "dm_resolve_local_shell prefers the shell setting and skips one that is mis
         let vars: Vec<(str, str)> = [("SHELL", "C:\\bash.exe"), ("PATH", sys32)]
         assert std.text.eq_ignore_ascii_case(dmt_shell_with(vars.clone(), true, "", cmd), cmd)
         assert std.text.eq_ignore_ascii_case(dmt_shell_with(vars.clone(), true, "", " cmd.exe "), cmd)
-        assert dmt_shell_with(vars, true, "", "no-such-shell") == "C:\\bash.exe"
+        assert dmt_shell_with(vars.clone(), true, "", "no-such-shell") == "C:\\bash.exe"
+        provide { DmtShellEnv(vars) } {
+            assert dm_shell_is_missing("no-such-shell", true)
+            assert !dm_shell_is_missing("cmd.exe", true) && !dm_shell_is_missing(" ", true)
+        }
     }
 }
 

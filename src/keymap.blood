@@ -387,9 +387,7 @@ priv fn km_set_default(
     }
 }
 
-/// Builds the default `BtKeymap` for `platform`, ensuring each `BtChord` appears at most once.
-/// On `.Other`, `Ctrl+Shift+Up`/`Down` resolve to `JumpPrevPrompt`/`JumpNextPrompt` (matching
-/// `pkg/ui/terminal/input.blood`) when later prompt-jump entries replace the initial arrow entries.
+/// Builds the default `BtKeymap` for `platform`. A chord listed twice keeps only its last action.
 priv fn km_default(platform: ui.terminal.HostPlatform) -> BtKeymap {
     let bindings: Vec<BtBinding> = Vec.new<BtBinding>()
     let send_texts: Vec<str> = Vec.new<str>()
@@ -474,8 +472,8 @@ priv fn km_default(platform: ui.terminal.HostPlatform) -> BtKeymap {
             km_set_default(mut bindings, "Ctrl+-", platform, .FontDecrease)
             km_set_default(mut bindings, "Ctrl+0", platform, .FontReset)
             km_set_default(mut bindings, "Ctrl+Shift+,", platform, .ReloadConfig)
-            km_set_default(mut bindings, "Ctrl+Shift+Up", platform, .JumpPrevPrompt)
-            km_set_default(mut bindings, "Ctrl+Shift+Down", platform, .JumpNextPrompt)
+            km_set_default(mut bindings, "Ctrl+Shift+PageUp", platform, .JumpPrevPrompt)
+            km_set_default(mut bindings, "Ctrl+Shift+PageDown", platform, .JumpNextPrompt)
             km_set_default(mut bindings, "Ctrl+Shift+K", platform, .ClearScrollback)
         },
     }

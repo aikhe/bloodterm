@@ -2751,6 +2751,14 @@ priv fn bt_set_toast(mut app: BtApp, win_id: u64, msg: str, now_ns: u64) {
     }
 }
 
+/// Says which shell starts instead when the one in the config can't be found.
+priv fn bt_tell_missing_shell(mut app: BtApp, win_id: u64, now_ns: u64) needs { std.sys.Env, std.sys.Fs } {
+    let is_win = std.os.target() is .Windows
+    if !dm_shell_is_missing(app.cfg.shell, is_win) { return }
+    let used = ch_shell_label(dm_resolve_local_shell(app.cfg.shell, "", is_win), app.platform)
+    bt_set_toast(mut app, win_id, "Can't find ${app.cfg.shell.trim()}, using ${used} instead", now_ns)
+}
+
 priv fn bt_sync_config_meta_win(mut win: BtWin, store: BtConfigStore) {
     let err_str: str = match store.status {
         .Error(msg) => msg.clone(),
@@ -3387,11 +3395,13 @@ priv fn bt_enqueue_hosted_spawn(
     cwd: str,
     cmd: str,
     allow_cwd_fallback: bool,
+    now_ns: u64,
 ) -> bool needs { pipe.Sys, std.sys.Env, std.sys.Fs } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
     let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane_id) else { return false }
     let is_win: bool = std.os.target() is .Windows
     let shell: str = dm_resolve_local_shell(app.cfg.shell, cmd, is_win)
+    if cmd.is_empty() { bt_tell_missing_shell(mut app, win_id, now_ns) }
     let (program, args): (str, Vec<str>) = sc_build_spawn_cmd(shell, cmd, app.cfg.shell_integration, is_win)
     if app.session is .None {
         return false
@@ -3462,8 +3472,9 @@ priv fn bt_spawn_pane(
             a11y_tracker: DmA11yTracker {},
             is_hosted: true,
         })
-        return bt_enqueue_hosted_spawn(mut app, win_id, pane_id, size, cwd, cmd, allow_cwd_fallback)
+        return bt_enqueue_hosted_spawn(mut app, win_id, pane_id, size, cwd, cmd, allow_cwd_fallback, now_ns)
     }
+    if !app.is_demo && cmd.is_empty() { bt_tell_missing_shell(mut app, win_id, now_ns) }
     let mode: DmMode = if app.is_demo {
         DmMode.Demo
     } else {
@@ -7187,7 +7198,7 @@ priv fn bt_apply_session_events(
                         let sz: vt.GridSize = metrics.grid_for(bounds.w, bounds.h)
                         let cmd: str = app.initial_cmd.clone()
                         let cwd: str = app.initial_cwd.clone()
-                        let _ = bt_enqueue_hosted_spawn(mut app, wid, pid, sz, cwd, cmd, false)
+                        let _ = bt_enqueue_hosted_spawn(mut app, wid, pid, sz, cwd, cmd, false, now_ns)
                     }
                 } else {
                     app.session_persist_layout = true
@@ -7200,7 +7211,7 @@ priv fn bt_apply_session_events(
                             let bounds: LyRect = bt_ws_bounds(app.wins[0u64].model)
                             let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[0u64].sh, app.cfg, app.wins[0u64].reg_face, app.is_headless)
                             let sz: vt.GridSize = metrics.grid_for(bounds.w, bounds.h)
-                            let _ = bt_enqueue_hosted_spawn(mut app, wid, pid, sz, "", "", true)
+                            let _ = bt_enqueue_hosted_spawn(mut app, wid, pid, sz, "", "", true, now_ns)
                         }
                     } else {
                         let all_attach: Vec<u64> = Vec.new<u64>()
@@ -7354,7 +7365,7 @@ priv fn bt_apply_session_events(
                         .None
                     }
                     if retry_info is .Some(sz) {
-                        let _ = bt_enqueue_hosted_spawn(mut app, win_id, pane_id, sz, "", "", false)
+                        let _ = bt_enqueue_hosted_spawn(mut app, win_id, pane_id, sz, "", "", false, now_ns)
                     } else {
                         if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
                             if bt_find_pane_idx(app.wins[wi2].model.panes.view_of(), pane_id) is .Some(pi2) {
