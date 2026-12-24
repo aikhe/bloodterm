@@ -9,7 +9,7 @@ priv fn btt_rgb(r: u8, g: u8, b: u8) -> ui.terminal.Srgb {
 priv fn btt_must_theme(name: str) -> ui.terminal.Theme {
     let .Some(theme) = bt_theme_by_name(name) else {
         assert false
-        return ui.terminal.Theme.dark()
+        return bt_blood_theme(.Dark)
     }
     theme
 }
@@ -82,8 +82,8 @@ test "every built-in theme name resolves across case and ASCII padding with vali
 }
 
 test "Blood Dark and Blood Light match ui.terminal.Theme defaults and Catppuccin Mocha matches palette" {
-    assert btt_must_theme("Blood Dark") == ui.terminal.Theme.dark()
-    assert btt_must_theme("Blood Light") == ui.terminal.Theme.light()
+    assert btt_must_theme("Blood Dark") == bt_blood_theme(.Dark)
+    assert btt_must_theme("Blood Light") == bt_blood_theme(.Light)
 
     let mocha: ui.terminal.Theme = btt_must_theme("Catppuccin Mocha")
     assert mocha.bg == btt_rgb(0x1Eu8, 0x1Eu8, 0x2Eu8)
@@ -116,8 +116,8 @@ test "bt_resolve_theme handles light/dark specs, ordering, overrides, and fallba
     let mocha: ui.terminal.Theme = btt_must_theme("Catppuccin Mocha")
     let nord: ui.terminal.Theme = btt_must_theme("Nord")
     let gruvbox_light: ui.terminal.Theme = btt_must_theme("Gruvbox Light")
-    let def_dark: ui.terminal.Theme = ui.terminal.Theme.for_kind(dark_kind)
-    let def_light: ui.terminal.Theme = ui.terminal.Theme.for_kind(light_kind)
+    let def_dark: ui.terminal.Theme = bt_blood_theme(dark_kind)
+    let def_light: ui.terminal.Theme = bt_blood_theme(light_kind)
 
     // Standard paired spec.
     let pair: str = "light:Catppuccin Latte,dark:Catppuccin Mocha"

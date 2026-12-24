@@ -1991,7 +1991,7 @@ priv fn bt_resolve_active_theme(
     match theme_override {
         .Some(kind) => {
             let is_dark: bool = kind is ui.terminal.ThemeKind.Dark
-            (ui.terminal.Theme.for_kind(kind), kind, is_dark)
+            (bt_blood_theme(kind), kind, is_dark)
         }
         .None => {
             let resolved: ui.terminal.Theme = bt_resolve_theme(cfg.theme, ui.terminal.ThemeKind.Dark)
@@ -2253,6 +2253,9 @@ priv fn bt_bind_window_fonts(mut win: BtWin, cfg: BtConfig, now_ns: u64) -> bool
     let prev_reg: u8 = win.reg_face
     let was_bound: bool = win.fonts_bound
     win.fonts_bound = true
+    if !was_bound && std.os.target() is .Windows {
+        let _ = win.sh.font(CH_FACE_WINDOWS_SYMBOLS, "Segoe MDL2 Assets", 0u8)
+    }
     if !fam_same {
         win.bound_font_family = want.clone()
         if want.len() > 0u64 {
@@ -2920,6 +2923,7 @@ priv fn bt_sync_window_frame(mut win: BtWin) needs { desktop.Host } {
     let next: desktop.WindowFrame = match win.scene.rect_of(bt_drag_area_id()) {
         .Some(area) => desktop.WindowFrame {
             title_bar: win.model.cfg.title_bar,
+            see_through: bt_draws_window_buttons(win.model),
             bar_h: bt_chrome_bar_height(win.model),
             drag_left: area.x,
             drag_right: win.model.win_w - area.x - area.w,
@@ -2957,12 +2961,7 @@ priv fn bt_sync_window_layout(
     let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)
     let res: LyLayoutResult = ly_compute_rects(app.wins[wi].model.ws, bounds, BT_DIVIDER_PT)
     let active_pane: Option<PaneId> = ly_active_pane(app.wins[wi].model.ws)
-    let is_multi: bool = res.panes.len() > 1u64
-    let dim_val: f32 = if is_multi {
-        ch_clamp_f32(1.0 - app.cfg.unfocused_split_opacity, 0.0, 0.9)
-    } else {
-        0.0
-    }
+    let veil: f32 = if res.panes.len() > 1u64 { bt_split_veil(app.cfg) } else { 0.0 }
     let win_focused: bool = app.wins[wi].model.is_focused
     let ri: u64 = 0u64
     while ri < res.panes.len() {
@@ -2970,7 +2969,7 @@ priv fn bt_sync_window_layout(
         let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
         let has_actions: bool = false
         if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pr.pane) is .Some(pi) {
-            let want_dim: f32 = if active_pane == .Some(pr.pane) { 0.0 } else { dim_val }
+            let want_dim: f32 = if active_pane == .Some(pr.pane) { 0.0 } else { veil }
             if app.wins[wi].model.panes[pi].state.dim_alpha != want_dim {
                 app.wins[wi].model.panes[pi].state.dim_alpha = want_dim
                 app.wins[wi].model.panes[pi].state.dirty = true
@@ -4596,12 +4595,42 @@ priv fn bt_reload_config(
     }
 }
 
-priv fn bt_open_palette(mut win: BtWin, km: BtKeymap) needs { ui.WindowHost } {
+/// Lists the other open tabs and the projects that are not open yet, then every command.
+priv fn bt_search_entries(m: BtWinModel, km: BtKeymap) -> Vec<BtPaletteEntry> needs { std.sys.Fs } {
+    let out = Vec.new<BtPaletteEntry>()
+    let cwds = Vec.new<str>()
+    for i in 0..m.ws.tabs.len() {
+        let cwd = match bt_find_pane_idx(m.panes.view_of(), m.ws.tabs[i].focused) {
+            .Some(pi) => m.panes[pi].cwd.clone(),
+            .None => "",
+        }
+        if i != m.ws.active || bt_shows_settings(m) {
+            let title = bt_tab_label(m, m.ws.tabs[i], i)
+            let folder = bt_short_cwd(cwd, m.home)
+            out.push(BtPaletteEntry {
+                category: if m.ws.tabs[i].unread { "New output" } else if folder == title { "Open" } else { folder },
+                title, shortcut: "", action: .Unbound, theme_idx: .None, place: .Tab(ly_tab_raw(m.ws.tabs[i].id)),
+            })
+        }
+        cwds.push(cwd)
+    }
+    for project in pj_find(cwds.view_of(), m.cfg.projects, m.home) {
+        if cwds.contains(project.path.clone()) { continue }
+        out.push(BtPaletteEntry {
+            title: bt_short_cwd(project.path, ""), category: project.branch.clone(), shortcut: "", action: .Unbound,
+            theme_idx: .None, place: .Folder(project.path.clone()),
+        })
+    }
+    for entry in km_palette_entries_for(m.platform, km) { out.push(entry.clone()) }
+    out
+}
+
+priv fn bt_open_palette(mut win: BtWin, km: BtKeymap) needs { ui.WindowHost, std.sys.Fs } {
     if win.model.overlay is BtOverlay.Palette { .. } {
         win.model.overlay = BtOverlay.None
     } else {
         bt_clear_win_pointer_state(mut win)
-        win.model.palette_entries = km_palette_entries_for(win.model.platform, km)
+        win.model.palette_entries = bt_search_entries(win.model, km)
         win.model.palette_filtered = km_filter_palette(win.model.palette_entries.view_of(), "")
         win.model.overlay = BtOverlay.Palette { query: "", selected: 0u64 }
     }
@@ -4609,12 +4638,31 @@ priv fn bt_open_palette(mut win: BtWin, km: BtKeymap) needs { ui.WindowHost } {
 }
 
 priv fn bt_open_settings(mut win: BtWin) needs { ui.WindowHost } {
-    if win.model.overlay is BtOverlay.Settings { .. } {
-        win.model.overlay = BtOverlay.None
+    if bt_shows_settings(win.model) {
+        bt_close_settings(mut win)
     } else {
         bt_clear_win_pointer_state(mut win)
-        win.model.overlay = BtOverlay.Settings { tab: BtSettingsTab.Appearance }
+        bt_show_settings(mut win, win.model.settings ?? BtSettingsTab.General)
     }
+}
+
+priv fn bt_show_settings(mut win: BtWin, tab: BtSettingsTab) {
+    win.model.overlay = BtOverlay.Settings { tab }
+    win.model.settings = .Some(tab)
+    win.model.dirty = true
+}
+
+/// Goes back to the terminal but keeps the Settings tab.
+priv fn bt_leave_settings(mut win: BtWin) {
+    if bt_shows_settings(win.model) {
+        win.model.overlay = BtOverlay.None
+        win.model.dirty = true
+    }
+}
+
+priv fn bt_close_settings(mut win: BtWin) {
+    bt_leave_settings(mut win)
+    win.model.settings = .None
     win.model.dirty = true
 }
 
@@ -4708,11 +4756,11 @@ priv fn bt_palette_append(mut win: BtWin, extra: str) {
 priv fn bt_exec_new_tab(
     mut app: BtApp,
     win_id: u64,
+    cwd: str,
     mux: view BtMux,
     now_ns: u64,
 ) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
-    let cwd: str = bt_focused_cwd(app, win_id)
     let .Some(new_pane) = ly_new_tab(mut app.wins[wi].model.ws) else { return }
     let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)
     let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless)
@@ -4789,7 +4837,7 @@ priv fn bt_exec_action(
 ) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     match action {
         .Unbound => {}
-        .NewTab => bt_exec_new_tab(mut app, win_id, mux, now_ns),
+        .NewTab => bt_exec_new_tab(mut app, win_id, bt_focused_cwd(app, win_id), mux, now_ns),
         .CloseTab => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 let active: u64 = app.wins[wi].model.ws.active
@@ -4956,6 +5004,7 @@ priv fn bt_exec_action(
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 bt_clear_pending_clipboard_if_overlay(mut app, wi)
                 bt_open_settings(mut app.wins[wi])
+                bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
             }
         }
         .OpenPalette => {
@@ -5027,9 +5076,15 @@ priv fn bt_handle_msg(
 ) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     match msg {
         .Noop => {}
-        .SelectTab(idx) => bt_exec_action(mut app, win_id, BtAction.SelectTab(idx), mux, now_ns),
+        .SelectTab(idx) => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { bt_leave_settings(mut app.wins[wi]) }
+            bt_exec_action(mut app, win_id, BtAction.SelectTab(idx), mux, now_ns)
+        }
         .CloseTab(idx) => bt_request_close_tab(mut app, win_id, idx, mux, now_ns),
-        .NewTab => bt_exec_action(mut app, win_id, BtAction.NewTab, mux, now_ns),
+        .NewTab => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { bt_leave_settings(mut app.wins[wi]) }
+            bt_exec_action(mut app, win_id, BtAction.NewTab, mux, now_ns)
+        }
         .OpenSettings => bt_exec_action(mut app, win_id, BtAction.OpenSettings, mux, now_ns),
         .OpenPalette => bt_exec_action(mut app, win_id, BtAction.OpenPalette, mux, now_ns),
         .CloseOverlay => {
@@ -5042,10 +5097,22 @@ priv fn bt_handle_msg(
         .SettingsTab(tab) => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 bt_clear_pending_clipboard_if_overlay(mut app, wi)
-                app.wins[wi].model.overlay = BtOverlay.Settings { tab }
-                app.wins[wi].model.dirty = true
+                bt_show_settings(mut app.wins[wi], tab)
             }
         }
+        .CloseSettings => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                bt_close_settings(mut app.wins[wi])
+                bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+            }
+        }
+        .MinimizeWindow => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { desktop.Host.minimize_window(app.wins[wi].model.frame) }
+        }
+        .MaximizeWindow => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { desktop.Host.maximize_window(app.wins[wi].model.frame) }
+        }
+        .CloseWindow => bt_exec_action(mut app, win_id, BtAction.CloseWindow, mux, now_ns),
         .PickTheme(idx) => {
             if idx < BT_THEME_NAMES.len() {
                 let name: str = BT_THEME_NAMES[idx].clone()
@@ -5136,6 +5203,12 @@ priv fn bt_handle_msg(
             app.cfg.shell_integration = !app.cfg.shell_integration
             let raw: str = if app.cfg.shell_integration { "true" } else { "false" }
             bt_persist_field(mut app, win_id, "shell_integration", raw, false, now_ns)
+            bt_apply_config_all(mut app, mux, now_ns, false)
+        }
+        .CycleShell => {
+            let next: str = bt_next_shell(app.cfg.shell)
+            app.cfg.shell = next.clone()
+            bt_persist_field(mut app, win_id, "shell", next, true, now_ns)
             bt_apply_config_all(mut app, mux, now_ns, false)
         }
         .CycleOptionAsAlt => {
@@ -5256,13 +5329,14 @@ priv fn bt_handle_msg(
         }
         .ReloadConfig => bt_reload_config(mut app, win_id, mux, now_ns, true),
         .PalettePick(row_idx) => {
-            let picked: Option<(BtAction, Option<u64>)> = if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+            let picked: Option<(BtAction, Option<u64>, BtPlace)> = if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 if row_idx < app.wins[wi].model.palette_filtered.len() {
                     let ei: u64 = app.wins[wi].model.palette_filtered[row_idx]
                     if ei < app.wins[wi].model.palette_entries.len() {
                         .Some((
                             app.wins[wi].model.palette_entries[ei].action,
                             app.wins[wi].model.palette_entries[ei].theme_idx,
+                            app.wins[wi].model.palette_entries[ei].place.clone(),
                         ))
                     } else {
                         .None
@@ -5277,10 +5351,22 @@ priv fn bt_handle_msg(
                 app.wins[wi2].model.overlay = BtOverlay.None
                 app.wins[wi2].model.dirty = true
             }
-            if picked is .Some((action, theme_idx_opt)) {
-                match theme_idx_opt {
-                    .Some(ti) => bt_handle_msg(mut app, win_id, BtMsg.PickTheme(ti), mux, now_ns),
-                    .None => bt_exec_action(mut app, win_id, action, mux, now_ns),
+            if move picked is .Some((action, theme_idx_opt, place)) {
+                match move place {
+                    .Folder(path) => bt_exec_new_tab(mut app, win_id, path, mux, now_ns),
+                    .Tab(raw) => {
+                        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi)
+                            && bt_find_tab_by_raw(app.wins[wi].model.ws.tabs.view_of(), raw) is .Some(ti)
+                            && ly_select_tab(mut app.wins[wi].model.ws, ti)
+                        {
+                            app.layout_dirty = true
+                            bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                        }
+                    }
+                    .None => match theme_idx_opt {
+                        .Some(ti) => bt_handle_msg(mut app, win_id, BtMsg.PickTheme(ti), mux, now_ns),
+                        .None => bt_exec_action(mut app, win_id, action, mux, now_ns),
+                    },
                 }
             }
         }
@@ -5315,7 +5401,7 @@ priv fn bt_handle_msg(
                     .QuitApp => { app.quitting = true }
                     .ImportGhostty => {
                         if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                            app.wins[wi].model.overlay = BtOverlay.Settings { tab: BtSettingsTab.Appearance }
+                            bt_show_settings(mut app.wins[wi], BtSettingsTab.General)
                             app.wins[wi].model.dirty = true
                         }
                         let imported: Result<BtConfig, str> = cio_import_ghostty(mut app.cfg_store, true)
@@ -5345,7 +5431,7 @@ priv fn bt_handle_msg(
                 if move prev is .Confirm { kind, .. } {
                     match kind {
                         .ImportGhostty => {
-                            app.wins[wi].model.overlay = BtOverlay.Settings { tab: BtSettingsTab.Appearance }
+                            bt_show_settings(mut app.wins[wi], BtSettingsTab.General)
                         }
                         .ClipboardWrite => {
                             app.wins[wi].pending_clipboard = ""
@@ -5608,6 +5694,19 @@ priv fn bt_handle_overlay_event(
                             return
                         }
                     }
+                    .NewTab | .SelectTab(_) | .NextTab | .PrevTab => {
+                        if bt_shows_settings(app.wins[wi].model) {
+                            bt_leave_settings(mut app.wins[wi])
+                            bt_exec_action(mut app, win_id, action, mux, now_ns)
+                            return
+                        }
+                    }
+                    .CloseTab | .ClosePane => {
+                        if bt_shows_settings(app.wins[wi].model) {
+                            bt_handle_msg(mut app, win_id, BtMsg.CloseSettings, mux, now_ns)
+                            return
+                        }
+                    }
                     _ => {}
                 }
                 if ev.kind == ui.engine.EV_TEXT {
@@ -5690,8 +5789,7 @@ priv fn bt_handle_overlay_event(
             }
         } else if app.wins[wi].model.overlay is BtOverlay.Settings { .. } {
             if ev.a == ui.engine.HOST_KEY_ESCAPE {
-                app.wins[wi].model.overlay = BtOverlay.None
-                app.wins[wi].model.dirty = true
+                bt_handle_msg(mut app, win_id, BtMsg.CloseSettings, mux, now_ns)
             }
         } else if app.wins[wi].model.overlay is BtOverlay.Confirm { .. } {
             if ev.a == ui.engine.HOST_KEY_ESCAPE {
@@ -6707,7 +6805,7 @@ priv fn bt_run_headless_demo(
     match parsed.headless_mode {
         .Terminal => {}
         .Splits => {
-            bt_exec_new_tab(mut app, win_id, mux, now0)
+            bt_exec_new_tab(mut app, win_id, bt_focused_cwd(app, win_id), mux, now0)
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 let _ = ly_rename_tab(mut app.wins[wi].model.ws, 1u64, .Some("logs"))
                 let _ = ly_select_tab(mut app.wins[wi].model.ws, 0u64)
@@ -6718,8 +6816,7 @@ priv fn bt_run_headless_demo(
         }
         .Settings => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                app.wins[wi].model.overlay = BtOverlay.Settings { tab: BtSettingsTab.Appearance }
-                app.wins[wi].model.dirty = true
+                bt_show_settings(mut app.wins[wi], BtSettingsTab.General)
             }
         }
         .Palette => {
@@ -6967,17 +7064,13 @@ priv fn bt_apply_restore_window(
     }
     app.wins[wi].model.ws = move ws
     let active_pane: Option<PaneId> = ly_active_pane(app.wins[wi].model.ws)
-    let active_count: u64 = ly_pane_count(app.wins[wi].model.ws.tabs[app.wins[wi].model.ws.active])
-    let dim_val: f32 = if active_count > 1u64 {
-        ch_clamp_f32(1.0 - app.cfg.unfocused_split_opacity, 0.0, 0.9)
-    } else {
-        0.0
-    }
+    let split: bool = ly_pane_count(app.wins[wi].model.ws.tabs[app.wins[wi].model.ws.active]) > 1u64
+    let veil: f32 = if split { bt_split_veil(app.cfg) } else { 0.0 }
     let pi: u64 = 0u64
     while pi < app.wins[wi].model.panes.len() {
         let is_act: bool = active_pane == .Some(app.wins[wi].model.panes[pi].id)
         app.wins[wi].model.panes[pi].state.focused = app.wins[wi].model.is_focused && is_act
-        app.wins[wi].model.panes[pi].state.dim_alpha = if is_act { 0.0 } else { dim_val }
+        app.wins[wi].model.panes[pi].state.dim_alpha = if is_act { 0.0 } else { veil }
         pi += 1u64
     }
     app.wins[wi].model.dirty = true

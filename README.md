@@ -2,22 +2,22 @@
 
 A Windows-first terminal with sessions that outlive the window. Written in [Blood](https://github.com/anomalyco/blood).
 
-Early development, tested on Windows 10 so far. The app started from Blood's own terminal, bterm, and still looks like it.
+Early development, tested on Windows 10 so far. The app started from Blood's own terminal, bterm.
 
 ## What works
 
 - Shells keep running when the window closes or crashes. Open bloodterm again to get back your tabs, splits and history.
 - Tabs, splits and multiple windows.
 - PowerShell, cmd, or any other shell. New splits open in the current folder in PowerShell.
-- Command palette (`Ctrl+Shift+P`), search (`Ctrl+Shift+F`) and settings (`Ctrl+,`).
+- One box to go anywhere (`Ctrl+Shift+P`): open tabs, Git projects, commands and themes.
+- Search in the output (`Ctrl+Shift+F`) and settings in a tab (`Ctrl+,`).
 - 42 themes, custom fonts and keys, and a config file that reloads as you save it.
 
 On the test PC, typed characters appear about 35% sooner than in bterm, and 43% sooner while another pane prints a lot of output. [How it is measured](bench/README.md).
 
 ## Planned
 
-- An interface of its own.
-- A project switcher for repositories, branches and open sessions.
+- Branches and saved sessions in the project switcher.
 - Status for coding agents, and a jump to the one waiting for you.
 - Plugins.
 
@@ -42,6 +42,7 @@ blood build --dev bloodterm.main -o build\bloodterm.exe
 Settings live in `%APPDATA%\bloodterm\config.toml`.
 
 - `shell`: the shell for new panes, as a path or a program on `PATH`, such as `"cmd.exe"` or `"pwsh"`. Windows PowerShell by default.
+- `projects`: a folder with your projects, such as `"~/code"`, to find them from any tab. Projects beside the one you are in are always found.
 - `title_bar`: shows the Windows title bar above the tabs. Off by default, so the tabs take its place.
 - `persist_sessions`: keeps shells running after the window closes. On by default.
 

@@ -49,7 +49,7 @@ priv const CLIT_ROUNDTRIP_KEYS: [(str, i32); 40] = [
 priv fn clit_must_theme(name: str) -> ui.terminal.Theme {
     let .Some(theme) = bt_theme_by_name(name) else {
         assert false
-        return ui.terminal.Theme.dark()
+        return bt_blood_theme(.Dark)
     }
     theme
 }
@@ -352,7 +352,7 @@ test "bt_fmt_cli_show_config diffs defaults, lists all fields, clamps, and forma
 
     let full: str = bt_fmt_cli_show_config(cfg_default(), true, defs)
     let full_lines: Vec<str> = std.text.lines(full)
-    assert full_lines.len() == 24u64
+    assert full_lines.len() == 25u64
     assert full.contains("title_bar = false\n")
     assert full.contains("theme = \"Blood Dark\"\n")
     assert full.contains("font_family = \"\"\n")
@@ -364,7 +364,7 @@ test "bt_fmt_cli_show_config diffs defaults, lists all fields, clamps, and forma
     assert full.contains("padding_y = 0.0\n")
     assert full.contains("background_opacity = 1.0\n")
     assert full.contains("glass = false\n")
-    assert full.contains("unfocused_split_opacity = 0.85\n")
+    assert full.contains("unfocused_split_opacity = 0.6\n")
     assert full.contains("option_as_alt = \"none\"\n")
     assert full.contains("scrollback_lines = 10000\n")
     assert full.contains("shell = \"\"\n")

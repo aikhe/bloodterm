@@ -1111,7 +1111,7 @@ priv fn bt_draw_inspector(
         },
         style: v.style(ui.Style { overlay: true, blocks_input: false }),
     }) { mut v =>
-        v.col("shadow", ch_shadow_box(mut v, pal, panel_w, panel_h)) { mut v =>
+        v.col("shadow", ui.Box { w: .Fixed { pt: panel_w }, h: panel_h }) { mut v =>
             v.col("card", ui.Box { w: .Fill, h: .Fill, style: ch_sheet_style(mut v, pal) }) { mut v =>
                 v.describe(0u8, "Inspector")
                 bt_insp_draw_header(snap, pal, panel_w, mut v)

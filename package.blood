@@ -32,6 +32,7 @@ Package {
         Batch { name: "keymap", include: ["src/keymap.blood"] }
         Batch { name: "cli_cmds", include: ["src/cli_cmds.blood"] }
         Batch { name: "transport", include: ["src/transport.blood"] }
+        Batch { name: "projects", include: ["src/projects.blood"] }
         Batch { name: "chrome", include: ["src/chrome.blood"] }
         Batch { name: "inspector", include: ["src/inspector.blood"] }
         Batch { name: "worker", include: ["src/worker.blood"] }

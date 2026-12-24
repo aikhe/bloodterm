@@ -95,6 +95,22 @@ priv const BT_THEME_IS_DARK: [bool; 42] = [
     false, // Oxocarbon Light
 ]
 
+/// Blood's own colors on a plain black or white background.
+priv fn bt_blood_theme(kind: ui.terminal.ThemeKind) -> ui.terminal.Theme {
+    match kind {
+        .Dark => ui.terminal.Theme {
+            fg: bt_hex(0xF2F2F2), bg: bt_hex(0x0B0B0B), cursor: bt_hex(0xF2F2F2), cursor_text: bt_hex(0x0B0B0B),
+            selection_bg: bt_hex(0x8A8A8A),
+            ..ui.terminal.Theme.dark()
+        },
+        .Light => ui.terminal.Theme {
+            fg: bt_hex(0x111111), bg: bt_hex(0xFBFBFB), cursor: bt_hex(0x111111), cursor_text: bt_hex(0xFBFBFB),
+            selection_bg: bt_hex(0xA6A6A6),
+            ..ui.terminal.Theme.light()
+        },
+    }
+}
+
 /// Extracts 8-bit RGB channels from a packed `0xRRGGBB` value.
 priv fn bt_hex(v: u32) -> ui.terminal.Srgb {
     ui.terminal.Srgb {
@@ -199,9 +215,9 @@ priv fn bt_theme_by_name(name: str) -> Option<ui.terminal.Theme> {
     let .Some(idx) = bt_theme_index(name) else { return .None }
     match idx {
         // Blood Dark
-        0u64 => .Some(ui.terminal.Theme.dark()),
+        0u64 => .Some(bt_blood_theme(.Dark)),
         // Blood Light
-        1u64 => .Some(ui.terminal.Theme.light()),
+        1u64 => .Some(bt_blood_theme(.Light)),
         // Catppuccin Mocha
         2u64 => .Some(bt_make_theme(
             0xcdd6f4u32, 0x1e1e2eu32, 0xf5e0dcu32, 0x1e1e2eu32,
@@ -649,12 +665,12 @@ priv fn bt_theme_by_name(name: str) -> Option<ui.terminal.Theme> {
 /// Resolves a theme spec for `kind`.
 /// Accepts a single built-in theme name or comma-separated `light:<name>` / `dark:<name>` entries
 /// (ASCII case-insensitive, last matching entry wins). Empty specs, missing sides, and unknown
-/// names fall back to `ui.terminal.Theme.for_kind(kind)`.
+/// names fall back to `bt_blood_theme(kind)`.
 priv fn bt_resolve_theme(spec: str, kind: ui.terminal.ThemeKind) -> ui.terminal.Theme {
     let trimmed: str = spec.trim()
     let n: u64 = trimmed.len()
     if n == 0u64 {
-        return ui.terminal.Theme.for_kind(kind)
+        return bt_blood_theme(kind)
     }
     let want_dark: bool = kind is ui.terminal.ThemeKind.Dark
     let has_mode: bool = false
@@ -693,10 +709,10 @@ priv fn bt_resolve_theme(spec: str, kind: ui.terminal.ThemeKind) -> ui.terminal.
     }
     if has_mode {
         if has_other {
-            return ui.terminal.Theme.for_kind(kind)
+            return bt_blood_theme(kind)
         }
         let .Some(name) = picked else {
-            return ui.terminal.Theme.for_kind(kind)
+            return bt_blood_theme(kind)
         }
         return bt_theme_or_default(name, kind)
     }
@@ -706,6 +722,6 @@ priv fn bt_resolve_theme(spec: str, kind: ui.terminal.ThemeKind) -> ui.terminal.
 priv fn bt_theme_or_default(name: str, kind: ui.terminal.ThemeKind) -> ui.terminal.Theme {
     match bt_theme_by_name(name) {
         .Some(theme) => theme,
-        .None => ui.terminal.Theme.for_kind(kind),
+        .None => bt_blood_theme(kind),
     }
 }

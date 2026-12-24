@@ -1339,8 +1339,12 @@ int32_t blood_ui_desktop_clipboard_write_png(const uint8_t *png, uint64_t png_le
 
 // ---- App icon ----
 
-static BOOL CALLBACK desktop_set_class_icon(HWND hwnd, LPARAM icons) {
+// The class icon covers later windows. The window's own icon is what tells the taskbar to redraw,
+// as it may already have saved a blank one.
+static BOOL CALLBACK desktop_set_icon(HWND hwnd, LPARAM icons) {
     const HICON *pair = (const HICON *)icons;
+    (void)SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)pair[0]);
+    (void)SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)pair[1]);
     (void)SetClassLongPtrW(hwnd, GCLP_HICON, (LONG_PTR)pair[0]);
     (void)SetClassLongPtrW(hwnd, GCLP_HICONSM, (LONG_PTR)pair[1]);
     return TRUE;
@@ -1354,7 +1358,7 @@ void blood_ui_desktop_use_app_icon(void) {
         (HICON)LoadImageW(app, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_SHARED),
         (HICON)LoadImageW(app, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED),
     };
-    if (icons[0] && icons[1]) (void)EnumThreadWindows(GetCurrentThreadId(), desktop_set_class_icon, (LPARAM)icons);
+    if (icons[0] && icons[1]) (void)EnumThreadWindows(GetCurrentThreadId(), desktop_set_icon, (LPARAM)icons);
 }
 
 // ---- Tabs in the title bar ----
@@ -1365,6 +1369,7 @@ void blood_ui_desktop_use_app_icon(void) {
 typedef struct {
     WNDPROC inner;
     bool title_bar;
+    bool see_through;
     bool pointer_left;
     float bar_h, drag_left, drag_right;
 } desktop_frame_t;
@@ -1394,9 +1399,14 @@ static LRESULT desktop_bar_hit(HWND hwnd, const desktop_frame_t *f, LPARAM lp) {
     return drags ? HTCAPTION : HTCLIENT;
 }
 
+// Windows paints a solid strip behind the buttons it draws, so a see-through window has none.
+static bool desktop_has_native_buttons(const desktop_frame_t *f) {
+    return !f->title_bar && !f->see_through;
+}
+
 // Lets Windows draw its buttons behind the app's bar.
 static void desktop_extend_frame(HWND hwnd, const desktop_frame_t *f) {
-    MARGINS over = { 0, 0, f->title_bar ? 0 : (int)(f->bar_h * (float)desktop_window_dpi(hwnd) / 96.0f), 0 };
+    MARGINS over = { 0, 0, !desktop_has_native_buttons(f) ? 0 : (int)(f->bar_h * (float)desktop_window_dpi(hwnd) / 96.0f), 0 };
     (void)DwmExtendFrameIntoClientArea(hwnd, &over);
 }
 
@@ -1421,7 +1431,7 @@ static LRESULT CALLBACK desktop_frame_proc(HWND hwnd, UINT msg, WPARAM wp, LPARA
     WNDPROC inner = f->inner;
     bool own_bar = desktop_draws_own_bar(hwnd, f);
     LRESULT button = 0;
-    if (own_bar && DwmDefWindowProc(hwnd, msg, wp, lp, &button)) return button;
+    if (own_bar && !f->see_through && DwmDefWindowProc(hwnd, msg, wp, lp, &button)) return button;
     switch (msg) {
         case WM_NCCALCSIZE: {
             if (!wp || !own_bar) break;
@@ -1495,7 +1505,7 @@ uint64_t blood_ui_desktop_adopt_window(void) {
     return (uint64_t)(uintptr_t)hwnd;
 }
 
-void blood_ui_desktop_window_frame(uint64_t window, uint32_t title_bar, float bar_h, float drag_left, float drag_right) {
+void blood_ui_desktop_window_frame(uint64_t window, uint32_t title_bar, uint32_t see_through, float bar_h, float drag_left, float drag_right) {
     HWND hwnd = (HWND)(uintptr_t)window;
     desktop_frame_t *f = hwnd ? (desktop_frame_t *)GetPropW(hwnd, DESKTOP_FRAME_PROP) : NULL;
     if (!f) return;
@@ -1504,6 +1514,7 @@ void blood_ui_desktop_window_frame(uint64_t window, uint32_t title_bar, float ba
     f->drag_right = drag_right;
     bool show = title_bar != 0u, was_shown = f->title_bar;
     f->title_bar = show;
+    f->see_through = see_through != 0u;
     desktop_extend_frame(hwnd, f);
     if (was_shown == show) return;
     UINT flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
@@ -1516,6 +1527,15 @@ void blood_ui_desktop_window_frame(uint64_t window, uint32_t title_bar, float ba
     }
     LONG bar = show ? -frame.top : frame.top;
     (void)SetWindowPos(hwnd, NULL, 0, 0, outer.right - outer.left, outer.bottom - outer.top + bar, flags);
+}
+
+void blood_ui_desktop_window_minimize(uint64_t window) {
+    (void)PostMessageW((HWND)(uintptr_t)window, WM_SYSCOMMAND, SC_MINIMIZE, 0);
+}
+
+void blood_ui_desktop_window_maximize(uint64_t window) {
+    HWND hwnd = (HWND)(uintptr_t)window;
+    (void)PostMessageW(hwnd, WM_SYSCOMMAND, IsZoomed(hwnd) ? SC_RESTORE : SC_MAXIMIZE, 0);
 }
 
 float blood_ui_desktop_window_overhang(uint64_t window) {

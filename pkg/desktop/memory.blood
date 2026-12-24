@@ -397,5 +397,9 @@ pub layer Host.Memory: Host, MemoryDesktopCtrl {
 
     fn set_window_frame(_window: u64, _frame: WindowFrame) {}
 
+    fn minimize_window(_window: u64) {}
+
+    fn maximize_window(_window: u64) {}
+
     fn window_overhang(_window: u64) -> f32 { 0.0 }
 }

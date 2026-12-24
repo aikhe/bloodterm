@@ -468,6 +468,18 @@ priv fn dm_parse_trace_interval(raw: Option<str>) -> u64 {
     }
 }
 
+/// Returns the shell setting after `current` among those that are always there or installed. An empty
+/// setting is the default shell.
+priv fn bt_next_shell(current: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if !(std.os.target() is .Windows) { return "" }
+    let order: [str; 3] = ["", "cmd.exe", "pwsh.exe"]
+    let at: u64 = 2u64
+    for i in 0..order.len() { if current.trim().eq_ignore_ascii_case(order[i]) { at = i } }
+    let next: str = order[(at + 1u64) % order.len()]
+    if next == "pwsh.exe" && std.sys.which_for(.Windows, next, .BinaryOnly) is .None { return "" }
+    next.clone()
+}
+
 /// Picks the shell for a new pane: the `shell` setting (a path, or a program on `PATH`), then a
 /// fully-qualified `SHELL`, then Windows PowerShell or `/bin/sh`. A setting that cannot be found is
 /// skipped, so a typo never leaves bloodterm unable to open. On Windows a one-off `command` runs in

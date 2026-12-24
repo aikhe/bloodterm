@@ -1,0 +1,24 @@
+/// Project search against real folders.
+namespace bloodterm
+
+test "pj_find lists repositories beside the open one and in the projects folder, with their branch" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let home = ciot_temp_dir("projects")?
+        defer { let _ = ciot_remove_tree(home) }
+        let code = pj_join(home, "code")
+        std.sys.Fs.make_dir_all(pj_join(code, "etch/.git"))?
+        std.sys.Fs.make_dir_all(pj_join(code, "etch/src"))?
+        std.sys.Fs.make_dir_all(pj_join(code, "notes"))?
+        std.sys.Fs.make_dir_all(pj_join(code, "tree"))?
+        std.sys.Fs.write(pj_join(code, "etch/.git/HEAD"), std.bytes.of_str("ref: refs/heads/fix/export\n"))?
+        std.sys.Fs.write(pj_join(code, "tree/.git"), std.bytes.of_str("gitdir: ../etch/.git\n"))?
+
+        let beside = pj_find([pj_join(code, "etch/src")], "", home)
+        assert beside.len() == 2u64
+        assert bt_short_cwd(beside[0].path, "") == "etch"
+        assert beside[0].branch == "fix/export"
+        assert beside[1].branch == "fix/export"
+        assert pj_find([], "~/code", home).len() == 2u64
+        assert pj_find([pj_join(code, "notes")], "", home).is_empty()
+    }
+}

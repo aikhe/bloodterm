@@ -40,10 +40,11 @@ priv struct BtConfig {
     padding_y: f32 = 0.0,
     background_opacity: f32 = 1.0,
     glass: bool = false,
-    unfocused_split_opacity: f32 = 0.85,
+    unfocused_split_opacity: f32 = 0.6,
     option_as_alt: vt.OptionAsAlt = .None,
     scrollback_lines: u64 = 10000u64,
     shell: str = "",
+    projects: str = "",
     shell_integration: bool = true,
     confirm_close: bool = true,
     persist_sessions: bool = true,
@@ -283,6 +284,10 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
         "shell" => match val {
             .Str(v) => cfg.shell = v.clone(),
             _ => warnings.push("invalid value for shell: expected string"),
+        },
+        "projects" => match val {
+            .Str(v) => cfg.projects = v.clone(),
+            _ => warnings.push("invalid value for projects: expected string"),
         },
         "shell_integration" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
             cfg.shell_integration = v
@@ -906,6 +911,7 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         option_as_alt,
         scrollback_lines,
         shell,
+        projects,
         shell_integration,
         confirm_close,
         persist_sessions,
@@ -933,6 +939,7 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         option_as_alt: d_option_as_alt,
         scrollback_lines: d_scrollback_lines,
         shell: d_shell,
+        projects: d_projects,
         shell_integration: d_shell_integration,
         confirm_close: d_confirm_close,
         persist_sessions: d_persist_sessions,
@@ -994,6 +1001,9 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
     }
     if include_defaults || shell != d_shell {
         cfg_push_kv_str(mut out, "shell", shell)
+    }
+    if include_defaults || projects != d_projects {
+        cfg_push_kv_str(mut out, "projects", projects)
     }
     if include_defaults || shell_integration != d_shell_integration {
         cfg_push_kv_bool(mut out, "shell_integration", shell_integration)

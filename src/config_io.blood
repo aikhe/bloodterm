@@ -146,7 +146,7 @@ priv fn cio_read_text_bounded(path: str, prefix: str) -> BtReadResult needs { st
     }
 }
 
-/// Deep-clones all 22 fields of `BtConfig`, including `font_features` and `keys`.
+/// Deep-clones every field of `BtConfig`, including `font_features` and `keys`.
 priv fn cfg_clone(cfg: BtConfig) -> BtConfig {
     let feat_len: u64 = cfg.font_features.len()
     let font_features: Vec<str> = Vec.with_capacity<str>(feat_len)
@@ -181,6 +181,7 @@ priv fn cfg_clone(cfg: BtConfig) -> BtConfig {
         option_as_alt: cfg.option_as_alt,
         scrollback_lines: cfg.scrollback_lines,
         shell: cfg.shell.clone(),
+        projects: cfg.projects.clone(),
         shell_integration: cfg.shell_integration,
         confirm_close: cfg.confirm_close,
         persist_sessions: cfg.persist_sessions,

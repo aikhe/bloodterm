@@ -7,12 +7,14 @@ priv const BT_TABBAR_H_PT: f32 = 38.0
 priv const BT_DIVIDER_PT: f32 = 1.0
 priv const BT_DIVIDER_HIT_SLOP_PT: f32 = 3.0
 
-priv const BT_FONT_PRESETS: [str; 6] = [
+priv const BT_FONT_PRESETS: [str; 8] = [
     "",
-    "SF Mono",
+    "Cascadia Mono",
+    "Consolas",
     "JetBrains Mono",
-    "Berkeley Mono",
     "Fira Code",
+    "Berkeley Mono",
+    "SF Mono",
     "Menlo",
 ]
 
@@ -37,24 +39,27 @@ priv const CH_TITLE_BAR_H_PT: f32 = 32.0
 priv const CH_NATIVE_BUTTONS_W_PT: f32 = 146.0
 // Room beside the tabs that always stays free for moving the window.
 priv const CH_DRAG_MIN_W_PT: f32 = 60.0
-priv const CH_ACCENT: ui.terminal.Srgb = ui.terminal.Srgb { r: 232u8, g: 58u8, b: 68u8 }
 priv const CH_TAB_LABEL_CHARS: u64 = 64u64
+priv const CH_FIND_ROW_H_PT: f32 = 32.0
+priv const CH_SET_ROW_H_PT: f32 = 34.0
+priv const CH_SET_PAD_PT: f32 = 10.0
+priv const CH_WINDOW_BUTTON_W_PT: f32 = 46.0
+// Holds the font with Windows' own button symbols. Each window loads it when it opens.
+pub const CH_FACE_WINDOWS_SYMBOLS: u8 = ui.FACE_USER + 4u8
 
-priv const CH_SETTINGS_TABS: [BtSettingsTab; 5] = [
-    BtSettingsTab.Appearance,
-    BtSettingsTab.Typography,
-    BtSettingsTab.Terminal,
-    BtSettingsTab.Behavior,
-    BtSettingsTab.Keybindings,
+priv const CH_SETTINGS_TABS: [BtSettingsTab; 4] = [
+    BtSettingsTab.General,
+    BtSettingsTab.Look,
+    BtSettingsTab.Text,
+    BtSettingsTab.Keys,
 ]
 
 @derive(Copy, Eq, Show)
 priv enum BtSettingsTab {
-    Appearance,
-    Typography,
-    Terminal,
-    Behavior,
-    Keybindings,
+    General,
+    Look,
+    Text,
+    Keys,
 }
 
 @derive(Copy, Eq, Show)
@@ -84,6 +89,10 @@ priv enum BtMsg {
     OpenSettings,
     OpenPalette,
     CloseOverlay,
+    CloseSettings,
+    MinimizeWindow,
+    MaximizeWindow,
+    CloseWindow,
     SettingsTab(BtSettingsTab),
     PickTheme(u64),
     StepFontSize(i32),
@@ -98,6 +107,7 @@ priv enum BtMsg {
     ToggleCursorBlink,
     StepScrollback(i32),
     ToggleShellIntegration,
+    CycleShell,
     CycleOptionAsAlt,
     ToggleCopyOnSelect,
     CycleClipboardWrite,
@@ -176,6 +186,8 @@ priv struct BtWinModel {
     frame: u64 = 0u64,
     /// Points of the bar hidden above the screen while maximized.
     overhang: f32 = 0.0,
+    /// The page of the open Settings tab. The overlay says whether that tab is in front.
+    settings: Option<BtSettingsTab> = .None,
 }
 
 /// Compact 8-byte theme snapshot carried across chrome draw helpers.
@@ -205,13 +217,26 @@ priv fn bt_owns_title_bar(m: BtWinModel) -> bool {
     m.frame != 0u64 && !m.cfg.title_bar
 }
 
+/// Windows can't draw its buttons over a see-through bar, so there the app draws matching ones.
+priv fn bt_draws_window_buttons(m: BtWinModel) -> bool {
+    bt_owns_title_bar(m) && bt_effective_bg_alpha(m.cfg) < 1.0
+}
+
+priv fn bt_shows_settings(m: BtWinModel) -> bool {
+    m.overlay is BtOverlay.Settings { .. }
+}
+
+priv fn bt_tab_count(m: BtWinModel) -> u64 {
+    m.ws.tabs.len() + (if m.settings is .Some(_) { 1u64 } else { 0u64 })
+}
+
 /// Returns the logical height in points of the top titlebar / tab bar for `m`.
 priv fn bt_chrome_bar_height(m: BtWinModel) -> f32 {
     if m.is_quick {
-        if m.ws.tabs.len() > 1u64 { CH_QUICK_TABBAR_H_PT } else { 0.0 }
+        if bt_tab_count(m) > 1u64 { CH_QUICK_TABBAR_H_PT } else { 0.0 }
     } else if bt_owns_title_bar(m) {
         CH_TITLE_BAR_H_PT + m.overhang
-    } else if m.top_inset > 0.0 || m.ws.tabs.len() > 1u64 {
+    } else if m.top_inset > 0.0 || bt_tab_count(m) > 1u64 {
         BT_TABBAR_H_PT
     } else {
         0.0
@@ -373,11 +398,10 @@ priv fn ch_fmt_u64(n: u64) -> str {
 
 priv fn ch_settings_tab_label(tab: BtSettingsTab) -> str {
     match tab {
-        .Appearance => "Appearance",
-        .Typography => "Typography",
-        .Terminal => "Terminal",
-        .Behavior => "Behavior",
-        .Keybindings => "Keybindings",
+        .General => "General",
+        .Look => "Look",
+        .Text => "Text",
+        .Keys => "Keys",
     }
 }
 
@@ -412,61 +436,30 @@ priv fn ch_fg(pal: ChPalette, a: f32) -> ui.Color {
     ui.terminal.srgb_to_ui(pal.fg, a)
 }
 
-priv fn ch_accent(a: f32) -> ui.Color {
-    ui.terminal.srgb_to_ui(CH_ACCENT, a)
-}
-
-priv fn ch_white(a: f32) -> ui.Color {
-    ui.Color.from_rgb(0xFFFFFF, a)
-}
-
 priv fn ch_tone(pal: ChPalette, dark: u32, light: u32) -> ui.Color {
     ui.Color.from_rgb(if pal.is_dark { dark } else { light }, 1.0)
 }
 
-/// Tint the surfaces in encoded sRGB. The terminal's own foreground can be
-/// muted (particularly Solarized); label contrast stays independent of it.
-priv fn ch_panel(pal: ChPalette) -> ui.Color {
-    ui.Color.over_srgb(ch_tone(pal, 0x26282E, 0xF5F5F7), ch_bg(pal, 1.0), 0.10)
-}
-
-priv fn ch_side(pal: ChPalette) -> ui.Color {
-    ui.Color.over_srgb(ch_tone(pal, 0x202227, 0xECECF0), ch_bg(pal, 1.0), 0.08)
-}
-
-priv fn ch_card(pal: ChPalette) -> ui.Color {
-    if !pal.is_dark { return ch_white(1.0) }
-    ui.Color.over_srgb(ch_panel(pal), ch_white(1.0), 0.065)
-}
-
 priv fn ch_ink(pal: ChPalette) -> ui.Color {
-    ch_tone(pal, 0xEFF0F4, 0x1F2025)
+    ch_tone(pal, 0xF2F2F2, 0x111111)
 }
 
-priv fn ch_quiet(pal: ChPalette) -> ui.Color {
-    ch_tone(pal, 0xC0C3CD, 0x545762)
+/// Mixes the ink into the theme's background, so grays keep their contrast on every theme.
+priv fn ch_mix(pal: ChPalette, ink: f32) -> ui.Color {
+    ui.Color.over_srgb(ch_bg(pal, 1.0), ch_ink(pal), ink)
 }
 
-priv fn ch_muted(pal: ChPalette) -> ui.Color {
-    ch_tone(pal, 0xB3B7C2, 0x5C5F6D)
-}
+priv fn ch_panel(pal: ChPalette) -> ui.Color { ch_mix(pal, 0.065) }
 
-priv fn ch_line(pal: ChPalette, alpha: f32) -> ui.Color {
-    ch_tone(pal, 0xAAB0BE, 0x0B0C11).with_alpha(alpha)
-}
+priv fn ch_quiet(pal: ChPalette) -> ui.Color { ch_mix(pal, 0.58) }
 
-priv fn ch_press(pal: ChPalette) -> ui.Color {
-    ch_line(pal, if pal.is_dark { 0.13 } else { 0.10 })
-}
+priv fn ch_muted(pal: ChPalette) -> ui.Color { ch_quiet(pal) }
 
-priv fn ch_hover(pal: ChPalette) -> ui.Color {
-    ch_line(pal, if pal.is_dark { 0.08 } else { 0.055 })
-}
+priv fn ch_line(pal: ChPalette, alpha: f32) -> ui.Color { ch_ink(pal).with_alpha(alpha) }
 
-/// White type needs a deeper red than the small focus rings and switch tracks.
-priv fn ch_primary() -> ui.Color {
-    ui.Color.from_rgb(0xAF1133, 1.0)
-}
+priv fn ch_press(pal: ChPalette) -> ui.Color { ch_line(pal, 0.12) }
+
+priv fn ch_hover(pal: ChPalette) -> ui.Color { ch_line(pal, 0.07) }
 
 @derive(Copy)
 priv enum ChTone { Info, Success, Warning, Error }
@@ -565,7 +558,7 @@ priv fn ch_scrim_box(mut v: ui.View<BtMsg>, pal: ChPalette) -> ui.Box {
         h: .Fill,
         style: v.style(ui.Style {
             overlay: true, blocks_input: true,
-            bg: .Some(ui.Color.from_rgb(0x000000, if pal.is_dark { 0.50 } else { 0.26 })),
+            bg: .Some(ui.Color.from_rgb(0x000000, if pal.is_dark { 0.45 } else { 0.16 })),
         }),
     }
 }
@@ -576,30 +569,10 @@ priv fn ch_backdrop(mut v: ui.View<BtMsg>, msg: BtMsg) {
     v.decorative()
 }
 
-/// The glass shader uses its shadow channels for the rim. A flat parent
-/// carries the ambient shadow so the two effects can coexist.
-priv fn ch_shadow_box(mut v: ui.View<BtMsg>, pal: ChPalette, width: f32, height: ui.Sizing) -> ui.Box {
-    ui.Box {
-        w: .Fixed { pt: width }, h: height,
-        style: v.style(ui.Style {
-            corners: .Squircle, radius: 16.0,
-            shadow_blur: 40.0,
-            shadow_dy: if pal.is_dark { 18.0 } else { 16.0 },
-            shadow_alpha: if pal.is_dark { 0.52 } else { 0.22 },
-        }),
-    }
-}
-
 priv fn ch_sheet_style(mut v: ui.View<BtMsg>, pal: ChPalette) -> ui.StyleId {
     v.style(ui.Style {
-        overlay: true, blocks_input: true, clip_children: true,
-        bg: .Some(ch_panel(pal).with_alpha(0.98)),
-        border: .Some(ch_line(pal, if pal.is_dark { 0.12 } else { 0.10 })), border_w: 1.0,
-        corners: .Squircle, radius: 16.0, frost: 0.95,
-        glass: .Surface,
-        glass_rim: .Some(ui.GlassRim {
-            width: 1.0, glow: 0.04, sheen: 0.32, corner: 0.25, wash: 0.015,
-        }),
+        overlay: true, blocks_input: true, clip_children: true, bg: .Some(ch_panel(pal)), radius: 10.0,
+        shadow_blur: 40.0, shadow_dy: 16.0, shadow_alpha: if pal.is_dark { 0.5 } else { 0.18 },
     })
 }
 
@@ -649,10 +622,12 @@ priv fn bt_draw_tab_bar(m: BtWinModel, pal: ChPalette, bar_h: f32, mut v: ui.Vie
     let left_pad: f32 = if m.top_inset > 0.0 && !m.is_quick { dm_MAC_TRAFFIC_LIGHT_PAD_PT } else { CH_BAR_PAD_PT }
     let owns: bool = bt_owns_title_bar(m)
     let right_w: f32 = if owns { CH_NATIVE_BUTTONS_W_PT } else { CH_BAR_PAD_PT }
-    let bg: Option<ui.Color> = if owns { .Some(ch_bg(pal, bt_effective_bg_alpha(m.cfg))) } else { .None }
+    let own_buttons: bool = bt_draws_window_buttons(m)
+    let native: bool = owns && !own_buttons
+    let bg: Option<ui.Color> = .Some(ch_bg(pal, bt_effective_bg_alpha(m.cfg)))
     // Windows' buttons and the window's top border show through the tint.
-    let tint: Option<ui.Color> = if owns { .Some(ch_native_buttons_tint(m.theme.bg, m.is_dark)) } else { .None }
-    let border_h: f32 = if owns { 1.0 } else { 0.0 }
+    let tint: Option<ui.Color> = if native { .Some(ch_native_buttons_tint(m.theme.bg, m.is_dark)) } else { .None }
+    let border_h: f32 = if native { 1.0 } else { 0.0 }
     v.row("bt_bar", ui.Box { h: .Fixed { pt: bar_h } }) { mut v =>
         v.col("left", ui.Box { h: .Fill }) { mut v =>
             v.rect("border", ui.Box { h: .Fixed { pt: border_h }, style: v.style(ui.Style { bg: tint }) })
@@ -666,7 +641,41 @@ priv fn bt_draw_tab_bar(m: BtWinModel, pal: ChPalette, bar_h: f32, mut v: ui.Vie
                 v.spacer("drag", .Fill, .Fill)
             }
         }
-        v.rect("native_buttons", ui.Box { w: .Fixed { pt: right_w }, h: .Fill, style: v.style(ui.Style { bg: tint }) })
+        if own_buttons {
+            v.row("window_buttons", ui.Box {
+                w: .Fixed { pt: right_w }, h: .Fill, justify: .End, pad: ui.Insets { left: 0.0, top: m.overhang, right: 0.0, bottom: 0.0 },
+                style: v.style(ui.Style { bg }),
+            }) { mut v =>
+                ch_window_button(mut v, "min", pal, "Minimize", "\u{E921}", .MinimizeWindow)
+                ch_window_button(mut v, "max", pal, if m.overhang > 0.0 { "Restore" } else { "Maximize" },
+                    if m.overhang > 0.0 { "\u{E923}" } else { "\u{E922}" }, .MaximizeWindow)
+                ch_window_button(mut v, "close", pal, "Close", "\u{E8BB}", .CloseWindow)
+            }
+        } else {
+            v.rect("native_buttons", ui.Box { w: .Fixed { pt: right_w }, h: .Fill, style: v.style(ui.Style { bg: if native { tint } else { bg } }) })
+            v.decorative()
+        }
+    }
+}
+
+/// Matches the size, symbols and hover colors of the buttons Windows draws.
+priv fn ch_window_button(mut v: ui.View<BtMsg>, key: str, pal: ChPalette, label: str, symbol: str, msg: BtMsg) {
+    let closes = msg == BtMsg.CloseWindow
+    v.row(key, ui.Box {
+        w: .Fixed { pt: CH_WINDOW_BUTTON_W_PT }, h: .Fill, align: .Center, justify: .Center,
+        style: v.style(ui.Style {
+            bg: .Some(ui.Color.clear()),
+            hover_bg: .Some(if closes { ui.Color.from_rgb(0xE81123, 1.0) } else { ch_line(pal, 0.10) }),
+            pressed_bg: .Some(if closes { ui.Color.from_rgb(0xE81123, 0.6) } else { ch_line(pal, 0.20) }),
+        }),
+    }) { mut v =>
+        v.on_click(msg)
+        v.describe(0u8, label)
+        v.text_box("symbol", symbol, .Fixed { pt: 16.0 }, .Fixed { pt: 16.0 }, v.style(ui.Style {
+            font: ui.Font.aligned(10.0, CH_FACE_WINDOWS_SYMBOLS, .Center), text_trim: .Cap,
+            color: .Some(if pal.focused { ch_ink(pal) } else { ch_quiet(pal) }),
+            hover_color: .Some(if closes { ui.Color.from_rgb(0xFFFFFF, 1.0) } else { ch_ink(pal) }), inherit_hover: true,
+        }))
         v.decorative()
     }
 }
@@ -676,44 +685,76 @@ priv fn bt_drag_area_id() -> ui.Id {
     ui.Id.root().child("bt_root").child("bt_main").child("bt_bar").child("left").child("main").child("drag")
 }
 
+@derive(Copy)
+priv struct ChTabStyles {
+    active: ui.StyleId,
+    idle: ui.StyleId,
+    close: ui.StyleId,
+    dot: ui.StyleId,
+    max_w: f32,
+    chars: u64,
+    many: bool,
+}
+
 priv fn bt_draw_tabs(m: BtWinModel, pal: ChPalette, room: f32, mut v: ui.View<BtMsg>) {
-    let count: u64 = m.ws.tabs.len()
+    let count: u64 = bt_tab_count(m)
     if count == 0u64 { return }
     let max_w: f32 = ch_clamp_f32(room / count.to_f32(), 34.0, CH_TAB_MAX_W_PT)
     // Tabs too narrow for a name and a close button keep only the name.
     let many: bool = count > 1u64 && max_w >= 64.0
-    let active_st = ch_text_style(mut v, if pal.focused { ch_ink(pal) } else { ch_quiet(pal) }, 13.0, ui.FACE_SEMIBOLD)
-    let idle_st = v.style(ui.Style {
-        color: .Some(ch_quiet(pal)), hover_color: .Some(ch_ink(pal)), inherit_hover: true,
-        font: ui.Font.sized(13.0, ui.FACE_REGULAR), text_trim: .Cap,
-    })
-    // Fully clear content is hidden from screen readers too.
-    let close_st = v.style(ui.Style { opacity: 0.01, hover_opacity: .Some(1.0), inherit_hover: true })
-    let dot_st = v.style(ui.Style { hover_opacity: .Some(0.0), inherit_hover: true })
     let label_w: f32 = max_w - 2.0 * CH_TAB_PAD_PT - (if many { CH_TAB_SLOT_PT } else { 0.0 })
-    let chars: u64 = (std.f32.max(label_w, 7.0) / 7.0).to_u64()
+    let st = ChTabStyles {
+        active: ch_text_style(mut v, if pal.focused { ch_ink(pal) } else { ch_quiet(pal) }, 13.0, ui.FACE_SEMIBOLD),
+        idle: v.style(ui.Style {
+            color: .Some(ch_quiet(pal)), hover_color: .Some(ch_ink(pal)), inherit_hover: true,
+            font: ui.Font.sized(13.0, ui.FACE_REGULAR), text_trim: .Cap,
+        }),
+        // Fully clear content is hidden from screen readers too.
+        close: v.style(ui.Style { opacity: 0.01, hover_opacity: .Some(1.0), inherit_hover: true }),
+        dot: v.style(ui.Style { hover_opacity: .Some(0.0), inherit_hover: true }),
+        max_w,
+        chars: (std.f32.max(label_w, 7.0) / 7.0).to_u64(),
+        many,
+    }
+    let in_settings = bt_shows_settings(m)
     v.row("bt_tabs", ui.Box { w: .Hug, h: .Fill, max_w: std.f32.max(room, 0.0), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-        for i in 0..count {
-            let is_active = i == m.ws.active
-            let label = bt_tab_label(m, m.ws.tabs[i], i)
-            v.row_ix(i, ui.Box {
-                w: .Hug, h: .Fill, max_w, gap: 4.0, align: .Center,
-                pad: ui.Insets { left: CH_TAB_PAD_PT, top: 0.0, right: if many { 2.0 } else { CH_TAB_PAD_PT }, bottom: 0.0 },
-            }) { mut v =>
-                v.on_click(BtMsg.SelectTab(i))
-                v.describe(ch_selection(is_active), label)
-                v.text("tab_lbl", ch_truncate_utf8(label, chars), if is_active { active_st } else { idle_st })
-                if many {
-                    v.stack("slot", ui.Box { w: .Fixed { pt: CH_TAB_SLOT_PT }, h: .Fixed { pt: CH_TAB_SLOT_PT } }) { mut v =>
-                        if m.ws.tabs[i].unread && !is_active {
-                            v.row("unread", ui.Box { h: .Fill, align: .Center, justify: .Center, style: dot_st }) { mut v =>
-                                ch_dot(mut v, "dot", 6.0, ch_ink(pal))
-                            }
-                        }
-                        v.row("close", ui.Box { h: .Fill, style: close_st }) { mut v =>
-                            ch_bar_button(mut v, "tab_close", pal, "xmark", "Close Tab", .CloseTab(i), CH_TAB_SLOT_PT, 10.0)
-                        }
+        for i in 0..m.ws.tabs.len() {
+            let is_active = i == m.ws.active && !in_settings
+            ch_tab(mut v, pal, st, i, bt_tab_label(m, m.ws.tabs[i], i), is_active, m.ws.tabs[i].unread && !is_active, .SelectTab(i), .CloseTab(i))
+        }
+        if m.settings is .Some(page) {
+            ch_tab(mut v, pal, st, m.ws.tabs.len(), "Settings", in_settings, false, .SettingsTab(page), .CloseSettings)
+        }
+    }
+}
+
+priv fn ch_tab(
+    mut v: ui.View<BtMsg>,
+    pal: ChPalette,
+    st: ChTabStyles,
+    i: u64,
+    label: str,
+    is_active: bool,
+    unread: bool,
+    select: BtMsg,
+    close: BtMsg,
+) {
+    v.row_ix(i, ui.Box {
+        w: .Hug, h: .Fill, max_w: st.max_w, gap: 4.0, align: .Center,
+        pad: ui.Insets { left: CH_TAB_PAD_PT, top: 0.0, right: if st.many { 2.0 } else { CH_TAB_PAD_PT }, bottom: 0.0 },
+    }) { mut v =>
+        v.on_click(select)
+        v.describe(ch_selection(is_active), label)
+        v.text("tab_lbl", ch_truncate_utf8(label, st.chars), if is_active { st.active } else { st.idle })
+        if st.many {
+            v.stack("slot", ui.Box { w: .Fixed { pt: CH_TAB_SLOT_PT }, h: .Fixed { pt: CH_TAB_SLOT_PT } }) { mut v =>
+                if unread {
+                    v.row("unread", ui.Box { h: .Fill, align: .Center, justify: .Center, style: st.dot }) { mut v =>
+                        ch_dot(mut v, "dot", 6.0, ch_ink(pal))
                     }
+                }
+                v.row("close", ui.Box { h: .Fill, style: st.close }) { mut v =>
+                    ch_bar_button(mut v, "tab_close", pal, "xmark", "Close Tab", close, CH_TAB_SLOT_PT, 10.0)
                 }
             }
         }
@@ -731,6 +772,11 @@ priv fn ch_native_buttons_tint(bg: ui.terminal.Srgb, is_dark: bool) -> ui.Color 
     ui.Color { r: c.r / a, g: c.g / a, b: c.b / a, a }
 }
 
+/// How strongly the theme's background covers inactive splits.
+priv fn bt_split_veil(cfg: BtConfig) -> f32 {
+    if bt_effective_bg_alpha(cfg) < 1.0 { 0.0 } else { ch_clamp_f32(1.0 - cfg.unfocused_split_opacity, 0.0, 0.9) }
+}
+
 priv fn bt_draw_split_node(
     m: BtWinModel,
     pal: ChPalette,
@@ -744,28 +790,37 @@ priv fn bt_draw_split_node(
     if depth > CH_MAX_SPLIT_DEPTH || node_idx >= nodes.len() {
         return
     }
-    let clip_st: ui.StyleId = v.style(ui.Style { clip_children: true })
     let w_sz: ui.Sizing = if depth == 0u64 { .Fill } else { .Fixed { pt: w_pt } }
     let h_sz: ui.Sizing = if depth == 0u64 { .Fill } else { .Fixed { pt: h_pt } }
     match nodes[node_idx] {
         LyNode.Leaf { pane } => {
-            v.col_ix(ly_pane_raw(pane), ui.Box { style: clip_st, w: w_sz, h: h_sz }) { mut v =>
-                if bt_find_pane_idx(m.panes.view_of(), pane) is .Some(pi) {
-                    ui.terminal.view_pane(m.panes[pi].state, mut v)
+            let a: f32 = bt_effective_bg_alpha(m.cfg)
+            // `bt_split_veil` fades splits in solid windows. Here it would fill in the see-through background.
+            let shown: f32 = if a >= 1.0 || depth == 0u64 || ly_active_pane(m.ws) == .Some(pane) { 1.0 } else { m.cfg.unfocused_split_opacity }
+            // Fading a split also fades its background, so this puts back what is lost.
+            let back: Option<ui.Color> = if shown < 1.0 { .Some(ch_bg(pal, a * (1.0 - shown) / (1.0 - a * shown))) } else { .None }
+            v.col_ix(ly_pane_raw(pane), ui.Box { style: v.style(ui.Style { clip_children: true, bg: back }), w: w_sz, h: h_sz }) { mut v =>
+                v.col("faded", ui.Box.fill().with_style(v.style(ui.Style { opacity: shown }))) { mut v =>
+                    if bt_find_pane_idx(m.panes.view_of(), pane) is .Some(pi) {
+                        ui.terminal.view_pane(m.panes[pi].state, mut v)
+                    }
                 }
             }
         }
         LyNode.Split { id, dir, ratio, first, second } => {
             let split_key: u64 = ly_split_raw(id).wrapping_add(CH_SPLIT_KEY_OFFSET)
-            let div_alpha: f32 = if pal.is_dark { 0.18 } else { 0.16 }
-            let div_st: ui.StyleId = v.style(ui.Style { bg: .Some(ch_fg(pal, div_alpha)) })
+            let clip_st: ui.StyleId = v.style(ui.Style { clip_children: true })
+            let solid: bool = bt_effective_bg_alpha(m.cfg) >= 1.0
+            // Light lines come out much stronger than dark ones at the same alpha.
+            let div_st: ui.StyleId = v.style(ui.Style { bg: .Some(if solid { ch_mix(pal, 0.13) } else { ch_line(pal, if pal.is_dark { 0.05 } else { 0.18 }) }) })
             let div_px: f32 = if BT_DIVIDER_PT > 0.0 { BT_DIVIDER_PT } else { 0.0 }
             match dir {
                 SplitDir.Horizontal => {
                     let sp: LySpanSplit = ly_split_span(w_pt, ratio, div_px)
                     v.row_ix(split_key, ui.Box { style: clip_st, w: w_sz, h: h_sz }) { mut v =>
                         bt_draw_split_node(m, pal, nodes, first, sp.first_len, h_pt, depth + 1u64, mut v)
-                        v.spacer_styled("div", .Fixed { pt: sp.div_len }, .Fill, div_st)
+                        v.rect("div", ui.Box { w: .Fixed { pt: sp.div_len }, h: .Fill, style: div_st })
+                        v.decorative()
                         bt_draw_split_node(m, pal, nodes, second, sp.second_len, h_pt, depth + 1u64, mut v)
                     }
                 }
@@ -773,7 +828,8 @@ priv fn bt_draw_split_node(
                     let sp: LySpanSplit = ly_split_span(h_pt, ratio, div_px)
                     v.col_ix(split_key, ui.Box { style: clip_st, w: w_sz, h: h_sz }) { mut v =>
                         bt_draw_split_node(m, pal, nodes, first, w_pt, sp.first_len, depth + 1u64, mut v)
-                        v.spacer_styled("div", .Fill, .Fixed { pt: sp.div_len }, div_st)
+                        v.rect("div", ui.Box { h: .Fixed { pt: sp.div_len }, style: div_st })
+                        v.decorative()
                         bt_draw_split_node(m, pal, nodes, second, w_pt, sp.second_len, depth + 1u64, mut v)
                     }
                 }
@@ -813,23 +869,7 @@ priv fn bt_draw_workspace(
                 }
                 v.col("bt_zoom_wrap", wrap_box) { mut v =>
                     v.decorative()
-                    let pill_bg: ui.Color = ui.Color.over_srgb(ch_bg(pal, 0.90), ch_accent(1.0), 0.18)
-                    let pill_st: ui.StyleId = v.style(ui.Style {
-                        bg: .Some(pill_bg),
-                        border: .Some(ch_accent(0.50)),
-                        border_w: 1.0,
-                        radius: 6.0,
-                        pad: ui.Insets.xy(7.0, 3.0),
-                    })
-                    v.row("bt_zoom_pill", ui.Box { style: pill_st, w: .Hug, h: .Hug, align: .Center }) { mut v =>
-                        v.decorative()
-                        let txt_st: ui.StyleId = v.style(ui.Style {
-                            color: .Some(ch_accent(0.96)),
-                            font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD),
-                            text_trim: .Cap,
-                        })
-                        v.text("lbl", "ZOOM", txt_st)
-                    }
+                    v.text("bt_zoom", "Zoomed", ch_text_style(mut v, ch_quiet(pal), 12.0, ui.FACE_REGULAR))
                 }
             }
             return
@@ -839,48 +879,14 @@ priv fn bt_draw_workspace(
     bt_draw_split_node(m, pal, nodes, m.ws.tabs[active].root, avail_w, avail_h, 0u64, mut v)
 }
 
-priv fn ch_toast_tone(message: str) -> ChTone {
-    if message.starts_with("Could not ") || message.starts_with("Failed ") { return .Error }
-    if message.starts_with("Ignored ") || message.starts_with("No config ") { return .Warning }
-    if message.starts_with("Reloaded ") || message.starts_with("Imported ")
-        || message == "Config up to date" || message == "Copied to clipboard" {
-        return .Success
-    }
-    .Info
-}
-
-priv fn ch_draw_toast_pill(
-    mut v: ui.View<BtMsg>,
-    key: str,
-    pal: ChPalette,
-    tone: ChTone,
-    message: str,
-    width: f32,
-) {
-    let symbol: str = match tone {
-        .Success => "checkmark.circle.fill",
-        .Error | .Warning => "exclamationmark.triangle.fill",
-        .Info => "info.circle.fill",
-    }
+priv fn ch_draw_toast(mut v: ui.View<BtMsg>, key: str, pal: ChPalette, message: str, width: f32) {
     let text = ch_sanitize_long_middle(message, 200u64)
     if text.is_empty() { return }
-    let ink = ch_tone_ink(pal, tone)
     v.row(key, ui.Box {
-        w: .Hug, max_w: width, min_h: 34.0, gap: 8.0, align: .Center,
-        pad: ui.Insets.xy(13.0, 8.0),
-        style: v.style(ui.Style {
-            overlay: true, blocks_input: false, frost: 0.8,
-            bg: .Some(ch_card(pal).with_alpha(0.98)),
-            border: .Some(ch_line(pal, 0.12)), border_w: 0.75,
-            corners: .Squircle, radius: 12.0,
-            shadow_blur: 15.0, shadow_dy: 5.0,
-            shadow_alpha: if pal.is_dark { 0.30 } else { 0.14 },
-        }),
+        w: .Hug, max_w: width, min_h: 32.0, align: .Center, pad: ui.Insets.xy(12.0, 7.0),
+        style: v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(ch_panel(pal)), radius: 8.0 }),
     }) { mut v =>
-        ch_symbol(mut v, symbol, 16.0, 14.0, ink)
-        v.text("msg", text, v.style(ui.Style {
-            color: .Some(ch_ink(pal)), font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
-        }))
+        v.text("msg", text, v.style(ui.Style { color: .Some(ch_ink(pal)), font: ui.Font.sized(13.0, ui.FACE_REGULAR) }))
     }
 }
 
@@ -893,217 +899,51 @@ priv fn bt_draw_toasts(m: BtWinModel, pal: ChPalette, bar_h: f32, mut v: ui.View
         pad: ui.Insets { left: 12.0, top: bar_h + 10.0, right: 12.0, bottom: 0.0 },
     }) { mut v =>
         if show_error {
-            ch_draw_toast_pill(mut v, "cfg_err", pal, .Error, m.config_error, width)
+            ch_draw_toast(mut v, "cfg_err", pal, m.config_error, width)
         }
         if !m.toast.is_empty() && m.toast != m.config_error {
-            ch_draw_toast_pill(mut v, "toast", pal, ch_toast_tone(m.toast), m.toast, width)
+            ch_draw_toast(mut v, "toast", pal, m.toast, width)
         }
     }
 }
 
-/// A Mac chord has a run of modifier glyphs and one key name. Other hosts
-/// use '+' separators. A final '+' can itself be the key (e.g. Ctrl++).
-priv fn ch_keycaps(shortcut: str) -> Vec<str> {
-    let parts = Vec.new<str>()
-    let start: u64 = 0
-    let i: u64 = 0
-    while i < shortcut.len() {
-        let d = std.text.decode_char(shortcut, i)
-        let c: u32 = d.c
-        let end = i + d.len
-        let modifier = c == 0x2303 || c == 0x2325 || c == 0x21E7 || c == 0x2318
-        let plus = c == 0x2B
-        if modifier || plus {
-            if start < i { parts.push(shortcut[start..i].clone()) }
-            if modifier || end == shortcut.len() { parts.push(shortcut[i..end].clone()) }
-            start = end
-        }
-        i = end
-    }
-    if start < shortcut.len() { parts.push(shortcut[start..shortcut.len()].clone()) }
-    parts
-}
-
-priv fn ch_draw_keycaps(
-    mut v: ui.View<BtMsg>,
-    key: str,
-    pal: ChPalette,
-    shortcut: str,
-    selected: bool,
-) {
-    let keys = ch_keycaps(shortcut)
-    if keys.is_empty() { return }
-    let ink = if selected { ch_white(1.0) } else { ch_quiet(pal) }
-    let bg = if selected { ch_white(0.065) } else { ch_line(pal, if pal.is_dark { 0.08 } else { 0.04 }) }
-    let border = if selected { ch_white(0.26) } else { ch_line(pal, 0.14) }
-    let cap = ui.Box {
-        w: .Hug, min_w: 21.0, h: .Fixed { pt: 21.0 }, align: .Center, justify: .Center,
-        pad: ui.Insets.xy(5.0, 0.0),
-        style: v.style(ui.Style {
-            corners: .Squircle, radius: 5.0,
-            bg: .Some(bg), border: .Some(border), border_w: 0.75,
-        }),
-    }
-    let type_st = ch_text_style(mut v, ink, 11.5, ui.FACE_MEDIUM)
-    v.row(key, ui.Box { w: .Hug, gap: 3.0, align: .Center }) { mut v =>
-        for i in 0..keys.len() {
-            v.row_ix(i, cap) { mut v =>
-                v.text("key", keys[i], type_st)
-            }
-        }
-    }
-}
-
-priv fn ch_command_symbol(action: BtAction) -> str {
-    match action {
-        .NewTab => "plus.rectangle.on.rectangle",
-        .CloseTab | .ClosePane | .CloseWindow => "xmark.rectangle",
-        .NextTab | .MoveTabRight => "arrow.right.square",
-        .PrevTab | .MoveTabLeft => "arrow.left.square",
-        .SelectTab(_) => "rectangle.stack",
-        .SplitRight => "square.split.2x1",
-        .SplitDown => "square.split.1x2",
-        .FocusLeft | .ResizeLeft => "arrow.left",
-        .FocusRight | .ResizeRight => "arrow.right",
-        .FocusUp | .ResizeUp | .JumpPrevPrompt => "arrow.up",
-        .FocusDown | .ResizeDown | .JumpNextPrompt => "arrow.down",
-        .EqualizeSplits => "rectangle.split.2x1",
-        .ToggleZoom => "arrow.up.left.and.arrow.down.right",
-        .NewWindow => "macwindow.badge.plus",
-        .ToggleQuickTerminal => "terminal",
-        .QuitApp => "power",
-        .OpenSettings => "gearshape",
-        .ReloadConfig => "arrow.clockwise",
-        .Copy => "doc.on.doc",
-        .Paste => "doc.on.clipboard",
-        .OpenFind => "magnifyingglass",
-        .ClearScrollback => "trash",
-        .FontIncrease | .FontDecrease | .FontReset => "textformat.size",
-        .Unbound | .OpenPalette | .SendText(_) => "command",
-    }
-}
-
-priv fn ch_draw_palette_theme_swatch(mut v: ui.View<BtMsg>, idx: u64) {
-    if idx >= BT_THEME_NAMES.len() { return }
-    let t = bt_theme_or_default(BT_THEME_NAMES[idx], .Dark)
-    v.row("sw", ui.Box {
-        w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 }, justify: .End,
-        style: v.style(ui.Style {
-            bg: .Some(ui.terminal.srgb_to_ui(t.bg, 1.0)),
-            border: .Some(ui.terminal.srgb_to_ui(t.fg, 0.40)), border_w: 0.75,
-            corners: .Squircle, radius: 5.0, clip_children: true,
-        }),
+priv fn ch_find_input(mut v: ui.View<BtMsg>, pal: ChPalette, query: str, card_w: f32) {
+    v.row("input", ui.Box {
+        h: .Fixed { pt: 40.0 }, align: .Center, gap: 1.0, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 4.0 },
+        style: v.style(ui.Style { clip_children: true }),
     }) { mut v =>
-        v.decorative()
-        v.rect("accent", ui.Box {
-            w: .Fixed { pt: 8.0 }, h: .Fill,
-            style: v.style(ui.Style { bg: .Some(ui.terminal.srgb_to_ui(t.ansi[4], 1.0)) }),
+        let cells = (std.f32.max(9.0, card_w - 48.0) / 9.0).to_u64()
+        v.text("query", ui.tokens.fit(query, cells, .Left), ch_text_style(mut v, ch_ink(pal), 15.0, ui.FACE_REGULAR))
+        v.rect("caret", ui.Box {
+            w: .Fixed { pt: 1.5 }, h: .Fixed { pt: 17.0 }, style: v.style(ui.Style { bg: .Some(ch_ink(pal)) }),
         })
+        v.decorative()
+        if query.is_empty() {
+            v.text("placeholder", "Go to a project or run a command", ch_text_style(mut v, ch_quiet(pal), 15.0, ui.FACE_REGULAR))
+        }
     }
 }
 
-priv fn ch_palette_row(
-    mut v: ui.View<BtMsg>,
-    pal: ChPalette,
-    entry: BtPaletteEntry,
-    i: u64,
-    selected: bool,
-    width: f32,
-    row_h: f32,
-    is_mac: bool,
-) {
-    let ink = if selected { ch_white(1.0) } else { ch_ink(pal) }
-    let quiet = if selected { ch_white(0.94) } else { ch_muted(pal) }
-    let row_st = v.style(ui.Style {
-        bg: .Some(if selected { ch_primary() } else { ui.Color.clear() }),
-        hover_bg: .Some(if selected { ch_primary() } else { ch_hover(pal) }),
-        pressed_bg: .Some(if selected { ui.Color.from_rgb(0x97112C, 1.0) } else { ch_press(pal) }),
-        corners: .Squircle, radius: 8.0, clip_children: true,
-    })
+priv fn ch_find_row(mut v: ui.View<BtMsg>, pal: ChPalette, entry: BtPaletteEntry, i: u64, selected: bool, card_w: f32) {
+    let more: str = if entry.shortcut.is_empty() && !(entry.place is .None) { entry.category } else { entry.shortcut }
     v.row_ix(i, ui.Box {
-        h: .Fixed { pt: row_h }, style: row_st,
-        pad: ui.Insets.xy(11.0, 0.0), align: .Center, gap: 10.0,
+        h: .Fixed { pt: CH_FIND_ROW_H_PT }, align: .Center, gap: 12.0, pad: ui.Insets.xy(12.0, 0.0),
+        style: v.style(ui.Style {
+            bg: .Some(if selected { ch_ink(pal) } else { ui.Color.clear() }), radius: 6.0, clip_children: true,
+            hover_bg: .Some(if selected { ch_ink(pal) } else { ch_hover(pal) }),
+        }),
     }) { mut v =>
         v.on_click(BtMsg.PalettePick(i))
         v.describe(ch_selection(selected), entry.title)
-        if entry.theme_idx is .Some(ti) {
-            ch_draw_palette_theme_swatch(mut v, ti)
-        } else {
-            ch_symbol(mut v, ch_command_symbol(entry.action), 18.0, 14.0, quiet)
-        }
-        let title_st = ch_text_style(mut v, ink, 13.0, ui.FACE_MEDIUM)
-        if entry.theme_idx is .Some(ti) && ti < BT_THEME_NAMES.len() {
-            v.text_box("title", BT_THEME_NAMES[ti], .Fill, .Hug, title_st)
-        } else {
-            v.text_box("title", entry.title, .Fill, .Hug, title_st)
-        }
-        if width >= 436.0 {
-            v.text("cat", entry.category, ch_text_style(mut v, quiet, 11.5, ui.FACE_REGULAR))
-        }
-        // Keep the categories in one column even for commands without a shortcut.
-        if (is_mac && width >= 310.0) || width >= 380.0 {
-            let key_w: f32 = if is_mac { 108.0 } else { 166.0 }
-            v.row("binding", ui.Box { w: .Fixed { pt: key_w }, justify: .End, align: .Center }) { mut v =>
-                ch_draw_keycaps(mut v, "keys", pal, entry.shortcut, selected)
-            }
-        }
+        v.text_box("title", entry.title, .Fill, .Hug,
+            ch_text_style(mut v, if selected { ch_bg(pal, 1.0) } else { ch_ink(pal) }, 13.0, ui.FACE_REGULAR))
+        let cells = (card_w * 0.5 / 7.0).to_u64()
+        v.text("more", ui.tokens.fit(more, cells, .Middle),
+            ch_text_style(mut v, if selected { ch_bg(pal, 1.0) } else { ch_quiet(pal) }, 13.0, ui.FACE_REGULAR))
     }
 }
 
-priv fn ch_palette_search(mut v: ui.View<BtMsg>, pal: ChPalette, query: str, card_w: f32) {
-    v.row("search", ui.Box {
-        h: .Fixed { pt: 50.0 }, align: .Center, gap: 11.0, pad: ui.Insets.xy(18.0, 0.0),
-    }) { mut v =>
-        ch_symbol(mut v, "magnifyingglass", 19.0, 16.0, ch_quiet(pal))
-        let caret = ui.Box {
-            w: .Fixed { pt: 1.5 }, h: .Fixed { pt: 18.0 },
-            style: v.style(ui.Style { bg: .Some(ch_accent(1.0)), corners: .Capsule }),
-        }
-        v.row("field", ui.Box {
-            gap: 2.0, align: .Center, style: v.style(ui.Style { clip_children: true }),
-        }) { mut v =>
-            if query.is_empty() {
-                v.rect("caret", caret)
-                v.decorative()
-                v.text("placeholder", "Search commands and themes…",
-                    ch_text_style(mut v, ch_muted(pal), 15.0, ui.FACE_REGULAR))
-            } else {
-                let cells = (std.f32.max(9.0, card_w - 76.0) / 9.0).to_u64()
-                v.text("query", ui.tokens.fit(query, cells, .Left),
-                    ch_text_style(mut v, ch_ink(pal), 15.0, ui.FACE_REGULAR))
-                v.rect("caret", caret)
-                v.decorative()
-            }
-        }
-    }
-}
-
-priv fn ch_palette_hint(mut v: ui.View<BtMsg>, pal: ChPalette, keys: str, label: str) {
-    v.row(label, ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
-        ch_draw_keycaps(mut v, "keys", pal, keys, false)
-        v.text("label", label, ch_text_style(mut v, ch_quiet(pal), 11.0, ui.FACE_REGULAR))
-    }
-}
-
-priv fn ch_fmt_palette_count(shown: u64, total: u64) -> str {
-    if shown < total { return "${shown} of ${total}" }
-    if total == 1 { return "1 command" }
-    "${total} commands"
-}
-
-priv fn ch_palette_footer(mut v: ui.View<BtMsg>, pal: ChPalette, width: f32, count: str) {
-    v.row("footer", ui.Box {
-        h: .Fixed { pt: 32.0 }, align: .Center, gap: 14.0, pad: ui.Insets.xy(15.0, 0.0),
-        style: v.style(ui.Style { bg: .Some(ch_side(pal).with_alpha(0.68)) }),
-    }) { mut v =>
-        if width >= 390.0 { ch_palette_hint(mut v, pal, "↑+↓", "Move") }
-        if width >= 288.0 { ch_palette_hint(mut v, pal, "↵", "Run") }
-        if width >= 210.0 { ch_palette_hint(mut v, pal, "esc", "Close") }
-        v.spacer("space", .Fill, .Fixed { pt: 1.0 })
-        v.text("count", count, ch_text_style(mut v, ch_muted(pal), 11.0, ui.FACE_MEDIUM))
-    }
-}
-
+/// Draws the search box: open tabs and projects first, then commands and themes.
 priv fn bt_draw_palette(
     m: BtWinModel,
     pal: ChPalette,
@@ -1111,90 +951,34 @@ priv fn bt_draw_palette(
     selected: u64,
     mut v: ui.View<BtMsg>,
 ) {
-    let card_w = ch_clamp_dim(m.win_w, 568.0)
-    let top_off: f32 = if std.f32.is_finite(m.win_h) && m.win_h > 0.0 {
-        ch_clamp_f32(m.win_h * 0.16, 12.0, 200.0)
-    } else { 72.0 }
-    let card_max_h: f32 = if std.f32.is_finite(m.win_h) && m.win_h > top_off + 120.0 {
-        std.f32.min(420.0, m.win_h - top_off - 24.0)
-    } else { ch_clamp_dim(m.win_h, 380.0) }
-    let total_hits: u64 = m.palette_filtered.len()
-    let shown_count: u64 = if total_hits > CH_PALETTE_MAX_ROWS { CH_PALETTE_MAX_ROWS } else { total_hits }
-    let max_list_h: f32 = std.f32.min(300.0, std.f32.max(56.0, card_max_h - 80.0))
-    let row_h: f32 = 36.0
-    let inner_max_h: f32 = std.f32.max(0.0, max_list_h - 10.0)
-    let vis_raw: u64 = (inner_max_h / row_h).to_u64()
-    let vis_rows: u64 = if vis_raw < 1u64 {
-        1u64
-    } else if vis_raw > 16u64 {
-        16u64
-    } else {
-        vis_raw
-    }
-    let vis_count: u64 = if shown_count < vis_rows { shown_count } else { vis_rows }
-    let list_h: f32 = if shown_count == 0u64 {
-        56.0
-    } else {
-        std.f32.min(vis_count.to_f32() * row_h + 10.0, max_list_h)
-    }
-    let sel: u64 = if shown_count == 0u64 {
-        0u64
-    } else if selected >= shown_count {
-        shown_count - 1u64
-    } else {
-        selected
-    }
-    let win_start: u64 = if sel >= vis_rows {
-        let s: u64 = sel + 1u64 - vis_rows
-        if shown_count >= vis_rows && s + vis_rows > shown_count {
-            shown_count - vis_rows
-        } else {
-            s
-        }
-    } else {
-        0u64
-    }
-    let win_end: u64 = if win_start + vis_rows < shown_count {
-        win_start + vis_rows
-    } else {
-        shown_count
-    }
+    let card_w = ch_clamp_dim(m.win_w, 460.0)
+    let top: f32 = bt_chrome_bar_height(m) + ch_clamp_f32(m.win_h * 0.06, 8.0, 64.0)
+    let shown: u64 = std.num.min<u64>(m.palette_filtered.len(), CH_PALETTE_MAX_ROWS)
+    let room: u64 = (std.f32.max(m.win_h - top - 80.0, CH_FIND_ROW_H_PT) / CH_FIND_ROW_H_PT).to_u64()
+    let rows: u64 = std.num.min<u64>(shown, std.num.min<u64>(room, 10u64))
+    let sel: u64 = std.num.min<u64>(selected, shown.saturating_sub(1u64))
+    let start: u64 = (sel + 1u64).saturating_sub(rows)
     v.stack("bt_pal_overlay", ch_scrim_box(mut v, pal)) { mut v =>
         ch_backdrop(mut v, .CloseOverlay)
         v.col("anchor", ui.Box {
-            h: .Fill, align: .Center,
-            pad: ui.Insets { left: 0.0, top: top_off, right: 0.0, bottom: 0.0 },
+            h: .Fill, align: .Center, pad: ui.Insets { left: 0.0, top, right: 0.0, bottom: 0.0 },
         }) { mut v =>
-            v.col("shadow", ch_shadow_box(mut v, pal, card_w, .Hug)) { mut v =>
-                v.col("card", ui.Box { style: ch_sheet_style(mut v, pal) }) { mut v =>
-                    v.describe_dialog()
-                    v.describe(0u8, "Command Palette")
-                    ch_palette_search(mut v, pal, query, card_w)
-                    ch_hairline_h(mut v, "sep_top", pal, 0.14)
-                    v.col("pal_list", ui.Box {
-                        h: .Fixed { pt: list_h }, pad: ui.Insets.xy(8.0, 5.0),
-                        style: v.style(ui.Style { clip_children: true }),
-                    }) { mut v =>
-                        if shown_count == 0 {
-                            v.row("empty", ui.Box {
-                                h: .Fill, gap: 8.0, align: .Center, justify: .Center,
-                            }) { mut v =>
-                                ch_symbol(mut v, "magnifyingglass", 16.0, 13.0, ch_muted(pal))
-                                v.text("label", "No matching commands",
-                                    ch_text_style(mut v, ch_quiet(pal), 12.5, ui.FACE_MEDIUM))
-                            }
-                        } else {
-                            for i in win_start..win_end {
-                                let ei = m.palette_filtered[i]
-                                if ei < m.palette_entries.len() {
-                                    ch_palette_row(mut v, pal, m.palette_entries[ei], i, i == sel,
-                                        card_w, row_h, m.platform is ui.terminal.HostPlatform.MacOs)
-                                }
-                            }
-                        }
+            v.col("card", ui.Box {
+                w: .Fixed { pt: card_w }, h: .Hug, pad: ui.Insets.all(8.0), style: ch_sheet_style(mut v, pal),
+            }) { mut v =>
+                v.describe_dialog()
+                v.describe(0u8, "Search")
+                ch_find_input(mut v, pal, query, card_w)
+                if shown == 0u64 {
+                    v.row("empty", ui.Box { h: .Fixed { pt: CH_FIND_ROW_H_PT }, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                        v.text("label", "Nothing found", ch_text_style(mut v, ch_quiet(pal), 13.0, ui.FACE_REGULAR))
                     }
-                    ch_hairline_h(mut v, "sep_bot", pal, 0.14)
-                    ch_palette_footer(mut v, pal, card_w, ch_fmt_palette_count(shown_count, total_hits))
+                }
+                for i in start..start + rows {
+                    let ei = m.palette_filtered[i]
+                    if ei < m.palette_entries.len() {
+                        ch_find_row(mut v, pal, m.palette_entries[ei], i, i == sel, card_w)
+                    }
                 }
             }
         }
@@ -1206,15 +990,7 @@ priv fn ch_section_label(mut v: ui.View<BtMsg>, pal: ChPalette, title: str) {
         ch_text_style(mut v, ch_ink(pal), 13.0, ui.FACE_SEMIBOLD))
 }
 
-priv fn ch_group_box(mut v: ui.View<BtMsg>, pal: ChPalette) -> ui.Box {
-    ui.Box {
-        style: v.style(ui.Style {
-            bg: .Some(ch_card(pal)), border: .Some(ch_line(pal, 0.08)), border_w: 0.75,
-            corners: .Squircle, radius: 10.0, clip_children: true,
-            shadow_blur: 4.0, shadow_dy: 1.0, shadow_alpha: if pal.is_dark { 0.10 } else { 0.04 },
-        }),
-    }
-}
+priv fn ch_group_box(mut _v: ui.View<BtMsg>, _pal: ChPalette) -> ui.Box { ui.Box {} }
 
 priv fn ch_inset_divider(mut v: ui.View<BtMsg>, key: str, pal: ChPalette) {
     v.col(key, ui.Box { pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
@@ -1222,71 +998,39 @@ priv fn ch_inset_divider(mut v: ui.View<BtMsg>, key: str, pal: ChPalette) {
     }
 }
 
-priv fn ch_row_box() -> ui.Box {
-    ui.Box { min_h: 42.0, pad: ui.Insets.xy(14.0, 7.0), align: .Center, gap: 10.0 }
-}
-
-priv fn ch_row_labels(mut v: ui.View<BtMsg>, pal: ChPalette, label: str, sub: str) {
-    v.col("labels", ui.Box.col(3.0)) { mut v =>
-        v.text_box("label", label, .Fill, .Hug, v.style(ui.Style {
-            color: .Some(ch_ink(pal)), font: ui.Font.sized(13.0, ui.FACE_REGULAR),
-        }))
-        if !sub.is_empty() {
-            v.text_box("detail", sub, .Fill, .Hug, v.style(ui.Style {
-                color: .Some(ch_quiet(pal)), font: ui.Font.sized(11.5, ui.FACE_REGULAR),
-            }))
-        }
-    }
-}
-
-/// The full row is one switch, including its accessible name and checked
-/// state. The rail and thumb only paint the state of that button.
-priv fn ch_settings_toggle(
+/// One setting: a name, its value, and a click that changes it. The whole row is the button.
+/// `is_on` makes it a switch for screen readers.
+priv fn ch_set_row(
     mut v: ui.View<BtMsg>,
     key: str,
     pal: ChPalette,
     label: str,
-    on: bool,
+    value: str,
     msg: BtMsg,
+    is_on: Option<bool> = .None,
 ) {
-    v.stack(key, ui.Box { h: .Fixed { pt: 42.0 } }) { mut v =>
-        let owner = v.scope_id().child("action")
-        let action = v.style(ui.Style {
-            bg: .Some(ui.Color.clear()), hover_bg: .Some(ch_line(pal, 0.035)),
-            pressed_bg: .Some(ch_hover(pal)), color: .Some(ch_ink(pal)),
-            font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Left), text_align: .Some(.Left),
-            text_trim: .Cap,
-            pad: ui.Insets { left: 14.0, top: 0.0, right: 62.0, bottom: 0.0 },
-        })
-        v.button_box("action", label, .Fill, .Fill, action, msg)
-        v.describe_switch(on)
-        v.row("rail", ui.Box {
-            h: .Fill, align: .Center, justify: .End, pad: ui.Insets.xy(14.0, 0.0),
-        }) { mut v =>
+    v.stack(key, ui.Box { h: .Fixed { pt: CH_SET_ROW_H_PT } }) { mut v =>
+        v.button_box("action", label, .Fill, .Fill, v.style(ui.Style {
+            bg: .Some(ui.Color.clear()), hover_bg: .Some(ch_hover(pal)), pressed_bg: .Some(ch_press(pal)),
+            radius: 6.0, color: .Some(ch_ink(pal)), text_align: .Some(.Left), text_trim: .Cap,
+            font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Left), pad: ui.Insets.xy(CH_SET_PAD_PT, 0.0),
+        }), msg)
+        match is_on {
+            .Some(on) => v.describe_switch(on),
+            .None => if !value.is_empty() { v.describe(0u8, "${label}: ${value}") },
+        }
+        v.row("value", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets.xy(CH_SET_PAD_PT, 0.0) }) { mut v =>
             v.decorative()
-            let track = if on { ch_accent(1.0) } else { ch_tone(pal, 0x646772, 0xBCBEC6) }
-            v.row("track", ui.Box {
-                w: .Fixed { pt: 38.0 }, h: .Fixed { pt: 22.0 }, pad: ui.Insets.all(2.0),
-                align: .Center, justify: if on { .End } else { .Start },
-                style: v.style(ui.Style {
-                    bg: .Some(track), corners: .Capsule, focus_for: owner,
-                    transition: .Curve(ui.motion.SNAP.enter),
-                }),
-            }) { mut v =>
-                v.rect("knob", ui.Box {
-                    w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 },
-                    style: v.style(ui.Style {
-                        bg: .Some(ch_white(1.0)), corners: .Circle,
-                        shadow_blur: 2.5, shadow_dy: 1.0, shadow_alpha: 0.24,
-                        transition: .Curve(ui.motion.SNAP.enter),
-                    }),
-                })
-            }
+            v.text("text", value, ch_text_style(mut v, ch_quiet(pal), 13.0, ui.FACE_REGULAR))
         }
     }
 }
 
-priv fn ch_settings_stepper(
+priv fn ch_set_toggle(mut v: ui.View<BtMsg>, key: str, pal: ChPalette, label: str, on: bool, msg: BtMsg) {
+    ch_set_row(mut v, key, pal, label, if on { "On" } else { "Off" }, msg, .Some(on))
+}
+
+priv fn ch_set_stepper(
     mut v: ui.View<BtMsg>,
     key: str,
     pal: ChPalette,
@@ -1294,664 +1038,196 @@ priv fn ch_settings_stepper(
     value: str,
     down: BtMsg,
     up: BtMsg,
-    sub: str = "",
 ) {
     let button = v.style(ui.Style {
-        pad: ui.Insets.zero(), corners: .Squircle, radius: 5.0,
+        pad: ui.Insets.zero(), radius: 5.0,
         bg: .Some(ui.Color.clear()), hover_bg: .Some(ch_hover(pal)), pressed_bg: .Some(ch_press(pal)),
         color: .Some(ch_quiet(pal)), hover_color: .Some(ch_ink(pal)),
-        text_trim: .Cap, font: ui.Font.aligned(15.0, ui.FACE_MEDIUM, .Center),
+        text_trim: .Cap, font: ui.Font.aligned(14.0, ui.FACE_REGULAR, .Center),
     })
-    let readout = v.style(ui.Style {
-        font: ui.Font.aligned(11.5, ui.FACE_MONO, .Center),
-        color: .Some(ch_ink(pal)), text_trim: .Cap,
-    })
-    v.row(key, ch_row_box()) { mut v =>
-        ch_row_labels(mut v, pal, label, sub)
-        v.row("stepper", ui.Box {
-            w: .Fixed { pt: 134.0 }, h: .Fixed { pt: 26.0 }, align: .Center,
-            pad: ui.Insets.all(1.0),
-            style: v.style(ui.Style {
-                bg: .Some(ch_tone(pal, 0x41434B, 0xF6F6F8)),
-                border: .Some(ch_line(pal, 0.12)), border_w: 0.75,
-                corners: .Squircle, radius: 7.0,
-            }),
-        }) { mut v =>
-            v.button_box("down", "−", .Fixed { pt: 26.0 }, .Fill, button, down)
-            v.describe(0u8, "Decrease ${label}")
-            ch_hairline_v(mut v, "left", pal, .Fixed { pt: 16.0 })
-            v.text_box("value", value, .Fill, .Hug, readout)
-            ch_hairline_v(mut v, "right", pal, .Fixed { pt: 16.0 })
-            v.button_box("up", "+", .Fixed { pt: 26.0 }, .Fill, button, up)
-            v.describe(0u8, "Increase ${label}")
-        }
+    v.row(key, ui.Box {
+        h: .Fixed { pt: CH_SET_ROW_H_PT }, align: .Center,
+        pad: ui.Insets { left: CH_SET_PAD_PT, top: 0.0, right: 2.0, bottom: 0.0 },
+    }) { mut v =>
+        v.text_box("label", label, .Fill, .Hug, ch_text_style(mut v, ch_ink(pal), 13.0, ui.FACE_REGULAR))
+        v.button_box("down", "−", .Fixed { pt: 24.0 }, .Fixed { pt: 24.0 }, button, down)
+        v.describe(0u8, "Decrease ${label}")
+        v.text_box("value", value, .Fixed { pt: 60.0 }, .Hug, v.style(ui.Style {
+            font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center), color: .Some(ch_quiet(pal)), text_trim: .Cap,
+        }))
+        v.button_box("up", "+", .Fixed { pt: 24.0 }, .Fixed { pt: 24.0 }, button, up)
+        v.describe(0u8, "Increase ${label}")
     }
 }
 
-priv fn ch_track_style(mut v: ui.View<BtMsg>, pal: ChPalette) -> ui.StyleId {
-    v.style(ui.Style {
-        bg: .Some(ch_tone(pal, 0x212329, 0xE6E6EB)),
-        border: .Some(ch_line(pal, 0.07)), border_w: 0.5,
-        corners: .Squircle, radius: 8.0,
-    })
-}
-
-priv fn ch_segment_style(mut v: ui.View<BtMsg>, pal: ChPalette, selected: bool) -> ui.StyleId {
-    let lift = ch_tone(pal, 0x484A53, 0xFFFFFF)
-    v.style(ui.Style {
-        bg: .Some(if selected { lift } else { ui.Color.clear() }),
-        hover_bg: .Some(if selected { lift } else { ch_hover(pal) }),
-        pressed_bg: .Some(if selected { lift } else { ch_press(pal) }),
-        border: .Some(if selected { ch_line(pal, 0.12) } else { ui.Color.clear() }),
-        border_w: 0.5, corners: .Squircle, radius: 6.0,
-        shadow_blur: if selected { 3.0 } else { 0.0 },
-        shadow_alpha: if selected { 0.14 } else { 0.0 }, shadow_dy: 1.0,
-        color: .Some(if selected { ch_ink(pal) } else { ch_quiet(pal) }),
-        hover_color: .Some(ch_ink(pal)),
-        pad: ui.Insets.zero(), text_trim: .Cap,
-        font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center),
-    })
-}
-
-priv fn ch_cursor_control(mut v: ui.View<BtMsg>, pal: ChPalette, blink: bool) {
-    v.row("cursor", ch_row_box()) { mut v =>
-        ch_row_labels(mut v, pal, "Cursor", "")
-        v.row("style", ui.Box {
-            w: .Fixed { pt: 164.0 }, h: .Fixed { pt: 28.0 }, pad: ui.Insets.all(2.0),
-            style: ch_track_style(mut v, pal),
-        }) { mut v =>
-            v.button_box("steady", "Steady", .Fill, .Fill, ch_segment_style(mut v, pal, !blink),
-                if blink { BtMsg.ToggleCursorBlink } else { BtMsg.Noop })
-            v.describe(ch_selection(!blink), "Steady cursor")
-            v.button_box("blink", "Blinking", .Fill, .Fill, ch_segment_style(mut v, pal, blink),
-                if blink { BtMsg.Noop } else { BtMsg.ToggleCursorBlink })
-            v.describe(ch_selection(blink), "Blinking cursor")
-        }
+priv fn ch_set_heading(mut v: ui.View<BtMsg>, key: str, pal: ChPalette, title: str) {
+    v.row(key, ui.Box { h: .Fixed { pt: CH_SET_ROW_H_PT }, align: .Center, pad: ui.Insets.xy(CH_SET_PAD_PT, 0.0) }) { mut v =>
+        v.text("title", title, ch_text_style(mut v, ch_ink(pal), 13.0, ui.FACE_REGULAR))
     }
 }
 
-/// The host persists every cycle. Show exactly the one change the next
-/// click makes, particularly when a clipboard write would become allowed.
-priv fn ch_settings_cycle(
-    mut v: ui.View<BtMsg>,
-    key: str,
-    pal: ChPalette,
-    label: str,
-    current: str,
-    next: str,
-    msg: BtMsg,
-    sub: str = "",
-) {
-    v.row(key, ch_row_box()) { mut v =>
-        ch_row_labels(mut v, pal, label, sub)
-        v.row("cycle", ui.Box {
-            w: .Fixed { pt: 164.0 }, h: .Fixed { pt: 28.0 }, pad: ui.Insets.all(2.0),
-            style: ch_track_style(mut v, pal),
-        }) { mut v =>
-            v.row("current", ui.Box {
-                h: .Fill, align: .Center, justify: .Center, style: ch_segment_style(mut v, pal, true),
-            }) { mut v =>
-                v.text("value", current, ch_text_style(mut v, ch_ink(pal), 12.0, ui.FACE_MEDIUM))
-            }
-            v.row("next", ui.Box {
-                h: .Fill, align: .Center, justify: .Center, gap: 5.0,
-                style: ch_segment_style(mut v, pal, false),
-            }) { mut v =>
-                v.on_click(msg)
-                v.describe(0u8, "${label}: ${current}. Change to ${next}")
-                ch_symbol(mut v, "arrow.right", 12.0, 10.0, ch_quiet(pal))
-                v.text("value", next, ch_text_style(mut v, ch_quiet(pal), 12.0, ui.FACE_MEDIUM))
-            }
-        }
-    }
+/// One of several names to pick from. The picked one stands out.
+priv fn ch_set_choice(mut v: ui.View<BtMsg>, pal: ChPalette, label: str, selected: bool, msg: BtMsg) {
+    v.button_box("choice", label, .Fill, .Fill, v.style(ui.Style {
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(ch_hover(pal)), pressed_bg: .Some(ch_press(pal)),
+        radius: 6.0, pad: ui.Insets.xy(CH_SET_PAD_PT, 0.0), text_align: .Some(.Left), text_trim: .Cap,
+        color: .Some(if selected { ch_ink(pal) } else { ch_quiet(pal) }), hover_color: .Some(ch_ink(pal)),
+        font: ui.Font.aligned(13.0, if selected { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, .Left),
+    }), msg)
+    v.describe(ch_selection(selected), label)
 }
 
 @derive(Copy)
-priv enum ChPreset { Font, Hotkey }
+priv enum ChChoices { Theme, Font }
 
-priv fn ch_preset_label(kind: ChPreset, raw: str, platform: ui.terminal.HostPlatform) -> str {
-    match kind {
-        .Font => if raw.is_empty() { "System Mono" } else { raw.clone() },
-        .Hotkey => {
-            if raw.is_empty() { return "Off" }
-            if km_parse_chord(raw, platform) is .Some(chord) {
-                return km_format_chord_display(chord, platform)
-            }
-            raw.clone()
-        }
-    }
-}
-
-priv fn ch_settings_presets(m: BtWinModel, pal: ChPalette, kind: ChPreset, mut v: ui.View<BtMsg>) {
-    let total = match kind { .Font => BT_FONT_PRESETS.len(), .Hotkey => BT_HOTKEY_PRESETS.len() }
-    let columns: u64 = match kind { .Font => 3, .Hotkey => 2 }
-    let active = match kind { .Font => m.cfg.font_family.trim(), .Hotkey => m.cfg.quick_terminal_hotkey.trim() }
-    let rows = (total + columns - 1) / columns
-    v.col("presets", ui.Box {
-        style: ch_track_style(mut v, pal), gap: 2.0, pad: ui.Insets.all(3.0),
-    }) { mut v =>
+priv fn ch_set_choices(m: BtWinModel, pal: ChPalette, kind: ChChoices, columns: u64, mut v: ui.View<BtMsg>) {
+    let total = match kind { .Theme => BT_THEME_NAMES.len(), .Font => BT_FONT_PRESETS.len() }
+    let rows = (total + columns - 1u64) / columns
+    v.col("choices", ui.Box {}) { mut v =>
         for row in 0..rows {
-            v.row_ix(row, ui.Box { h: .Fixed { pt: 28.0 }, gap: 2.0 }) { mut v =>
+            v.row_ix(row, ui.Box { h: .Fixed { pt: 28.0 } }) { mut v =>
                 for col in 0..columns {
-                    let idx = row * columns + col
+                    // Fills down each column, so neighbours in the list stay together.
+                    let i = col * rows + row
                     v.col_ix(col, ui.Box.fill()) { mut v =>
-                        if idx < total {
-                            let raw: str = match kind {
-                                .Font => BT_FONT_PRESETS[idx],
-                                .Hotkey => BT_HOTKEY_PRESETS[idx],
-                            }
-                            let pick = match kind {
-                                .Font => BtMsg.PickFontPreset(idx),
-                                .Hotkey => BtMsg.PickHotkeyPreset(idx),
-                            }
-                            let selected = active.eq_ignore_ascii_case(raw)
-                            let label = ch_preset_label(kind, raw, m.platform)
-                            v.button_box("preset", label, .Fill, .Fill, ch_segment_style(mut v, pal, selected), pick)
-                            v.describe(ch_selection(selected), "")
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-priv fn ch_preview_bar(mut v: ui.View<BtMsg>, key: str, width: f32, color: ui.terminal.Srgb) {
-    v.rect(key, ui.Box {
-        w: .Fixed { pt: width }, h: .Fixed { pt: 3.5 },
-        style: v.style(ui.Style { corners: .Capsule, bg: .Some(ui.terminal.srgb_to_ui(color, 0.94)) }),
-    })
-}
-
-priv fn ch_theme_preview(mut v: ui.View<BtMsg>, t: ui.terminal.Theme, width: f32) {
-    v.col("terminal", ui.Box {
-        h: .Fixed { pt: 36.0 },
-        style: v.style(ui.Style {
-            bg: .Some(ui.terminal.srgb_to_ui(t.bg, 1.0)),
-            border: .Some(ui.terminal.srgb_to_ui(t.fg, 0.15)), border_w: 0.75,
-            corners: .Squircle, radius: 7.0, clip_children: true,
-        }),
-    }) { mut v =>
-        v.decorative()
-        v.row("titlebar", ui.Box {
-            h: .Fixed { pt: 12.0 }, pad: ui.Insets.xy(7.0, 0.0), gap: 2.5, align: .Center,
-            style: v.style(ui.Style { bg: .Some(ui.terminal.srgb_to_ui(t.fg, 0.055)) }),
-        }) { mut v =>
-            ch_dot(mut v, "close", 4.0, ui.terminal.srgb_to_ui(t.ansi[1], 0.86))
-            ch_dot(mut v, "minimize", 4.0, ui.terminal.srgb_to_ui(t.ansi[3], 0.86))
-            ch_dot(mut v, "zoom", 4.0, ui.terminal.srgb_to_ui(t.ansi[2], 0.86))
-        }
-        v.row("prompt", ui.Box {
-            h: .Fill, pad: ui.Insets.xy(8.0, 0.0), gap: 4.0, align: .Center,
-        }) { mut v =>
-            v.text("dollar", "\u{24}", ch_text_style(mut v, ui.terminal.srgb_to_ui(t.fg, 1.0), 10.0, ui.FACE_MONO))
-            let span = ch_clamp_f32(width - 52.0, 20.0, 92.0)
-            ch_preview_bar(mut v, "command", span * 0.27, t.ansi[4])
-            ch_preview_bar(mut v, "flag", span * 0.14, t.ansi[5])
-            ch_preview_bar(mut v, "string", span * 0.37, t.ansi[2])
-            ch_preview_bar(mut v, "arg", span * 0.13, t.ansi[6])
-        }
-    }
-}
-
-priv fn ch_theme_card(m: BtWinModel, pal: ChPalette, idx: u64, width: f32, mut v: ui.View<BtMsg>) {
-    let name: str = BT_THEME_NAMES[idx]
-    let theme = bt_theme_or_default(name, .Dark)
-    // Compare the resolved theme so a light/dark pair or command-line
-    // override highlights the same palette the terminal is painting.
-    let selected = theme == m.theme
-    let card = ch_card(pal)
-    let hover = ui.Color.over_srgb(card, ch_ink(pal), 0.045)
-    v.col_ix(idx, ui.Box {
-        h: .Fill, pad: ui.Insets.all(3.0),
-        style: v.style(ui.Style {
-            bg: .Some(card), hover_bg: .Some(hover),
-            pressed_bg: .Some(ui.Color.over_srgb(card, ch_ink(pal), 0.09)),
-            border: .Some(if selected { ch_accent(1.0) } else { ch_line(pal, 0.11) }),
-            hover_border: .Some(if selected { ch_accent(1.0) } else { ch_line(pal, 0.30) }),
-            pressed_border: .Some(ch_accent(0.80)), border_w: if selected { 1.75 } else { 0.75 },
-            corners: .Squircle, radius: 10.0, clip_children: true,
-            shadow_blur: 2.0, shadow_dy: 1.0, shadow_alpha: if pal.is_dark { 0.12 } else { 0.05 },
-        }),
-    }) { mut v =>
-        v.on_click(BtMsg.PickTheme(idx))
-        v.describe(ch_selection(selected), name)
-        ch_theme_preview(mut v, theme, width)
-        v.row("caption", ui.Box {
-            h: .Fill, pad: ui.Insets.xy(6.0, 0.0), gap: 4.0, align: .Center,
-        }) { mut v =>
-            let room = std.f32.max(6.0, width - (if selected { 38.0 } else { 20.0 }))
-            let short = ui.tokens.fit(name, (room / 6.0).to_u64(), .Right)
-            v.text_box("name", short, .Fill, .Hug, ch_text_style(mut v, ch_ink(pal), 11.5, ui.FACE_MEDIUM))
-            if selected {
-                ch_symbol(mut v, "checkmark.circle.fill", 14.0, 13.0, ch_accent(1.0))
-            }
-        }
-    }
-}
-
-priv fn bt_settings_appearance(
-    m: BtWinModel,
-    pal: ChPalette,
-    width: f32,
-    height: f32,
-    mut v: ui.View<BtMsg>,
-) {
-    let total = BT_THEME_NAMES.len()
-    let columns: u64 = if width >= 330.0 { 3 } else if width >= 216.0 { 2 } else { 1 }
-    let rows = (total + columns - 1) / columns
-    let card_w = (width - 4.0 - (columns - 1).to_f32() * 8.0) / columns.to_f32()
-    // Three 66 pt rows, two 8 pt gaps, and room for the card shadows.
-    // Compact windows can show two rows without burying Window below the fold.
-    let gallery_h: f32 = if height >= 492.0 { 218.0 } else { 144.0 }
-    v.col("themes", ui.Box.col(8.0)) { mut v =>
-        v.row("heading", ui.Box.row(6.0)) { mut v =>
-            ch_section_label(mut v, pal, "Theme")
-            v.text("total", "${total} available", ch_text_style(mut v, ch_muted(pal), 11.5, ui.FACE_REGULAR))
-        }
-        v.scroll("theme_scroll", ui.Box {
-            h: .Fixed { pt: gallery_h }, gap: 8.0, pad: ui.Insets.all(2.0),
-        }) { mut v =>
-            for row in 0..rows {
-                v.row_ix(row, ui.Box { h: .Fixed { pt: 66.0 }, gap: 8.0 }) { mut v =>
-                    for col in 0..columns {
-                        let idx = row * columns + col
-                        if idx < total {
-                            ch_theme_card(m, pal, idx, card_w, mut v)
-                        } else {
-                            v.col_ix(idx, ui.Box.fill()) { mut v => v.decorative() }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    v.col("window", ui.Box.col(8.0)) { mut v =>
-        ch_section_label(mut v, pal, "Window")
-        v.col("rows", ch_group_box(mut v, pal)) { mut v =>
-            ch_settings_stepper(mut v, "opacity", pal, "Background opacity",
-                ch_fmt_pct(m.cfg.background_opacity), .StepOpacity(-1), .StepOpacity(1))
-            ch_inset_divider(mut v, "before_glass", pal)
-            ch_settings_toggle(mut v, "glass", pal, "Glass blur", m.cfg.glass, .ToggleGlass)
-            ch_inset_divider(mut v, "before_dim", pal)
-            ch_settings_stepper(mut v, "unfocused", pal, "Inactive pane opacity",
-                ch_fmt_pct(m.cfg.unfocused_split_opacity), .StepUnfocusedOpacity(-1), .StepUnfocusedOpacity(1))
-            if m.frame != 0u64 {
-                ch_inset_divider(mut v, "before_title_bar", pal)
-                ch_settings_toggle(mut v, "title_bar", pal, "Windows title bar", m.cfg.title_bar, .ToggleTitleBar)
-            }
-        }
-    }
-}
-
-priv fn bt_settings_typography(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
-    v.col("family", ui.Box.col(8.0)) { mut v =>
-        ch_section_label(mut v, pal, "Font family")
-        ch_settings_presets(m, pal, .Font, mut v)
-    }
-    v.col("metrics", ui.Box.col(8.0)) { mut v =>
-        ch_section_label(mut v, pal, "Text")
-        v.col("rows", ch_group_box(mut v, pal)) { mut v =>
-            ch_settings_stepper(mut v, "font_size", pal, "Font size", ch_fmt_pt(m.cfg.font_size),
-                .StepFontSize(-1), .StepFontSize(1))
-            ch_inset_divider(mut v, "before_height", pal)
-            ch_settings_stepper(mut v, "line_height", pal, "Line height", ch_fmt_ratio(m.cfg.line_height),
-                .StepLineHeight(-1), .StepLineHeight(1))
-            ch_inset_divider(mut v, "before_width", pal)
-            ch_settings_stepper(mut v, "cell_width", pal, "Cell width", ch_fmt_ratio(m.cfg.cell_width),
-                .StepCellWidth(-1), .StepCellWidth(1))
-        }
-    }
-    v.col("padding", ui.Box.col(8.0)) { mut v =>
-        ch_section_label(mut v, pal, "Padding")
-        v.col("rows", ch_group_box(mut v, pal)) { mut v =>
-            ch_settings_stepper(mut v, "pad_x", pal, "Horizontal", ch_fmt_pt(m.cfg.padding_x),
-                .StepPadX(-1), .StepPadX(1))
-            ch_inset_divider(mut v, "before_y", pal)
-            ch_settings_stepper(mut v, "pad_y", pal, "Vertical", ch_fmt_pt(m.cfg.padding_y),
-                .StepPadY(-1), .StepPadY(1))
-        }
-    }
-}
-
-priv fn bt_settings_terminal(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
-    v.col("display", ui.Box.col(8.0)) { mut v =>
-        ch_section_label(mut v, pal, "Display")
-        v.col("rows", ch_group_box(mut v, pal)) { mut v =>
-            ch_cursor_control(mut v, pal, m.cfg.cursor_blink)
-        }
-    }
-    v.col("panes", ui.Box.col(8.0)) { mut v =>
-        ch_section_label(mut v, pal, "New panes")
-        v.col("rows", ch_group_box(mut v, pal)) { mut v =>
-            ch_settings_stepper(mut v, "scrollback", pal, "Scrollback lines", ch_fmt_u64(m.cfg.scrollback_lines),
-                .StepScrollback(-1), .StepScrollback(1))
-            ch_inset_divider(mut v, "before_shell", pal)
-            ch_settings_toggle(mut v, "shell_int", pal, "Shell integration", m.cfg.shell_integration, .ToggleShellIntegration)
-        }
-    }
-    v.col("input", ui.Box.col(8.0)) { mut v =>
-        ch_section_label(mut v, pal, "Input and clipboard")
-        v.col("rows", ch_group_box(mut v, pal)) { mut v =>
-            let next_alt: vt.OptionAsAlt = match m.cfg.option_as_alt {
-                .None => .Left, .Left => .Right, .Right => .Both, .Both => .None,
-            }
-            ch_settings_cycle(mut v, "opt_alt", pal, "Option as Alt",
-                ch_option_as_alt_label(m.cfg.option_as_alt), ch_option_as_alt_label(next_alt), .CycleOptionAsAlt)
-            ch_inset_divider(mut v, "before_copy", pal)
-            ch_settings_toggle(mut v, "copy_sel", pal, "Copy on selection", m.cfg.copy_on_select, .ToggleCopyOnSelect)
-            ch_inset_divider(mut v, "before_clipboard", pal)
-            let next_write: BtClipboardPolicy = match m.cfg.clipboard_write {
-                .Allow => .Deny, .Deny => .Ask, .Ask => .Allow,
-            }
-            ch_settings_cycle(mut v, "clip_write", pal, "Clipboard writes",
-                ch_clipboard_label(m.cfg.clipboard_write), ch_clipboard_label(next_write),
-                .CycleClipboardWrite, "From terminal programs")
-        }
-    }
-}
-
-priv fn bt_settings_behavior(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
-    v.col("session", ui.Box.col(8.0)) { mut v =>
-        ch_section_label(mut v, pal, "Sessions")
-        v.col("rows", ch_group_box(mut v, pal)) { mut v =>
-            ch_settings_toggle(mut v, "confirm_close", pal, "Confirm before closing active sessions",
-                m.cfg.confirm_close, .ToggleConfirmClose)
-            ch_inset_divider(mut v, "before_persist", pal)
-            ch_settings_toggle(mut v, "persist_sessions", pal, "Keep sessions running after closing (next launch)",
-                m.cfg.persist_sessions, .TogglePersistSessions)
-        }
-    }
-    v.col("bell", ui.Box.col(8.0)) { mut v =>
-        ch_section_label(mut v, pal, "Terminal bell")
-        v.col("rows", ch_group_box(mut v, pal)) { mut v =>
-            ch_settings_toggle(mut v, "bell_visual", pal, "Flash the window", m.cfg.bell_visual, .ToggleBellVisual)
-            ch_inset_divider(mut v, "before_haptic", pal)
-            ch_settings_toggle(mut v, "bell_haptic", pal, "Haptic feedback", m.cfg.bell_haptic, .ToggleBellHaptic)
-        }
-    }
-    v.col("hotkey", ui.Box.col(8.0)) { mut v =>
-        ch_section_label(mut v, pal, "Quick Terminal shortcut")
-        ch_settings_presets(m, pal, .Hotkey, mut v)
-    }
-    let clean_cfg_path = ch_sanitize_long_middle(m.config_path, 240u64)
-    if !clean_cfg_path.is_empty() {
-        v.col("config", ui.Box.col(6.0)) { mut v =>
-            ch_section_label(mut v, pal, "Config file")
-            v.text_box("path", clean_cfg_path, .Fill, .Hug, v.style(ui.Style {
-                color: .Some(ch_quiet(pal)), font: ui.Font.sized(11.5, ui.FACE_MONO),
-            }))
-        }
-    }
-}
-
-/// Palette entries already follow the command groups and reflect any
-/// user overrides. Skip unbound entries without leaving empty headings.
-priv fn bt_settings_keybindings(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
-    let entries: [BtPaletteEntry] = m.palette_entries.view_of()
-    let start: u64 = 0
-    let has_bindings = false
-    while start < entries.len() {
-        let end = start + 1
-        while end < entries.len() && entries[end].category == entries[start].category { end += 1 }
-        let first = start
-        while first < end && entries[first].shortcut.is_empty() { first += 1 }
-        if first < end {
-            has_bindings = true
-            v.col_ix(start, ui.Box.col(8.0)) { mut v =>
-                ch_section_label(mut v, pal, entries[start].category)
-                v.col("rows", ch_group_box(mut v, pal)) { mut v =>
-                    for i in first..end {
-                        if !entries[i].shortcut.is_empty() {
-                            v.col_ix(i, ui.Box {}) { mut v =>
-                                if i != first { ch_inset_divider(mut v, "divider", pal) }
-                                v.row("binding", ui.Box {
-                                    min_h: 37.0, gap: 10.0, align: .Center, pad: ui.Insets.xy(14.0, 6.0),
-                                }) { mut v =>
-                                    v.text_box("action", entries[i].title, .Fill, .Hug, v.style(ui.Style {
-                                        color: .Some(ch_ink(pal)), font: ui.Font.sized(12.5, ui.FACE_REGULAR),
-                                    }))
-                                    ch_draw_keycaps(mut v, "keys", pal, entries[i].shortcut, false)
-                                }
+                        if i < total {
+                            match kind {
+                                // Compares colors, so a light/dark pair or a command-line theme is marked too.
+                                .Theme => ch_set_choice(mut v, pal, BT_THEME_NAMES[i],
+                                    bt_theme_or_default(BT_THEME_NAMES[i], .Dark) == m.theme, .PickTheme(i)),
+                                .Font => ch_set_choice(mut v, pal, ch_font_label(BT_FONT_PRESETS[i]),
+                                    m.cfg.font_family.trim().eq_ignore_ascii_case(BT_FONT_PRESETS[i]), .PickFontPreset(i)),
                             }
                         }
                     }
                 }
             }
         }
-        start = end
-    }
-    if !has_bindings {
-        v.text("none", "No shortcuts assigned", ch_text_style(mut v, ch_muted(pal), 13.0, ui.FACE_REGULAR))
     }
 }
 
-priv fn ch_nav_symbol(tab: BtSettingsTab) -> str {
-    match tab {
-        .Appearance => "paintbrush.fill",
-        .Typography => "textformat",
-        .Terminal => "terminal.fill",
-        .Behavior => "slider.horizontal.3",
-        .Keybindings => "keyboard",
+priv fn ch_font_label(name: str) -> str {
+    if name.is_empty() { "Default" } else { name.clone() }
+}
+
+priv fn ch_hotkey_label(raw: str, platform: ui.terminal.HostPlatform) -> str {
+    if raw.is_empty() { return "Off" }
+    match km_parse_chord(raw, platform) {
+        .Some(chord) => km_format_chord_display(chord, platform),
+        .None => raw.clone(),
     }
 }
 
-priv fn ch_nav_ink(pal: ChPalette, tab: BtSettingsTab) -> ui.Color {
-    match tab {
-        .Appearance => ch_tone(pal, 0xFF9CA8, 0xAF2447),
-        .Typography => ch_tone(pal, 0xC4B3FF, 0x6048A6),
-        .Terminal => ch_quiet(pal),
-        .Behavior => ch_tone(pal, 0xFFC78C, 0x97500D),
-        .Keybindings => ch_tone(pal, 0x99C9FF, 0x235FAD),
-    }
+/// Names the shell without its folder and `.exe`.
+priv fn ch_shell_label(shell: str, platform: ui.terminal.HostPlatform) -> str {
+    let name = bt_short_cwd(shell.trim(), "")
+    let bare = if name.len() > 4u64 && name[name.len() - 4u64..name.len()].eq_ignore_ascii_case(".exe") { name[0u64..name.len() - 4u64].clone() } else { name }
+    if !bare.is_empty() { return bare }
+    if platform is ui.terminal.HostPlatform.MacOs { "Login shell" } else { "Default" }
 }
 
-priv fn ch_badge(mut v: ui.View<BtMsg>, size: f32, symbol: str, pt: f32, ink: ui.Color, bg: ui.Color) {
-    v.row("badge", ui.Box {
-        w: .Fixed { pt: size }, h: .Fixed { pt: size }, align: .Center, justify: .Center,
-        style: v.style(ui.Style { bg: .Some(bg), corners: .Squircle, radius: size * 0.26 }),
-    }) { mut v =>
-        ch_symbol(mut v, symbol, size - 3.0, pt, ink)
+priv fn bt_settings_general(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
+    let is_mac = m.platform is ui.terminal.HostPlatform.MacOs
+    ch_set_row(mut v, "shell", pal, "Shell", ch_shell_label(m.cfg.shell, m.platform), .CycleShell)
+    ch_set_toggle(mut v, "shell_int", pal, "Shell integration", m.cfg.shell_integration, .ToggleShellIntegration)
+    ch_set_toggle(mut v, "persist_sessions", pal, "Keep shells running after closing", m.cfg.persist_sessions, .TogglePersistSessions)
+    ch_set_toggle(mut v, "confirm_close", pal, "Ask before closing", m.cfg.confirm_close, .ToggleConfirmClose)
+    ch_set_toggle(mut v, "copy_sel", pal, "Copy when selecting", m.cfg.copy_on_select, .ToggleCopyOnSelect)
+    ch_set_row(mut v, "clip_write", pal, "Programs may copy to the clipboard", ch_clipboard_label(m.cfg.clipboard_write), .CycleClipboardWrite)
+    ch_set_stepper(mut v, "scrollback", pal, "History lines", ch_fmt_u64(m.cfg.scrollback_lines), .StepScrollback(-1), .StepScrollback(1))
+    ch_set_toggle(mut v, "bell_visual", pal, "Flash on bell", m.cfg.bell_visual, .ToggleBellVisual)
+    if is_mac {
+        ch_set_toggle(mut v, "bell_haptic", pal, "Haptic bell", m.cfg.bell_haptic, .ToggleBellHaptic)
+        ch_set_row(mut v, "opt_alt", pal, "Option as Alt", ch_option_as_alt_label(m.cfg.option_as_alt), .CycleOptionAsAlt)
     }
+    let hotkey = m.cfg.quick_terminal_hotkey.trim()
+    let at: u64 = 0u64
+    for i in 0..BT_HOTKEY_PRESETS.len() { if hotkey.eq_ignore_ascii_case(BT_HOTKEY_PRESETS[i]) { at = i } }
+    ch_set_row(mut v, "hotkey", pal, "Quick terminal shortcut", ch_hotkey_label(hotkey, m.platform),
+        .PickHotkeyPreset((at + 1u64) % BT_HOTKEY_PRESETS.len()))
+    v.spacer("gap", .Fill, .Fixed { pt: 16.0 })
+    ch_set_row(mut v, "config", pal, "Config file", ch_sanitize_long_middle(m.config_path, 40u64), .RevealConfig)
+    ch_set_row(mut v, "reload", pal, "Reload config", "", .ReloadConfig)
+    if m.has_ghostty { ch_set_row(mut v, "ghostty", pal, "Import from Ghostty", "", .ImportGhostty) }
 }
 
-priv fn ch_nav_item(
-    mut v: ui.View<BtMsg>,
-    pal: ChPalette,
-    tab: BtSettingsTab,
-    current: BtSettingsTab,
-    compact: bool,
-) {
-    let title = ch_settings_tab_label(tab)
-    let selected = tab == current
-    let highlight = ui.Color.over_srgb(ch_side(pal), ch_ink(pal), if pal.is_dark { 0.14 } else { 0.075 })
-    let tint = ch_nav_ink(pal, tab)
-    let tile = ui.Color.over_srgb(ch_side(pal), tint, if pal.is_dark { 0.17 } else { 0.105 })
-    v.row(title, ui.Box {
-        h: .Fixed { pt: 34.0 }, align: .Center, gap: 9.0,
-        justify: if compact { .Center } else { .Start }, pad: ui.Insets.xy(8.0, 0.0),
-        style: v.style(ui.Style {
-            corners: .Squircle, radius: 7.0,
-            bg: .Some(if selected { highlight } else { ui.Color.clear() }),
-            hover_bg: .Some(if selected { highlight } else { ch_hover(pal) }),
-            pressed_bg: .Some(ch_press(pal)),
-        }),
-    }) { mut v =>
-        v.on_click(BtMsg.SettingsTab(tab))
-        v.describe(ch_selection(selected), title)
-        ch_badge(mut v, 20.0, ch_nav_symbol(tab), 12.0,
-            if selected { ch_white(1.0) } else { tint }, if selected { ch_primary() } else { tile })
-        if !compact {
-            v.text("label", title, ch_text_style(mut v, ch_ink(pal), 13.0, ui.FACE_MEDIUM))
-        }
-    }
+priv fn bt_settings_look(m: BtWinModel, pal: ChPalette, width: f32, mut v: ui.View<BtMsg>) {
+    ch_set_stepper(mut v, "opacity", pal, "Background opacity", ch_fmt_pct(m.cfg.background_opacity), .StepOpacity(-1), .StepOpacity(1))
+    ch_set_stepper(mut v, "unfocused", pal, "Other splits opacity", ch_fmt_pct(m.cfg.unfocused_split_opacity),
+        .StepUnfocusedOpacity(-1), .StepUnfocusedOpacity(1))
+    if m.platform is ui.terminal.HostPlatform.MacOs { ch_set_toggle(mut v, "glass", pal, "Glass blur", m.cfg.glass, .ToggleGlass) }
+    if m.frame != 0u64 { ch_set_toggle(mut v, "title_bar", pal, "Windows title bar", m.cfg.title_bar, .ToggleTitleBar) }
+    ch_set_toggle(mut v, "blink", pal, "Blinking cursor", m.cfg.cursor_blink, .ToggleCursorBlink)
+    v.spacer("gap", .Fill, .Fixed { pt: 16.0 })
+    ch_set_heading(mut v, "theme", pal, "Theme")
+    ch_set_choices(m, pal, .Theme, if width >= 420.0 { 3u64 } else { 2u64 }, mut v)
 }
 
-priv fn ch_config_action(
-    mut v: ui.View<BtMsg>,
-    pal: ChPalette,
-    label: str,
-    symbol: str,
-    msg: BtMsg,
-    compact: bool,
-) {
-    v.row(label, ui.Box {
-        h: .Fixed { pt: 30.0 }, align: .Center, pad: ui.Insets.xy(9.0, 0.0),
-        gap: 9.0, justify: if compact { .Center } else { .Start },
-        style: v.style(ui.Style {
-            corners: .Squircle, radius: 7.0,
-            bg: .Some(ui.Color.clear()), hover_bg: .Some(ch_hover(pal)), pressed_bg: .Some(ch_press(pal)),
-        }),
-    }) { mut v =>
-        v.on_click(msg)
-        v.describe(0u8, label)
-        ch_symbol(mut v, symbol, 18.0, 13.0, ch_quiet(pal), true, .Some(ch_ink(pal)))
-        if !compact {
-            v.text("label", label, v.style(ui.Style {
-                font: ui.Font.sized(12.5, ui.FACE_MEDIUM), text_trim: .Cap,
-                color: .Some(ch_quiet(pal)), hover_color: .Some(ch_ink(pal)), inherit_hover: true,
-            }))
-        }
-    }
+priv fn bt_settings_text(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
+    ch_set_stepper(mut v, "font_size", pal, "Size", ch_fmt_pt(m.cfg.font_size), .StepFontSize(-1), .StepFontSize(1))
+    ch_set_stepper(mut v, "line_height", pal, "Line height", ch_fmt_ratio(m.cfg.line_height), .StepLineHeight(-1), .StepLineHeight(1))
+    ch_set_stepper(mut v, "cell_width", pal, "Letter width", ch_fmt_ratio(m.cfg.cell_width), .StepCellWidth(-1), .StepCellWidth(1))
+    ch_set_stepper(mut v, "pad_x", pal, "Side padding", ch_fmt_pt(m.cfg.padding_x), .StepPadX(-1), .StepPadX(1))
+    ch_set_stepper(mut v, "pad_y", pal, "Top and bottom padding", ch_fmt_pt(m.cfg.padding_y), .StepPadY(-1), .StepPadY(1))
+    v.spacer("gap", .Fill, .Fixed { pt: 16.0 })
+    ch_set_heading(mut v, "font", pal, "Font")
+    ch_set_choices(m, pal, .Font, 2u64, mut v)
 }
 
-priv fn ch_settings_sidebar(
-    m: BtWinModel,
-    pal: ChPalette,
-    tab: BtSettingsTab,
-    width: f32,
-    mut v: ui.View<BtMsg>,
-) {
-    let compact = width < 160.0
-    v.scroll("sidebar", ui.Box {
-        w: .Fixed { pt: width }, h: .Fill, pad: ui.Insets.xy(10.0, 12.0),
-        style: v.style(ui.Style { bg: .Some(ch_side(pal).with_alpha(0.97)) }),
-    }) { mut v =>
-        v.row("brand", ui.Box {
-            h: .Fixed { pt: 46.0 }, gap: 10.0, align: .Center,
-            pad: ui.Insets.xy(if compact { 0.0 } else { 8.0 }, 0.0),
-            justify: if compact { .Center } else { .Start },
-        }) { mut v =>
-            ch_badge(mut v, 31.0, "terminal.fill", 18.0, ch_white(1.0), ch_primary())
-            if !compact {
-                v.col("product", ui.Box.col(3.0)) { mut v =>
-                    v.text("name", "Bloodterm", ch_text_style(mut v, ch_ink(pal), 13.5, ui.FACE_SEMIBOLD))
-                    v.text("version", VERSION_TRIPLE, ch_text_style(mut v, ch_muted(pal), 11.0, ui.FACE_REGULAR))
-                }
+/// Lists the shortcuts in the order of the search box, with any the user changed.
+priv fn bt_settings_keys(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
+    for i in 0..m.palette_entries.len() {
+        if !m.palette_entries[i].shortcut.is_empty() {
+            v.row_ix(i, ui.Box { h: .Fixed { pt: 28.0 }, align: .Center, gap: 20.0, pad: ui.Insets.xy(CH_SET_PAD_PT, 0.0) }) { mut v =>
+                v.text_box("action", m.palette_entries[i].title, .Fill, .Hug, ch_text_style(mut v, ch_ink(pal), 13.0, ui.FACE_REGULAR))
+                v.text("keys", m.palette_entries[i].shortcut, ch_text_style(mut v, ch_quiet(pal), 13.0, ui.FACE_REGULAR))
             }
         }
-        v.spacer("brand_gap", .Fill, .Fixed { pt: 12.0 })
-        v.col("navigation", ui.Box.col(3.0)) { mut v =>
-            for i in 0..CH_SETTINGS_TABS.len() {
-                ch_nav_item(mut v, pal, CH_SETTINGS_TABS[i], tab, compact)
-            }
-        }
-        v.spacer("flex", .Fill, .Fill)
-        v.col("utilities", ui.Box {
-            gap: 2.0, pad: ui.Insets { left: 0.0, top: 12.0, right: 0.0, bottom: 0.0 },
-        }) { mut v =>
-            ch_inset_divider(mut v, "line", pal)
-            v.spacer("gap", .Fill, .Fixed { pt: 4.0 })
-            if m.has_ghostty {
-                ch_config_action(mut v, pal, "Import Ghostty", "arrow.down.doc.fill", .ImportGhostty, compact)
-            }
-            ch_config_action(mut v, pal, "Reveal Config", "folder", .RevealConfig, compact)
-            ch_config_action(mut v, pal, "Reload", "arrow.clockwise", .ReloadConfig, compact)
-        }
     }
 }
 
-priv fn ch_draw_settings_status_pill(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
-    let tone: ChTone = if !m.config_error.is_empty() { .Error }
-        else if m.config_warn_count > 0 { .Warning }
-        else if m.config_is_default { .Info }
-        else { .Success }
-    let label: str = match tone {
-        .Error => "Error",
-        .Warning => if m.config_warn_count == 1 { "1 warning" } else { "${m.config_warn_count} warnings" },
-        .Info => "Defaults",
-        .Success => "Saved",
+priv fn ch_settings_problem(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
+    let error = ch_sanitize_long_middle(m.config_error, 320u64)
+    let text = if !error.is_empty() {
+        "The config file has a problem: ${error}"
+    } else if m.config_warn_count > 0u64 {
+        "Some settings in the config file could not be read and were ignored."
+    } else {
+        return
     }
-    let ink = ch_tone_ink(pal, tone)
-    v.row("status", ui.Box {
-        w: .Hug, h: .Fixed { pt: 21.0 }, gap: 5.0,
-        align: .Center, pad: ui.Insets.xy(8.0, 0.0),
-        style: v.style(ui.Style { bg: .Some(ch_tone_wash(pal, tone)), corners: .Capsule }),
-    }) { mut v =>
-        ch_dot(mut v, "dot", 5.0, ink)
-        v.text("label", label, ch_text_style(mut v, ink, 11.0, ui.FACE_MEDIUM))
+    v.col("problem", ui.Box { pad: ui.Insets { left: CH_SET_PAD_PT, top: 0.0, right: CH_SET_PAD_PT, bottom: 14.0 } }) { mut v =>
+        v.text_box("text", text, .Fill, .Hug, v.style(ui.Style { color: .Some(ch_ink(pal)), font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD) }))
     }
 }
 
-priv fn ch_settings_header(m: BtWinModel, pal: ChPalette, title: str, width: f32, mut v: ui.View<BtMsg>) {
-    v.row("hdr", ui.Box {
-        h: .Fixed { pt: 52.0 }, align: .Center, gap: 10.0, pad: ui.Insets.xy(20.0, 0.0),
-    }) { mut v =>
-        v.text("title", title, ch_text_style(mut v, ch_ink(pal), 17.5, ui.FACE_SEMIBOLD))
-        if width >= 280.0 { ch_draw_settings_status_pill(m, pal, mut v) }
-        v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
-        v.row("close", ui.Box {
-            w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 }, align: .Center, justify: .Center,
-            style: v.style(ui.Style {
-                corners: .Circle, bg: .Some(ch_hover(pal)),
-                hover_bg: .Some(ch_press(pal)), pressed_bg: .Some(ch_line(pal, 0.20)),
-            }),
-        }) { mut v =>
-            v.on_click(BtMsg.CloseOverlay)
-            v.describe(0u8, "Close Settings")
-            ch_symbol(mut v, "xmark", 15.0, 11.0, ch_quiet(pal), true, .Some(ch_ink(pal)))
-        }
-    }
-    ch_hairline_h(mut v, "hdr_line", pal, 0.14)
-}
-
-priv fn ch_settings_error(mut v: ui.View<BtMsg>, pal: ChPalette, error: str) {
-    let text = ch_sanitize_long_middle(error, 320u64)
-    if text.is_empty() { return }
-    let ink = ch_tone_ink(pal, .Error)
-    v.row("error", ui.Box {
-        gap: 9.0, align: .Center, pad: ui.Insets.xy(12.0, 10.0),
-        style: v.style(ui.Style { corners: .Squircle, radius: 10.0, bg: .Some(ch_tone_wash(pal, .Error)) }),
-    }) { mut v =>
-        ch_symbol(mut v, "exclamationmark.triangle.fill", 17.0, 14.0, ink)
-        v.text_box("message", text, .Fill, .Hug, v.style(ui.Style {
-            color: .Some(ink), font: ui.Font.sized(12.0, ui.FACE_MEDIUM),
-        }))
-    }
-}
-
+/// Settings fill the window like any other tab.
 priv fn bt_draw_settings(m: BtWinModel, pal: ChPalette, tab: BtSettingsTab, mut v: ui.View<BtMsg>) {
-    let card_w = ch_clamp_dim(m.win_w, 712.0)
-    let card_h = ch_clamp_dim(m.win_h, 540.0)
-    let side_w: f32 = if card_w >= 560.0 { 196.0 } else { 60.0 }
-    let detail_w = card_w - side_w - 0.5
-    let title = ch_settings_tab_label(tab)
-    v.stack("bt_set_overlay", ch_scrim_box(mut v, pal)) { mut v =>
-        ch_backdrop(mut v, .CloseOverlay)
-        v.col("anchor", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            v.col("shadow", ch_shadow_box(mut v, pal, card_w, .Fixed { pt: card_h })) { mut v =>
-                v.row("card", ui.Box { h: .Fill, style: ch_sheet_style(mut v, pal) }) { mut v =>
-                    v.describe_dialog()
-                    v.describe(0u8, "Settings")
-                    ch_settings_sidebar(m, pal, tab, side_w, mut v)
-                    ch_hairline_v(mut v, "side_sep", pal, .Fill)
-                    v.col("content", ui.Box.fill()) { mut v =>
-                        ch_settings_header(m, pal, title, detail_w, mut v)
-                        // Each pane keeps an independent scroll identity.
-                        v.scroll(title, ui.Box {
-                            h: .Fill, gap: 16.0,
-                            pad: ui.Insets { left: 20.0, top: 14.0, right: 20.0, bottom: 16.0 },
-                        }) { mut v =>
-                            ch_settings_error(mut v, pal, m.config_error)
-                            match tab {
-                                .Appearance => bt_settings_appearance(m, pal, detail_w - 40.0, card_h, mut v),
-                                .Typography => bt_settings_typography(m, pal, mut v),
-                                .Terminal => bt_settings_terminal(m, pal, mut v),
-                                .Behavior => bt_settings_behavior(m, pal, mut v),
-                                .Keybindings => bt_settings_keybindings(m, pal, mut v),
-                            }
-                        }
-                    }
+    let narrow = m.win_w < 520.0
+    let nav_w: f32 = if narrow { 84.0 } else { 120.0 }
+    let list_w = ch_clamp_f32(m.win_w - nav_w - 40.0, 120.0, if tab is .Look { 560.0 } else { 440.0 })
+    // Stays readable even when the terminal is almost clear.
+    let bg = ch_bg(pal, std.f32.max(bt_effective_bg_alpha(m.cfg), 0.9))
+    v.row("bt_settings", ui.Box {
+        h: .Fill, gap: if narrow { 8.0 } else { 28.0 }, pad: ui.Insets { left: 8.0, top: 10.0, right: 8.0, bottom: 0.0 },
+        style: v.style(ui.Style { bg: .Some(bg), clip_children: true }),
+    }) { mut v =>
+        v.describe(0u8, "Settings")
+        v.col("nav", ui.Box { w: .Fixed { pt: nav_w }, h: .Fill }) { mut v =>
+            for i in 0..CH_SETTINGS_TABS.len() {
+                v.row_ix(i, ui.Box { h: .Fixed { pt: CH_SET_ROW_H_PT } }) { mut v =>
+                    ch_set_choice(mut v, pal, ch_settings_tab_label(CH_SETTINGS_TABS[i]), CH_SETTINGS_TABS[i] == tab, .SettingsTab(CH_SETTINGS_TABS[i]))
+                }
+            }
+        }
+        // Each page keeps its own scroll position.
+        v.scroll(ch_settings_tab_label(tab), ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 16.0 } }) { mut v =>
+            v.col("list", ui.Box { w: .Fixed { pt: list_w } }) { mut v =>
+                ch_settings_problem(m, pal, mut v)
+                match tab {
+                    .General => bt_settings_general(m, pal, mut v),
+                    .Look => bt_settings_look(m, pal, list_w, mut v),
+                    .Text => bt_settings_text(m, pal, mut v),
+                    .Keys => bt_settings_keys(m, pal, mut v),
                 }
             }
         }
@@ -1984,14 +1260,10 @@ priv fn ch_confirm_detail(kind: BtConfirmKind, running_count: u64, title: str) -
 }
 
 priv fn ch_confirm_button(mut v: ui.View<BtMsg>, pal: ChPalette, primary: bool) -> ui.StyleId {
-    let bg = if primary { ch_primary() } else { ch_tone(pal, 0x43454E, 0xFFFFFF) }
+    let bg = if primary { ch_ink(pal) } else { ch_line(pal, 0.10) }
     v.style(ui.Style {
-        bg: .Some(bg), corners: .Squircle, radius: 8.0,
-        border: .Some(if primary { ui.Color.clear() } else { ch_line(pal, 0.12) }), border_w: 0.75,
-        hover_bg: .Some(if primary { ui.Color.from_rgb(0xBE1839, 1.0) } else { ch_tone(pal, 0x50525C, 0xEEEEF3) }),
-        pressed_bg: .Some(if primary { ui.Color.from_rgb(0x97112C, 1.0) } else { ch_tone(pal, 0x393B42, 0xE5E5EC) }),
-        shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.08,
-        pad: ui.Insets.zero(), color: .Some(if primary { ch_white(1.0) } else { ch_ink(pal) }),
+        bg: .Some(bg), hover_bg: .Some(if primary { ch_ink(pal) } else { ch_line(pal, 0.16) }), radius: 6.0,
+        pad: ui.Insets.zero(), color: .Some(if primary { ch_bg(pal, 1.0) } else { ch_ink(pal) }),
         font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center), text_trim: .Cap,
     })
 }
@@ -2018,37 +1290,28 @@ priv fn bt_draw_confirm(
         .ClipboardWrite => "Allow",
         .ClosePane(_) | .CloseTab(_) | .CloseWindow => "Close",
     }
-    let (symbol, tone): (str, ChTone) = match kind {
-        .QuitApp => ("power", ChTone.Error),
-        .ClosePane(_) | .CloseTab(_) | .CloseWindow => ("exclamationmark.triangle.fill", ChTone.Warning),
-        .ImportGhostty => ("arrow.down.doc.fill", ChTone.Info),
-        .ClipboardWrite => ("doc.on.clipboard", ChTone.Info),
-    }
     let detail = ch_confirm_detail(kind, running_count, title)
     let card_w = ch_clamp_dim(m.win_w, 360.0)
     let body_h = std.f32.max(54.0, ch_clamp_dim(m.win_h, 480.0) - 142.0)
     v.stack("bt_cfm_overlay", ch_scrim_box(mut v, pal)) { mut v =>
         ch_backdrop(mut v, .ConfirmCancel)
         v.col("anchor", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            v.col("shadow", ch_shadow_box(mut v, pal, card_w, .Hug)) { mut v =>
-                v.col("card", ui.Box {
-                    style: ch_sheet_style(mut v, pal), pad: ui.Insets.all(22.0), gap: 13.0,
-                }) { mut v =>
-                    v.describe_dialog()
-                    v.describe(0u8, heading)
-                    ch_badge(mut v, 40.0, symbol, 21.0, ch_tone_ink(pal, tone), ch_tone_wash(pal, tone))
-                    v.scroll("body", ui.Box { gap: 7.0, max_h: body_h }) { mut v =>
-                        v.text_box("heading", heading, .Fill, .Hug, v.style(ui.Style {
-                            color: .Some(ch_ink(pal)), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD),
-                        }))
-                        v.text_box("detail", detail, .Fill, .Hug, v.style(ui.Style {
-                            color: .Some(ch_quiet(pal)), font: ui.Font.sized(12.5, ui.FACE_REGULAR),
-                        }))
-                    }
-                    v.row("actions", ui.Box { gap: 10.0, h: .Fixed { pt: 32.0 } }) { mut v =>
-                        v.button_box("cancel", "Cancel", .Fill, .Fill, ch_confirm_button(mut v, pal, false), BtMsg.ConfirmCancel)
-                        v.button_box("accept", action, .Fill, .Fill, ch_confirm_button(mut v, pal, true), BtMsg.ConfirmAccept)
-                    }
+            v.col("card", ui.Box {
+                w: .Fixed { pt: card_w }, h: .Hug, style: ch_sheet_style(mut v, pal), pad: ui.Insets.all(20.0), gap: 18.0,
+            }) { mut v =>
+                v.describe_dialog()
+                v.describe(0u8, heading)
+                v.scroll("body", ui.Box { gap: 6.0, max_h: body_h }) { mut v =>
+                    v.text_box("heading", heading, .Fill, .Hug, v.style(ui.Style {
+                        color: .Some(ch_ink(pal)), font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD),
+                    }))
+                    v.text_box("detail", detail, .Fill, .Hug, v.style(ui.Style {
+                        color: .Some(ch_quiet(pal)), font: ui.Font.sized(13.0, ui.FACE_REGULAR),
+                    }))
+                }
+                v.row("actions", ui.Box { gap: 8.0, h: .Fixed { pt: 32.0 } }) { mut v =>
+                    v.button_box("cancel", "Cancel", .Fill, .Fill, ch_confirm_button(mut v, pal, false), BtMsg.ConfirmCancel)
+                    v.button_box("accept", action, .Fill, .Fill, ch_confirm_button(mut v, pal, true), BtMsg.ConfirmAccept)
                 }
             }
         }
@@ -2067,24 +1330,22 @@ priv fn bt_draw_window(m: BtWinModel, mut v: ui.View<BtMsg>) {
     let bar_h: f32 = bt_chrome_bar_height(m)
     let avail_w: f32 = if std.f32.is_finite(m.win_w) && m.win_w > 0.0 { m.win_w } else { 0.0 }
     let avail_h: f32 = if std.f32.is_finite(m.win_h) && m.win_h > bar_h { m.win_h - bar_h } else { 0.0 }
-    let root_alpha: f32 = bt_effective_bg_alpha(m.cfg)
-    // The native window buttons show through the bar, so there the background starts below it.
-    let bg: Option<ui.Color> = .Some(ch_bg(pal, root_alpha))
-    let owns: bool = bt_owns_title_bar(m)
-    let root_st: ui.StyleId = v.style(ui.Style { bg: if owns { .None } else { bg }, clip_children: true })
-    let ws_st: ui.StyleId = v.style(ui.Style { bg: if owns { bg } else { .None } })
+    // The bar, the panes and Settings each paint the background once, so see-through windows look even.
+    let root_st: ui.StyleId = v.style(ui.Style { clip_children: true })
     v.stack("bt_root", ui.Box { style: root_st, w: .Fill, h: .Fill }) { mut v =>
         v.col("bt_main", ui.Box.fill()) { mut v =>
             if bar_h > 0.0 {
                 bt_draw_tab_bar(m, pal, bar_h, mut v)
             }
-            v.stack("bt_ws_stack", ui.Box { style: ws_st, w: .Fill, h: .Fill }) { mut v =>
-                bt_draw_workspace(m, pal, avail_w, avail_h, mut v)
+            v.stack("bt_ws_stack", ui.Box.fill()) { mut v =>
+                if m.overlay is BtOverlay.Settings { tab } {
+                    bt_draw_settings(m, pal, tab, mut v)
+                } else {
+                    bt_draw_workspace(m, pal, avail_w, avail_h, mut v)
+                }
                 if m.bell_flash {
                     let bell_st: ui.StyleId = v.style(ui.Style {
-                        bg: .Some(ch_accent(0.08)),
-                        border: .Some(ch_accent(0.45)),
-                        border_w: 2.0,
+                        bg: .Some(ch_line(pal, 0.08)),
                     })
                     v.col("bt_bell_flash", ui.Box { style: bell_st, w: .Fill, h: .Fill }) { mut v =>
                         v.decorative()
@@ -2094,9 +1355,8 @@ priv fn bt_draw_window(m: BtWinModel, mut v: ui.View<BtMsg>) {
         }
         bt_draw_toasts(m, pal, bar_h, mut v)
         match m.overlay {
-            .None => {}
+            .None | .Settings { .. } => {}
             .Palette { query, selected } => bt_draw_palette(m, pal, query, selected, mut v),
-            .Settings { tab } => bt_draw_settings(m, pal, tab, mut v),
             .Confirm { kind, running_count, title } => {
                 bt_draw_confirm(m, pal, kind, running_count, title, mut v)
             }

@@ -85,10 +85,12 @@ pub struct Notification {
 
 /// How a window's top edge behaves. Without the system title bar, Windows still draws its buttons in
 /// the top right corner, which the app must leave transparent, and the top `bar_h` points between
-/// `drag_left` (from the left edge) and `drag_right` (from the right edge) move the window.
+/// `drag_left` (from the left edge) and `drag_right` (from the right edge) move the window. Windows
+/// always paints a solid strip behind its buttons, so a `see_through` window has to draw its own.
 @derive(Copy, Eq, Show)
 pub struct WindowFrame {
     title_bar: bool = true,
+    see_through: bool = false,
     bar_h: f32 = 0.0,
     drag_left: f32 = 0.0,
     drag_right: f32 = 0.0,
@@ -125,6 +127,10 @@ pub service Host {
     fn adopt_window() -> u64
     /// Applies `frame` to a window from `adopt_window`.
     fn set_window_frame(window: u64, frame: WindowFrame)
+    /// Minimizes a window from `adopt_window`.
+    fn minimize_window(window: u64)
+    /// Maximizes a window from `adopt_window`, or restores it when it already is.
+    fn maximize_window(window: u64)
     /// Points of a window from `adopt_window` that are hidden above the screen, because it is maximized
     /// without its title bar. Content must start below them.
     fn window_overhang(window: u64) -> f32

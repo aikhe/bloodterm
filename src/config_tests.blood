@@ -14,7 +14,7 @@ test "cfg_default sets expected field defaults and field scopes" {
     assert cfg.padding_y == 0.0
     assert cfg.background_opacity == 1.0
     assert !cfg.glass
-    assert cfg.unfocused_split_opacity == 0.85
+    assert cfg.unfocused_split_opacity == 0.6
     assert cfg.option_as_alt == vt.OptionAsAlt.None
     assert cfg.scrollback_lines == 10000u64
     assert cfg.shell == ""
@@ -39,7 +39,7 @@ test "cfg_default sets expected field defaults and field scopes" {
 }
 
 test "cfg_parse_toml parses valid config including int-for-float, enums, features, and keys" {
-    let src: str = "theme = \"Gruvbox\"\ntitle_bar = true\nfont_family = \"JetBrains Mono\"\nfont_size = 14\nline_height = 1.25\ncell_width = 0.95\nfont_features = [\"-calt\", \"ss01\"]\npadding_x = 8\npadding_y = 6.5\nbackground_opacity = 0.1\nglass = true\nunfocused_split_opacity = 1\noption_as_alt = \"Left\"\nscrollback_lines = 50000\nshell = \"cmd.exe\"\nshell_integration = false\nconfirm_close = false\npersist_sessions = false\ncopy_on_select = true\nclipboard_write = \"Ask\"\nbell_visual = false\nbell_haptic = false\ncursor_blink = false\nquick_terminal_hotkey = \"ctrl+grave\"\n\n[keys]\n\"shift+enter\" = \"text:\\\\x1b\\\\r\"\nf1 = \"toggle_fullscreen\"\n"
+    let src: str = "theme = \"Gruvbox\"\ntitle_bar = true\nfont_family = \"JetBrains Mono\"\nfont_size = 14\nline_height = 1.25\ncell_width = 0.95\nfont_features = [\"-calt\", \"ss01\"]\npadding_x = 8\npadding_y = 6.5\nbackground_opacity = 0.1\nglass = true\nunfocused_split_opacity = 1\noption_as_alt = \"Left\"\nscrollback_lines = 50000\nshell = \"cmd.exe\"\nprojects = \"~/code\"\nshell_integration = false\nconfirm_close = false\npersist_sessions = false\ncopy_on_select = true\nclipboard_write = \"Ask\"\nbell_visual = false\nbell_haptic = false\ncursor_blink = false\nquick_terminal_hotkey = \"ctrl+grave\"\n\n[keys]\n\"shift+enter\" = \"text:\\\\x1b\\\\r\"\nf1 = \"toggle_fullscreen\"\n"
     match cfg_parse_toml(src) {
         .Ok(load) => {
             assert load.warnings.len() == 0u64

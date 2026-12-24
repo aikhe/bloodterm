@@ -1,0 +1,75 @@
+/// Finds the Git repositories offered in the search box.
+namespace bloodterm
+
+priv struct BtProject {
+    path: str,
+    branch: str,
+}
+
+/// Returns the branch checked out in `dir`, `""` when it is on no branch, or `.None` when `dir` is not
+/// the top of a repository. A linked worktree has a `.git` file that points to the real folder.
+priv fn pj_branch(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let git = pj_join(dir, ".git")
+    let head = match pj_read(pj_join(git, "HEAD")) {
+        .Some(text) => text,
+        .None => {
+            let link = pj_read(git)?
+            if !link.starts_with("gitdir: ") { return .None }
+            let target: str = link[8u64..link.len()].clone()
+            let folder: str = pj_join(dir, target)
+            pj_read(pj_join(folder, "HEAD"))?
+        }
+    }
+    .Some(if head.starts_with("ref: refs/heads/") { head[16u64..head.len()].clone() } else { "" })
+}
+
+priv fn pj_join(base: str, child: str) -> str {
+    std.path.join_in(std.path.host_flavor(), base, child)
+}
+
+priv fn pj_read(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { Option<str>.Some(std.sys.Fs.read_text(path)?.trim().clone()) } catch { _ => .None }
+}
+
+/// Returns the folder of the repository that holds `cwd`. Network paths are skipped, because looking
+/// there can take seconds.
+priv fn pj_root(cwd: str) -> Option<str> needs { std.sys.Fs } {
+    if cwd.is_empty() || cwd.starts_with("\\\\") { return .None }
+    let dir = cwd.clone()
+    while true {
+        if pj_branch(dir) is .Some(_) { return .Some(dir) }
+        let .Some(up) = std.path.parent_view_in(std.path.host_flavor(), dir) else { return .None }
+        let next: str = up.to_owned()
+        if next.len() >= dir.len() { return .None }
+        dir = next
+    }
+    .None
+}
+
+/// Lists the repositories in the `projects` folder and those beside the repositories in `cwds`.
+priv fn pj_find(cwds: [str], projects: str, home: str) -> Vec<BtProject> needs { std.sys.Fs } {
+    let folders = Vec.new<str>()
+    let setting = projects.trim()
+    if !setting.is_empty() {
+        let in_home = setting.starts_with("~/") || setting.starts_with("~\\")
+        let folder: str = if in_home { setting[2u64..setting.len()].clone() } else { std.path.normalize_in(std.path.host_flavor(), setting) }
+        folders.push(if in_home { pj_join(home, folder) } else { folder })
+    }
+    for cwd in cwds {
+        if pj_root(cwd) is .Some(root) && std.path.parent_view_in(std.path.host_flavor(), root) is .Some(up) {
+            let folder: str = up.to_owned()
+            if !folders.contains(folder) { folders.push(folder) }
+        }
+    }
+    let found = Vec.new<BtProject>()
+    for folder in folders {
+        let entries = try { std.sys.Fs.list(folder)? } catch { _ => Vec.new<std.sys.DirEntry>() }
+        for entry in entries {
+            if !(entry.kind is std.sys.FileKind.Dir) { continue }
+            let path = pj_join(folder, entry.name)
+            if pj_branch(path) is .Some(branch) { found.push(BtProject { path, branch }) }
+        }
+    }
+    found.sort_by(|a: BtProject, b: BtProject| -> Ordering { a.path.cmp(b.path) })
+    found
+}

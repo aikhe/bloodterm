@@ -272,25 +272,6 @@ test "chrome exposes toast and error text in the accessibility tree" {
     assert spoken.contains(m.config_error)
 }
 
-priv fn cht_keycaps(shortcut: str, expected: [str]) {
-    let got = ch_keycaps(shortcut)
-    assert got.len() == expected.len()
-    for i in 0..expected.len() { assert got[i] == expected[i] }
-}
-
-test "chrome keycaps split Mac modifiers or plus-separated chords and preserve the last key" {
-    assert ch_keycaps("").is_empty()
-    cht_keycaps("⇧⌘D", ["⇧", "⌘", "D"])
-    cht_keycaps("Ctrl+Shift+P", ["Ctrl", "Shift", "P"])
-    cht_keycaps("⌃⌥⇧⌘Space", ["⌃", "⌥", "⇧", "⌘", "Space"])
-    cht_keycaps("⌘←", ["⌘", "←"])
-    cht_keycaps("Ctrl+Alt+PgUp", ["Ctrl", "Alt", "PgUp"])
-    cht_keycaps("F12", ["F12"])
-    cht_keycaps("Ctrl++", ["Ctrl", "+"])
-    cht_keycaps("⌘+", ["⌘", "+"])
-    cht_keycaps("+", ["+"])
-}
-
 test "ch_confirm_detail ImportGhostty middle-elides paths longer than 255 bytes keeping the basename" {
     let prefix = std.text.with_capacity(300u64)
     for _ in 0..30 { prefix.push("/segment01") }
@@ -335,37 +316,58 @@ test "chrome unified sanitizer strips bidi marks, trims after clamp, and keeps m
     assert ch_confirm_detail(.ClipboardWrite, 0u64, cjk).contains("(+more lines)")
 }
 
-test "chrome palette footer counts filtered hits instead of total catalog entries" {
-    assert ch_fmt_palette_count(0u64, 0u64) == "0 commands"
-    assert ch_fmt_palette_count(1u64, 1u64) == "1 command"
-    assert ch_fmt_palette_count(2u64, 2u64) == "2 commands"
-    assert ch_fmt_palette_count(128u64, 200u64) == "128 of 200"
-
+test "chrome search box lists only what matches and says when nothing does" {
     let m = cht_model()
     for i in 0u64..5u64 {
         m.palette_entries.push(BtPaletteEntry {
             title: "Command ${i}", category: "General", shortcut: "", action: .NewTab, theme_idx: .None,
         })
     }
-    m.palette_filtered.push(0u64)
     m.palette_filtered.push(2u64)
     m.overlay = BtOverlay.Palette { query: "cmd", selected: 0u64 }
     let (_, spoken) = cht_render_a11y(m)
-    assert spoken.contains("2 commands")
-    assert !spoken.contains("2 of 5")
+    assert spoken.contains("Command 2")
+    assert !spoken.contains("Command 0")
+    let none = cht_model()
+    none.overlay = BtOverlay.Palette { query: "zzz", selected: 0u64 }
+    let (_, empty) = cht_render_a11y(none)
+    assert empty.contains("Nothing found")
+}
+
+test "chrome settings are a tab that stays open behind the terminal" {
+    let m = cht_model()
+    m.settings = .Some(.Look)
+    assert bt_chrome_bar_height(m) == BT_TABBAR_H_PT
+    let (_, behind) = cht_render_a11y(m)
+    assert behind.contains("Settings")
+    assert !behind.contains("Blinking cursor")
+    m.overlay = BtOverlay.Settings { tab: .Look }
+    let (_, front) = cht_render_a11y(m)
+    assert front.contains("Blinking cursor")
+}
+
+test "chrome draws window buttons only over a see-through title bar" {
+    let m = cht_model()
+    m.frame = 1u64
+    let (_, solid) = cht_render_a11y(m)
+    assert !solid.contains("Minimize")
+    m.cfg.background_opacity = 0.5
+    let (_, clear) = cht_render_a11y(m)
+    assert clear.contains("Minimize")
+    m.cfg.title_bar = true
+    assert !bt_draws_window_buttons(m)
 }
 
 test "chrome bar buttons expose accessible labels and long paths/errors keep trailing context across all settings tabs" {
     let long_seg = std.text.with_capacity(320u64)
     for _ in 0..32 { long_seg.push("/directory") }
-    let long_path = std.text.concat(long_seg, "/bterm-custom.toml")
+    let long_path = std.text.concat(long_seg, "/custom.toml")
     let long_err = std.text.concat("failed to read ", std.text.concat(long_seg, "/x.toml: Permission denied"))
 
-    // Preset labels across macOS and Other platforms.
-    assert ch_preset_label(.Font, "", .MacOs) == "System Mono"
-    assert ch_preset_label(.Font, "JetBrains Mono", .Other) == "JetBrains Mono"
-    assert ch_preset_label(.Hotkey, "", .MacOs) == "Off"
-    assert ch_preset_label(.Hotkey, "not-a-chord!!!", .Other) == "not-a-chord!!!"
+    assert ch_hotkey_label("", .MacOs) == "Off"
+    assert ch_hotkey_label("not-a-chord!!!", .Other) == "not-a-chord!!!"
+    assert ch_shell_label("C:\\Program Files\\Git\\bin\\BASH.EXE", .Other) == "BASH"
+    assert ch_shell_label("pwsh", .Other) == "pwsh"
 
     // Bar buttons expose non-empty accessible labels.
     let mb = cht_model()
@@ -399,8 +401,8 @@ test "chrome bar buttons expose accessible labels and long paths/errors keep tra
     assert saw_new && saw_close
     assert bspoken.contains("Permission denied")
 
-    // Sweep all 5 Settings tabs at normal and compact widths, plus Confirm overlays.
-    let tabs: [BtSettingsTab; 5] = [.Appearance, .Typography, .Terminal, .Behavior, .Keybindings]
+    // Sweep all Settings pages at normal and compact widths, plus Confirm overlays.
+    let tabs: [BtSettingsTab; 4] = [.General, .Look, .Text, .Keys]
     let widths: [(f32, f32); 2] = [(860.0, 556.0), (480.0, 420.0)]
     for ti in 0u64..tabs.len() {
         for wi in 0u64..widths.len() {
@@ -412,8 +414,8 @@ test "chrome bar buttons expose accessible labels and long paths/errors keep tra
             ms.overlay = BtOverlay.Settings { tab: tabs[ti] }
             let (_, sp) = cht_render_a11y(ms)
             assert sp.contains("Permission denied")
-            if tabs[ti] is .Behavior {
-                assert sp.contains("bterm-custom.toml")
+            if tabs[ti] is .General {
+                assert sp.contains("custom.toml")
             }
         }
     }
