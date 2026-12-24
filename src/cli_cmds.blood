@@ -14,12 +14,6 @@ priv enum BtCliCmd {
     Version,
 }
 
-@derive(Copy, Eq)
-priv enum CliEscapeMode {
-    KeybindText,
-    LineValue,
-}
-
 /// Parses an exact, case-sensitive Ghostty-style `+` CLI info subcommand.
 priv fn bt_parse_cli_cmd(arg: str) -> Option<BtCliCmd> {
     match arg {
@@ -78,99 +72,80 @@ priv fn cli_push_hex_scalar(mut out: std.bytes.Bytes, cp: u32) {
     cli_push_hex_byte(mut out, (cp & 0xFFu32).to_u8())
 }
 
-priv fn cli_push_escaped_bytes(mut out: std.bytes.Bytes, text: str, mode: CliEscapeMode) {
-    match mode {
-        .KeybindText => {
-            let n: u64 = text.len()
-            let i: u64 = 0u64
-            while i < n {
-                let b: u8 = text.byte(i)
-                if b < 0x80u8 {
-                    if b == '\\' {
-                        out.push_str("\\\\")
-                    } else if b == 0x0Au8 {
-                        out.push_str("\\n")
-                    } else if b == 0x0Du8 {
-                        out.push_str("\\r")
-                    } else if b == 0x09u8 {
-                        out.push_str("\\t")
-                    } else if b < 0x20u8 || b == 0x7Fu8 {
-                        out.push_str("\\x")
-                        cli_push_hex_byte(mut out, b)
-                    } else if b == ' ' && i + 1u64 == n {
-                        out.push_str("\\x20")
-                    } else {
-                        out.push_byte(b)
-                    }
-                    i += 1u64
-                } else {
-                    let d = std.text.decode_char(text, i)
-                    if d.len == 0u64 {
-                        break
-                    }
-                    if dm_is_line_control(d.c) || dm_is_bidi_control(d.c) {
-                        out.push_str("\\u{")
-                        cli_push_hex_scalar(mut out, d.c)
-                        out.push_byte('}')
-                    } else {
-                        out.push_str_range(text, i, d.len)
-                    }
-                    i += d.len
-                }
+/// Writes shortcut text the way `cfg_unescape_keybind_text` reads it.
+priv fn cli_push_escaped_bytes(mut out: std.bytes.Bytes, text: str) {
+    let n: u64 = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = text.byte(i)
+        if b < 0x80u8 {
+            if b == '\\' {
+                out.push_str("\\\\")
+            } else if b == 0x0Au8 {
+                out.push_str("\\n")
+            } else if b == 0x0Du8 {
+                out.push_str("\\r")
+            } else if b == 0x09u8 {
+                out.push_str("\\t")
+            } else if b < 0x20u8 || b == 0x7Fu8 {
+                out.push_str("\\x")
+                cli_push_hex_byte(mut out, b)
+            } else if b == ' ' && i + 1u64 == n {
+                out.push_str("\\x20")
+            } else {
+                out.push_byte(b)
             }
-        },
-        .LineValue => {
-            out.push_str(dm_sanitize_line_bounded(text, text.len(), false))
-        },
+            i += 1u64
+        } else {
+            let d = std.text.decode_char(text, i)
+            if d.len == 0u64 {
+                break
+            }
+            if dm_is_line_control(d.c) || dm_is_bidi_control(d.c) {
+                out.push_str("\\u{")
+                cli_push_hex_scalar(mut out, d.c)
+                out.push_byte('}')
+            } else {
+                out.push_str_range(text, i, d.len)
+            }
+            i += d.len
+        }
     }
 }
 
-priv fn cli_push_srgb(mut out: std.bytes.Bytes, c: ui.terminal.Srgb, with_ansi: bool) {
+priv fn cli_push_srgb(mut out: std.bytes.Bytes, c: ui.terminal.Srgb) {
     out.push_byte('#')
     cli_push_hex_byte(mut out, c.r)
     cli_push_hex_byte(mut out, c.g)
     cli_push_hex_byte(mut out, c.b)
-    if with_ansi {
-        out.push_str("  \x1b[48;2;")
-        out.push_u64(c.r.to_u64())
-        out.push_byte(';')
-        out.push_u64(c.g.to_u64())
-        out.push_byte(';')
-        out.push_u64(c.b.to_u64())
-        out.push_str("m    \x1b[0m")
+}
+
+/// The solid color `over` makes on `under`. Themes draw the selection see-through, the config file does not.
+priv fn cli_blend(over: ui.terminal.Srgb, under: ui.terminal.Srgb, alpha: f32) -> ui.terminal.Srgb {
+    ui.terminal.Srgb {
+        r: (under.r.to_f32() * (1.0 - alpha) + over.r.to_f32() * alpha + 0.5).to_u8(),
+        g: (under.g.to_f32() * (1.0 - alpha) + over.g.to_f32() * alpha + 0.5).to_u8(),
+        b: (under.b.to_f32() * (1.0 - alpha) + over.b.to_f32() * alpha + 0.5).to_u8(),
     }
 }
 
-priv fn cli_push_color_line(mut out: std.bytes.Bytes, key: str, c: ui.terminal.Srgb, with_ansi: bool) {
-    out.push_str(key)
-    out.push_str(" = ")
-    cli_push_srgb(mut out, c, with_ansi)
-    out.push_byte('\n')
-}
-
-/// Formats `theme`'s semantic colors and 16-entry ANSI palette as lowercase `#rrggbb` lines,
-/// appending a 24-bit background swatch when `with_ansi` is `true`.
-priv fn bt_fmt_cli_colors(theme: ui.terminal.Theme, name: str, with_ansi: bool) -> str {
-    let cap: u64 = if with_ansi { 1280u64 } else { 640u64 }
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
-    out.push_str("theme = ")
-    cli_push_escaped_bytes(mut out, name, CliEscapeMode.LineValue)
-    out.push_byte('\n')
-    cli_push_color_line(mut out, "foreground", theme.fg, with_ansi)
-    cli_push_color_line(mut out, "background", theme.bg, with_ansi)
-    cli_push_color_line(mut out, "cursor-color", theme.cursor, with_ansi)
-    cli_push_color_line(mut out, "cursor-text", theme.cursor_text, with_ansi)
-    cli_push_color_line(mut out, "selection-background", theme.selection_bg, with_ansi)
-    cli_push_color_line(mut out, "link", theme.link_color, with_ansi)
-    let i: u64 = 0u64
-    while i < 16u64 {
-        out.push_str("palette = ")
-        out.push_u64(i)
-        out.push_byte('=')
-        cli_push_srgb(mut out, theme.ansi[i], with_ansi)
-        out.push_byte('\n')
-        i += 1u64
-    }
+/// Lists the colors of `theme` as a `[colors]` table, ready to copy into the config file and change.
+priv fn bt_fmt_cli_colors(theme: ui.terminal.Theme, name: str) -> str {
+    let palette: [Option<ui.terminal.Srgb>; 16] = [.None; 16]
+    for i in 0u64..16u64 { palette[i] = .Some(theme.ansi[i]) }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(640u64)
+    cfg_push_kv_str(mut out, "theme", name)
+    cfg_push_colors_table(mut out, BtColors {
+        foreground: .Some(theme.fg),
+        background: .Some(theme.bg),
+        cursor: .Some(theme.cursor),
+        cursor_text: .Some(theme.cursor_text),
+        selection: .Some(cli_blend(theme.selection_bg, theme.bg, theme.selection_alpha)),
+        link: .Some(theme.link_color),
+        search: .Some(theme.match_bg),
+        search_active: .Some(theme.active_match_bg),
+        palette,
+    })
     out.into_str_lossy()
 }
 
@@ -254,6 +229,11 @@ priv fn bt_action_name(action: BtAction) -> Option<str> {
         .JumpPrevPrompt => BtAction.JumpPrevPrompt,
         .JumpNextPrompt => BtAction.JumpNextPrompt,
         .ClearScrollback => BtAction.ClearScrollback,
+        .ScrollPageUp => BtAction.ScrollPageUp,
+        .ScrollPageDown => BtAction.ScrollPageDown,
+        .ScrollToTop => BtAction.ScrollToTop,
+        .ScrollToBottom => BtAction.ScrollToBottom,
+        .ToggleMaximize => BtAction.ToggleMaximize,
         .SendText(_) => BtAction.SendText(0u64),
     }
     match cli_lookup_action_idx(canonical) {
@@ -275,38 +255,23 @@ priv fn bt_fmt_cli_actions() -> str {
     out.into_str_lossy()
 }
 
-/// Formats each binding in `km` as `keybind = <chord>=<action>\n`.
-/// `SendText` payloads escape `\n`, `\r`, `\t`, `\\`, trailing `' '` (as `\x20`), control
-/// bytes `< 0x20` / `0x7F` as `\xHH` (including `\x1b`), and C1 (`U+0080..=U+009F`),
-/// `U+2028`/`U+2029`, and bidi controls as `\u{xxxx}`. Bindings whose chord or action cannot
-/// be formatted, and `SendText` entries with an out-of-bounds index, are skipped safely.
+/// Lists each binding in `km` as a line for the `[keys]` table, such as `"ctrl+shift+t" = "new_tab"`.
+/// Bindings that can't be written there are left out.
 priv fn bt_fmt_cli_keybinds(km: BtKeymap) -> str {
-    let n: u64 = km.bindings.len()
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 36u64)
-    let i: u64 = 0u64
-    while i < n {
-        let chord: BtChord = km.bindings[i].chord
-        let action: BtAction = km.bindings[i].action
-        if bt_fmt_chord(chord) is .Some(chord_str) {
-            if action is .SendText(idx) {
-                if idx < km.send_texts.len() {
-                    out.push_str("keybind = ")
-                    out.push_str(chord_str)
-                    out.push_str("=text:")
-                    cli_push_escaped_bytes(mut out, km.send_texts[idx], CliEscapeMode.KeybindText)
-                    out.push_byte('\n')
-                }
-            } else {
-                if bt_action_name(action) is .Some(name) {
-                    out.push_str("keybind = ")
-                    out.push_str(chord_str)
-                    out.push_byte('=')
-                    out.push_str(name)
-                    out.push_byte('\n')
-                }
-            }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(km.bindings.len() * 36u64)
+    for i in 0u64..km.bindings.len() {
+        let .Some(chord) = bt_fmt_chord(km.bindings[i].chord) else { continue }
+        let name: Option<str> = if km.bindings[i].action is .SendText(idx) {
+            if idx >= km.send_texts.len() { continue }
+            let text = std.bytes.Bytes.new()
+            text.push_str("text:")
+            cli_push_escaped_bytes(mut text, km.send_texts[idx])
+            .Some(text.into_str_lossy())
+        } else {
+            bt_action_name(km.bindings[i].action)
         }
-        i += 1u64
+        let .Some(action) = name else { continue }
+        out.push_str("${toml.format_toml_string(chord)} = ${toml.format_toml_string(action)}\n")
     }
     out.into_str_lossy()
 }

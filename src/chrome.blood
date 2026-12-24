@@ -4,7 +4,6 @@
 namespace bloodterm
 
 priv const BT_TABBAR_H_PT: f32 = 38.0
-priv const BT_DIVIDER_PT: f32 = 1.0
 priv const BT_DIVIDER_HIT_SLOP_PT: f32 = 3.0
 
 priv const CH_WEIGHT_LABELS: [str; 9] = ["Thin", "Extra light", "Light", "Regular", "Medium", "Semibold", "Bold", "Extra bold", "Black"]
@@ -824,8 +823,15 @@ priv fn bt_draw_split_node(
             let clip_st: ui.StyleId = v.style(ui.Style { clip_children: true })
             let solid: bool = bt_effective_bg_alpha(m.cfg) >= 1.0
             // Light lines come out much stronger than dark ones at the same alpha.
-            let div_st: ui.StyleId = v.style(ui.Style { bg: .Some(if solid { ch_mix(pal, 0.13) } else { ch_line(pal, if pal.is_dark { 0.05 } else { 0.18 }) }) })
-            let div_px: f32 = if BT_DIVIDER_PT > 0.0 { BT_DIVIDER_PT } else { 0.0 }
+            let line: ui.Color = if m.cfg.colors.split is .Some(c) {
+                ui.terminal.srgb_to_ui(c, 1.0)
+            } else if solid {
+                ch_mix(pal, 0.13)
+            } else {
+                ch_line(pal, if pal.is_dark { 0.05 } else { 0.18 })
+            }
+            let div_st: ui.StyleId = v.style(ui.Style { bg: .Some(line) })
+            let div_px: f32 = m.cfg.split_width
             match dir {
                 SplitDir.Horizontal => {
                     let sp: LySpanSplit = ly_split_span(w_pt, ratio, div_px)

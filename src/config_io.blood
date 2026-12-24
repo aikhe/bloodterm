@@ -146,7 +146,7 @@ priv fn cio_read_text_bounded(path: str, prefix: str) -> BtReadResult needs { st
     }
 }
 
-/// Deep-clones every field of `BtConfig`, including `font_features` and `keys`.
+/// Deep-clones every field of `BtConfig`, including its lists.
 priv fn cfg_clone(cfg: BtConfig) -> BtConfig {
     let feat_len: u64 = cfg.font_features.len()
     let font_features: Vec<str> = Vec.with_capacity<str>(feat_len)
@@ -165,10 +165,15 @@ priv fn cfg_clone(cfg: BtConfig) -> BtConfig {
         })
         ki += 1u64
     }
+    let env = Vec.new<BtEnvVar>()
+    for i in 0u64..cfg.env.len() { env.push(BtEnvVar { name: cfg.env[i].name.clone(), value: cfg.env[i].value.clone() }) }
     BtConfig {
         theme: cfg.theme.clone(),
         title_bar: cfg.title_bar,
         font_family: cfg.font_family.clone(),
+        font_family_bold: cfg.font_family_bold.clone(),
+        font_family_italic: cfg.font_family_italic.clone(),
+        font_family_bold_italic: cfg.font_family_bold_italic.clone(),
         font_weight: cfg.font_weight,
         font_size: cfg.font_size,
         line_height: cfg.line_height,
@@ -179,19 +184,35 @@ priv fn cfg_clone(cfg: BtConfig) -> BtConfig {
         background_opacity: cfg.background_opacity,
         glass: cfg.glass,
         unfocused_split_opacity: cfg.unfocused_split_opacity,
+        split_width: cfg.split_width,
+        minimum_contrast: cfg.minimum_contrast,
         option_as_alt: cfg.option_as_alt,
         scrollback_lines: cfg.scrollback_lines,
         shell: cfg.shell.clone(),
         projects: cfg.projects.clone(),
+        start_folder: cfg.start_folder.clone(),
+        inherit_folder: cfg.inherit_folder,
+        exit_behavior: cfg.exit_behavior,
         shell_integration: cfg.shell_integration,
         confirm_close: cfg.confirm_close,
         persist_sessions: cfg.persist_sessions,
+        window_columns: cfg.window_columns,
+        window_rows: cfg.window_rows,
+        window_maximized: cfg.window_maximized,
         copy_on_select: cfg.copy_on_select,
+        right_click: cfg.right_click,
+        middle_click: cfg.middle_click,
+        paste_protection: cfg.paste_protection,
+        scroll_speed: cfg.scroll_speed,
+        focus_follows_mouse: cfg.focus_follows_mouse,
         clipboard_write: cfg.clipboard_write,
         bell_visual: cfg.bell_visual,
         bell_haptic: cfg.bell_haptic,
         cursor_blink: cfg.cursor_blink,
+        cursor_style: cfg.cursor_style,
         quick_terminal_hotkey: cfg.quick_terminal_hotkey.clone(),
+        colors: cfg.colors,
+        env,
         keys,
     }
 }

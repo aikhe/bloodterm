@@ -97,6 +97,15 @@ pub struct WindowFrame {
 }
 
 /// Capability-gated host service for optional desktop integrations.
+/// A press or release of the right button, or of the middle one, with its position in points.
+@derive(Copy, Eq, Show)
+pub struct Click {
+    pub right: bool,
+    pub down: bool,
+    pub x: f32,
+    pub y: f32,
+}
+
 pub service Host {
     /// Opens a file or directory picker. Returns `.None` when the user cancels.
     fn open_files(opts: OpenFileOptions) -> Option<Vec<str>> fails { Error }
@@ -131,6 +140,9 @@ pub service Host {
     fn minimize_window(window: u64)
     /// Maximizes a window from `adopt_window`, or restores it when it already is.
     fn maximize_window(window: u64)
+    /// Takes the oldest right or middle click of a window from `adopt_window`. `ui` only reports the left
+    /// button, so check this on every pointer move.
+    fn take_click(window: u64) -> Option<Click>
     /// Points of a window from `adopt_window` that are hidden above the screen, because it is maximized
     /// without its title bar. Content must start below them.
     fn window_overhang(window: u64) -> f32

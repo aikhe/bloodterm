@@ -106,6 +106,12 @@ void blood_ui_desktop_window_frame(uint64_t window, uint32_t title_bar, uint32_t
 void blood_ui_desktop_window_minimize(uint64_t window);
 /* Maximizes the window, or restores it when it already is. */
 void blood_ui_desktop_window_maximize(uint64_t window);
+#define BLOOD_DESKTOP_CLICK_RIGHT 1u
+#define BLOOD_DESKTOP_CLICK_MIDDLE 2u
+#define BLOOD_DESKTOP_CLICK_DOWN 4u
+/* Takes the oldest right or middle click of an adopted window and its position in points, or returns 0.
+ * The pointer moves in place for each one. */
+uint32_t blood_ui_desktop_window_click(uint64_t window, float *out_x, float *out_y);
 /* The points of an adopted window hidden above the screen while it is maximized without its title bar,
  * otherwise 0. The app must start its content below them. */
 float blood_ui_desktop_window_overhang(uint64_t window);

@@ -43,6 +43,11 @@ priv enum BtAction {
     JumpPrevPrompt,
     JumpNextPrompt,
     ClearScrollback,
+    ScrollPageUp,
+    ScrollPageDown,
+    ScrollToTop,
+    ScrollToBottom,
+    ToggleMaximize,
     SendText(u64),
 }
 
@@ -119,7 +124,7 @@ priv fn km_has_ascii_prefix_ci(s: str, prefix: str) -> bool {
 
 /// Single source of truth for canonical Ghostty-compatible action names, shared across
 /// `km_parse_action`, `bt_action_name`, and `bt_fmt_cli_actions`.
-priv const BT_CLI_ACTIONS: [(BtAction, str); 46] = [
+priv const BT_CLI_ACTIONS: [(BtAction, str); 51] = [
     (BtAction.Unbound, "unbind"),
     (BtAction.NewTab, "new_tab"),
     (BtAction.CloseTab, "close_tab"),
@@ -165,6 +170,11 @@ priv const BT_CLI_ACTIONS: [(BtAction, str); 46] = [
     (BtAction.JumpPrevPrompt, "jump_to_prompt:-1"),
     (BtAction.JumpNextPrompt, "jump_to_prompt:1"),
     (BtAction.ClearScrollback, "clear_screen"),
+    (BtAction.ScrollPageUp, "scroll_page_up"),
+    (BtAction.ScrollPageDown, "scroll_page_down"),
+    (BtAction.ScrollToTop, "scroll_to_top"),
+    (BtAction.ScrollToBottom, "scroll_to_bottom"),
+    (BtAction.ToggleMaximize, "toggle_maximize"),
     (BtAction.SendText(0u64), "text:..."),
 ]
 
@@ -479,6 +489,10 @@ priv fn km_default(platform: ui.terminal.HostPlatform) -> BtKeymap {
             km_set_default(mut bindings, "Ctrl+Shift+PageUp", platform, .JumpPrevPrompt)
             km_set_default(mut bindings, "Ctrl+Shift+PageDown", platform, .JumpNextPrompt)
             km_set_default(mut bindings, "Ctrl+Shift+K", platform, .ClearScrollback)
+            km_set_default(mut bindings, "Shift+PageUp", platform, .ScrollPageUp)
+            km_set_default(mut bindings, "Shift+PageDown", platform, .ScrollPageDown)
+            km_set_default(mut bindings, "Ctrl+Shift+Home", platform, .ScrollToTop)
+            km_set_default(mut bindings, "Ctrl+Shift+End", platform, .ScrollToBottom)
         },
     }
     BtKeymap { bindings, send_texts }
@@ -598,7 +612,9 @@ priv fn km_action_allows_repeat(action: BtAction) -> bool {
         | .FocusUp
         | .FocusDown
         | .JumpPrevPrompt
-        | .JumpNextPrompt => true,
+        | .JumpNextPrompt
+        | .ScrollPageUp
+        | .ScrollPageDown => true,
         .Unbound
         | .NewTab
         | .CloseTab
@@ -621,6 +637,9 @@ priv fn km_action_allows_repeat(action: BtAction) -> bool {
         | .Paste
         | .ReloadConfig
         | .ClearScrollback
+        | .ScrollToTop
+        | .ScrollToBottom
+        | .ToggleMaximize
         | .SendText(_) => false,
     }
 }
@@ -939,7 +958,7 @@ priv fn km_palette_entries_for(
     km: BtKeymap,
 ) -> Vec<BtPaletteEntry> {
     let bindings = km.bindings.view_of()
-    let out: Vec<BtPaletteEntry> = Vec.with_capacity(34 + BT_THEME_NAMES.len())
+    let out: Vec<BtPaletteEntry> = Vec.with_capacity(39 + BT_THEME_NAMES.len())
 
     km_push_palette_cmd(mut out, bindings, platform, "New tab", "Tabs", .NewTab)
     km_push_palette_cmd(mut out, bindings, platform, "Close tab", "Tabs", .CloseTab)
@@ -964,6 +983,7 @@ priv fn km_palette_entries_for(
 
     km_push_palette_cmd(mut out, bindings, platform, "New window", "Window", .NewWindow)
     km_push_palette_cmd(mut out, bindings, platform, "Close window", "Window", .CloseWindow)
+    km_push_palette_cmd(mut out, bindings, platform, "Maximize window", "Window", .ToggleMaximize)
     km_push_palette_cmd(mut out, bindings, platform, "Toggle quick terminal", "Window", .ToggleQuickTerminal)
     km_push_palette_cmd(mut out, bindings, platform, "Quit Bloodterm", "Window", .QuitApp)
 
@@ -978,6 +998,10 @@ priv fn km_palette_entries_for(
 
     km_push_palette_cmd(mut out, bindings, platform, "Jump to previous prompt", "Navigation", .JumpPrevPrompt)
     km_push_palette_cmd(mut out, bindings, platform, "Jump to next prompt", "Navigation", .JumpNextPrompt)
+    km_push_palette_cmd(mut out, bindings, platform, "Scroll page up", "Navigation", .ScrollPageUp)
+    km_push_palette_cmd(mut out, bindings, platform, "Scroll page down", "Navigation", .ScrollPageDown)
+    km_push_palette_cmd(mut out, bindings, platform, "Scroll to top", "Navigation", .ScrollToTop)
+    km_push_palette_cmd(mut out, bindings, platform, "Scroll to bottom", "Navigation", .ScrollToBottom)
 
     km_push_palette_cmd(mut out, bindings, platform, "Settings", "Config", .OpenSettings)
     km_push_palette_cmd(mut out, bindings, platform, "Reload config", "Config", .ReloadConfig)

@@ -46,15 +46,18 @@ priv fn pj_root(cwd: str) -> Option<str> needs { std.sys.Fs } {
     .None
 }
 
+/// Turns a folder from the config file into a full path. `~` is the home folder.
+priv fn pj_folder(setting: str, home: str) -> str {
+    let folder = setting.trim()
+    if folder == "~" { return home.clone() }
+    if folder.starts_with("~/") || folder.starts_with("~\\") { return pj_join(home, folder[2u64..folder.len()].clone()) }
+    std.path.normalize_in(std.path.host_flavor(), folder)
+}
+
 /// Lists the repositories in the `projects` folder and those beside the repositories in `cwds`.
 priv fn pj_find(cwds: [str], projects: str, home: str) -> Vec<BtProject> needs { std.sys.Fs } {
     let folders = Vec.new<str>()
-    let setting = projects.trim()
-    if !setting.is_empty() {
-        let in_home = setting.starts_with("~/") || setting.starts_with("~\\")
-        let folder: str = if in_home { setting[2u64..setting.len()].clone() } else { std.path.normalize_in(std.path.host_flavor(), setting) }
-        folders.push(if in_home { pj_join(home, folder) } else { folder })
-    }
+    if !projects.trim().is_empty() { folders.push(pj_folder(projects, home)) }
     for cwd in cwds {
         if pj_root(cwd) is .Some(root) && std.path.parent_view_in(std.path.host_flavor(), root) is .Some(up) {
             let folder: str = up.to_owned()

@@ -111,6 +111,24 @@ priv fn bt_blood_theme(kind: ui.terminal.ThemeKind) -> ui.terminal.Theme {
     }
 }
 
+/// Puts the colors from `[colors]` over a theme.
+priv fn bt_with_colors(theme: ui.terminal.Theme, c: BtColors) -> ui.terminal.Theme {
+    let ansi: [ui.terminal.Srgb; 16] = theme.ansi
+    for i in 0u64..16u64 { ansi[i] = c.palette[i] ?? ansi[i] }
+    ui.terminal.Theme {
+        fg: c.foreground ?? theme.fg,
+        bg: c.background ?? theme.bg,
+        cursor: c.cursor ?? theme.cursor,
+        cursor_text: c.cursor_text ?? c.background ?? theme.cursor_text,
+        selection_bg: c.selection ?? theme.selection_bg,
+        selection_alpha: if c.selection is .Some(_) { 1.0 } else { theme.selection_alpha },
+        match_bg: c.search ?? theme.match_bg,
+        active_match_bg: c.search_active ?? theme.active_match_bg,
+        link_color: c.link ?? theme.link_color,
+        ansi,
+    }
+}
+
 /// Extracts 8-bit RGB channels from a packed `0xRRGGBB` value.
 priv fn bt_hex(v: u32) -> ui.terminal.Srgb {
     ui.terminal.Srgb {

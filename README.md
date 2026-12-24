@@ -11,7 +11,7 @@ Early development, tested on Windows 10 so far. The app started from Blood's own
 - PowerShell, cmd, or any other shell. New splits open in the current folder in PowerShell.
 - One box to go anywhere (`Ctrl+Shift+P`): open tabs, Git projects, commands and themes.
 - Search in the output (`Ctrl+Shift+F`) and settings in a tab (`Ctrl+,`).
-- 42 themes, custom fonts and keys, and a config file that reloads as you save it.
+- 42 themes, your own colors, fonts and keys, and a [config file](docs/config.md) that reloads as you save it.
 
 On the test PC, typed characters appear about 35% sooner than in bterm, and 43% sooner while another pane prints a lot of output. [How it is measured](bench/README.md).
 
@@ -41,14 +41,17 @@ blood build --dev bloodterm.main -o build\bloodterm.exe
 
 ## Settings
 
-Settings live in `%APPDATA%\bloodterm\config.toml`.
+Settings live in `%APPDATA%\bloodterm\config.toml`. [docs/config.md](docs/config.md) lists all of them: fonts, colors, cursor, window, mouse, shell, environment variables and shortcuts.
 
-- `shell`: the shell for new panes, as a path or a program on `PATH`, such as `"cmd.exe"` or `"pwsh"`. Windows PowerShell by default.
-- `projects`: a folder with your projects, such as `"~/code"`, to find them from any tab. Projects beside the one you are in are always found.
-- `font_family`: any installed fixed-width font, such as `"JetBrainsMono Nerd Font"`. Settings > Text lists them.
-- `font_weight`: `"thin"` to `"black"`, or `100` to `900`. `font_size`, `line_height` and `cell_width` set the spacing.
-- `title_bar`: shows the Windows title bar above the tabs. Off by default, so the tabs take its place.
-- `persist_sessions`: keeps shells running after the window closes. On by default.
+```toml
+font_family = "JetBrainsMono Nerd Font"
+cursor_style = "bar"
+right_click = "copy_or_paste"
+projects = "~/code"
+
+[colors]
+background = "#101010"
+```
 
 ## Keys
 

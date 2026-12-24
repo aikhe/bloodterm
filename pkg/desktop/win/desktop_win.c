@@ -1365,6 +1365,12 @@ void blood_ui_desktop_use_app_icon(void) {
 
 #define DESKTOP_FRAME_PROP L"BloodDesktopFrame"
 #define DESKTOP_TOP_RESIZE_PT 5
+#define DESKTOP_MAX_CLICKS 16
+
+typedef struct {
+    uint32_t button;
+    LPARAM at;
+} desktop_click_t;
 
 typedef struct {
     WNDPROC inner;
@@ -1372,6 +1378,8 @@ typedef struct {
     bool see_through;
     bool pointer_left;
     float bar_h, drag_left, drag_right;
+    desktop_click_t clicks[DESKTOP_MAX_CLICKS];
+    uint32_t click_count;
 } desktop_frame_t;
 
 static UINT desktop_window_dpi(HWND hwnd) {
@@ -1425,6 +1433,12 @@ static void desktop_spare_hidden_taskbar(RECT *area) {
     }
 }
 
+// Keeps a right or middle click for the app, then moves the pointer in place to wake it.
+static LRESULT desktop_keep_click(HWND hwnd, desktop_frame_t *f, uint32_t button, WPARAM wp, LPARAM lp) {
+    if (f->click_count < DESKTOP_MAX_CLICKS) f->clicks[f->click_count++] = (desktop_click_t){ button, lp };
+    return CallWindowProcW(f->inner, hwnd, WM_MOUSEMOVE, wp, lp);
+}
+
 static LRESULT CALLBACK desktop_frame_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     desktop_frame_t *f = (desktop_frame_t *)GetPropW(hwnd, DESKTOP_FRAME_PROP);
     if (!f) return DefWindowProcW(hwnd, msg, wp, lp);
@@ -1458,6 +1472,16 @@ static LRESULT CALLBACK desktop_frame_proc(HWND hwnd, UINT msg, WPARAM wp, LPARA
             LRESULT res = CallWindowProcW(inner, hwnd, msg, wp, lp);
             return res == HTCLIENT && own_bar ? desktop_bar_hit(hwnd, f, lp) : res;
         }
+        case WM_RBUTTONDOWN:
+        case WM_RBUTTONDBLCLK:
+            return desktop_keep_click(hwnd, f, BLOOD_DESKTOP_CLICK_RIGHT | BLOOD_DESKTOP_CLICK_DOWN, wp, lp);
+        case WM_RBUTTONUP:
+            return desktop_keep_click(hwnd, f, BLOOD_DESKTOP_CLICK_RIGHT, wp, lp);
+        case WM_MBUTTONDOWN:
+        case WM_MBUTTONDBLCLK:
+            return desktop_keep_click(hwnd, f, BLOOD_DESKTOP_CLICK_MIDDLE | BLOOD_DESKTOP_CLICK_DOWN, wp, lp);
+        case WM_MBUTTONUP:
+            return desktop_keep_click(hwnd, f, BLOOD_DESKTOP_CLICK_MIDDLE, wp, lp);
         case WM_MOUSEMOVE:
             f->pointer_left = false;
             break;
@@ -1536,6 +1560,19 @@ void blood_ui_desktop_window_minimize(uint64_t window) {
 void blood_ui_desktop_window_maximize(uint64_t window) {
     HWND hwnd = (HWND)(uintptr_t)window;
     (void)PostMessageW(hwnd, WM_SYSCOMMAND, IsZoomed(hwnd) ? SC_RESTORE : SC_MAXIMIZE, 0);
+}
+
+uint32_t blood_ui_desktop_window_click(uint64_t window, float *out_x, float *out_y) {
+    HWND hwnd = (HWND)(uintptr_t)window;
+    desktop_frame_t *f = hwnd ? (desktop_frame_t *)GetPropW(hwnd, DESKTOP_FRAME_PROP) : NULL;
+    if (!f || !out_x || !out_y || f->click_count == 0u) return 0u;
+    desktop_click_t click = f->clicks[0];
+    f->click_count -= 1u;
+    memmove(f->clicks, f->clicks + 1, f->click_count * sizeof(f->clicks[0]));
+    float scale = (float)desktop_window_dpi(hwnd) / 96.0f;
+    *out_x = (float)(short)LOWORD(click.at) / scale;
+    *out_y = (float)(short)HIWORD(click.at) / scale;
+    return click.button;
 }
 
 float blood_ui_desktop_window_overhang(uint64_t window) {

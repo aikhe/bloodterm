@@ -35,6 +35,9 @@ priv struct DmArgs {
     theme_override: bool = false,
     cols: u64,
     rows: u64,
+    /// Whether the size came from the command line, which wins over the config file.
+    cols_given: bool = false,
+    rows_given: bool = false,
     config_path: Option<str> = .None,
     cwd: Option<str> = .None,
     screenshot: Option<str>,
@@ -43,12 +46,12 @@ priv struct DmArgs {
     session_pipe: Option<str> = .None,
     show_help: bool,
     show_version: bool = false,
-    list_actions: bool = false,
+    info: Option<BtCliCmd> = .None,
     error: Option<str>,
 }
 
 priv fn dm_help_text() -> str {
-    "usage: bloodterm [OPTIONS]\n\n  --demo                Show static ANSI/Unicode/vector showcase\n  --ws <url>            Attach to a remote /api/pty WebSocket URL\n  --auth-env <var>      Read the HTTP Authorization header value from env var <var> (for --ws)\n  --allow-insecure      Allow cleartext ws:// (and http:// resize) with --ws\n  --allow-private-ips   Allow loopback/private IP addresses with --ws\n  --cmd <command>       Run a shell command instead of the login shell\n  --dir <path>          Start the shell in the given working directory\n  --config <path>       Load and save TOML configuration at <path> (interactive and --demo;\n                        ignored by --ws and non-demo --screenshot)\n  --light               Override the configured theme with Blood Light\n  --dark                Override the configured theme with Blood Dark\n  --cols <n>            Target column count (window resizes after font measurement; default 100)\n  --rows <n>            Target row count (window resizes after font measurement; default 30)\n  --screenshot <path>   Render one headless 2x PNG and exit (immediate for --demo; polls up to\n                        500 ms (2 s on Windows) until visible output settles for 80 ms or exits)\n  --headless-mode <m>   Initial view for --demo --screenshot: terminal, settings, palette, or splits\n  +list-actions         Print the action names for the [keys] table of the config file\n  -V, --version         Print version and exit\n  -h, --help            Print this help text\n"
+    "usage: bloodterm [OPTIONS]\n\n  --demo                Show static ANSI/Unicode/vector showcase\n  --ws <url>            Attach to a remote /api/pty WebSocket URL\n  --auth-env <var>      Read the HTTP Authorization header value from env var <var> (for --ws)\n  --allow-insecure      Allow cleartext ws:// (and http:// resize) with --ws\n  --allow-private-ips   Allow loopback/private IP addresses with --ws\n  --cmd <command>       Run a shell command instead of the login shell\n  --dir <path>          Start the shell in the given working directory\n  --config <path>       Load and save TOML configuration at <path> (interactive and --demo;\n                        ignored by --ws and non-demo --screenshot)\n  --light               Override the configured theme with Blood Light\n  --dark                Override the configured theme with Blood Dark\n  --cols <n>            Target column count (default: window_columns in the config file)\n  --rows <n>            Target row count (default: window_rows in the config file)\n  --screenshot <path>   Render one headless 2x PNG and exit (immediate for --demo; polls up to\n                        500 ms (2 s on Windows) until visible output settles for 80 ms or exits)\n  --headless-mode <m>   Initial view for --demo --screenshot: terminal, settings, palette, or splits\n  +show-config          Print every setting with its current value\n  +list-themes          Print the built-in themes\n  +list-colors          Print the colors in use\n  +list-keybinds        Print the shortcuts in use\n  +list-actions         Print the action names for the [keys] table of the config file\n  -V, --version         Print version and exit\n  -h, --help            Print this help text\n"
 }
 
 priv fn dm_parse_headless_mode(raw: str) -> Option<DmHeadlessMode> {
@@ -114,7 +117,9 @@ priv fn dm_parse_args(words: Vec<str>) -> DmArgs {
     let session_pipe: Option<str> = .None
     let show_help: bool = false
     let show_version: bool = false
-    let list_actions = false
+    let info: Option<BtCliCmd> = .None
+    let cols_given = false
+    let rows_given = false
     let error: Option<str> = .None
 
     // `std.os.args()` returns `argv[1..]` (excluding the program name).
@@ -128,8 +133,8 @@ priv fn dm_parse_args(words: Vec<str>) -> DmArgs {
         } else if arg == "--version" || arg == "-V" {
             show_version = true
             i += 1u64
-        } else if arg == "+list-actions" {
-            list_actions = true
+        } else if bt_parse_cli_cmd(arg) is .Some(cmd) {
+            info = .Some(cmd)
             i += 1u64
         } else if arg == "--demo" {
             is_demo = true
@@ -178,6 +183,7 @@ priv fn dm_parse_args(words: Vec<str>) -> DmArgs {
                 error = .Some("missing value for --cols")
             } else if dm_parse_u64(words[i + 1u64]) is .Some(v) && v >= 1u64 && v <= 1000u64 {
                 cols = v
+                cols_given = true
                 i += 2u64
             } else {
                 error = .Some("invalid value for --cols")
@@ -187,6 +193,7 @@ priv fn dm_parse_args(words: Vec<str>) -> DmArgs {
                 error = .Some("missing value for --rows")
             } else if dm_parse_u64(words[i + 1u64]) is .Some(v) && v >= 1u64 && v <= 500u64 {
                 rows = v
+                rows_given = true
                 i += 2u64
             } else {
                 error = .Some("invalid value for --rows")
@@ -256,7 +263,7 @@ priv fn dm_parse_args(words: Vec<str>) -> DmArgs {
     if error is .Some(_) {
         show_help = false
         show_version = false
-        list_actions = false
+        info = .None
     }
     DmArgs {
         mode,
@@ -272,7 +279,9 @@ priv fn dm_parse_args(words: Vec<str>) -> DmArgs {
         session_pipe,
         show_help,
         show_version,
-        list_actions,
+        info,
+        cols_given,
+        rows_given,
         error,
     }
 }

@@ -21,6 +21,49 @@ priv enum BtClipboardPolicy {
     Ask,
 }
 
+/// What a right or middle click does when the app in the terminal does not use the mouse.
+@derive(Copy, Eq, Show)
+priv enum BtClick {
+    None,
+    Copy,
+    Paste,
+    CopyOrPaste,
+}
+
+/// What happens to a split when its shell ends.
+@derive(Copy, Eq, Show)
+priv enum BtExitBehavior {
+    CloseOnCleanExit,
+    Close,
+    Hold,
+}
+
+priv const CFG_CLICKS: [(str, BtClick); 4] = [("none", .None), ("copy", .Copy), ("paste", .Paste), ("copy_or_paste", .CopyOrPaste)]
+priv const CFG_EXITS: [(str, BtExitBehavior); 3] = [("close_on_clean_exit", .CloseOnCleanExit), ("close", .Close), ("hold", .Hold)]
+priv const CFG_CURSORS: [(str, vt.CursorShape); 3] = [("block", .Block), ("bar", .Bar), ("underline", .Underline)]
+
+/// Colors from `[colors]`. Each one replaces the theme's own color.
+@derive(Copy, Eq, Show)
+priv struct BtColors {
+    foreground: Option<ui.terminal.Srgb> = .None,
+    background: Option<ui.terminal.Srgb> = .None,
+    cursor: Option<ui.terminal.Srgb> = .None,
+    cursor_text: Option<ui.terminal.Srgb> = .None,
+    selection: Option<ui.terminal.Srgb> = .None,
+    selection_text: Option<ui.terminal.Srgb> = .None,
+    link: Option<ui.terminal.Srgb> = .None,
+    search: Option<ui.terminal.Srgb> = .None,
+    search_active: Option<ui.terminal.Srgb> = .None,
+    split: Option<ui.terminal.Srgb> = .None,
+    palette: [Option<ui.terminal.Srgb>; 16] = [.None; 16],
+}
+
+@derive(Eq, Show)
+priv struct BtEnvVar {
+    name: str,
+    value: str,
+}
+
 @derive(Eq, Show)
 priv struct BtKeybind {
     chord: str,
@@ -32,6 +75,9 @@ priv struct BtConfig {
     theme: str = "Blood Dark",
     title_bar: bool = false,
     font_family: str = "",
+    font_family_bold: str = "",
+    font_family_italic: str = "",
+    font_family_bold_italic: str = "",
     font_weight: u32 = 400u32,
     font_size: f32 = 13.0,
     line_height: f32 = 1.0,
@@ -42,19 +88,35 @@ priv struct BtConfig {
     background_opacity: f32 = 1.0,
     glass: bool = false,
     unfocused_split_opacity: f32 = 0.6,
+    split_width: f32 = 1.0,
+    minimum_contrast: f32 = 1.0,
     option_as_alt: vt.OptionAsAlt = .None,
     scrollback_lines: u64 = 10000u64,
     shell: str = "",
     projects: str = "",
+    start_folder: str = "",
+    inherit_folder: bool = true,
+    exit_behavior: BtExitBehavior = .CloseOnCleanExit,
     shell_integration: bool = true,
     confirm_close: bool = true,
     persist_sessions: bool = true,
+    window_columns: u64 = 100u64,
+    window_rows: u64 = 30u64,
+    window_maximized: bool = false,
     copy_on_select: bool = false,
+    right_click: BtClick = .None,
+    middle_click: BtClick = .None,
+    paste_protection: bool = true,
+    scroll_speed: f32 = 1.0,
+    focus_follows_mouse: bool = false,
     clipboard_write: BtClipboardPolicy = .Allow,
     bell_visual: bool = true,
     bell_haptic: bool = true,
     cursor_blink: bool = true,
+    cursor_style: vt.CursorShape = .Block,
     quick_terminal_hotkey: str = "",
+    colors: BtColors = BtColors {},
+    env: Vec<BtEnvVar> = [],
     keys: Vec<BtKeybind> = [],
 }
 
@@ -73,9 +135,9 @@ priv fn cfg_default() -> BtConfig {
 
 /// Returns when a change to the given configuration field takes effect.
 priv fn cfg_field_scope(path: str) -> BtConfigScope {
-    if path == "persist_sessions" {
+    if path == "persist_sessions" || path.starts_with("window_") {
         .NextLaunch
-    } else if path == "scrollback_lines" || path == "shell" || path == "shell_integration" {
+    } else if path == "scrollback_lines" || path == "shell" || path == "shell_integration" || path == "start_folder" || path == "env" {
         .NewPane
     } else {
         .Live
@@ -202,6 +264,77 @@ priv fn cfg_parse_ghostty_f32(raw: str, key: str, lo: f64, hi: f64, mut warnings
     }
 }
 
+/// Finds the value named `raw` in `table`.
+priv fn cfg_pick<T: std.Copy>(table: [(str, T)], raw: str) -> Option<T> {
+    for i in 0u64..table.len() {
+        if raw.trim().eq_ignore_ascii_case(table[i].0) { return .Some(table[i].1) }
+    }
+    .None
+}
+
+/// Finds the name of `want` in `table`, for writing it back to the file.
+priv fn cfg_name_of<T: std.Copy + std.Eq>(table: [(str, T)], want: T) -> str {
+    for i in 0u64..table.len() {
+        if table[i].1 == want { return table[i].0.clone() }
+    }
+    ""
+}
+
+/// Reads one of the names in `table`, or warns with all of them.
+priv fn cfg_parse_toml_name<T: std.Copy>(val: toml.Value, key: str, table: [(str, T)], mut warnings: Vec<str>) -> Option<T> {
+    if val is .Str(raw) && cfg_pick(table, raw) is .Some(v) { return .Some(v) }
+    let names = ""
+    for i in 0u64..table.len() { names = if i == 0u64 { table[i].0.clone() } else { "${names}, ${table[i].0}" } }
+    warnings.push("invalid value for ${key}: expected one of ${names}")
+    .None
+}
+
+priv fn cfg_parse_toml_str(val: toml.Value, key: str, mut warnings: Vec<str>) -> Option<str> {
+    if val is .Str(v) { return .Some(v.clone()) }
+    warnings.push("invalid value for ${key}: expected string")
+    .None
+}
+
+priv fn cfg_parse_toml_count(val: toml.Value, key: str, lo: i64, hi: i64, mut warnings: Vec<str>) -> Option<u64> {
+    if val is .Int(n) && n >= lo && n <= hi { return .Some(n.to_u64()) }
+    warnings.push("invalid value for ${key}: expected a whole number from ${lo} to ${hi}")
+    .None
+}
+
+priv fn cfg_parse_toml_color(val: toml.Value, key: str, mut warnings: Vec<str>) -> Option<ui.terminal.Srgb> {
+    if val is .Str(raw) && bt_parse_hex_color(raw) is .Some(c) { return .Some(c) }
+    warnings.push("invalid value for ${key}: expected a color such as #1e1e2e")
+    .None
+}
+
+priv fn cfg_apply_color(mut colors: BtColors, mut warnings: Vec<str>, name: str, val: toml.Value) {
+    let key = "colors.${name}"
+    match name {
+        "foreground" => colors.foreground = cfg_parse_toml_color(val, key, mut warnings),
+        "background" => colors.background = cfg_parse_toml_color(val, key, mut warnings),
+        "cursor" => colors.cursor = cfg_parse_toml_color(val, key, mut warnings),
+        "cursor_text" => colors.cursor_text = cfg_parse_toml_color(val, key, mut warnings),
+        "selection" => colors.selection = cfg_parse_toml_color(val, key, mut warnings),
+        "selection_text" => colors.selection_text = cfg_parse_toml_color(val, key, mut warnings),
+        "link" => colors.link = cfg_parse_toml_color(val, key, mut warnings),
+        "search" => colors.search = cfg_parse_toml_color(val, key, mut warnings),
+        "search_active" => colors.search_active = cfg_parse_toml_color(val, key, mut warnings),
+        "split" => colors.split = cfg_parse_toml_color(val, key, mut warnings),
+        "palette" => match val {
+            .Array(items) => {
+                if items.len() > 16u64 { warnings.push("colors.palette has more than 16 colors; extra ones ignored") }
+                for i in 0u64..std.num.min(items.len(), 16u64) {
+                    // An empty entry keeps the theme's color.
+                    if items[i] is .Str(raw) && raw.is_empty() { continue }
+                    colors.palette[i] = cfg_parse_toml_color(items[i], key, mut warnings)
+                }
+            },
+            _ => warnings.push("invalid value for colors.palette: expected a list of colors"),
+        },
+        _ => warnings.push("unknown setting: ${key}"),
+    }
+}
+
 /// Font weights from 100 to 900, in steps of 100.
 priv const CFG_WEIGHT_NAMES: [str; 9] = ["thin", "extralight", "light", "regular", "medium", "semibold", "bold", "extrabold", "black"]
 
@@ -231,6 +364,35 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
         "font_family" => match val {
             .Str(v) => cfg.font_family = v.clone(),
             _ => warnings.push("invalid value for font_family: expected string"),
+        },
+        "font_family_bold" => if cfg_parse_toml_str(val, key, mut warnings) is .Some(v) { cfg.font_family_bold = v },
+        "font_family_italic" => if cfg_parse_toml_str(val, key, mut warnings) is .Some(v) { cfg.font_family_italic = v },
+        "font_family_bold_italic" => if cfg_parse_toml_str(val, key, mut warnings) is .Some(v) { cfg.font_family_bold_italic = v },
+        "split_width" => if cfg_parse_toml_f32(val, key, 0.0, 16.0, mut warnings) is .Some(v) { cfg.split_width = v },
+        "minimum_contrast" => if cfg_parse_toml_f32(val, key, 1.0, 21.0, mut warnings) is .Some(v) { cfg.minimum_contrast = v },
+        "start_folder" => if cfg_parse_toml_str(val, key, mut warnings) is .Some(v) { cfg.start_folder = v },
+        "inherit_folder" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg.inherit_folder = v },
+        "exit_behavior" => if cfg_parse_toml_name(val, key, CFG_EXITS, mut warnings) is .Some(v) { cfg.exit_behavior = v },
+        "window_columns" => if cfg_parse_toml_count(val, key, 20i64, 1000i64, mut warnings) is .Some(v) { cfg.window_columns = v },
+        "window_rows" => if cfg_parse_toml_count(val, key, 5i64, 500i64, mut warnings) is .Some(v) { cfg.window_rows = v },
+        "window_maximized" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg.window_maximized = v },
+        "right_click" => if cfg_parse_toml_name(val, key, CFG_CLICKS, mut warnings) is .Some(v) { cfg.right_click = v },
+        "middle_click" => if cfg_parse_toml_name(val, key, CFG_CLICKS, mut warnings) is .Some(v) { cfg.middle_click = v },
+        "paste_protection" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg.paste_protection = v },
+        "scroll_speed" => if cfg_parse_toml_f32(val, key, 0.1, 20.0, mut warnings) is .Some(v) { cfg.scroll_speed = v },
+        "focus_follows_mouse" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg.focus_follows_mouse = v },
+        "cursor_style" => if cfg_parse_toml_name(val, key, CFG_CURSORS, mut warnings) is .Some(v) { cfg.cursor_style = v },
+        "colors" => match val {
+            .Table(entries) => for i in 0u64..entries.len() { cfg_apply_color(mut cfg.colors, mut warnings, entries[i].key, entries[i].value) },
+            _ => warnings.push("invalid value for colors: expected table"),
+        },
+        "env" => match val {
+            .Table(entries) => for i in 0u64..entries.len() {
+                if cfg_parse_toml_str(entries[i].value, "env.${entries[i].key}", mut warnings) is .Some(value) {
+                    cfg.env.push(BtEnvVar { name: entries[i].key.clone(), value })
+                }
+            },
+            _ => warnings.push("invalid value for env: expected table"),
         },
         "font_weight" => {
             let weight: Option<u32> = match val {
@@ -372,7 +534,7 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
             },
             _ => warnings.push("invalid value for keys: expected table"),
         },
-        _ => (),
+        _ => warnings.push("unknown setting: ${key}"),
     }
 }
 
@@ -392,7 +554,7 @@ priv fn cfg_decode_doc(doc: toml.Value) -> BtConfigLoad {
 }
 
 /// Parses a canonical `bloodterm` TOML document into a validated `BtConfig` and non-fatal warnings.
-/// Returns `.Err` on syntactically invalid TOML; silently ignores unknown top-level keys.
+/// Returns `.Err` on syntactically invalid TOML; warns about unknown settings and skips them.
 priv fn cfg_parse_toml(src: str) -> Result<BtConfigLoad, str> {
     let parsed: Result<toml.Value, str> = try {
         .Ok(toml.parse(src)?)
@@ -890,6 +1052,36 @@ priv fn cfg_push_font_features(mut out: std.bytes.Bytes, features: [str]) {
     out.push_str("]\n")
 }
 
+priv fn cfg_push_color(mut out: std.bytes.Bytes, name: str, color: Option<ui.terminal.Srgb>) {
+    let .Some(c) = color else { return }
+    out.push_str("${name} = \"")
+    cli_push_srgb(mut out, c)
+    out.push_str("\"\n")
+}
+
+priv fn cfg_push_colors_table(mut out: std.bytes.Bytes, colors: BtColors) {
+    out.push_str("\n[colors]\n")
+    cfg_push_color(mut out, "foreground", colors.foreground)
+    cfg_push_color(mut out, "background", colors.background)
+    cfg_push_color(mut out, "cursor", colors.cursor)
+    cfg_push_color(mut out, "cursor_text", colors.cursor_text)
+    cfg_push_color(mut out, "selection", colors.selection)
+    cfg_push_color(mut out, "selection_text", colors.selection_text)
+    cfg_push_color(mut out, "link", colors.link)
+    cfg_push_color(mut out, "search", colors.search)
+    cfg_push_color(mut out, "search_active", colors.search_active)
+    cfg_push_color(mut out, "split", colors.split)
+    if colors.palette == [.None; 16] { return }
+    out.push_str("palette = [")
+    for i in 0u64..16u64 {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_byte('"')
+        if colors.palette[i] is .Some(c) { cli_push_srgb(mut out, c) }
+        out.push_byte('"')
+    }
+    out.push_str("]\n")
+}
+
 priv fn cfg_push_keys_table(mut out: std.bytes.Bytes, keys: [BtKeybind]) {
     if out.len() > 0u64 {
         out.push_byte('\n')
@@ -929,6 +1121,9 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         theme,
         title_bar,
         font_family,
+        font_family_bold,
+        font_family_italic,
+        font_family_bold_italic,
         font_weight,
         font_size,
         line_height,
@@ -939,25 +1134,44 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         background_opacity,
         glass,
         unfocused_split_opacity,
+        split_width,
+        minimum_contrast,
         option_as_alt,
         scrollback_lines,
         shell,
         projects,
+        start_folder,
+        inherit_folder,
+        exit_behavior,
         shell_integration,
         confirm_close,
         persist_sessions,
+        window_columns,
+        window_rows,
+        window_maximized,
         copy_on_select,
+        right_click,
+        middle_click,
+        paste_protection,
+        scroll_speed,
+        focus_follows_mouse,
         clipboard_write,
         bell_visual,
         bell_haptic,
         cursor_blink,
+        cursor_style,
         quick_terminal_hotkey,
+        colors,
+        env,
         keys,
     } = cfg
     let BtConfig {
         theme: d_theme,
         title_bar: d_title_bar,
         font_family: d_font_family,
+        font_family_bold: d_font_family_bold,
+        font_family_italic: d_font_family_italic,
+        font_family_bold_italic: d_font_family_bold_italic,
         font_weight: d_font_weight,
         font_size: d_font_size,
         line_height: d_line_height,
@@ -968,19 +1182,35 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         background_opacity: d_background_opacity,
         glass: d_glass,
         unfocused_split_opacity: d_unfocused_split_opacity,
+        split_width: d_split_width,
+        minimum_contrast: d_minimum_contrast,
         option_as_alt: d_option_as_alt,
         scrollback_lines: d_scrollback_lines,
         shell: d_shell,
         projects: d_projects,
+        start_folder: d_start_folder,
+        inherit_folder: d_inherit_folder,
+        exit_behavior: d_exit_behavior,
         shell_integration: d_shell_integration,
         confirm_close: d_confirm_close,
         persist_sessions: d_persist_sessions,
+        window_columns: d_window_columns,
+        window_rows: d_window_rows,
+        window_maximized: d_window_maximized,
         copy_on_select: d_copy_on_select,
+        right_click: d_right_click,
+        middle_click: d_middle_click,
+        paste_protection: d_paste_protection,
+        scroll_speed: d_scroll_speed,
+        focus_follows_mouse: d_focus_follows_mouse,
         clipboard_write: d_clipboard_write,
         bell_visual: d_bell_visual,
         bell_haptic: d_bell_haptic,
         cursor_blink: d_cursor_blink,
+        cursor_style: d_cursor_style,
         quick_terminal_hotkey: d_quick_terminal_hotkey,
+        colors: d_colors,
+        env: d_env,
         keys: d_keys,
     } = defaults
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if include_defaults { 512u64 } else { 128u64 })
@@ -992,6 +1222,15 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
     }
     if include_defaults || font_family != d_font_family {
         cfg_push_kv_str(mut out, "font_family", font_family)
+    }
+    if include_defaults || font_family_bold != d_font_family_bold {
+        cfg_push_kv_str(mut out, "font_family_bold", font_family_bold)
+    }
+    if include_defaults || font_family_italic != d_font_family_italic {
+        cfg_push_kv_str(mut out, "font_family_italic", font_family_italic)
+    }
+    if include_defaults || font_family_bold_italic != d_font_family_bold_italic {
+        cfg_push_kv_str(mut out, "font_family_bold_italic", font_family_bold_italic)
     }
     if include_defaults || font_weight != d_font_weight {
         cfg_push_kv_str(mut out, "font_weight", cfg_weight_name(font_weight))
@@ -1023,6 +1262,12 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
     if include_defaults || !cfg_f32_eq(unfocused_split_opacity, d_unfocused_split_opacity) {
         cfg_push_kv_f32(mut out, "unfocused_split_opacity", unfocused_split_opacity)
     }
+    if include_defaults || !cfg_f32_eq(split_width, d_split_width) {
+        cfg_push_kv_f32(mut out, "split_width", split_width)
+    }
+    if include_defaults || !cfg_f32_eq(minimum_contrast, d_minimum_contrast) {
+        cfg_push_kv_f32(mut out, "minimum_contrast", minimum_contrast)
+    }
     if include_defaults || option_as_alt != d_option_as_alt {
         cfg_push_kv_str(mut out, "option_as_alt", cfg_option_as_alt_str(option_as_alt))
     }
@@ -1040,6 +1285,15 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
     if include_defaults || projects != d_projects {
         cfg_push_kv_str(mut out, "projects", projects)
     }
+    if include_defaults || start_folder != d_start_folder {
+        cfg_push_kv_str(mut out, "start_folder", start_folder)
+    }
+    if include_defaults || inherit_folder != d_inherit_folder {
+        cfg_push_kv_bool(mut out, "inherit_folder", inherit_folder)
+    }
+    if include_defaults || exit_behavior != d_exit_behavior {
+        cfg_push_kv_str(mut out, "exit_behavior", cfg_name_of(CFG_EXITS, exit_behavior))
+    }
     if include_defaults || shell_integration != d_shell_integration {
         cfg_push_kv_bool(mut out, "shell_integration", shell_integration)
     }
@@ -1049,8 +1303,32 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
     if include_defaults || persist_sessions != d_persist_sessions {
         cfg_push_kv_bool(mut out, "persist_sessions", persist_sessions)
     }
+    if include_defaults || window_columns != d_window_columns {
+        cfg_push_kv_u64(mut out, "window_columns", window_columns)
+    }
+    if include_defaults || window_rows != d_window_rows {
+        cfg_push_kv_u64(mut out, "window_rows", window_rows)
+    }
+    if include_defaults || window_maximized != d_window_maximized {
+        cfg_push_kv_bool(mut out, "window_maximized", window_maximized)
+    }
     if include_defaults || copy_on_select != d_copy_on_select {
         cfg_push_kv_bool(mut out, "copy_on_select", copy_on_select)
+    }
+    if include_defaults || right_click != d_right_click {
+        cfg_push_kv_str(mut out, "right_click", cfg_name_of(CFG_CLICKS, right_click))
+    }
+    if include_defaults || middle_click != d_middle_click {
+        cfg_push_kv_str(mut out, "middle_click", cfg_name_of(CFG_CLICKS, middle_click))
+    }
+    if include_defaults || paste_protection != d_paste_protection {
+        cfg_push_kv_bool(mut out, "paste_protection", paste_protection)
+    }
+    if include_defaults || !cfg_f32_eq(scroll_speed, d_scroll_speed) {
+        cfg_push_kv_f32(mut out, "scroll_speed", scroll_speed)
+    }
+    if include_defaults || focus_follows_mouse != d_focus_follows_mouse {
+        cfg_push_kv_bool(mut out, "focus_follows_mouse", focus_follows_mouse)
     }
     if include_defaults || clipboard_write != d_clipboard_write {
         cfg_push_kv_str(mut out, "clipboard_write", cfg_clipboard_policy_str(clipboard_write))
@@ -1064,8 +1342,21 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
     if include_defaults || cursor_blink != d_cursor_blink {
         cfg_push_kv_bool(mut out, "cursor_blink", cursor_blink)
     }
+    if include_defaults || cursor_style != d_cursor_style {
+        cfg_push_kv_str(mut out, "cursor_style", cfg_name_of(CFG_CURSORS, cursor_style))
+    }
     if include_defaults || quick_terminal_hotkey != d_quick_terminal_hotkey {
         cfg_push_kv_str(mut out, "quick_terminal_hotkey", quick_terminal_hotkey)
+    }
+    if colors != d_colors || (include_defaults && colors != BtColors {}) {
+        cfg_push_colors_table(mut out, colors)
+    }
+    if env.len() > 0u64 && (include_defaults || env != d_env) {
+        out.push_str("\n[env]\n")
+        for i in 0u64..env.len() {
+            toml.write_toml_key_seg(mut out, env[i].name)
+            out.push_str(" = ${toml.format_toml_string(env[i].value)}\n")
+        }
     }
     if include_defaults {
         if keys.len() > 0u64 {

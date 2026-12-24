@@ -103,6 +103,9 @@ pub extern service DesktopSys {
     fn window_maximize(window: u64) = "blood_ui_desktop_window_maximize"
 
     @target(os = "windows")
+    fn window_click(window: u64, mut out_x: f32, mut out_y: f32) -> u32 = "blood_ui_desktop_window_click"
+
+    @target(os = "windows")
     fn window_overhang(window: u64) -> f32 = "blood_ui_desktop_window_overhang"
 
     @target(os = "windows")
@@ -426,6 +429,12 @@ pub layer Host.Live: Host needs { DesktopSys } {
 
     fn maximize_window(window: u64) {
         if std.os.target() is .Windows { DesktopSys.window_maximize(window) }
+    }
+
+    fn take_click(window: u64) -> Option<Click> {
+        let (x, y): (f32, f32) = (0.0, 0.0)
+        let click: u32 = if std.os.target() is .Windows { DesktopSys.window_click(window, mut x, mut y) } else { 0u32 }
+        if click == 0u32 { .None } else { .Some(Click { right: (click & 1u32) != 0u32, down: (click & 4u32) != 0u32, x, y }) }
     }
 
     fn set_window_frame(window: u64, frame: WindowFrame) {

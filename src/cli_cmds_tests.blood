@@ -69,18 +69,11 @@ priv fn clit_check_default_keybinds(platform: ui.terminal.HostPlatform) {
     assert lines.len() > 0u64
     let i: u64 = 0u64
     while i < lines.len() {
-        let line: str = lines[i]
-        assert line.starts_with("keybind = ")
-        let eq: u64 = std.text.find_byte_in(line, 10u64, line.len(), '=')
-        assert eq < line.len()
-        let chord_str: str = line[10u64..eq]
-        let act_str: str = line[(eq + 1u64)..line.len()]
-        assert !act_str.starts_with("text:")
-        assert km_parse_chord(chord_str, platform) == .Some(km.bindings[i].chord)
-        match bt_action_name(km.bindings[i].action) {
-            .Some(want_act) => assert act_str == want_act,
-            .None => assert false,
-        }
+        // Each line must read back as the same shortcut.
+        let .Ok(load) = cfg_parse_toml(std.text.concat("[keys]\n", lines[i])) else { assert false; return }
+        assert load.config.keys.len() == 1u64
+        assert km_parse_chord(load.config.keys[0].chord, platform) == .Some(km.bindings[i].chord)
+        assert bt_action_name(km.bindings[i].action) == .Some(load.config.keys[0].action.clone())
         i += 1u64
     }
 }
@@ -152,49 +145,13 @@ test "bt_fmt_cli_themes lists all built-in themes with plain toggle and polarity
     }
 }
 
-test "bt_fmt_cli_colors formats plain hex lines and optional 24-bit ANSI swatches" {
+test "bt_fmt_cli_colors reads back as the same theme" {
     let mocha: ui.terminal.Theme = clit_must_theme("Catppuccin Mocha")
-    let plain: str = bt_fmt_cli_colors(mocha, "Catppuccin Mocha", false)
-    let plain_lines: Vec<str> = std.text.lines(plain)
-    assert plain_lines.len() == 23u64
-    assert plain_lines[0u64] == "theme = Catppuccin Mocha"
-    assert plain.contains("foreground = #cdd6f4\n")
-    assert plain.contains("background = #1e1e2e\n")
-    assert plain.contains("cursor-color = #f5e0dc\n")
-    assert plain.contains("cursor-text = #1e1e2e\n")
-    assert plain.contains("selection-background = #585b70\n")
-    assert plain.contains("link = #89b4fa\n")
-    assert plain.contains("palette = 0=#45475a\n")
-    assert plain.contains("palette = 1=#f38ba8\n")
-    assert plain.contains("palette = 15=#bac2de\n")
-    assert !plain.contains("\x1b")
-
-    let ansi: str = bt_fmt_cli_colors(mocha, "Catppuccin Mocha", true)
-    let ansi_lines: Vec<str> = std.text.lines(ansi)
-    assert ansi_lines.len() == 23u64
-    assert ansi_lines[0u64] == "theme = Catppuccin Mocha"
-    assert ansi.contains("background = #1e1e2e  \x1b[48;2;30;30;46m    \x1b[0m\n")
-    assert ansi.contains("palette = 1=#f38ba8  \x1b[48;2;243;139;168m    \x1b[0m\n")
-
-    let safe: str = bt_fmt_cli_colors(mocha, "Bad\n\x1b[31m", false)
-    let safe_lines: Vec<str> = std.text.lines(safe)
-    assert safe_lines.len() == 23u64
-    assert !safe.contains("\x1b")
-    assert safe_lines[0u64] == "theme = Bad  [31m"
-
-    let c1: str = bt_fmt_cli_colors(
-        mocha,
-        "Café\u{009B}31m\u{007F}\u{0080}\u{202E}ok\u{2028}a\u{2029}b\u{061C}\u{200E}\u{200F}\u{2066}\u{2069}界",
-        false,
-    )
-    let c1_lines: Vec<str> = std.text.lines(c1)
-    assert c1_lines.len() == 23u64
-    assert !c1.contains("\u{009B}")
-    assert !c1.contains("\u{202E}")
-    assert !c1.contains("\u{2028}")
-    assert !c1.contains("\u{2029}")
-    assert !c1.contains("\u{2066}")
-    assert c1_lines[0u64] == "theme = Café 31m  ok a b界"
+    let .Ok(load) = cfg_parse_toml(bt_fmt_cli_colors(mocha, "Nord")) else { assert false; return }
+    assert load.warnings.is_empty() && load.config.theme == "Nord"
+    let copied = bt_with_colors(clit_must_theme("Nord"), load.config.colors)
+    assert copied.fg == mocha.fg && copied.bg == mocha.bg && copied.link_color == mocha.link_color && copied.match_bg == mocha.match_bg
+    assert copied.ansi == mocha.ansi
 }
 
 test "bt_fmt_cli_actions and bt_action_name round-trip through km_parse_action" {
@@ -320,11 +277,11 @@ test "bt_fmt_cli_keybinds formats defaults, escapes SendText, and skips unsuppor
     let lines: Vec<str> = std.text.lines(out)
     assert lines.len() == 3u64
     let want_payload: str = "a\\nb\\rc\\td\\\\e\\x1b[A\\x00\\x07\\x7f"
-    assert lines[0u64] == "keybind = shift+enter=text:${want_payload}"
+    assert lines[0u64] == "\"shift+enter\" = ${toml.format_toml_string("text:${want_payload}")}"
     assert cfg_unescape_keybind_text(want_payload) == raw_payload
-    assert lines[1u64] == "keybind = ctrl+f=text:foo\\x20"
+    assert lines[1u64] == "\"ctrl+f\" = \"text:foo\\\\x20\""
     assert cfg_unescape_keybind_text("foo\\x20") == "foo "
-    assert lines[2u64] == "keybind = ctrl+q=unbind"
+    assert lines[2u64] == "\"ctrl+q\" = \"unbind\""
     assert !out.contains("ctrl+=")
     assert !out.contains("copy_to_clipboard")
     assert !out.contains("goto_tab")
@@ -352,7 +309,7 @@ test "bt_fmt_cli_show_config diffs defaults, lists all fields, clamps, and forma
 
     let full: str = bt_fmt_cli_show_config(cfg_default(), true, defs)
     let full_lines: Vec<str> = std.text.lines(full)
-    assert full_lines.len() == 26u64
+    assert full_lines.len() == 43u64
     assert full.contains("title_bar = false\n")
     assert full.contains("theme = \"Blood Dark\"\n")
     assert full.contains("font_family = \"\"\n")
@@ -535,12 +492,6 @@ test "bt_fmt_cli_show_config round-trips through cfg_parse_toml with keys dedup 
     }
 }
 
-test "cli_push_escaped_bytes LineValue delegates to unified sanitizer without trimming spaces" {
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    cli_push_escaped_bytes(mut out, "  a\u{061C}\u{200E}\u{200F}\u{202E}\u{2066}\u{0085}\u{2028}b  ", .LineValue)
-    assert (out.to_str() ?? "") == "  a  b  "
-}
-
 test "bt_fmt_cli_keybinds escapes C1, line separators, and bidi controls as \\u{xxxx} and round-trips" {
     let raw: str = "caf\u{00e9} \u{0080}\u{009b}31m\u{009f}\u{061c}\u{200e}\u{2028}\u{2029}\u{202e}\u{2066}\u{1f600}"
     let want: str = "caf\u{00e9} \\u{0080}\\u{009b}31m\\u{009f}\\u{061c}\\u{200e}\\u{2028}\\u{2029}\\u{202e}\\u{2066}\u{1f600}"
@@ -554,6 +505,6 @@ test "bt_fmt_cli_keybinds escapes C1, line separators, and bidi controls as \\u{
     })
     let km: BtKeymap = BtKeymap { bindings, send_texts: texts }
     let out: str = bt_fmt_cli_keybinds(km)
-    assert out == std.text.concat("keybind = ctrl+a=text:", std.text.concat(want, "\n"))
+    assert out == "\"ctrl+a\" = ${toml.format_toml_string("text:${want}")}\n"
     assert cfg_unescape_keybind_text(want) == raw
 }

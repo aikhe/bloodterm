@@ -114,11 +114,11 @@ test "cfg_parse_toml parses valid config including int-for-float, enums, feature
     }
 }
 
-test "cfg_parse_toml ignores unknown top-level keys and rejects invalid TOML" {
+test "cfg_parse_toml warns about unknown settings and rejects invalid TOML" {
     let src: str = "future_option = \"hello\"\nfont_size = 15\n\n[experimental]\nenabled = true\n"
     match cfg_parse_toml(src) {
         .Ok(load) => {
-            assert load.warnings.len() == 0u64
+            assert load.warnings == ["unknown setting: future_option", "unknown setting: experimental"]
             assert load.config.font_size == 15.0
         },
         .Err(_) => assert false,
@@ -341,4 +341,62 @@ test "cfg_unescape_keybind_text decodes \\u{...} scalars and keeps invalid escap
     assert cfg_unescape_keybind_text("\\u{41") == "\\u{41"
     assert cfg_unescape_keybind_text("\\u41") == "\\u41"
     assert cfg_unescape_keybind_text("\\u{zz}") == "\\u{zz}"
+}
+
+test "colors, env, mouse, window and cursor settings are read and written back" {
+    let src: str = r##"font_family_italic = "Cascadia Code"
+split_width = 2
+minimum_contrast = 3
+start_folder = "~/code"
+inherit_folder = false
+exit_behavior = "hold"
+window_columns = 140
+window_rows = 40
+window_maximized = true
+right_click = "copy_or_paste"
+middle_click = "Paste"
+paste_protection = false
+scroll_speed = 2.5
+focus_follows_mouse = true
+cursor_style = "bar"
+
+[colors]
+background = "#101010"
+split = "191919"
+palette = ["#000001", "", "#000003"]
+
+[env]
+EDITOR = "nvim"
+"my var" = "a \"b\""
+"##
+    let .Ok(load) = cfg_parse_toml(src) else { assert false; return }
+    let cfg = load.config
+    assert load.warnings.is_empty()
+    assert cfg.font_family_italic == "Cascadia Code" && cfg.start_folder == "~/code" && !cfg.inherit_folder
+    assert cfg.split_width == 2.0 && cfg.minimum_contrast == 3.0 && cfg.scroll_speed == 2.5
+    assert cfg.window_columns == 140u64 && cfg.window_rows == 40u64 && cfg.window_maximized
+    assert cfg.right_click == BtClick.CopyOrPaste && cfg.middle_click == BtClick.Paste && !cfg.paste_protection
+    assert cfg.exit_behavior == BtExitBehavior.Hold && cfg.cursor_style == vt.CursorShape.Bar && cfg.focus_follows_mouse
+    assert cfg.colors.background == .Some(bt_hex(0x101010)) && cfg.colors.split == .Some(bt_hex(0x191919))
+    assert cfg.colors.palette[1] is .None
+    assert cfg.env[1] == BtEnvVar { name: "my var", value: "a \"b\"" }
+
+    let .Ok(again) = cfg_parse_toml(cfg_render_toml(cfg)) else { assert false; return }
+    assert again.warnings.is_empty() && again.config == cfg && cfg_clone(cfg) == cfg
+
+    let theme = bt_with_colors(bt_resolve_theme("Nord", ui.terminal.ThemeKind.Dark), cfg.colors)
+    let nord = bt_resolve_theme("Nord", ui.terminal.ThemeKind.Dark)
+    assert theme.bg == bt_hex(0x101010) && theme.fg == nord.fg
+    assert theme.ansi[0] == bt_hex(0x000001) && theme.ansi[1] == nord.ansi[1] && theme.ansi[2] == bt_hex(0x000003)
+}
+
+test "bad values for the new settings are named and leave the default" {
+    let .Ok(load) = cfg_parse_toml("cursor_style = \"beam\"\nwindow_rows = 2\n[colors]\nlink = \"red\"\nbold = \"#ffffff\"\n") else { assert false; return }
+    assert load.warnings == [
+        "invalid value for cursor_style: expected one of block, bar, underline",
+        "invalid value for window_rows: expected a whole number from 5 to 500",
+        "invalid value for colors.link: expected a color such as #1e1e2e",
+        "unknown setting: colors.bold",
+    ]
+    assert load.config == cfg_default()
 }
