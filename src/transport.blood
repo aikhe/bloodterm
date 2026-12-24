@@ -447,9 +447,90 @@ priv fn bt_write_str_file(path: str, content: str) -> bool needs { std.sys.Fs, s
     true
 }
 
-priv fn bt_shell_integration_root() -> Option<str> needs { std.sys.Env } {
+@derive(Eq, Show)
+priv enum BtShellHook {
+    None,
+    BashRc(str),
+    PowerShellHook,
+}
+
+/// Returns the PowerShell script that emits OSC 133 command marks and OSC 9;9 folder updates.
+/// Used instead of the upstream script, which errors on Windows PowerShell 5.1 and misreports exit
+/// codes. Wraps `PSConsoleHostReadLine` rather than the Enter key: hooking the key makes PSReadLine
+/// initialize before the first prompt, which costs about 150 ms.
+priv fn bt_powershell_integration_script() -> str {
+    r##"# Blood terminal shell integration (PowerShell)
+if ($null -ne $ExecutionContext.SessionState.PSVariable.Get('__BLOOD_TERM_INTEGRATION')) { return }
+$script:__BLOOD_TERM_INTEGRATION = $true
+$script:__blood_term_cmd_ran = $false
+$script:__blood_term_esc = [char]27
+$script:__blood_term_bel = [char]7
+$script:__blood_term_last_err = if ($global:Error.Count -gt 0) { $global:Error[0] } else { $null }
+
+$btOrigPrompt = $ExecutionContext.InvokeCommand.GetCommand('prompt', 'Function')
+$script:__blood_term_orig_prompt = if ($null -ne $btOrigPrompt) { $btOrigPrompt.ScriptBlock } else { $null }
+
+$btReadLine = $ExecutionContext.InvokeCommand.GetCommand('PSConsoleHostReadLine', 'Function')
+if ($null -ne $btReadLine) {
+    $script:__blood_term_orig_readline = $btReadLine.ScriptBlock
+    function global:PSConsoleHostReadLine {
+        $btLine = & $script:__blood_term_orig_readline
+        if (-not [string]::IsNullOrWhiteSpace($btLine)) {
+            $script:__blood_term_cmd_ran = $true
+            $Host.UI.Write("$($script:__blood_term_esc)]133;C$($script:__blood_term_bel)")
+        }
+        $btLine
+    }
+}
+
+function global:prompt {
+    $btOk = $?
+    $btCode = $ExecutionContext.SessionState.PSVariable.GetValue('LASTEXITCODE', $null)
+    $btErr = if ($global:Error.Count -gt 0) { $global:Error[0] } else { $null }
+    $btNewErr = ($null -ne $btErr) -and (-not [object]::ReferenceEquals($btErr, $script:__blood_term_last_err))
+    $script:__blood_term_last_err = $btErr
+    $btExit = if ($btOk) { 0 } elseif (-not $btNewErr -and $null -ne $btCode -and $btCode -ne 0) { $btCode } else { 1 }
+    $esc = $script:__blood_term_esc
+    $bel = $script:__blood_term_bel
+    $pre = ""
+    if ($script:__blood_term_cmd_ran) {
+        $pre += "${esc}]133;D;${btExit}${bel}"
+        $script:__blood_term_cmd_ran = $false
+    }
+    if ($PWD.Provider.Name -eq "FileSystem") {
+        $pre += "${esc}]9;9;$($PWD.ProviderPath)${bel}"
+    }
+    $pre += "${esc}]133;A${bel}"
+    $Host.UI.Write($pre)
+    $body = if ($null -ne $script:__blood_term_orig_prompt) {
+        if ($null -ne $btCode) { $global:LASTEXITCODE = $btCode }
+        & $script:__blood_term_orig_prompt
+    } else {
+        "PS $($PWD.ProviderPath)> "
+    }
+    $bodyText = if ($null -eq $body) { "" } else { -join $body }
+    "${bodyText}${esc}]133;B${bel}"
+}
+"##
+}
+
+/// Returns the `-Command` snippet that evaluates the staged PowerShell script from
+/// `BLOODTERM_PS_HOOK` in memory so integration works under `Restricted` policy without relaxing
+/// execution policy for later scripts or embedding user paths in command-line syntax.
+priv fn bt_powershell_init_command() -> str {
+    r##"& { $p = $env:BLOODTERM_PS_HOOK; [Environment]::SetEnvironmentVariable('BLOODTERM_PS_HOOK', $null); if ($p -and [IO.File]::Exists($p)) { try { & ([scriptblock]::Create([IO.File]::ReadAllText($p, [Text.Encoding]::UTF8))) } catch {} } }"##
+}
+
+/// Resolves the staging root for shell-integration scripts on the requested platform.
+priv fn bt_shell_integration_root_for(is_windows: bool, is_macos: bool) -> Option<str> needs { std.sys.Env } {
+    if is_windows {
+        if std.sys.Env.var_non_empty("LOCALAPPDATA") is .Some(local_app_data) {
+            return .Some(cio_join_rel(local_app_data, "bloodterm\\shell-integration", '\\'))
+        }
+        return .None
+    }
     if std.sys.Env.var("HOME") is .Some(home) && home.len() > 0u64 {
-        if std.os.target_os() == 1u8 {
+        if is_macos {
             return .Some(std.text.concat(home, "/Library/Caches/bloodterm/shell-integration"))
         }
         return .Some(std.text.concat(home, "/.cache/bloodterm/shell-integration"))
@@ -457,24 +538,44 @@ priv fn bt_shell_integration_root() -> Option<str> needs { std.sys.Env } {
     .None
 }
 
-/// Stages shell integration scripts for Zsh/Bash/Fish when enabled and returns extra env pairs
-/// plus an optional replacement Bash rcfile path. Always sets `TERM_PROGRAM` and
+priv fn bt_shell_integration_root() -> Option<str> needs { std.sys.Env } {
+    bt_shell_integration_root_for(std.os.target() is .Windows, std.os.target_os() == 1u8)
+}
+
+/// Stages shell integration scripts for PowerShell (Windows) and Zsh/Bash/Fish (macOS/Linux) when
+/// enabled and returns extra env pairs plus the shell hook kind. Always sets `TERM_PROGRAM` and
 /// `TERM_PROGRAM_VERSION`.
-priv fn bt_prepare_shell_env(
+priv fn bt_prepare_shell_env_for(
     shell: str,
     command: str,
     enable_integration: bool,
     login_shell: bool,
-) -> (Vec<(str, str)>, Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    is_windows: bool,
+    is_macos: bool,
+) -> (Vec<(str, str)>, BtShellHook) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let env: Vec<(str, str)> = [
         ("TERM_PROGRAM", "Bloodterm"),
         ("TERM_PROGRAM_VERSION", VERSION_TRIPLE),
     ]
-    if !enable_integration || command.len() > 0u64 || (std.os.target() is .Windows) {
+    if !enable_integration || command.len() > 0u64 {
         return (move env, .None)
     }
     let .Some(kind) = bt_detect_shell_kind(shell) else { return (move env, .None) }
-    let .Some(root) = bt_shell_integration_root() else { return (move env, .None) }
+    let .Some(root) = bt_shell_integration_root_for(is_windows, is_macos) else { return (move env, .None) }
+    if is_windows {
+        if !(kind is .PowerShell) {
+            return (move env, .None)
+        }
+        let pdir: str = cio_join_rel(root, "powershell", '\\')
+        let made: bool = try { std.sys.Fs.make_dir_all(pdir)?; true } catch { _ => false }
+        if !made { return (move env, .None) }
+        let hook_path: str = cio_join_rel(pdir, "integration.ps1", '\\')
+        if bt_write_str_file(hook_path, bt_powershell_integration_script()) {
+            env.push(("BLOODTERM_PS_HOOK", hook_path))
+            return (move env, .PowerShellHook)
+        }
+        return (move env, .None)
+    }
     match kind {
         .Zsh => {
             let zdir: str = std.text.concat(root, "/zsh")
@@ -549,7 +650,7 @@ unset BLOODTERM_LOGIN BLOODTERM_BASH_HOOK
                 let login_val: str = if login_shell { "1" } else { "" }
                 env.push(("BLOODTERM_LOGIN", login_val))
                 env.push(("BLOODTERM_BASH_HOOK", hook_path))
-                (move env, .Some(rc_path))
+                (move env, .BashRc(rc_path))
             } else {
                 (move env, .None)
             }
@@ -572,6 +673,49 @@ unset BLOODTERM_LOGIN BLOODTERM_BASH_HOOK
             (move env, .None)
         }
         _ => (move env, .None),
+    }
+}
+
+priv fn bt_prepare_shell_env(
+    shell: str,
+    command: str,
+    enable_integration: bool,
+    login_shell: bool,
+) -> (Vec<(str, str)>, BtShellHook) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    bt_prepare_shell_env_for(
+        shell,
+        command,
+        enable_integration,
+        login_shell,
+        std.os.target() is .Windows,
+        std.os.target_os() == 1u8,
+    )
+}
+
+/// Applies interactive shell-integration or login switches to `shell_cmd` without touching `--cmd`
+/// invocations.
+priv fn bt_apply_shell_integration_args(
+    mut shell_cmd: std.sys.Command,
+    shell: str,
+    command: str,
+    is_win: bool,
+    login_shell: bool,
+    hook: BtShellHook,
+) {
+    if !command.is_empty() {
+        return
+    }
+    if is_win {
+        if hook is .PowerShellHook {
+            shell_cmd.args = ["-NoLogo", "-NoExit", "-Command", bt_powershell_init_command()]
+        }
+        return
+    }
+    let kind: Option<ui.terminal.ShellKind> = bt_detect_shell_kind(shell)
+    if hook is .BashRc(rc_path) {
+        shell_cmd.args = ["--rcfile", rc_path.clone(), "-i"]
+    } else if login_shell && ((kind is .Some(.Zsh)) || (kind is .Some(.Bash)) || (kind is .Some(.Fish))) {
+        shell_cmd.args = ["-l", "-i"]
     }
 }
 
@@ -606,15 +750,8 @@ priv fn dm_open_transport_in(
             let is_win: bool = std.os.target() is .Windows
             let shell: str = dm_resolve_local_shell(is_win)
             let shell_cmd: std.sys.Command = dm_local_shell_command(shell, command, is_win)
-            let (extra_env, bash_rc) = bt_prepare_shell_env(shell, command, enable_shell_integration, login_shell)
-            if command.is_empty() && !is_win {
-                let kind: Option<ui.terminal.ShellKind> = bt_detect_shell_kind(shell)
-                if bash_rc is .Some(rc_path) {
-                    shell_cmd.args = ["--rcfile", rc_path, "-i"]
-                } else if login_shell && ((kind is .Some(.Zsh)) || (kind is .Some(.Bash)) || (kind is .Some(.Fish))) {
-                    shell_cmd.args = ["-l", "-i"]
-                }
-            }
+            let (extra_env, hook) = bt_prepare_shell_env(shell, command, enable_shell_integration, login_shell)
+            bt_apply_shell_integration_args(mut shell_cmd, shell, command, is_win, login_shell, hook)
             let spawn_res: Option<ui.terminal.LocalSession> = try {
                 .Some(ui.terminal.LocalSession.spawn_with_env(
                     shell_cmd.program,

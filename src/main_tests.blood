@@ -1000,3 +1000,108 @@ test "PaneState.handle_input marks dirty for visual inputs and leaves pass-throu
     assert pane.dirty
     assert pane.hover is .Some(_)
 }
+
+test "bt_detect_shell_kind matches PowerShell, pwsh, and cmd across paths and case" {
+    assert bt_detect_shell_kind("powershell.exe") == .Some(.PowerShell)
+    assert bt_detect_shell_kind("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\PowerShell.EXE") == .Some(.PowerShell)
+    assert bt_detect_shell_kind("C:/Program Files/PowerShell/7/PWSH.exe") == .Some(.PowerShell)
+    assert bt_detect_shell_kind("pwsh") == .Some(.PowerShell)
+    assert bt_detect_shell_kind("C:\\Windows\\System32\\CMD.EXE") == .Some(.Cmd)
+    assert bt_detect_shell_kind("C:\\Custom\\unknown.exe") is .None
+}
+
+test "bt_prepare_shell_env_for stages PowerShell hook and builds quoted Windows args" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let dir: str = ciot_temp_dir("ps_si")?
+        defer { let _ = ciot_remove_tree(dir) }
+
+        let special_local: str = cio_join_rel(dir, "O'Brien café", '\\')
+        std.sys.Fs.make_dir_all(special_local)?
+
+        let ps_path: str = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\PowerShell.EXE"
+        let (env, hook) = provide { DmtShellEnv([("LOCALAPPDATA", special_local.clone())]) } {
+            bt_prepare_shell_env_for(ps_path, "", true, false, true, false)
+        }
+        assert hook == BtShellHook.PowerShellHook
+        let want_hook: str = cio_join_rel(special_local, "bloodterm\\shell-integration\\powershell\\integration.ps1", '\\')
+        let found_hook: Option<str> = .None
+        for pair in env {
+            if pair.0 == "BLOODTERM_PS_HOOK" {
+                found_hook = .Some(pair.1.clone())
+            }
+        }
+        assert found_hook == .Some(want_hook.clone())
+        let staged: str = std.sys.Fs.read_text(want_hook)?
+        assert staged.contains("133;A") && staged.contains("133;B") && staged.contains("133;C") && staged.contains("133;D")
+        assert staged.contains("9;9;") && staged.contains("PSConsoleHostReadLine")
+
+        // Interactive PowerShell gets -NoLogo -NoExit -Command with normal MSVCRT quoting.
+        let ps_cmd: std.sys.Command = dm_local_shell_command("C:\\Program Files\\PowerShell\\7\\pwsh.exe", "", true)
+        bt_apply_shell_integration_args(mut ps_cmd, "C:\\Program Files\\PowerShell\\7\\pwsh.exe", "", true, false, hook)
+        assert ps_cmd.args.len() == 4u64
+        assert ps_cmd.args[0u64] == "-NoLogo" && ps_cmd.args[1u64] == "-NoExit" && ps_cmd.args[2u64] == "-Command"
+        assert ps_cmd.raw_win_args is .None
+        let line: str = std.sys.win_command_line_for(ps_cmd)
+        assert line.starts_with("\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -NoLogo -NoExit -Command \"")
+        assert line.contains("BLOODTERM_PS_HOOK")
+
+        // Disabled integration, --cmd, cmd.exe, missing LOCALAPPDATA, and staging errors fall back cleanly.
+        let (_, hook_off) = provide { DmtShellEnv([("LOCALAPPDATA", special_local.clone())]) } {
+            bt_prepare_shell_env_for(ps_path, "", false, false, true, false)
+        }
+        assert hook_off == BtShellHook.None
+
+        let (_, hook_cmd) = provide { DmtShellEnv([("LOCALAPPDATA", special_local.clone())]) } {
+            bt_prepare_shell_env_for(ps_path, "Write-Output ok", true, false, true, false)
+        }
+        assert hook_cmd == BtShellHook.None
+        let one_shot: std.sys.Command = dm_local_shell_command(ps_path, "Write-Output ok", true)
+        bt_apply_shell_integration_args(mut one_shot, ps_path, "Write-Output ok", true, false, .PowerShellHook)
+        assert one_shot.args == ["-NoLogo", "-Command", "Write-Output ok"]
+
+        let (_, hook_cmdexe) = provide { DmtShellEnv([("LOCALAPPDATA", special_local.clone())]) } {
+            bt_prepare_shell_env_for("C:\\Windows\\System32\\cmd.exe", "", true, false, true, false)
+        }
+        assert hook_cmdexe == BtShellHook.None
+
+        let (_, hook_no_env) = provide { DmtShellEnv([]) } {
+            bt_prepare_shell_env_for(ps_path, "", true, false, true, false)
+        }
+        assert hook_no_env == BtShellHook.None
+
+        let blocked_file: str = cio_join_rel(dir, "blocked", '\\')
+        std.sys.write_text(blocked_file, "x")?
+        let (_, hook_fail) = provide { DmtShellEnv([("LOCALAPPDATA", blocked_file)]) } {
+            bt_prepare_shell_env_for(ps_path, "", true, false, true, false)
+        }
+        assert hook_fail == BtShellHook.None
+        let plain_ps: std.sys.Command = dm_local_shell_command(ps_path, "", true)
+        bt_apply_shell_integration_args(mut plain_ps, ps_path, "", true, false, hook_fail)
+        assert plain_ps.args == ["-NoLogo"] && plain_ps.raw_win_args is .None
+
+        // POSIX root and argument behavior stays intact.
+        let mac_root: Option<str> = provide { DmtShellEnv([("HOME", "/Users/demo")]) } {
+            bt_shell_integration_root_for(false, true)
+        }
+        let linux_root: Option<str> = provide { DmtShellEnv([("HOME", "/home/demo")]) } {
+            bt_shell_integration_root_for(false, false)
+        }
+        assert mac_root == .Some("/Users/demo/Library/Caches/bloodterm/shell-integration")
+        assert linux_root == .Some("/home/demo/.cache/bloodterm/shell-integration")
+        let bash_cmd: std.sys.Command = dm_local_shell_command("/bin/bash", "", false)
+        bt_apply_shell_integration_args(mut bash_cmd, "/bin/bash", "", false, false, .BashRc("/tmp/rc"))
+        assert bash_cmd.args == ["--rcfile", "/tmp/rc", "-i"]
+    }
+}
+
+test "bt_decode_osc7_cwd decodes Windows OSC 9;9 paths, UNC, spaces, non-ASCII, and OSC 7" {
+    assert bt_decode_osc7_cwd("C:\\Users\\demo\\My Folder", true, "WORKSTATION") == .Some("C:\\Users\\demo\\My Folder")
+    assert bt_decode_osc7_cwd("C:\\", true, "WORKSTATION") == .Some("C:\\")
+    assert bt_decode_osc7_cwd("\\\\server\\share\\O'Brien Dir", true, "WORKSTATION") == .Some("\\\\server\\share\\O'Brien Dir")
+    assert bt_decode_osc7_cwd("C:\\Users\\demo\\café 日本語", true, "WORKSTATION") == .Some("C:\\Users\\demo\\café 日本語")
+    assert bt_decode_osc7_cwd("file://localhost/C:/Users/demo/My%20Folder", true, "WORKSTATION") == .Some("C:/Users/demo/My Folder")
+    assert bt_decode_osc7_cwd("file:///C:/caf%C3%A9", true, "WORKSTATION") == .Some("C:/café")
+    assert bt_decode_osc7_cwd("file://other-host/C:/Users/demo", true, "WORKSTATION") is .None
+    assert bt_decode_osc7_cwd("C:\\bad\u{0007}path", true, "WORKSTATION") is .None
+    assert bt_decode_osc7_cwd("", true, "WORKSTATION") is .None
+}
