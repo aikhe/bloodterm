@@ -984,6 +984,27 @@ namespace BloodtermBench {
             return false;
         }
 
+        /// <summary>
+        /// Waits until the client area has stayed in one place for quietMs, since a tiling window
+        /// manager may move a new window after it first appears.
+        /// </summary>
+        private static bool WaitForSettledClientBox(IntPtr hwnd, int quietMs, int timeoutMs, out int sx, out int sy, out int cw, out int ch) {
+            if (!GetClientScreenBox(hwnd, out sx, out sy, out cw, out ch)) return false;
+            var total = Stopwatch.StartNew();
+            var quiet = Stopwatch.StartNew();
+            while (quiet.ElapsedMilliseconds < quietMs) {
+                if (total.ElapsedMilliseconds > timeoutMs) return false;
+                Thread.Sleep(15);
+                int nx, ny, nw, nh;
+                if (!GetClientScreenBox(hwnd, out nx, out ny, out nw, out nh)) return false;
+                if (nx != sx || ny != sy || nw != cw || nh != ch) {
+                    sx = nx; sy = ny; cw = nw; ch = nh;
+                    quiet.Restart();
+                }
+            }
+            return true;
+        }
+
         private static bool WaitForPixelsStable(ScreenCapturer cap, int rx, int ry, int rw, int rh, int quietMs, int timeoutMs) {
             var totalSw = Stopwatch.StartNew();
             var quietSw = Stopwatch.StartNew();
@@ -1274,6 +1295,11 @@ namespace BloodtermBench {
             aborted = false;
             error = "";
             var list = new List<double>(keyCount);
+            int startX, startY, startW, startH;
+            if (!GetClientScreenBox(hwnd, out startX, out startY, out startW, out startH)) {
+                error = "Failed to get client rect before typing";
+                return false;
+            }
 
             for (int k = 0; k < keyCount; k++) {
                 // Every 25 keys, clear the cmd.exe line with Escape (unmeasured) so text never wraps.
@@ -1330,6 +1356,14 @@ namespace BloodtermBench {
                 }
 
                 if (sampleMs < 0) {
+                    int nx, ny, nw, nh;
+                    if (!GetClientScreenBox(hwnd, out nx, out ny, out nw, out nh)
+                        || nx != startX || ny != startY || nw != startW || nh != startH
+                        || !Win32.IsClientPointUnobstructed(hwnd, rx - nx + rw / 2, ry - ny + rh / 4)) {
+                        aborted = true;
+                        error = string.Format("Window moved or was covered while awaiting key #{0}; aborted", k);
+                        return false;
+                    }
                     error = string.Format("No pixel change detected within 1500ms after key #{0} (vk=0x{1:X2})", k, vk);
                     return false;
                 }
@@ -1391,8 +1425,8 @@ namespace BloodtermBench {
                             return res;
                         }
                         int sx, sy, cw, ch;
-                        if (!GetClientScreenBox(term.Hwnd, out sx, out sy, out cw, out ch)) {
-                            res.Error = "Failed to get client rect for idle typing";
+                        if (!WaitForSettledClientBox(term.Hwnd, 400, 4000, out sx, out sy, out cw, out ch)) {
+                            res.Error = "Idle typing window did not settle in one place";
                             return res;
                         }
                         int rx = sx + 8, ry = sy + 8, rw = Math.Min(cw - 16, 900), rh = Math.Min(ch - 16, 400);
@@ -1487,6 +1521,12 @@ namespace BloodtermBench {
                         res.Error = "Right split pane shell prompt did not render within 4s after Ctrl+Shift+O";
                         return res;
                     }
+                    if (!WaitForSettledClientBox(hwnd, 400, 4000, out sx, out sy, out cw, out ch)) {
+                        res.Error = "Loaded typing window did not settle in one place";
+                        return res;
+                    }
+                    lx = sx + 8; ly = sy + 8; lw = (cw / 2) - 16; lh = Math.Min(ch - 16, 400);
+                    rx = sx + (cw / 2) + 8; ry = sy + 8; rw = (cw / 2) - 16; rh = Math.Min(ch - 16, 400);
                     WaitForPixelsStable(cap, rx, ry, rw, rh, 250, 3000);
 
                     // Empirically verify left pane is flooding AND right pane is static before typing.

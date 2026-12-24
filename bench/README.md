@@ -51,6 +51,7 @@ Every run passes a fresh temporary `--config` (`theme = "Blood Dark"`, `cursor_b
   - **Loaded (`second_pane_flood`)**: Left pane runs `BenchHelper.exe flood` (continuous colored/ASCII lines with incrementing sequence numbers); `Ctrl+Shift+O` splits a focused interactive `cmd.exe` pane on the right. The harness verifies empirically that the left pane is visibly changing pixels and the right pane is static (`0` changed pixels) before injecting keys, and watches only the right pane's interior.
 - **Safety**: Immediately before every injected key (and while awaiting pixel change), the harness verifies `GetForegroundWindow() == targetHwnd` and that its PID equals the launched PID, aborting the run otherwise.
 - **Does not include**: Physical USB keyboard polling, scanout/monitor pixel response time (stops at DWM presentation), or IME composition. Includes `SendInput` -> Win32 message queue -> terminal input handling -> ConPTY -> `cmd.exe` echo -> ConPTY -> terminal VT parse + D3D12 render -> DWM composition.
+- **Moved windows**: Typing starts only after the window has stayed in one place for 400 ms. If a tiling window manager moves it during a run, the run is reported as aborted, not as a missing character.
 - **Weaknesses**: Needs an unobstructed foreground window on a quiet desktop (user clicks or focus changes abort the run). Loaded mode assumes `Ctrl+Shift+O` splits right and focuses the new pane (default Windows keymap).
 
 ### 4. Memory (`mem_idle_private_mb`, `mem_idle_ws_mb`, `mem_corpus_private_mb`, `mem_corpus_ws_mb`)
