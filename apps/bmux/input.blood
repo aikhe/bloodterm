@@ -1,0 +1,327 @@
+/// Converts outer `terminal.Event` inputs (keys, paste, mouse, focus) into inner PTY wire bytes
+/// using `vt`'s encoders, and handles the `Ctrl+B` prefix (`Ctrl+B` then `d` quits).
+namespace bmux
+
+/// Prefix state for `Ctrl+B` commands.
+@derive(Copy, Eq, Show)
+pub struct PrefixState {
+    pub active: bool = false,
+}
+
+priv fn is_modifier_pua(code: u32) -> bool {
+    code >= 57441u32 && code <= 57454u32
+}
+
+priv fn keypad_from_kitty_code(k: u32) -> Option<vt.KeypadKey> {
+    match k {
+        57399u32 => .Some(.Digit0),
+        57400u32 => .Some(.Digit1),
+        57401u32 => .Some(.Digit2),
+        57402u32 => .Some(.Digit3),
+        57403u32 => .Some(.Digit4),
+        57404u32 => .Some(.Digit5),
+        57405u32 => .Some(.Digit6),
+        57406u32 => .Some(.Digit7),
+        57407u32 => .Some(.Digit8),
+        57408u32 => .Some(.Digit9),
+        57409u32 => .Some(.Decimal),
+        57410u32 => .Some(.Divide),
+        57411u32 => .Some(.Multiply),
+        57412u32 => .Some(.Subtract),
+        57413u32 => .Some(.Add),
+        57414u32 => .Some(.Enter),
+        57415u32 => .Some(.Equal),
+        57416u32 => .Some(.Separator),
+        57417u32 => .Some(.Left),
+        57418u32 => .Some(.Right),
+        57419u32 => .Some(.Up),
+        57420u32 => .Some(.Down),
+        57421u32 => .Some(.PageUp),
+        57422u32 => .Some(.PageDown),
+        57423u32 => .Some(.Home),
+        57424u32 => .Some(.End),
+        57425u32 => .Some(.Insert),
+        57426u32 => .Some(.Delete),
+        57427u32 => .Some(.Begin),
+        _ => .None,
+    }
+}
+
+priv fn functional_key_from_code(c: u32) -> Option<vt.Key> {
+    if c == terminal.KEY_ENTER {
+        .Some(.Enter)
+    } else if c == terminal.KEY_TAB {
+        .Some(.Tab)
+    } else if c == terminal.KEY_BACKSPACE {
+        .Some(.Backspace)
+    } else if c == terminal.KEY_ESCAPE {
+        .Some(.Escape)
+    } else if c == terminal.KEY_INSERT {
+        .Some(.Insert)
+    } else if c == terminal.KEY_DELETE {
+        .Some(.Delete)
+    } else if c == terminal.KEY_LEFT {
+        .Some(.Left)
+    } else if c == terminal.KEY_RIGHT {
+        .Some(.Right)
+    } else if c == terminal.KEY_UP {
+        .Some(.Up)
+    } else if c == terminal.KEY_DOWN {
+        .Some(.Down)
+    } else if c == terminal.KEY_HOME {
+        .Some(.Home)
+    } else if c == terminal.KEY_END {
+        .Some(.End)
+    } else if c == terminal.KEY_PAGE_UP {
+        .Some(.PageUp)
+    } else if c == terminal.KEY_PAGE_DOWN {
+        .Some(.PageDown)
+    } else if c >= terminal.KEY_F1 && c < terminal.KEY_F1 + 35u32 {
+        .Some(.F((c - terminal.KEY_F1 + 1u32).to_u8()))
+    } else {
+        .None
+    }
+}
+
+priv fn is_printable_scalar(cp: u32) -> bool {
+    cp >= 32u32 && cp != 127u32 && (cp < 0x80u32 || cp >= 0xA0u32)
+        && (cp < 0xD800u32 || cp > 0xDFFFu32)
+        && (cp < 0xE000u32 || cp > 0xF8FFu32)
+        && cp <= 0x10FFFFu32
+}
+
+/// Converts a `terminal.Event.Key` payload into a `vt.KeyEvent`, returning `.None` for
+/// modifier-only or empty events.
+pub fn terminal_key_to_vt(
+    code: u32,
+    mods: u8,
+    kind: u8,
+    key: u32,
+    us_key: Option<u32>,
+) -> Option<vt.KeyEvent> {
+    if (code == 0u32 && key == 0u32) || is_modifier_pua(code) || is_modifier_pua(key) {
+        return .None
+    }
+    let action: vt.KeyAction = if kind == terminal.KEY_RELEASE {
+        .Release
+    } else if kind == terminal.KEY_REPEAT {
+        .Repeat
+    } else {
+        .Press
+    }
+    let vt_mods: vt.KeyMods = vt.KeyMods.from_ui_bits(mods)
+
+    let has_text: bool = kind != terminal.KEY_RELEASE
+        && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) == 0u8
+        && is_printable_scalar(code)
+    let text: str = if has_text { std.text.from_scalar(code) } else { "" }
+
+    if keypad_from_kitty_code(key) is .Some(kp) {
+        return .Some(vt.KeyEvent {
+            key: .Keypad(kp),
+            mods: vt_mods,
+            action,
+            text,
+            shifted_key: .None,
+            base_layout_key: us_key,
+        })
+    }
+
+    let primary: u32 = if kind == terminal.KEY_RELEASE && key != 0u32 { key } else { code }
+    if functional_key_from_code(primary) is .Some(fk) {
+        return .Some(vt.KeyEvent {
+            key: fk,
+            mods: vt_mods,
+            action,
+            text: "",
+            shifted_key: .None,
+            base_layout_key: us_key,
+        })
+    }
+    if key != 0u32 && functional_key_from_code(key) is .Some(fk) {
+        return .Some(vt.KeyEvent {
+            key: fk,
+            mods: vt_mods,
+            action,
+            text: "",
+            shifted_key: .None,
+            base_layout_key: us_key,
+        })
+    }
+
+    let cp: u32 = if key != 0u32 && key < 0xE000u32 { key } else { primary }
+    if cp == 0u32 || (cp >= 0xE000u32 && cp <= 0xF8FFu32) {
+        return .None
+    }
+    let shifted_key: Option<u32> = if (mods & terminal.MOD_SHIFT) != 0u8 && code != 0u32 && code != cp && is_printable_scalar(code) {
+        .Some(code)
+    } else {
+        .None
+    }
+    .Some(vt.KeyEvent {
+        key: .Char(cp),
+        mods: vt_mods,
+        action,
+        text,
+        shifted_key,
+        base_layout_key: us_key,
+    })
+}
+
+/// Encodes one outer `terminal.Event.Key` into `out` per the inner terminal's `modes` and `kitty` flags.
+/// When the inner terminal uses ConPTY `win32-input-mode` (`?9001h`) and the outer terminal does
+/// not deliver key-release events (`!outer_reports_releases`), appends a matching `KeyAction.Release`
+/// record after each `KeyAction.Press`/`Repeat` so `OpenConsole.exe` does not coalesce consecutive
+/// identical key-downs into an extra repeat (`pp` -> `ppp`).
+pub fn encode_terminal_key(
+    code: u32,
+    mods: u8,
+    kind: u8,
+    key: u32,
+    us_key: Option<u32>,
+    modes: vt.Modes,
+    kitty: vt.KittyFlags,
+    outer_reports_releases: bool,
+    mut out: std.bytes.Bytes,
+) {
+    if terminal_key_to_vt(code, mods, kind, key, us_key) is .Some(kev) {
+        let cfg: vt.KeyEncodeConfig = vt.KeyEncodeConfig {
+            modes,
+            kitty,
+            option_as_alt: .Both,
+        }
+        vt.encode_key_into(kev, cfg, mut out)
+        if modes.win32_input && !outer_reports_releases && !(kev.action is .Release) {
+            let rel: vt.KeyEvent = vt.KeyEvent {
+                key: kev.key,
+                mods: kev.mods,
+                action: .Release,
+                text: kev.text.clone(),
+                shifted_key: kev.shifted_key,
+                base_layout_key: kev.base_layout_key,
+            }
+            vt.encode_key_into(rel, cfg, mut out)
+        }
+    }
+}
+
+priv fn mouse_button_from_u8(b: u8) -> vt.MouseButton {
+    if b == 0u8 {
+        .Left
+    } else if b == 1u8 {
+        .Middle
+    } else if b == 2u8 {
+        .Right
+    } else if b >= 4u8 {
+        .Extra(b - 4u8)
+    } else {
+        .None
+    }
+}
+
+/// Encodes an outer `terminal.Event.Mouse` for the inner terminal (ignoring clicks on the status bar).
+pub fn encode_terminal_mouse(
+    kind: u8,
+    button: u8,
+    col: u32,
+    row: u32,
+    mods: u8,
+    sub_x: u8,
+    sub_y: u8,
+    inner_rows: u64,
+    form: terminal.InputForm,
+    modes: vt.Modes,
+    mut out: std.bytes.Bytes,
+) {
+    if row.to_u64() >= inner_rows || kind == terminal.MOUSE_LEAVE {
+        return
+    }
+    let (vbtn, vact): (vt.MouseButton, vt.MouseAction) = if kind == terminal.MOUSE_PRESS {
+        (mouse_button_from_u8(button), .Press)
+    } else if kind == terminal.MOUSE_RELEASE {
+        (mouse_button_from_u8(button), .Release)
+    } else if kind == terminal.MOUSE_DRAG {
+        (mouse_button_from_u8(button), .Move)
+    } else if kind == terminal.MOUSE_MOVE {
+        (.None, .Move)
+    } else if kind == terminal.MOUSE_SCROLL_UP {
+        (.WheelUp, .Press)
+    } else if kind == terminal.MOUSE_SCROLL_DOWN {
+        (.WheelDown, .Press)
+    } else if kind == terminal.MOUSE_SCROLL_LEFT {
+        (.WheelLeft, .Press)
+    } else if kind == terminal.MOUSE_SCROLL_RIGHT {
+        (.WheelRight, .Press)
+    } else {
+        return
+    }
+    let px_x: u32 = if form.w > 0u32 { col * form.w + (sub_x.to_u32() * form.w) / 256u32 } else { 0u32 }
+    let px_y: u32 = if form.h > 0u32 { row * form.h + (sub_y.to_u32() * form.h) / 256u32 } else { 0u32 }
+    let mev: vt.MouseEvent = vt.MouseEvent {
+        button: vbtn,
+        action: vact,
+        mods: vt.KeyMods.from_ui_bits(mods),
+        col: col.to_u64(),
+        row: row.to_u64(),
+        px_x,
+        px_y,
+    }
+    vt.encode_mouse_into(mev, modes, mut out)
+}
+
+priv fn is_ctrl_b_press(code: u32, mods: u8, kind: u8, key: u32) -> bool {
+    kind == terminal.KEY_PRESS && mods == terminal.MOD_CTRL && (code == 'b' || key == 'b')
+}
+
+/// Handles one decoded outer `terminal.Event`, appending inner PTY bytes to `out` and updating
+/// `prefix`. Returns `true` iff the user triggered `Ctrl+B` then `d` to quit.
+pub fn handle_terminal_event(
+    ev: terminal.Event,
+    rx: [u8],
+    inner_rows: u64,
+    form: terminal.InputForm,
+    modes: vt.Modes,
+    kitty: vt.KittyFlags,
+    mut prefix: PrefixState,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    match ev {
+        .Key { code, mods, kind, key, us_key } => {
+            if prefix.active {
+                if kind == terminal.KEY_RELEASE || is_modifier_pua(code) || is_modifier_pua(key) {
+                    return false
+                }
+                prefix.active = false
+                if mods == 0u8 && (code == 'd' || key == 'd') {
+                    return true
+                }
+                encode_terminal_key(code, mods, kind, key, us_key, modes, kitty, form.kitty_active, mut out)
+                false
+            } else if is_ctrl_b_press(code, mods, kind, key) {
+                prefix.active = true
+                false
+            } else {
+                encode_terminal_key(code, mods, kind, key, us_key, modes, kitty, form.kitty_active, mut out)
+                false
+            }
+        },
+        .Paste { span } => {
+            let off: u64 = span.off.to_u64()
+            let len: u64 = span.len.to_u64()
+            if off <= rx.len && len <= rx.len - off && len > 0u64 {
+                let text: str = std.text.from_utf8_lossy(rx[off..(off + len)])
+                vt.encode_paste_into(text, modes.bracketed_paste, mut out)
+            }
+            false
+        },
+        .Mouse { kind, button, col, row, mods, sub_x, sub_y } => {
+            encode_terminal_mouse(kind, button, col, row, mods, sub_x, sub_y, inner_rows, form, modes, mut out)
+            false
+        },
+        .Focus { gained } => {
+            vt.encode_focus_into(gained, modes, mut out)
+            false
+        },
+        _ => false,
+    }
+}

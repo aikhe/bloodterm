@@ -1,0 +1,210 @@
+/// Focused unit tests for `bmux`: VT-to-Grid rendering (colors, styles, wide characters, emoji,
+/// alt screen, cursor, status bar) and input/mouse/paste/focus/prefix encoding.
+namespace bmux
+
+test "vt screen to grid renders 16, 256, and RGB colors and SGR styles" {
+    let t: vt.Terminal = vt.Terminal.new(4u64, 40u64)
+    t.feed_str("\x1b[1;31mA\x1b[0;38;5;208;48;5;24mB\x1b[0;38;2;10;20;30;48;2;40;50;60;3;4:3;9mC\x1b[0m")
+    let g: terminal.Grid = terminal.new_grid(40u64, 5u64)
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    render_vt_to_grid(t, mut g, 4u64, true, mut scratch)
+    render_status_bar(mut g, 5u64, false)
+
+    assert terminal.verify_invariants(g)
+    assert terminal.cell_text(g, 0u64, 0u64) == "A"
+    let s0: terminal.Style = terminal.cell_style(g, 0u64, 0u64)
+    assert s0.fg == terminal.ansi(1u8)
+    assert terminal.attr_has(s0.attr, terminal.ATTR_BOLD)
+
+    assert terminal.cell_text(g, 1u64, 0u64) == "B"
+    let s1: terminal.Style = terminal.cell_style(g, 1u64, 0u64)
+    assert s1.fg == terminal.palette(208u8)
+    assert s1.bg == terminal.palette(24u8)
+
+    assert terminal.cell_text(g, 2u64, 0u64) == "C"
+    let s2: terminal.Style = terminal.cell_style(g, 2u64, 0u64)
+    assert s2.fg == terminal.rgb(10u8, 20u8, 30u8)
+    assert s2.bg == terminal.rgb(40u8, 50u8, 60u8)
+    assert terminal.attr_has(s2.attr, terminal.ATTR_ITALIC)
+    assert terminal.attr_has(s2.attr, terminal.ATTR_UNDERCURL)
+    assert terminal.attr_has(s2.attr, terminal.ATTR_STRIKE)
+
+    // Bottom status row carries "bmux" with reverse attribute.
+    assert terminal.cell_text(g, 0u64, 4u64) == "b"
+    assert terminal.cell_text(g, 1u64, 4u64) == "m"
+    assert terminal.cell_text(g, 2u64, 4u64) == "u"
+    assert terminal.cell_text(g, 3u64, 4u64) == "x"
+    assert terminal.attr_has(terminal.cell_style(g, 0u64, 4u64).attr, terminal.ATTR_REVERSE)
+}
+
+test "vt screen to grid preserves wide CJK, ZWJ emoji, and cursor state" {
+    let t: vt.Terminal = vt.Terminal.new(3u64, 20u64)
+    // CJK wide char (2 cols) + ZWJ family emoji (2 cols) + ASCII 'Z'
+    t.feed_str("中👨\u{200d}👩\u{200d}👧Z\x1b[2;5H\x1b[5 q")
+    let g: terminal.Grid = terminal.new_grid(20u64, 4u64)
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    render_vt_to_grid(t, mut g, 3u64, true, mut scratch)
+
+    assert terminal.verify_invariants(g)
+    assert terminal.cell_text(g, 0u64, 0u64) == "中"
+    assert terminal.cell_width(g, 0u64, 0u64) == 2u8
+    assert terminal.cell_width(g, 1u64, 0u64) == 0u8
+    assert terminal.cell_text(g, 2u64, 0u64) == "👨\u{200d}👩\u{200d}👧"
+    assert terminal.cell_width(g, 2u64, 0u64) == 2u8
+    assert terminal.cell_width(g, 3u64, 0u64) == 0u8
+    assert terminal.cell_text(g, 4u64, 0u64) == "Z"
+    assert terminal.cell_width(g, 4u64, 0u64) == 1u8
+
+    // Cursor position (0-based row 1, col 4) and DECSCUSR blinking bar.
+    assert g.cursor_visible
+    assert g.cursor_row == 1u64
+    assert g.cursor_col == 4u64
+    let cur: vt.Cursor = t.cursor()
+    assert vt_cursor_shape_to_terminal(cur.shape, cur.blink) == terminal.CursorShape.BarBlink
+
+    // Hiding cursor via DECTCEM (?25l) hides it on the grid.
+    t.feed_str("\x1b[?25l")
+    render_vt_to_grid(t, mut g, 3u64, false, mut scratch)
+    assert !g.cursor_visible
+}
+
+test "vt screen to grid handles alternate screen switch cleanly" {
+    let t: vt.Terminal = vt.Terminal.new(2u64, 10u64)
+    t.feed_str("primary")
+    let g: terminal.Grid = terminal.new_grid(10u64, 3u64)
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    render_vt_to_grid(t, mut g, 2u64, true, mut scratch)
+    t.clear_dirty()
+    assert terminal.cell_text(g, 0u64, 0u64) == "p"
+
+    t.feed_str("\x1b[?1049h\x1b[Halt")
+    render_vt_to_grid(t, mut g, 2u64, true, mut scratch)
+    t.clear_dirty()
+    assert terminal.cell_text(g, 0u64, 0u64) == "a"
+    assert terminal.cell_text(g, 3u64, 0u64) == " "
+
+    t.feed_str("\x1b[?1049l")
+    render_vt_to_grid(t, mut g, 2u64, true, mut scratch)
+    assert terminal.cell_text(g, 0u64, 0u64) == "p"
+}
+
+test "key encoding covers Ctrl+C, Alt, arrows, app cursor, and Kitty mode" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let modes: vt.Modes = vt.Modes.default()
+    let no_kitty: vt.KittyFlags = vt.KittyFlags.empty()
+
+    // Ctrl+C -> 0x03
+    encode_terminal_key('c', terminal.MOD_CTRL, terminal.KEY_PRESS, 'c', .None, modes, no_kitty, false, mut out)
+    assert out.view_of().len == 1u64 && out.byte(0u64) == 3u8
+
+    // Alt+x -> ESC x
+    out.clear()
+    encode_terminal_key('x', terminal.MOD_ALT, terminal.KEY_PRESS, 'x', .None, modes, no_kitty, false, mut out)
+    assert (out.to_str() ?? "") == "\x1bx"
+
+    // Up arrow: normal CSI A vs app_cursor SS3 A
+    out.clear()
+    encode_terminal_key(terminal.KEY_UP, 0u8, terminal.KEY_PRESS, terminal.KEY_UP, .None, modes, no_kitty, false, mut out)
+    assert (out.to_str() ?? "") == "\x1b[A"
+
+    let app_modes: vt.Modes = modes
+    app_modes.app_cursor = true
+    out.clear()
+    encode_terminal_key(terminal.KEY_UP, 0u8, terminal.KEY_PRESS, terminal.KEY_UP, .None, app_modes, no_kitty, false, mut out)
+    assert (out.to_str() ?? "") == "\x1bOA"
+
+    // Kitty disambiguate + event_types: Ctrl+C press -> CSI 99 ; 5 u
+    out.clear()
+    let kitty: vt.KittyFlags = vt.KittyFlags.from_bits(vt.KITTY_DISAMBIGUATE | vt.KITTY_EVENT_TYPES)
+    encode_terminal_key('c', terminal.MOD_CTRL, terminal.KEY_PRESS, 'c', .None, modes, kitty, true, mut out)
+    assert (out.to_str() ?? "") == "\x1b[99;5u"
+
+    // Win32 input mode without outer key-release reports synthesizes paired key-down + key-up.
+    out.clear()
+    let w32_modes: vt.Modes = modes
+    w32_modes.win32_input = true
+    encode_terminal_key('p', 0u8, terminal.KEY_PRESS, 'p', .None, w32_modes, no_kitty, false, mut out)
+    assert (out.to_str() ?? "") == "\x1b[80;25;112;1;0;1_\x1b[80;25;112;0;0;1_"
+}
+
+test "Ctrl+B prefix handles quit, literal Ctrl+B passthrough, and ignores key releases" {
+    let prefix: PrefixState = PrefixState {}
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let modes: vt.Modes = vt.Modes.default()
+    let form: terminal.InputForm = terminal.InputForm {}
+    let no_kitty: vt.KittyFlags = vt.KittyFlags.empty()
+
+    // Ctrl+B activates prefix without sending bytes.
+    let q1: bool = handle_terminal_event(
+        .Key { code: 'b', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS, key: 'b' },
+        b"", 10u64, form, modes, no_kitty, mut prefix, mut out,
+    )
+    assert !q1 && prefix.active && out.len() == 0u64
+
+    // Release of 'b' must not cancel prefix.
+    let q2: bool = handle_terminal_event(
+        .Key { code: 'b', mods: terminal.MOD_CTRL, kind: terminal.KEY_RELEASE, key: 'b' },
+        b"", 10u64, form, modes, no_kitty, mut prefix, mut out,
+    )
+    assert !q2 && prefix.active
+
+    // 'd' quits.
+    let q3: bool = handle_terminal_event(
+        .Key { code: 'd', mods: 0u8, kind: terminal.KEY_PRESS, key: 'd' },
+        b"", 10u64, form, modes, no_kitty, mut prefix, mut out,
+    )
+    assert q3 && !prefix.active
+
+    // Ctrl+B then Ctrl+B sends literal 0x02.
+    let _ = handle_terminal_event(
+        .Key { code: 'b', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS, key: 'b' },
+        b"", 10u64, form, modes, no_kitty, mut prefix, mut out,
+    )
+    let q4: bool = handle_terminal_event(
+        .Key { code: 'b', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS, key: 'b' },
+        b"", 10u64, form, modes, no_kitty, mut prefix, mut out,
+    )
+    assert !q4 && !prefix.active && out.len() == 1u64 && out.byte(0u64) == 2u8
+}
+
+test "paste, mouse (with status-row clipping), and focus encode per vt modes" {
+    let prefix: PrefixState = PrefixState {}
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let form: terminal.InputForm = terminal.InputForm {}
+    let no_kitty: vt.KittyFlags = vt.KittyFlags.empty()
+
+    let modes: vt.Modes = vt.Modes.default()
+    modes.bracketed_paste = true
+    modes.focus_events = true
+    modes.set_mouse_tracking_bit(1000u64, true)
+    modes.set_mouse_encoding_bit(1006u64, true)
+
+    let rx: [u8] = b"hello world"
+    let _ = handle_terminal_event(
+        .Paste { span: std.bytes.Span { off: 0u32, len: 11u32 } },
+        rx, 10u64, form, modes, no_kitty, mut prefix, mut out,
+    )
+    assert (out.to_str() ?? "") == "\x1b[200~hello world\x1b[201~"
+
+    // Mouse click inside inner pane (row 2, col 4 -> 1-based col 5, row 3)
+    out.clear()
+    let _ = handle_terminal_event(
+        .Mouse { kind: terminal.MOUSE_PRESS, button: 0u8, col: 4u32, row: 2u32, mods: 0u8 },
+        b"", 10u64, form, modes, no_kitty, mut prefix, mut out,
+    )
+    assert (out.to_str() ?? "") == "\x1b[<0;5;3M"
+
+    // Mouse click on bottom status row (row 10 >= inner_rows 10) is ignored.
+    out.clear()
+    let _ = handle_terminal_event(
+        .Mouse { kind: terminal.MOUSE_PRESS, button: 0u8, col: 4u32, row: 10u32, mods: 0u8 },
+        b"", 10u64, form, modes, no_kitty, mut prefix, mut out,
+    )
+    assert out.len() == 0u64
+
+    // Focus gained/lost
+    out.clear()
+    let _ = handle_terminal_event(.Focus { gained: true }, b"", 10u64, form, modes, no_kitty, mut prefix, mut out)
+    let _ = handle_terminal_event(.Focus { gained: false }, b"", 10u64, form, modes, no_kitty, mut prefix, mut out)
+    assert (out.to_str() ?? "") == "\x1b[I\x1b[O"
+}

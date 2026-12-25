@@ -1,5 +1,5 @@
 Workspace {
-    members: [".", "pkg/desktop", "pkg/pipe", "bench/session_client"]
+    members: [".", "pkg/desktop", "pkg/pipe", "bench/session_client", "apps/bmux"]
     toolchain: "0.0.21"
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }

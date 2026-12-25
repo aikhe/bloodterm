@@ -1,0 +1,656 @@
+/// Entry point and main event loop for `bmux`: runs one shell inside `pty` + `vt` and draws
+/// incremental diffs to the outer terminal via `terminal.Host` / `terminal.Screen` / `terminal.WakeChannel`.
+namespace bmux
+
+/// Win32 reader-thread and child-exit helpers implemented in `console_win.c`.
+priv shareable extern service BmuxWinSys {
+    @target(os = "windows")
+    priv fn dup_cur_thread() -> u64 = "bmux_win_dup_cur_thread";
+    @target(os = "windows")
+    priv fn cancel_io(thread_h: u64) -> i32 = "bmux_win_cancel_io";
+    @target(os = "windows")
+    priv fn read_pipe(pipe_h: u64, @ptr mut buf: [u8], len: u64) -> i64 = "bmux_win_read_pipe";
+    @target(os = "windows")
+    priv fn create_event() -> u64 = "bmux_win_create_event";
+    @target(os = "windows")
+    priv fn set_event(ev: u64) = "bmux_win_set_event";
+    @target(os = "windows")
+    priv fn wait_pid_or_event(pid: u32, stop_ev: u64) -> i32 = "bmux_win_wait_pid_or_event";
+    @target(os = "windows")
+    priv fn close_handle(h: u64) = "bmux_win_close_handle";
+}
+
+priv const RX_BACKPRESSURE_CAP: u64 = 2_097_152u64
+priv const BURST_FRAME_PACE_NS: u64 = 4_000_000u64
+priv const INTERACTIVE_PACE_NS: u64 = 2_000_000u64
+priv const RECENT_INPUT_WINDOW_NS: u64 = 100_000_000u64
+priv const POST_EXIT_DRAIN_NS: u64 = 50_000_000u64
+priv const SCROLLBACK_LINES: u64 = 2000u64
+
+pub struct CliArgs {
+    pub program: str,
+    pub args: Vec<str>,
+    pub show_help: bool = false,
+}
+
+/// Parses `bmux [--cmd <program> [args...]]`. Defaults to `powershell.exe` on Windows and
+/// `$SHELL` (or `/bin/sh`) elsewhere.
+pub fn parse_cli(raw: [str], is_windows: bool, env_shell: Option<str>) -> Result<CliArgs, str> {
+    let program: str = ""
+    let args: Vec<str> = Vec.new<str>()
+    if raw.len > 0u64 {
+        let a: str = raw[0u64]
+        if a == "-h" || a == "--help" {
+            return .Ok(CliArgs { program: "", args, show_help: true })
+        } else if a == "--cmd" || a == "--" {
+            if a == "--cmd" && raw.len < 2u64 {
+                return .Err("--cmd requires a program")
+            }
+            if raw.len >= 2u64 {
+                program = raw[1u64].clone()
+                for j in 2u64..raw.len { args.push(raw[j].clone()) }
+            }
+        } else {
+            return .Err("unknown argument: $a")
+        }
+    }
+    if program.is_empty() {
+        program = if is_windows {
+            "powershell.exe"
+        } else if env_shell is .Some(sh) && sh.len > 0u64 {
+            sh.clone()
+        } else {
+            "/bin/sh"
+        }
+    }
+    .Ok(CliArgs { program, args, show_help: false })
+}
+
+priv fn inner_dims(outer_cols: u16, outer_rows: u16) -> (u16, u16) {
+    (if outer_cols > 0u16 { outer_cols } else { 80u16 },
+     if outer_rows > 1u16 { outer_rows - 1u16 } else { 1u16 })
+}
+
+priv fn inner_pixel_size(ws: terminal.Winsize, inner_rows: u16) -> Option<vt.PixelSize> {
+    if ws.ws_xpixel > 0u16 && ws.ws_ypixel > 0u16 && ws.ws_row > 0u16 {
+        .Some(vt.PixelSize.new(ws.ws_xpixel.to_u32(), (ws.ws_ypixel.to_u32() * inner_rows.to_u32()) / ws.ws_row.to_u32()))
+    } else {
+        .None
+    }
+}
+
+priv fn pty_winsize(cols: u16, rows: u16, px: Option<vt.PixelSize>) -> pty.WinSize {
+    pty.WinSize {
+        rows,
+        cols,
+        xpixel: match px { .Some(p) => p.width.to_u16(), .None => 0u16 },
+        ypixel: match px { .Some(p) => p.height.to_u16(), .None => 0u16 },
+    }
+}
+
+priv struct WinRxState {
+    buf: std.bytes.Bytes,
+    wake_pending: bool = false,
+    eof: bool = false,
+    child_exited: bool = false,
+    pause_req: bool = false,
+    paused: bool = false,
+    stop_req: bool = false,
+    reader_done: bool = false,
+}
+
+priv fn win_reader_worker(
+    pipe_h: u64,
+    waker: terminal.Waker,
+    move shared: std.sync.Shared<std.sync.Mutex<Vec<WinRxState>>>,
+    move thread_h_atom: std.sync.Shared<std.sync.Atomic<u64>>,
+    paused_wf: std.sync.WaitFlag,
+    resume_wf: std.sync.WaitFlag,
+    drained_wf: std.sync.WaitFlag,
+) needs { BmuxWinSys, terminal.TermWakeSys } {
+    let th: u64 = if std.os.target() is .Windows { BmuxWinSys.dup_cur_thread() } else { 0u64 }
+    thread_h_atom.with(|a: std.sync.Atomic<u64>| -> () { a.store(th, std.sync.Ordering.Release) })
+    paused_wf.notify_all()
+    defer {
+        std.sync.Shared.with_mutex<Vec<WinRxState>, ()>(shared, |mut st: Vec<WinRxState>| {
+            st[0u64].reader_done = true
+            st[0u64].paused = true
+        })
+        paused_wf.notify_all()
+        let _ = waker.wake()
+        std.sync.Shared.release_mutex<Vec<WinRxState>>(move shared)
+        std.sync.Shared.release_atomic<u64>(move thread_h_atom)
+    }
+    if !(std.os.target() is .Windows) || pipe_h == 0u64 { return }
+
+    let chunk: [u8; 65536] = [0u8; 65536]
+    loop {
+        let (stop, pause, full): (bool, bool, bool) = std.sync.Shared.with_mutex<Vec<WinRxState>, (bool, bool, bool)>(
+            shared,
+            |mut st: Vec<WinRxState>| {
+                if st[0u64].stop_req { (true, false, false) }
+                else if st[0u64].pause_req { st[0u64].paused = true; (false, true, false) }
+                else { st[0u64].paused = false; (false, false, st[0u64].buf.len() >= RX_BACKPRESSURE_CAP) }
+            },
+        )
+        if stop { break }
+        if pause { paused_wf.notify_all(); let _ = resume_wf.wait_timeout(5_000_000u64); continue }
+        if full { let _ = drained_wf.wait_timeout(5_000_000u64); continue }
+
+        let got: i64 = BmuxWinSys.read_pipe(pipe_h, mut chunk, 65536u64)
+        if got == -2i64 { continue } // Cancelled by main thread to pause for write or shutdown.
+        let need_wake: bool = std.sync.Shared.with_mutex<Vec<WinRxState>, bool>(shared, |mut st: Vec<WinRxState>| {
+            if got > 0i64 { st[0u64].buf.push_bytes(chunk[0u64..got.to_u64()]) } else { st[0u64].eof = true }
+            if !st[0u64].wake_pending { st[0u64].wake_pending = true; true } else { false }
+        })
+        if need_wake { let _ = waker.wake() }
+        if got <= 0i64 { break }
+    }
+}
+
+priv fn win_exit_watcher(
+    pid: u32,
+    stop_ev: u64,
+    waker: terminal.Waker,
+    move shared: std.sync.Shared<std.sync.Mutex<Vec<WinRxState>>>,
+) needs { BmuxWinSys, terminal.TermWakeSys } {
+    defer { std.sync.Shared.release_mutex<Vec<WinRxState>>(move shared) }
+    if (std.os.target() is .Windows) && BmuxWinSys.wait_pid_or_event(pid, stop_ev) != 0i32 {
+        std.sync.Shared.with_mutex<Vec<WinRxState>, ()>(shared, |mut st: Vec<WinRxState>| {
+            st[0u64].child_exited = true
+            st[0u64].wake_pending = true
+        })
+        let _ = waker.wake()
+    }
+}
+
+priv struct LoopCtx {
+    rev: u64 = 1u64,
+    prefix: PrefixState = PrefixState {},
+    prev_prefix: bool = false,
+    prev_screen: vt.ActiveScreen = .Primary,
+    prev_reverse_video: bool = false,
+    prev_cursor_shape: terminal.CursorShape = .Block,
+    last_title: str = "",
+    outer_cols: u16,
+    outer_rows: u16,
+    inner_cols: u16,
+    inner_rows: u16,
+    force_render: bool = true,
+    status_dirty: bool = true,
+    has_unrendered: bool = true,
+    last_frame_ns: u64 = 0u64,
+    last_input_ns: u64 = 0u64,
+    quit_requested: bool = false,
+    vt_events: Vec<vt.Event> = Vec.new<vt.Event>(),
+    render_scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64),
+    title_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64),
+    tx_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64),
+    feed_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64),
+}
+
+priv fn sync_resize(
+    mut ctx: LoopCtx,
+    ws: terminal.Winsize,
+    mut screen: terminal.Screen,
+    mut term: vt.Terminal,
+    mut child: pty.Pty,
+) needs { pty.PtySys } {
+    if screen.cols == ctx.outer_cols && screen.rows == ctx.outer_rows { return }
+    ctx.outer_cols = screen.cols
+    ctx.outer_rows = screen.rows
+    let (ic, ir) = inner_dims(screen.cols, screen.rows)
+    ctx.inner_cols = ic
+    ctx.inner_rows = ir
+    let px: Option<vt.PixelSize> = inner_pixel_size(ws, ir)
+    term.resize_with_pixels(vt.GridSize.new(ir.to_u64(), ic.to_u64()), px)
+    let _ = try { child.resize(pty_winsize(ic, ir, px))?; true } catch { std.sys.IoError { .. } => false }
+    ctx.force_render = true
+    ctx.status_dirty = true
+    ctx.has_unrendered = true
+}
+
+/// Feeds `ctx.feed_buf` into `term`, forwards `vt.Event.Reply` into `ctx.tx_buf`, tracks titles,
+/// and clears `ctx.feed_buf` without reallocating.
+priv fn feed_buffered_pty(mut ctx: LoopCtx, mut term: vt.Terminal) {
+    if ctx.feed_buf.len() == 0u64 { return }
+    let b: std.bytes.Bytes = std.mem.replace(mut ctx.feed_buf, std.bytes.Bytes.new())
+    term.feed(b.view_of())
+    ctx.feed_buf = move b
+    ctx.feed_buf.clear()
+    ctx.has_unrendered = true
+    term.drain_events(mut ctx.vt_events)
+    for i in 0u64..ctx.vt_events.len() {
+        match ctx.vt_events[i] {
+            .Reply(rep) => if rep.len() > 0u64 { ctx.tx_buf.push_bytes(rep.view_of()) },
+            .Title(t) => if t != ctx.last_title {
+                ctx.last_title = t.clone()
+                ctx.title_buf.clear()
+                terminal.write_title(mut ctx.title_buf, t)
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn present_frame(
+    mut ctx: LoopCtx,
+    mut host: terminal.Host,
+    mut screen: terminal.Screen,
+    mut term: vt.Terminal,
+    now_ns: u64,
+) -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if ctx.has_unrendered {
+        let force: bool = ctx.force_render
+            || term.modes.screen != ctx.prev_screen
+            || term.modes.reverse_video != ctx.prev_reverse_video
+        render_vt_to_grid(term, mut screen.grid, ctx.inner_rows.to_u64(), force, mut ctx.render_scratch)
+        if ctx.status_dirty || ctx.prefix.active != ctx.prev_prefix {
+            render_status_bar(mut screen.grid, ctx.outer_rows.to_u64(), ctx.prefix.active)
+            ctx.status_dirty = false
+            ctx.prev_prefix = ctx.prefix.active
+        }
+        term.clear_dirty()
+        ctx.prev_screen = term.modes.screen
+        ctx.prev_reverse_video = term.modes.reverse_video
+        ctx.force_render = false
+        ctx.has_unrendered = false
+        ctx.rev += 1u64
+        ctx.last_frame_ns = now_ns
+    }
+    // Work around a WezTerm + pkg/terminal bug: pkg/terminal enables REP (CSI n b) on XTVERSION=WezTerm,
+    // and REP reaching the bottom-right corner scrolls WezTerm up by 1 row, desyncing the diff encoder.
+    if std.os.target() is .Windows {
+        screen.enc.rep = false
+    }
+    let frame_bytes: u64 = screen.present(ctx.rev)
+    if !host.show(mut screen, frame_bytes) { return false }
+    let cur: vt.Cursor = term.cursor()
+    let want_shape: terminal.CursorShape = vt_cursor_shape_to_terminal(cur.shape, cur.blink)
+    if want_shape != ctx.prev_cursor_shape {
+        ctx.prev_cursor_shape = want_shape
+        if !host.set_cursor_shape(want_shape) { return false }
+    }
+    if ctx.title_buf.len() > 0u64 {
+        let ok: bool = host.write(ctx.title_buf.view_of())
+        ctx.title_buf.clear()
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn drain_outer_input(
+    mut ctx: LoopCtx,
+    mut host: terminal.Host,
+    mut screen: terminal.Screen,
+    mut term: vt.Terminal,
+    mut child: pty.Pty,
+    in_buf: [u8],
+    is_report: bool,
+    now_ns: u64,
+) needs { pty.PtySys } {
+    if is_report { screen.keys_from_host(host) } else { screen.keys_from_start() }
+    let first: bool = true
+    loop {
+        let slice: [u8] = if first { in_buf } else { b"" }
+        first = false
+        let ev: terminal.Event = screen.read_event_at(slice, now_ns)
+        if ev is terminal.Event.None { break }
+        if ev is terminal.Event.Resize { .. } {
+            sync_resize(mut ctx, terminal.winsize_cells(screen.cols, screen.rows), mut screen, mut term, mut child)
+            continue
+        }
+        if ev is terminal.Event.Key { .. } || ev is terminal.Event.Paste { .. } {
+            ctx.last_input_ns = now_ns
+        }
+        if handle_terminal_event(
+            ev, screen.rx.view_of(), ctx.inner_rows.to_u64(), screen.keys.form,
+            term.modes, term.kitty_flags(), mut ctx.prefix, mut ctx.tx_buf,
+        ) {
+            ctx.quit_requested = true
+            break
+        }
+    }
+    if ctx.prefix.active != ctx.prev_prefix {
+        ctx.status_dirty = true
+        ctx.has_unrendered = true
+    }
+}
+
+/// Waits on `wch` until `extra_dl` (or `screen.esc_due`), then handles outer resize, input, and
+/// expired escape timers. Returns `ready` bitmask (or `< 0` on error/EOF).
+priv fn wait_and_handle_outer(
+    mut ctx: LoopCtx,
+    mut host: terminal.Host,
+    mut screen: terminal.Screen,
+    mut wch: terminal.WakeChannel,
+    mut term: vt.Terminal,
+    mut child: pty.Pty,
+    extra_fd: i32,
+    extra_dl: u64,
+    mut in_buf: [u8],
+) -> i32 needs { terminal.HostSys, terminal.TermWakeCtlSys, pty.PtySys, std.os.Libc, std.os.ExitCleanup } {
+    let dl: u64 = screen.wait_deadline(extra_dl)
+    host.sync_input_deadline(screen.esc_due)
+    let wait_ns: i64 = if dl == 0u64 {
+        -1i64
+    } else {
+        let cur: u64 = host.now()
+        if cur >= dl { 0i64 } else { (dl - cur).to_i64() }
+    }
+    let ready: i32 = wch.wait_host(mut host, extra_fd, wait_ns)
+    if ready < 0i32 { return ready }
+    let now: u64 = host.now()
+    if (ready & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED)) != 0i32 {
+        let ws: terminal.Winsize = host.size()
+        screen.fit(ws.ws_col, ws.ws_row)
+        sync_resize(mut ctx, ws, mut screen, mut term, mut child)
+    }
+    if (ready & terminal.WAIT_INPUT) != 0i32 {
+        let got: i64 = host.read(if now == 0u64 { 1u64 } else { now }, mut in_buf)
+        if got < 0i64 && got != terminal.HOST_READ_SHORT_BUF { return -1i32 }
+        if got > 0i64 {
+            drain_outer_input(mut ctx, mut host, mut screen, mut term, mut child, in_buf[0u64..got.to_u64()], host.last_read_was_report(), now)
+        }
+    } else if screen.esc_due != 0u64 && now >= screen.esc_due {
+        drain_outer_input(mut ctx, mut host, mut screen, mut term, mut child, b"", false, now)
+    }
+    ready
+}
+
+priv fn win_take_rx(
+    shared: view std.sync.Shared<std.sync.Mutex<Vec<WinRxState>>>,
+    mut dst: std.bytes.Bytes,
+) -> (bool, bool, bool) {
+    dst.clear()
+    std.sync.Shared.with_mutex<Vec<WinRxState>, (bool, bool, bool)>(shared, |mut st: Vec<WinRxState>| {
+        let was_full: bool = st[0u64].buf.len() >= RX_BACKPRESSURE_CAP
+        if st[0u64].buf.len() > 0u64 { dst = std.mem.replace(mut st[0u64].buf, move dst) }
+        st[0u64].wake_pending = false
+        (st[0u64].eof, st[0u64].child_exited, was_full)
+    })
+}
+
+/// Pauses the Windows reader thread around `pty.write_all` (which internally calls
+/// `win_drain_pending(h_out_r)`), preserving exact output order and resuming afterward.
+priv fn win_write_pty_serialized(
+    mut ctx: LoopCtx,
+    mut child: pty.Pty,
+    mut term: vt.Terminal,
+    shared: view std.sync.Shared<std.sync.Mutex<Vec<WinRxState>>>,
+    thread_h: u64,
+    paused_wf: std.sync.WaitFlag,
+    resume_wf: std.sync.WaitFlag,
+    drained_wf: std.sync.WaitFlag,
+) needs { BmuxWinSys, pty.PtySys, std.os.Libc } {
+    if ctx.tx_buf.len() == 0u64 { return }
+    std.sync.Shared.with_mutex<Vec<WinRxState>, ()>(shared, |mut st: Vec<WinRxState>| { st[0u64].pause_req = true })
+    drained_wf.notify_all()
+    loop {
+        let ready: bool = std.sync.Shared.with_mutex<Vec<WinRxState>, bool>(shared, |mut st: Vec<WinRxState>| {
+            st[0u64].paused || st[0u64].reader_done
+        })
+        if ready { break }
+        if (std.os.target() is .Windows) && thread_h != 0u64 { let _ = BmuxWinSys.cancel_io(thread_h) }
+        let _ = paused_wf.wait_timeout(1_000_000u64)
+    }
+
+    let (_eof, _ex, was_full) = win_take_rx(shared, mut ctx.feed_buf)
+    if was_full { drained_wf.notify_all() }
+    feed_buffered_pty(mut ctx, mut term)
+
+    let out_bytes: std.bytes.Bytes = std.mem.replace(mut ctx.tx_buf, std.bytes.Bytes.with_capacity(256u64))
+    let _ = try { child.write_all(out_bytes.view_of())?; true } catch { std.sys.IoError { .. } => false }
+
+    ctx.feed_buf.clear()
+    loop {
+        let got: u64 = try { child.read_within(mut ctx.feed_buf, std.time.nanos(0u64))? } catch { std.sys.IoError { .. } => 0u64 }
+        if got == 0u64 { break }
+    }
+    feed_buffered_pty(mut ctx, mut term)
+
+    std.sync.Shared.with_mutex<Vec<WinRxState>, ()>(shared, |mut st: Vec<WinRxState>| {
+        st[0u64].pause_req = false
+        st[0u64].paused = false
+    })
+    resume_wf.notify_all()
+}
+
+priv fn run_windows_loop(
+    mut host: terminal.Host,
+    mut screen: terminal.Screen,
+    mut wch: terminal.WakeChannel,
+    mut child: pty.Pty,
+    mut term: vt.Terminal,
+    mut ctx: LoopCtx,
+) -> bool
+    needs { BmuxWinSys, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, pty.PtySys, std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks }
+{
+    let pipe_h: u64 = child.wait_handle().as_windows_handle() ?? 0u64
+    let child_pid: u32 = child.process_id().raw()
+    let stop_ev: u64 = if std.os.target() is .Windows { BmuxWinSys.create_event() } else { 0u64 }
+    let init_vec: Vec<WinRxState> = Vec.with_capacity<WinRxState>(1u64)
+    init_vec.push(WinRxState { buf: std.bytes.Bytes.with_capacity(65536u64) })
+    let shared: std.sync.Shared<std.sync.Mutex<Vec<WinRxState>>> = std.sync.Shared.new_mutex<Vec<WinRxState>>(move init_vec)
+    let thread_h_atom: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    let paused_wf: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    let resume_wf: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    let drained_wf: std.sync.WaitFlag = std.sync.WaitFlag.new()
+    let waker: terminal.Waker = wch.waker()
+    let user_detached: bool = false
+    let reader_thread_h: u64 = 0u64
+
+    scope {
+        let reader_task = fork {
+            let rs = shared.share()
+            let rth = thread_h_atom.share()
+            win_reader_worker(pipe_h, waker, move rs, move rth, paused_wf, resume_wf, drained_wf)
+        }
+        let watcher_task = fork {
+            let ws = shared.share()
+            win_exit_watcher(child_pid, stop_ev, waker, move ws)
+        }
+
+        loop (tries: u64 = 0u64) {
+            reader_thread_h = thread_h_atom.with(|a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Acquire) })
+            if reader_thread_h != 0u64 || tries >= 50u64 { break }
+            let _ = paused_wf.wait_timeout(1_000_000u64)
+            continue(tries + 1u64)
+        }
+
+        let in_buf: [u8; 4096] = [0u8; 4096]
+        let exit_seen_ns: u64 = 0u64
+        let _ = present_frame(mut ctx, mut host, mut screen, mut term, host.now())
+
+        loop {
+            let now: u64 = host.now()
+            let (eof, child_exited, was_full) = win_take_rx(shared, mut ctx.feed_buf)
+            if was_full { drained_wf.notify_all() }
+            if ctx.feed_buf.len() > 0u64 {
+                feed_buffered_pty(mut ctx, mut term)
+                if exit_seen_ns != 0u64 { exit_seen_ns = now }
+            }
+            if ctx.tx_buf.len() > 0u64 {
+                win_write_pty_serialized(mut ctx, mut child, mut term, shared, reader_thread_h, paused_wf, resume_wf, drained_wf)
+            }
+
+            let more_rx: bool = std.sync.Shared.with_mutex<Vec<WinRxState>, bool>(shared, |mut st: Vec<WinRxState>| {
+                st[0u64].buf.len() > 0u64
+            })
+            let now2: u64 = host.now()
+            let pace_ns: u64 = if ctx.last_input_ns != 0u64 && now2 >= ctx.last_input_ns && (now2 - ctx.last_input_ns) < RECENT_INPUT_WINDOW_NS {
+                INTERACTIVE_PACE_NS
+            } else {
+                BURST_FRAME_PACE_NS
+            }
+            if ctx.has_unrendered && (!more_rx || ctx.last_frame_ns == 0u64 || now2 >= ctx.last_frame_ns + pace_ns) {
+                if !present_frame(mut ctx, mut host, mut screen, mut term, now2) { break }
+            } else if !more_rx {
+                if !host.show(mut screen, 0u64) { break }
+            }
+
+            if ctx.quit_requested { user_detached = true; break }
+            if eof { break }
+            if child_exited {
+                if exit_seen_ns == 0u64 { exit_seen_ns = now2 }
+                else if now2 >= exit_seen_ns + POST_EXIT_DRAIN_NS && !more_rx { break }
+            }
+            if more_rx { continue }
+
+            let extra_dl: u64 = if exit_seen_ns != 0u64 { exit_seen_ns + POST_EXIT_DRAIN_NS } else { 0u64 }
+            if wait_and_handle_outer(mut ctx, mut host, mut screen, mut wch, mut term, mut child, -1i32, extra_dl, mut in_buf) < 0i32 {
+                break
+            }
+        }
+
+        std.sync.Shared.with_mutex<Vec<WinRxState>, ()>(shared, |mut st: Vec<WinRxState>| {
+            st[0u64].stop_req = true
+            st[0u64].pause_req = false
+        })
+        if (std.os.target() is .Windows) && stop_ev != 0u64 { BmuxWinSys.set_event(stop_ev) }
+        resume_wf.notify_all()
+        drained_wf.notify_all()
+        loop {
+            let done: bool = std.sync.Shared.with_mutex<Vec<WinRxState>, bool>(shared, |mut st: Vec<WinRxState>| { st[0u64].reader_done })
+            if done { break }
+            if (std.os.target() is .Windows) && reader_thread_h != 0u64 { let _ = BmuxWinSys.cancel_io(reader_thread_h) }
+            let _ = paused_wf.wait_timeout(1_000_000u64)
+        }
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move reader_task)
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move watcher_task)
+    }
+
+    if std.os.target() is .Windows {
+        if reader_thread_h != 0u64 { BmuxWinSys.close_handle(reader_thread_h) }
+        if stop_ev != 0u64 { BmuxWinSys.close_handle(stop_ev) }
+    }
+    std.sync.Shared.release_mutex<Vec<WinRxState>>(move shared)
+    std.sync.Shared.release_atomic<u64>(move thread_h_atom)
+    std.sync.WaitFlag.close(move paused_wf)
+    std.sync.WaitFlag.close(move resume_wf)
+    std.sync.WaitFlag.close(move drained_wf)
+    user_detached
+}
+
+priv fn run_posix_loop(
+    mut host: terminal.Host,
+    mut screen: terminal.Screen,
+    mut wch: terminal.WakeChannel,
+    mut child: pty.Pty,
+    mut term: vt.Terminal,
+    mut ctx: LoopCtx,
+) -> bool needs { terminal.HostSys, terminal.TermWakeCtlSys, pty.PtySys, std.os.Libc, std.os.ExitCleanup } {
+    let pty_fd: i32 = child.wait_handle().as_raw_fd() ?? -1i32
+    let in_buf: [u8; 4096] = [0u8; 4096]
+    let _ = present_frame(mut ctx, mut host, mut screen, mut term, host.now())
+    loop {
+        if ctx.tx_buf.len() > 0u64 {
+            let out_bytes: std.bytes.Bytes = std.mem.replace(mut ctx.tx_buf, std.bytes.Bytes.with_capacity(256u64))
+            let _ = try { child.write_all(out_bytes.view_of())?; true } catch { std.sys.IoError { .. } => false }
+        }
+        if ctx.has_unrendered {
+            if !present_frame(mut ctx, mut host, mut screen, mut term, host.now()) { break }
+        } else if !host.show(mut screen, 0u64) {
+            break
+        }
+        if ctx.quit_requested { return true }
+        if child.is_eof() { break }
+        let ready: i32 = wait_and_handle_outer(mut ctx, mut host, mut screen, mut wch, mut term, mut child, pty_fd, 0u64, mut in_buf)
+        if ready < 0i32 { break }
+        if (ready & terminal.WAIT_EXTRA) != 0i32 {
+            ctx.feed_buf.clear()
+            let got: u64 = try { child.read_within(mut ctx.feed_buf, std.time.nanos(0u64))? } catch { std.sys.IoError { .. } => 0u64 }
+            if got > 0u64 { feed_buffered_pty(mut ctx, mut term) } else if child.is_eof() { break }
+        }
+    }
+    false
+}
+
+priv fn run_bmux(cli: CliArgs) -> u8
+    needs {
+        BmuxWinSys, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+        pty.PtySys, std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Stdio, std.tasks.Tasks,
+    }
+{
+    let host: terminal.Host = terminal.Host.open()
+    if !host.is_tty() {
+        let code: i32 = terminal.Host.close(move host)
+        std.sys.Stdio.eprintln("bmux: stdout/stdin is not an interactive terminal (errno $code)")
+        return 1u8
+    }
+
+    let ws: terminal.Winsize = host.size()
+    let caps: terminal.Caps = terminal.caps_from_env()
+    // Windows ConPTY always supports 24-bit truecolor even when TERM/COLORTERM/WT_SESSION are unset.
+    if (std.os.target() is .Windows) && caps.color != terminal.ColorDepth.Mono && !caps.in_screen {
+        caps.color = terminal.ColorDepth.Truecolor
+    }
+    let screen: terminal.Screen = terminal.Screen.from_caps(caps, ui.tokens.Theme.Dark, ws.ws_col, ws.ws_row)
+    let (ic, ir) = inner_dims(screen.cols, screen.rows)
+    let px: Option<vt.PixelSize> = inner_pixel_size(ws, ir)
+    let spawn_opts: pty.SpawnOptions = pty.SpawnOptions { size: pty_winsize(ic, ir, px), ..pty.SpawnOptions {} }
+
+    let child_res: Result<pty.Pty, std.sys.IoError> = try {
+        .Ok(pty.Pty.spawn(cli.program, cli.args.view_of(), spawn_opts)?)
+    } catch {
+        err => .Err(move err),
+    }
+    let child: pty.Pty = match move child_res {
+        .Ok(p) => move p,
+        .Err(err) => {
+            let _ = terminal.Host.close(move host)
+            std.sys.Stdio.eprintln("bmux: failed to spawn '${cli.program}': ${std.text.show(err)}")
+            return 1u8
+        },
+    }
+
+    let wch: terminal.WakeChannel = terminal.WakeChannel.open()
+    if !wch.is_open() {
+        let st: i32 = wch.status()
+        terminal.WakeChannel.close(move wch)
+        let _ = pty.Pty.kill_and_close(move child)
+        let _ = terminal.Host.close(move host)
+        std.sys.Stdio.eprintln("bmux: failed to open wake channel (status $st)")
+        return 1u8
+    }
+
+    let term: vt.Terminal = vt.Terminal.with_config(vt.Config {
+        size: vt.GridSize.new(ir.to_u64(), ic.to_u64()),
+        scrollback: .Lines(SCROLLBACK_LINES),
+        color_scheme: .Dark,
+    })
+    term.pixel_size = px
+
+    let ctx: LoopCtx = LoopCtx { outer_cols: screen.cols, outer_rows: screen.rows, inner_cols: ic, inner_rows: ir }
+    let detached: bool = if std.os.target() is .Windows {
+        run_windows_loop(mut host, mut screen, mut wch, mut child, mut term, mut ctx)
+    } else {
+        run_posix_loop(mut host, mut screen, mut wch, mut child, mut term, mut ctx)
+    }
+
+    let exit_status: pty.ExitStatus = if detached { pty.Pty.kill_and_close(move child) } else { pty.Pty.close(move child) }
+    terminal.WakeChannel.close(move wch)
+    let _ = terminal.Host.close(move host)
+    if detached { 0u8 } else { match exit_status { .Exited(code) => (code & 0xFFu32).to_u8(), _ => 0u8 } }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.os.ExitCleanup,
+        terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, pty.PtySys, BmuxWinSys,
+    } {
+        match parse_cli(std.os.args().view_of(), std.os.target() is .Windows, std.sys.Env.var("SHELL")) {
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("bmux: $msg")
+                std.sys.Stdio.eprintln("usage: bmux [--cmd <program> [args...]]")
+                2u8
+            },
+            .Ok(cli) => if cli.show_help {
+                let _ = try { std.sys.Stdio.write_out(b"usage: bmux [--cmd <program> [args...]]\n")?; true } catch { std.sys.IoError { .. } => false }
+                0u8
+            } else {
+                run_bmux(cli)
+            },
+        }
+    }
+}

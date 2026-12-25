@@ -1,0 +1,25 @@
+/// Minimal single-pane terminal multiplexer prototype (`bmux.main`, `namespace bmux`):
+/// hosts one shell in `pty`, emulates it with `vt`, and renders diffs to the outer terminal via
+/// `terminal.Grid` / `terminal.Screen` / `terminal.Host`.
+Package {
+    name: "bmux"
+    src: "."
+    entry: "bmux.main"
+    deps: [
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "vt", source: .Blood }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: ["bmux_win_*"]
+        windows: Link {
+            c_sources: ["console_win.c"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-Wall", "-Wextra"]
+        }
+    }
+    batches: [
+        Batch { name: "bmux", include: ["apps/bmux/*.blood"], exclude: ["apps/bmux/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["apps/bmux/*_tests.blood"] }
+    ]
+}
