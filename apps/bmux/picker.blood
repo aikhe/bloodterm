@@ -1,0 +1,603 @@
+/// Built-in session and project picker for `bmux`: fuzzy matching, monochrome box rendering,
+/// mouse hit-testing, and off-event-loop project scanning.
+namespace bmux
+
+/// Centered box geometry for the picker overlay, shared by drawing and mouse hit-testing.
+@derive(Copy, Eq, Hash, Show)
+pub struct PickerBox {
+    pub x: u64,
+    pub y: u64,
+    pub w: u64,
+    pub h: u64,
+    pub list_y: u64,
+    pub visible_rows: u64,
+}
+
+/// Result of hit-testing a mouse click against the picker overlay.
+@derive(Copy, Eq, Hash, Show)
+pub enum PickerMouseHit {
+    Outside,
+    Inside,
+    Row(u64),
+}
+
+/// Interactive state for the on-screen session and project picker.
+pub struct PickerState {
+    pub open: bool = false,
+    pub current_session_id: u64 = 0u64,
+    pub home: str = "",
+    pub query: str = "",
+    pub items: Vec<session.SessionizerItem> = Vec.new<session.SessionizerItem>(),
+    pub filtered: Vec<u64> = Vec.new<u64>(),
+    pub selected: u64 = 0u64,
+    pub scroll: u64 = 0u64,
+    pub scan_gen: u64 = 0u64,
+    pub pending_list_req: u64 = 0u64,
+}
+
+/// Work item sent to the background project scanner task.
+pub struct PickerScanReq {
+    pub gen: u64,
+    pub sessions: Vec<session.MxSessionSummary>,
+    pub project_dirs: Vec<str>,
+    pub home: str,
+}
+
+/// Completed item list returned from the background project scanner task.
+pub struct PickerScanResult {
+    pub gen: u64,
+    pub items: Vec<session.SessionizerItem>,
+}
+
+// ---------------------------------------------------------------------------
+// Pure fuzzy matching and ordering
+// ---------------------------------------------------------------------------
+
+priv fn is_word_sep(b: u8) -> bool {
+    b == '/' || b == '\\' || b == '-' || b == '_' || b == '.' || b == ' ' || b == ':'
+}
+
+priv fn is_boundary_at(text: str, idx: u64) -> bool {
+    if idx == 0u64 {
+        return true
+    }
+    let prev: u8 = text.byte(idx - 1u64)
+    let cur: u8 = text.byte(idx)
+    is_word_sep(prev) || (std.text.is_ascii_lower(prev) && std.text.is_ascii_upper(cur))
+}
+
+/// Scores a single non-empty ASCII query token against `text` (higher is better; `.None` if no match).
+/// Prefers exact match, prefix match, contiguous word-boundary substrings, and tight subsequences.
+pub fn fuzzy_score_token(text: str, tok: str) -> Option<i64> {
+    let m: u64 = tok.len()
+    let n: u64 = text.len()
+    if m == 0u64 {
+        return .Some(0i64)
+    }
+    if m > n {
+        return .None
+    }
+
+    let best: Option<i64> = .None
+    let first_ch: u8 = std.text.ascii_lower(tok.byte(0u64))
+
+    // Try every starting occurrence of `tok[0]` so earlier noise characters never trap the match.
+    let start: u64 = 0u64
+    let max_start: u64 = n - m
+    while start <= max_start {
+        if std.text.ascii_lower(text.byte(start)) == first_ch {
+            // 1. Check contiguous substring match at `start`.
+            let c_idx: u64 = 1u64
+            while c_idx < m && std.text.ascii_lower(text.byte(start + c_idx)) == std.text.ascii_lower(tok.byte(c_idx)) {
+                c_idx += 1u64
+            }
+            if c_idx == m {
+                let score: i64 = 150i64 + (m.to_i64() * 35i64) - start.to_i64() * 2i64 - (n - m).to_i64()
+                if start == 0u64 {
+                    score += 300i64
+                    if n == m {
+                        score += 1000i64
+                    }
+                } else if is_boundary_at(text, start) {
+                    score += 120i64
+                }
+                if best is .None || score > (best ?? 0i64) {
+                    best = .Some(score)
+                }
+            } else {
+                // 2. Greedy subsequence match from `start` with consecutive and boundary bonuses.
+                let score: i64 = 10i64 - start.to_i64() * 2i64
+                if is_boundary_at(text, start) {
+                    score += 30i64
+                }
+                let prev: u64 = start
+                let ti: u64 = 1u64
+                let pos: u64 = start + 1u64
+                let streak: i64 = 0i64
+                let ok: bool = true
+                while ti < m {
+                    let want: u8 = std.text.ascii_lower(tok.byte(ti))
+                    let found: Option<u64> = .None
+                    let scan: u64 = pos
+                    let limit: u64 = n - (m - ti)
+                    while scan <= limit {
+                        if std.text.ascii_lower(text.byte(scan)) == want {
+                            if scan == prev + 1u64 {
+                                found = .Some(scan)
+                                break
+                            }
+                            if found is .None {
+                                found = .Some(scan)
+                            }
+                            if is_boundary_at(text, scan) {
+                                found = .Some(scan)
+                                break
+                            }
+                        }
+                        scan += 1u64
+                    }
+                    let .Some(hit) = found else {
+                        ok = false
+                        break
+                    }
+                    score += 10i64
+                    if hit == prev + 1u64 {
+                        streak += 1i64
+                        score += 20i64 + streak * 5i64
+                    } else {
+                        streak = 0i64
+                        score -= (hit - prev - 1u64).to_i64()
+                        if is_boundary_at(text, hit) {
+                            score += 30i64
+                        }
+                    }
+                    prev = hit
+                    pos = hit + 1u64
+                    ti += 1u64
+                }
+                if ok {
+                    score -= (n - m).to_i64()
+                    if best is .None || score > (best ?? 0i64) {
+                        best = .Some(score)
+                    }
+                }
+            }
+        }
+        start += 1u64
+    }
+    best
+}
+
+/// Replaces a leading `home` directory with `~` for compact display in picker rows.
+pub fn picker_short_folder(folder: str, home: str) -> str {
+    let trimmed: str = folder.trim()
+    let end: u64 = trimmed.len()
+    while end > 1u64 && (trimmed.byte(end - 1u64) == '/' || trimmed.byte(end - 1u64) == '\\') {
+        if end == 3u64 && trimmed.byte(1u64) == ':' {
+            break
+        }
+        end -= 1u64
+    }
+    let clean: str = trimmed[0u64..end].clone()
+    let htrim: str = home.trim()
+    let hend: u64 = htrim.len()
+    while hend > 1u64 && (htrim.byte(hend - 1u64) == '/' || htrim.byte(hend - 1u64) == '\\') {
+        hend -= 1u64
+    }
+    if hend == 0u64 || clean.len() < hend {
+        return clean
+    }
+    let hclean: str = htrim[0u64..hend]
+    let matches_home: bool = if std.os.target() is .Windows {
+        std.text.eq_ignore_ascii_case(clean[0u64..hend], hclean)
+    } else {
+        clean[0u64..hend] == hclean
+    }
+    if !matches_home {
+        return clean
+    }
+    if clean.len() == hend {
+        return "~"
+    }
+    let sep: u8 = clean.byte(hend)
+    if sep == '/' || sep == '\\' {
+        return "~${clean[hend..clean.len()]}"
+    }
+    clean
+}
+
+/// Scores `item` against all whitespace-separated tokens in `query`.
+/// Every token must match either `item.name` (preferred) or its display folder.
+pub fn score_picker_item(item: session.SessionizerItem, query: str, home: str) -> Option<i64> {
+    let qn: u64 = query.len()
+    let pos: u64 = 0u64
+    let total: i64 = 0i64
+    let folder_disp: str = picker_short_folder(item.folder, home)
+    let saw_token: bool = false
+    while pos < qn {
+        while pos < qn && std.text.is_ascii_space(query.byte(pos)) {
+            pos += 1u64
+        }
+        if pos >= qn {
+            break
+        }
+        let tok_start: u64 = pos
+        while pos < qn && !std.text.is_ascii_space(query.byte(pos)) {
+            pos += 1u64
+        }
+        saw_token = true
+        let tok: str = query[tok_start..pos]
+        let name_score: Option<i64> = fuzzy_score_token(item.name, tok)
+        let folder_score: Option<i64> = fuzzy_score_token(folder_disp, tok)
+        let best_tok: Option<i64> = match (name_score, folder_score) {
+            (.Some(ns), .Some(fs)) => {
+                let boosted: i64 = ns + 200i64
+                .Some(if boosted >= fs { boosted } else { fs })
+            },
+            (.Some(ns), .None) => .Some(ns + 200i64),
+            (.None, .Some(fs)) => .Some(fs),
+            (.None, .None) => .None,
+        }
+        let .Some(s) = best_tok else { return .None }
+        total += s
+    }
+    if !saw_token {
+        return .Some(0i64)
+    }
+    .Some(total)
+}
+
+@derive(Copy)
+priv struct ScoredIdx {
+    idx: u64,
+    score: i64,
+}
+
+/// Filters and ranks `items` for `query`: empty query keeps original order; non-empty query
+/// returns best fuzzy matches first (tie-breaking by original index so open sessions stay first).
+pub fn filter_picker_items(items: [session.SessionizerItem], query: str, home: str) -> Vec<u64> {
+    let trimmed: str = query.trim()
+    if trimmed.is_empty() {
+        let all: Vec<u64> = Vec.with_capacity<u64>(items.len())
+        let i: u64 = 0u64
+        while i < items.len() {
+            all.push(i)
+            i += 1u64
+        }
+        return all
+    }
+    let scored: Vec<ScoredIdx> = Vec.new<ScoredIdx>()
+    let i: u64 = 0u64
+    while i < items.len() {
+        if score_picker_item(items[i], trimmed, home) is .Some(score) {
+            scored.push(ScoredIdx { idx: i, score })
+        }
+        i += 1u64
+    }
+    scored.sort_by(|a: ScoredIdx, b: ScoredIdx| -> Ordering {
+        if a.score != b.score { b.score.cmp(a.score) } else { a.idx.cmp(b.idx) }
+    })
+    let out: Vec<u64> = Vec.with_capacity<u64>(scored.len())
+    let si: u64 = 0u64
+    while si < scored.len() {
+        out.push(scored[si].idx)
+        si += 1u64
+    }
+    out
+}
+
+/// Builds the immediate session-only item list (no disk I/O), sorted by `last_active_ns` descending.
+pub fn session_items_only(sessions: [session.MxSessionSummary]) -> Vec<session.SessionizerItem> {
+    let out: Vec<session.SessionizerItem> = Vec.with_capacity<session.SessionizerItem>(sessions.len())
+    let i: u64 = 0u64
+    while i < sessions.len() {
+        let s: session.MxSessionSummary = sessions[i]
+        out.push(session.SessionizerItem {
+            kind: .Session,
+            session_id: s.session_id,
+            name: s.name.clone(),
+            folder: s.folder.clone(),
+            branch: "",
+            tab_count: s.tab_count,
+            pane_count: s.pane_count,
+            attached: s.attached,
+            attached_kind: s.attached_kind,
+            in_window: s.in_window,
+            last_active_ns: s.last_active_ns,
+        })
+        i += 1u64
+    }
+    out.sort_by(|a: session.SessionizerItem, b: session.SessionizerItem| -> Ordering {
+        if a.last_active_ns != b.last_active_ns { b.last_active_ns.cmp(a.last_active_ns) } else { a.name.cmp(b.name) }
+    })
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Picker state manipulation
+// ---------------------------------------------------------------------------
+
+/// Recomputes `pk.filtered` for `pk.query` and resets selection/scroll to the top.
+pub fn picker_refilter(mut pk: PickerState) {
+    pk.filtered = filter_picker_items(pk.items.view_of(), pk.query, pk.home)
+    pk.selected = 0u64
+    pk.scroll = 0u64
+}
+
+/// Replaces `pk.items` (e.g. when background project scanning finishes), preserving `pk.query`
+/// and keeping the currently selected item highlighted if it is still present.
+pub fn picker_set_items(mut pk: PickerState, move items: Vec<session.SessionizerItem>, visible_rows: u64) {
+    let had_prev: bool = false
+    let prev_kind: session.SessionizerKind = .Session
+    let prev_sid: u64 = 0u64
+    let prev_folder: str = ""
+    let prev_name: str = ""
+    if pk.selected < pk.filtered.len() {
+        let idx: u64 = pk.filtered[pk.selected]
+        if idx < pk.items.len() {
+            had_prev = true
+            prev_kind = pk.items[idx].kind
+            prev_sid = pk.items[idx].session_id
+            prev_folder = pk.items[idx].folder.clone()
+            prev_name = pk.items[idx].name.clone()
+        }
+    }
+
+    pk.items = move items
+    pk.filtered = filter_picker_items(pk.items.view_of(), pk.query, pk.home)
+
+    let next_sel: u64 = 0u64
+    if had_prev {
+        let fi: u64 = 0u64
+        while fi < pk.filtered.len() {
+            let it: session.SessionizerItem = pk.items[pk.filtered[fi]]
+            let same: bool = it.kind == prev_kind && match prev_kind {
+                .Session => it.session_id == prev_sid,
+                .Project => it.folder == prev_folder && it.name == prev_name,
+            }
+            if same {
+                next_sel = fi
+                break
+            }
+            fi += 1u64
+        }
+    }
+    pk.selected = next_sel
+    picker_clamp_scroll(mut pk, visible_rows)
+}
+
+priv fn picker_clamp_scroll(mut pk: PickerState, visible_rows: u64) {
+    if pk.filtered.len() == 0u64 {
+        pk.selected = 0u64
+        pk.scroll = 0u64
+        return
+    }
+    if pk.selected >= pk.filtered.len() {
+        pk.selected = pk.filtered.len() - 1u64
+    }
+    if visible_rows == 0u64 {
+        pk.scroll = pk.selected
+        return
+    }
+    if pk.selected < pk.scroll {
+        pk.scroll = pk.selected
+    } else if pk.selected >= pk.scroll + visible_rows {
+        pk.scroll = pk.selected + 1u64 - visible_rows
+    }
+    if pk.filtered.len() <= visible_rows {
+        pk.scroll = 0u64
+    } else if pk.scroll + visible_rows > pk.filtered.len() {
+        pk.scroll = pk.filtered.len() - visible_rows
+    }
+}
+
+/// Moves the picker selection by `delta` rows, clamping to valid bounds and adjusting `scroll`.
+pub fn picker_move(mut pk: PickerState, delta: i64, visible_rows: u64) {
+    let n: u64 = pk.filtered.len()
+    if n == 0u64 {
+        pk.selected = 0u64
+        pk.scroll = 0u64
+        return
+    }
+    let next: i64 = pk.selected.to_i64() + delta
+    if next < 0i64 {
+        pk.selected = 0u64
+    } else if next.to_u64() >= n {
+        pk.selected = n - 1u64
+    } else {
+        pk.selected = next.to_u64()
+    }
+    picker_clamp_scroll(mut pk, visible_rows)
+}
+
+/// Returns the currently selected item, if any.
+pub fn picker_selected_item(pk: PickerState) -> Option<session.SessionizerItem> {
+    if pk.selected < pk.filtered.len() {
+        let idx: u64 = pk.filtered[pk.selected]
+        if idx < pk.items.len() {
+            return .Some(pk.items[idx].clone())
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Geometry, hit-testing, and monochrome box rendering
+// ---------------------------------------------------------------------------
+
+/// Computes the centered picker box inside `(cols, inner_rows)`.
+pub fn compute_picker_box(cols: u64, inner_rows: u64) -> PickerBox {
+    if cols < 8u64 || inner_rows < 4u64 {
+        return PickerBox { x: 0u64, y: 0u64, w: 0u64, h: 0u64, list_y: 0u64, visible_rows: 0u64 }
+    }
+    let target_w: u64 = (cols * 72u64) / 100u64
+    let clamped_w: u64 = if target_w < 54u64 { 54u64 } else if target_w > 86u64 { 86u64 } else { target_w }
+    let w: u64 = std.num.min<u64>(clamped_w, cols)
+    let h: u64 = std.num.min<u64>(16u64, inner_rows)
+    let x: u64 = (cols - w) / 2u64
+    let y: u64 = (inner_rows - h) / 2u64
+    let visible_rows: u64 = if h > 3u64 { h - 3u64 } else { 0u64 }
+    PickerBox { x, y, w, h, list_y: y + 2u64, visible_rows }
+}
+
+/// Hit-tests pointer coordinates `(col, row)` against the picker box and visible rows.
+pub fn picker_hit_test(pbox: PickerBox, pk: PickerState, col: u64, row: u64) -> PickerMouseHit {
+    if pbox.w == 0u64 || pbox.h == 0u64 {
+        return .Outside
+    }
+    if col < pbox.x || col >= pbox.x + pbox.w || row < pbox.y || row >= pbox.y + pbox.h {
+        return .Outside
+    }
+    if col > pbox.x && col + 1u64 < pbox.x + pbox.w && row >= pbox.list_y && row < pbox.list_y + pbox.visible_rows {
+        let fidx: u64 = pk.scroll + (row - pbox.list_y)
+        if fidx < pk.filtered.len() {
+            return .Row(fidx)
+        }
+    }
+    .Inside
+}
+
+/// Draws the monochrome, compact picker box (prompt line + rows, selected row inverted).
+pub fn render_picker_overlay(pk: PickerState, cols: u64, inner_rows: u64, mut g: terminal.Grid) {
+    let pbox: PickerBox = compute_picker_box(cols, inner_rows)
+    if pbox.w < 6u64 || pbox.h < 4u64 {
+        return
+    }
+    let plain_sty: terminal.Style = terminal.Style {
+        fg: terminal.Color.Default,
+        bg: terminal.Color.Default,
+        attr: terminal.ATTR_NONE,
+    }
+    let bold_sty: terminal.Style = terminal.Style {
+        fg: terminal.Color.Default,
+        bg: terminal.Color.Default,
+        attr: terminal.ATTR_BOLD,
+    }
+    let dim_sty: terminal.Style = terminal.Style {
+        fg: terminal.Color.Default,
+        bg: terminal.Color.Default,
+        attr: terminal.ATTR_DIM,
+    }
+    let sel_sty: terminal.Style = terminal.Style {
+        fg: terminal.Color.Default,
+        bg: terminal.Color.Default,
+        attr: terminal.ATTR_REVERSE,
+    }
+    let sel_bold_sty: terminal.Style = terminal.Style {
+        fg: terminal.Color.Default,
+        bg: terminal.Color.Default,
+        attr: terminal.attr_with(terminal.ATTR_REVERSE, terminal.ATTR_BOLD),
+    }
+    let sel_dim_sty: terminal.Style = terminal.Style {
+        fg: terminal.Color.Default,
+        bg: terminal.Color.Default,
+        attr: terminal.attr_with(terminal.ATTR_REVERSE, terminal.ATTR_DIM),
+    }
+
+    terminal.clear_rect(mut g, terminal.rect(pbox.x, pbox.y, pbox.w, pbox.h), plain_sty)
+
+    // Simple single-line border matching the `?` key list.
+    let bx: u64 = pbox.x + 1u64
+    while bx + 1u64 < pbox.x + pbox.w {
+        let _ = terminal.put_str_clipped(mut g, bx, pbox.y, 1u64, "─", plain_sty)
+        let _ = terminal.put_str_clipped(mut g, bx, pbox.y + pbox.h - 1u64, 1u64, "─", plain_sty)
+        bx += 1u64
+    }
+    let by: u64 = pbox.y + 1u64
+    while by + 1u64 < pbox.y + pbox.h {
+        let _ = terminal.put_str_clipped(mut g, pbox.x, by, 1u64, "│", plain_sty)
+        let _ = terminal.put_str_clipped(mut g, pbox.x + pbox.w - 1u64, by, 1u64, "│", plain_sty)
+        by += 1u64
+    }
+    let _ = terminal.put_str_clipped(mut g, pbox.x, pbox.y, 1u64, "┌", plain_sty)
+    let _ = terminal.put_str_clipped(mut g, pbox.x + pbox.w - 1u64, pbox.y, 1u64, "┐", plain_sty)
+    let _ = terminal.put_str_clipped(mut g, pbox.x, pbox.y + pbox.h - 1u64, 1u64, "└", plain_sty)
+    let _ = terminal.put_str_clipped(mut g, pbox.x + pbox.w - 1u64, pbox.y + pbox.h - 1u64, 1u64, "┘", plain_sty)
+
+    let inner_x: u64 = pbox.x + 2u64
+    let inner_w: u64 = pbox.w - 4u64
+    let prompt_y: u64 = pbox.y + 1u64
+    let prompt_end: u64 = terminal.put_str_clipped(mut g, inner_x, prompt_y, inner_w, "> ", bold_sty)
+    let q_avail: u64 = if prompt_end < inner_x + inner_w { (inner_x + inner_w) - prompt_end } else { 0u64 }
+    let cur_x: u64 = if q_avail > 0u64 {
+        terminal.put_str_clipped(mut g, prompt_end, prompt_y, q_avail, pk.query, plain_sty)
+    } else {
+        prompt_end
+    }
+
+    let row_x: u64 = pbox.x + 1u64
+    let row_w: u64 = pbox.w - 2u64
+    let r: u64 = 0u64
+    while r < pbox.visible_rows {
+        let fidx: u64 = pk.scroll + r
+        if fidx >= pk.filtered.len() {
+            break
+        }
+        let item: session.SessionizerItem = pk.items[pk.filtered[fidx]]
+        let is_sel: bool = fidx == pk.selected
+        let is_cur: bool = (item.kind is .Session)
+            && pk.current_session_id != 0u64
+            && item.session_id == pk.current_session_id
+        let ry: u64 = pbox.list_y + r
+        if is_sel {
+            terminal.clear_rect(mut g, terminal.rect(row_x, ry, row_w, 1u64), sel_sty)
+        }
+        let name_text: str = if is_cur { "${item.name}*" } else { item.name.clone() }
+        let name_sty: terminal.Style = if is_sel {
+            sel_bold_sty
+        } else if is_cur {
+            bold_sty
+        } else {
+            plain_sty
+        }
+        let folder_sty: terminal.Style = if is_sel { sel_dim_sty } else { dim_sty }
+        let limit_x: u64 = inner_x + inner_w
+        let after_name: u64 = terminal.put_str_clipped(mut g, inner_x, ry, inner_w, name_text, name_sty)
+        let folder_disp: str = picker_short_folder(item.folder, pk.home)
+        if !folder_disp.is_empty() && after_name + 2u64 < limit_x {
+            let fx: u64 = after_name + 2u64
+            let _ = terminal.put_str_clipped(mut g, fx, ry, limit_x - fx, folder_disp, folder_sty)
+        }
+        r += 1u64
+    }
+
+    let clamped_cx: u64 = if cur_x < inner_x + inner_w { cur_x } else if inner_w > 0u64 { inner_x + inner_w - 1u64 } else { inner_x }
+    terminal.set_cursor(mut g, clamped_cx, prompt_y, true)
+}
+
+// ---------------------------------------------------------------------------
+// Background project scanner task
+// ---------------------------------------------------------------------------
+
+/// Runs `session.build_sessionizer_items` off the event loop and wakes the TUI when results arrive.
+pub fn picker_scanner_main(
+    req_ch: std.sync.Channel<PickerScanReq>,
+    res_ch: std.sync.Channel<PickerScanResult>,
+    waker: terminal.Waker,
+) needs { std.sys.Fs, terminal.TermWakeSys } {
+    loop {
+        let first_res: Result<PickerScanReq, std.sync.ChannelClosed> = try {
+            .Ok(req_ch.recv()?)
+        } catch {
+            e => .Err(e),
+        }
+        let req: PickerScanReq = match move first_res {
+            .Ok(r) => move r,
+            .Err(_) => { break },
+        }
+        // Coalesce if a newer scan request was already queued while we woke up.
+        loop {
+            match move req_ch.try_recv() {
+                .Ok(newer) => { req = move newer },
+                .Err(_) => { break },
+            }
+        }
+        let items: Vec<session.SessionizerItem> = session.build_sessionizer_items(
+            req.sessions.view_of(),
+            req.project_dirs.view_of(),
+            req.home,
+        )
+        let _ = res_ch.send(PickerScanResult { gen: req.gen, items: move items })
+        let _ = waker.wake()
+    }
+}

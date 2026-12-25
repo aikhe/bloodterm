@@ -184,10 +184,16 @@ test "parse_subcommand rejects bad arguments with clear errors" {
     assert !n_att.detached && n_att.name == .Some("demo")
     assert parse_subcommand(["attach", "--help"]) == .Ok(.Some(.Help(.Attach)))
 
-    // new --json requires -d; pick not ready yet
+    // new --json requires -d; pick accepts --pipe / --config and rejects extra args
     assert parse_subcommand(["new", "demo", "--json"]) is .Err(_)
     assert parse_subcommand(["attach", "a", "b"]) is .Err(_)
-    assert parse_subcommand(["pick"]) is .Err(_)
+    let .Ok(.Some(.Pick(pk0))) = parse_subcommand(["pick"]) else { assert false; return }
+    assert pk0.pipe_name is .None && pk0.config_path is .None
+    let .Ok(.Some(.Pick(pk1))) = parse_subcommand(["--config", "c.toml", "pick", "--pipe", "\\\\.\\pipe\\p"]) else { assert false; return }
+    assert pk1.pipe_name == .Some("\\\\.\\pipe\\p") && pk1.config_path == .Some("c.toml")
+    assert parse_subcommand(["pick", "--help"]) == .Ok(.Some(.Help(.Pick)))
+    assert parse_subcommand(["pick", "extra"]) is .Err(_)
+    assert parse_subcommand(["--config", ""]) is .Err(_)
 
     // Invalid numeric bounds and missing option values
     assert parse_subcommand(["new", "-d", "--cols", "0"]) is .Err(_)

@@ -11,6 +11,7 @@ Package {
         Dep { name: "vt", source: .Blood }
         Dep { name: "pty", source: .Blood, allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "toml", source: .Blood }
     ]
     // No C sources of its own: FFI layers come from `pkg/session`, `pkg/pipe`, `pkg/terminal`,
     // `pkg/pty`, and `std.os.Libc`.

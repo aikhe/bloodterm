@@ -636,6 +636,7 @@ pub fn build_status_bar(
     active_tab: u64,
     panes: [session.MxPaneInfo],
     prefix_active: bool,
+    prefix_label: str,
     notice: str,
     prompt_label: str,
     prompt_text: str,
@@ -690,7 +691,8 @@ pub fn build_status_bar(
     }
 
     let right: str = if prefix_active {
-        "[C-b] "
+        let lbl: str = if prefix_label.is_empty() { "C-b" } else { prefix_label }
+        "[${lbl}] "
     } else if !notice.is_empty() {
         "${notice} "
     } else {

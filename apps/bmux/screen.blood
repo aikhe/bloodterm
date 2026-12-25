@@ -7,6 +7,8 @@ namespace bmux
 priv const SCREEN_SCROLLBACK_LINES: u64 = 2000u64
 priv const SCREEN_RESIZE_STEP: f32 = 0.05f32
 priv const SCREEN_NOTICE_NS: u64 = 2_500_000_000u64
+priv const SCREEN_CFG_ERROR_NOTICE_NS: u64 = 6_000_000_000u64
+priv const SCREEN_CFG_POLL_NS: u64 = 300_000_000u64
 priv const SCREEN_CONNECT_WAIT_NS: u64 = 5_000_000_000u64
 priv const SCREEN_WHEEL_LINES: i64 = 3i64
 
@@ -15,6 +17,7 @@ priv const SCREEN_WHEEL_LINES: i64 = 3i64
 pub enum AttachMode {
     Auto,
     Named(str),
+    Pick,
     CreateNew {
         name: Option<str>,
         dir: Option<str>,
@@ -39,6 +42,7 @@ pub enum ScreenExitReason {
     Closed,
     HostGone,
     OuterEof,
+    PickCancelled,
 }
 
 /// Picks the most recently active unattached session (tie-breaking by highest `session_id`).
@@ -79,7 +83,7 @@ pub fn plan_attach(mode: AttachMode, sessions: [session.MxSessionSummary]) -> At
             .Ok(s) => .Attach { session_id: s.session_id },
             .Err(_) => .NotFound { name: target.clone() },
         },
-        .CreateNew { .. } => .CreateNew,
+        .Pick | .CreateNew { .. } => .CreateNew,
     }
 }
 
@@ -89,7 +93,7 @@ pub fn format_exit_message(reason: ScreenExitReason, session_name: str) -> str {
         .Detached => if session_name.is_empty() { "detached" } else { "detached from '${session_name}'" },
         .Closed => if session_name.is_empty() { "session closed" } else { "session '${session_name}' closed" },
         .HostGone => "session host disconnected",
-        .OuterEof => "",
+        .OuterEof | .PickCancelled => "",
     }
 }
 
@@ -141,9 +145,14 @@ priv struct ScreenState {
         tab_hits: Vec.new<TabHitSpan>(),
         prompt_cursor_col: .None,
     },
-    bindings: Vec<KeyBinding>,
+    config: BmuxConfig,
+    cfg_store: ConfigStore,
+    next_cfg_poll_ns: u64 = 0u64,
+    notice_is_cfg_err: bool = false,
     prefix: PrefixState = PrefixState {},
     prompt: PromptMode = .None,
+    picker: PickerState = PickerState {},
+    standalone_pick: bool = false,
     help_open: bool = false,
     drag: Option<ActiveDrag> = .None,
     notice: str = "",
@@ -151,6 +160,7 @@ priv struct ScreenState {
     awaiting_attach_state: bool = true,
     pending_attach_req: u64 = 0u64,
     pending_switch_from: Option<u64> = .None,
+    pending_create_switch: u64 = 0u64,
     next_req_id: u64 = 1u64,
     outer_cols: u16,
     outer_rows: u16,
@@ -211,8 +221,237 @@ priv fn alloc_req(mut st: ScreenState) -> u64 {
 priv fn set_notice(mut st: ScreenState, msg: str, now_ns: u64) {
     st.notice = msg.clone()
     st.notice_until_ns = now_ns.saturating_add(SCREEN_NOTICE_NS)
+    st.notice_is_cfg_err = false
     st.status_dirty = true
     st.has_unrendered = true
+}
+
+priv fn set_cfg_error_notice(mut st: ScreenState, msg: str, now_ns: u64) {
+    st.notice = msg.clone()
+    st.notice_until_ns = now_ns.saturating_add(SCREEN_CFG_ERROR_NOTICE_NS)
+    st.notice_is_cfg_err = true
+    st.status_dirty = true
+    st.has_unrendered = true
+}
+
+priv fn earliest_deadline(a: u64, b: u64) -> u64 {
+    if a == 0u64 {
+        b
+    } else if b == 0u64 {
+        a
+    } else if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+priv fn begin_session_switch(
+    mut st: ScreenState,
+    client: view session.MxClientHandle,
+    target_session_id: u64,
+) needs { pipe.Sys } {
+    let old_sid: u64 = st.session_id
+    let dreq: u64 = alloc_req(mut st)
+    let areq: u64 = alloc_req(mut st)
+    st.pending_switch_from = .Some(old_sid)
+    st.pending_attach_req = areq
+    st.awaiting_attach_state = true
+    session.mx_push_cmd(client, .DetachSession {
+        request_id: dreq,
+        session_id: old_sid,
+        switching: true,
+    })
+    session.mx_push_cmd(client, .AttachSession {
+        request_id: areq,
+        session_id: target_session_id,
+    })
+}
+
+priv fn open_picker_overlay(
+    mut st: ScreenState,
+    client: view session.MxClientHandle,
+) needs { pipe.Sys, std.sys.Env } {
+    let rid: u64 = alloc_req(mut st)
+    st.picker.open = true
+    st.picker.current_session_id = st.session_id
+    st.picker.home = user_home_dir()
+    st.picker.query = ""
+    st.picker.items.clear()
+    st.picker.filtered.clear()
+    st.picker.selected = 0u64
+    st.picker.scroll = 0u64
+    st.picker.pending_list_req = rid
+    st.help_open = false
+    st.prompt = .None
+    st.prefix.active = false
+    st.drag = .None
+    session.mx_push_cmd(client, .ListSessions { request_id: rid })
+    st.force_full_render = true
+    st.status_dirty = true
+    st.has_unrendered = true
+}
+
+priv fn close_picker_overlay(mut st: ScreenState) {
+    st.picker.open = false
+    st.picker.pending_list_req = 0u64
+    st.force_full_render = true
+    st.status_dirty = true
+    st.has_unrendered = true
+    if st.session_id == 0u64 && st.standalone_pick {
+        st.exit_reason = .PickCancelled
+        st.running = false
+    }
+}
+
+priv fn start_picker_scan(
+    mut st: ScreenState,
+    move sessions: Vec<session.MxSessionSummary>,
+    scan_req: std.sync.Channel<PickerScanReq>,
+) {
+    st.picker.scan_gen += 1u64
+    let _ = scan_req.send(PickerScanReq {
+        gen: st.picker.scan_gen,
+        sessions: move sessions,
+        project_dirs: st.config.projects.clone(),
+        home: st.picker.home.clone(),
+    })
+}
+
+priv fn drain_picker_scan_results(
+    mut st: ScreenState,
+    scan_ch: std.sync.Channel<PickerScanResult>,
+) {
+    let latest: Option<PickerScanResult> = .None
+    loop {
+        match move scan_ch.try_recv() {
+            .Ok(res) => { latest = .Some(move res) },
+            .Err(_) => { break },
+        }
+    }
+    if move latest is .Some(res) {
+        if st.picker.open && res.gen == st.picker.scan_gen {
+            let pbox: PickerBox = compute_picker_box(st.inner_cols.to_u64(), st.inner_rows.to_u64())
+            picker_set_items(mut st.picker, move res.items, pbox.visible_rows)
+            st.force_full_render = true
+            st.has_unrendered = true
+        }
+    }
+}
+
+priv fn confirm_picker_selection(
+    mut st: ScreenState,
+    client: view session.MxClientHandle,
+) needs { pipe.Sys, std.sys.Env, std.sys.Fs } {
+    let .Some(item) = picker_selected_item(st.picker) else { return }
+    st.picker.open = false
+    st.picker.pending_list_req = 0u64
+    st.force_full_render = true
+    st.status_dirty = true
+    st.has_unrendered = true
+    match item.kind {
+        .Session => {
+            if st.session_id != 0u64 {
+                if item.session_id != st.session_id {
+                    begin_session_switch(mut st, client, item.session_id)
+                }
+            } else {
+                let areq: u64 = alloc_req(mut st)
+                st.pending_attach_req = areq
+                st.awaiting_attach_state = true
+                session.mx_push_cmd(client, .AttachSession {
+                    request_id: areq,
+                    session_id: item.session_id,
+                })
+            }
+        },
+        .Project => {
+            let prog: str = resolve_configured_shell(st.config.shell)
+            let creq: u64 = alloc_req(mut st)
+            let attach_direct: bool = st.session_id == 0u64
+            if attach_direct {
+                st.pending_attach_req = creq
+                st.awaiting_attach_state = true
+            } else {
+                st.pending_create_switch = creq
+            }
+            session.mx_push_cmd(client, .CreateSession(session.MxCreateSessionReq {
+                request_id: creq,
+                name: .Some(item.name.clone()),
+                folder: item.folder.clone(),
+                program: prog,
+                args: Vec.new<str>(),
+                env: capture_spawn_env(),
+                size: session.SpTermSize { rows: st.inner_rows, cols: st.inner_cols },
+                attach: attach_direct,
+                auto_restore: true,
+            }))
+        },
+    }
+}
+
+priv fn handle_picker_key(
+    mut st: ScreenState,
+    code: u32,
+    mods: u8,
+    kind: u8,
+    key: u32,
+    client: view session.MxClientHandle,
+) needs { pipe.Sys, std.sys.Env, std.sys.Fs } {
+    if kind == terminal.KEY_RELEASE || is_modifier_pua(code) || is_modifier_pua(key) {
+        return
+    }
+    if code == terminal.KEY_ESCAPE || (mods == terminal.MOD_CTRL && (code == 'c' || key == 'c')) {
+        close_picker_overlay(mut st)
+        return
+    }
+    let pbox: PickerBox = compute_picker_box(st.inner_cols.to_u64(), st.inner_rows.to_u64())
+    if code == terminal.KEY_UP || (mods == terminal.MOD_CTRL && (code == 'p' || key == 'p')) {
+        picker_move(mut st.picker, -1i64, pbox.visible_rows)
+        st.has_unrendered = true
+        return
+    }
+    if code == terminal.KEY_DOWN || (mods == terminal.MOD_CTRL && (code == 'n' || key == 'n')) {
+        picker_move(mut st.picker, 1i64, pbox.visible_rows)
+        st.has_unrendered = true
+        return
+    }
+    if code == terminal.KEY_PAGE_UP {
+        let step: i64 = if pbox.visible_rows > 0u64 { 0i64 - pbox.visible_rows.to_i64() } else { -1i64 }
+        picker_move(mut st.picker, step, pbox.visible_rows)
+        st.has_unrendered = true
+        return
+    }
+    if code == terminal.KEY_PAGE_DOWN {
+        let step: i64 = if pbox.visible_rows > 0u64 { pbox.visible_rows.to_i64() } else { 1i64 }
+        picker_move(mut st.picker, step, pbox.visible_rows)
+        st.has_unrendered = true
+        return
+    }
+    if code == terminal.KEY_ENTER {
+        confirm_picker_selection(mut st, client)
+        return
+    }
+    if code == terminal.KEY_BACKSPACE || (mods == terminal.MOD_CTRL && (code == 'h' || key == 'h')) {
+        st.picker.query = pop_last_scalar(st.picker.query)
+        picker_refilter(mut st.picker)
+        st.has_unrendered = true
+        return
+    }
+    if mods == terminal.MOD_CTRL && (code == 'u' || key == 'u') {
+        st.picker.query = ""
+        picker_refilter(mut st.picker)
+        st.has_unrendered = true
+        return
+    }
+    if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) == 0u8 && is_printable_scalar(code) {
+        let ch: str = std.text.from_scalar(code)
+        let next: str = st.picker.query.clone()
+        next.push(ch)
+        st.picker.query = next
+        picker_refilter(mut st.picker)
+        st.has_unrendered = true
+    }
 }
 
 priv fn find_pane_term_idx(st: ScreenState, pane_id: u64) -> Option<u64> {
@@ -387,8 +626,10 @@ priv fn apply_session_state(
     if is_fresh_attach {
         st.pane_terms.clear()
         st.awaiting_attach_state = false
+        st.standalone_pick = false
         st.pending_attach_req = 0u64
         st.pending_switch_from = .None
+        st.pending_create_switch = 0u64
         st.drag = .None
         st.prompt = .None
     }
@@ -469,8 +710,9 @@ priv fn apply_pane_vt_events(
 priv fn handle_worker_events(
     mut st: ScreenState,
     client: view session.MxClientHandle,
+    scan_req: std.sync.Channel<PickerScanReq>,
     now_ns: u64,
-) needs { pipe.Sys } {
+) needs { pipe.Sys, std.sys.Env } {
     let evs: Vec<session.MxClientEvent> = session.mx_drain_events(client, session.SC_MAX_QUEUED_OUTPUT_BYTES)
     for ev in move evs {
         match move ev {
@@ -529,6 +771,23 @@ priv fn handle_worker_events(
                     .SessionState(state) => {
                         apply_session_state(mut st, move state, client)
                     },
+                    .SessionList { request_id, sessions } => {
+                        if st.picker.open && st.picker.pending_list_req != 0u64 && request_id == st.picker.pending_list_req {
+                            st.picker.pending_list_req = 0u64
+                            let pbox: PickerBox = compute_picker_box(st.inner_cols.to_u64(), st.inner_rows.to_u64())
+                            let imm: Vec<session.SessionizerItem> = session_items_only(sessions.view_of())
+                            picker_set_items(mut st.picker, move imm, pbox.visible_rows)
+                            start_picker_scan(mut st, move sessions, scan_req)
+                            st.force_full_render = true
+                            st.has_unrendered = true
+                        }
+                    },
+                    .SessionCreated { request_id, session_id, .. } => {
+                        if st.pending_create_switch != 0u64 && request_id == st.pending_create_switch {
+                            st.pending_create_switch = 0u64
+                            begin_session_switch(mut st, client, session_id)
+                        }
+                    },
                     .PaneMeta { pane_id, title, folder } => {
                         if find_pane_info_idx(st, pane_id) is .Some(ii) {
                             if !title.is_empty() {
@@ -557,28 +816,17 @@ priv fn handle_worker_events(
                         }
                     },
                     .SwitchRequested { from_session_id, target_session_id } => {
-                        if target_session_id == 0u64 {
-                            set_notice(mut st, "session picker coming soon", now_ns)
+                        if target_session_id == 0u64 && from_session_id == st.session_id {
+                            open_picker_overlay(mut st, client)
                         } else if target_session_id != st.session_id && from_session_id == st.session_id {
-                            let old_sid: u64 = st.session_id
-                            let dreq: u64 = alloc_req(mut st)
-                            let areq: u64 = alloc_req(mut st)
-                            st.pending_switch_from = .Some(old_sid)
-                            st.pending_attach_req = areq
-                            st.awaiting_attach_state = true
-                            session.mx_push_cmd(client, .DetachSession {
-                                request_id: dreq,
-                                session_id: old_sid,
-                                switching: true,
-                            })
-                            session.mx_push_cmd(client, .AttachSession {
-                                request_id: areq,
-                                session_id: target_session_id,
-                            })
+                            begin_session_switch(mut st, client, target_session_id)
                         }
                     },
                     .Failed { request_id, code, message } => {
-                        if st.pending_attach_req != 0u64 && request_id == st.pending_attach_req {
+                        if st.pending_create_switch != 0u64 && request_id == st.pending_create_switch {
+                            st.pending_create_switch = 0u64
+                            set_notice(mut st, if message.is_empty() { "switch failed" } else { message }, now_ns)
+                        } else if st.pending_attach_req != 0u64 && request_id == st.pending_attach_req {
                             st.pending_attach_req = 0u64
                             if st.pending_switch_from is .Some(prev_sid) {
                                 st.pending_switch_from = .None
@@ -589,6 +837,10 @@ priv fn handle_worker_events(
                                     request_id: back_req,
                                     session_id: prev_sid,
                                 })
+                                set_notice(mut st, if message.is_empty() { "switch failed" } else { message }, now_ns)
+                            } else if st.standalone_pick && st.session_id == 0u64 {
+                                st.awaiting_attach_state = false
+                                open_picker_overlay(mut st, client)
                                 set_notice(mut st, if message.is_empty() { "switch failed" } else { message }, now_ns)
                             } else {
                                 st.fail_error = .Some(CmdFail {
@@ -650,7 +902,7 @@ priv fn handle_prefix_action(
                 expected_rev: 0u64,
                 title: .None,
                 folder,
-                program: "",
+                program: resolve_configured_shell(st.config.shell),
                 args: Vec.new<str>(),
                 env: capture_spawn_env(),
                 size: session.SpTermSize { rows: st.inner_rows, cols: st.inner_cols },
@@ -700,7 +952,7 @@ priv fn handle_prefix_action(
                     dir,
                     ratio: 0.5f32,
                     folder,
-                    program: "",
+                    program: resolve_configured_shell(st.config.shell),
                     args: Vec.new<str>(),
                     env: capture_spawn_env(),
                     size: child_size,
@@ -763,7 +1015,7 @@ priv fn handle_prefix_action(
                     let kitty: vt.KittyFlags = st.pane_terms[pti].term.kitty_flags()
                     st.tx_scratch.clear()
                     encode_terminal_key(
-                        'b', terminal.MOD_CTRL, terminal.KEY_PRESS, 'b', .None,
+                        st.config.prefix.code, st.config.prefix.mods, terminal.KEY_PRESS, st.config.prefix.code, .None,
                         modes, kitty,
                         outer_reports_releases, mut st.tx_scratch,
                     )
@@ -777,7 +1029,7 @@ priv fn handle_prefix_action(
             st.has_unrendered = true
         },
         .OpenPicker => {
-            set_notice(mut st, "session picker coming soon", now_ns)
+            open_picker_overlay(mut st, client)
         },
     }
 }
@@ -877,9 +1129,36 @@ priv fn handle_mouse_event(
     sub_y: u8,
     form: terminal.InputForm,
     client: view session.MxClientHandle,
-) needs { pipe.Sys } {
+) needs { pipe.Sys, std.sys.Env, std.sys.Fs } {
     let c64: u64 = col.to_u64()
     let r64: u64 = row.to_u64()
+
+    if st.picker.open {
+        let pbox: PickerBox = compute_picker_box(st.inner_cols.to_u64(), st.inner_rows.to_u64())
+        if kind == terminal.MOUSE_SCROLL_UP {
+            picker_move(mut st.picker, -1i64, pbox.visible_rows)
+            st.has_unrendered = true
+            return
+        }
+        if kind == terminal.MOUSE_SCROLL_DOWN {
+            picker_move(mut st.picker, 1i64, pbox.visible_rows)
+            st.has_unrendered = true
+            return
+        }
+        if kind == terminal.MOUSE_PRESS && button == 0u8 {
+            match picker_hit_test(pbox, st.picker, c64, r64) {
+                .Row(fidx) => {
+                    st.picker.selected = fidx
+                    confirm_picker_selection(mut st, client)
+                },
+                .Outside => {
+                    close_picker_overlay(mut st)
+                },
+                .Inside => {},
+            }
+        }
+        return
+    }
 
     if st.help_open {
         if kind == terminal.MOUSE_PRESS {
@@ -1013,8 +1292,13 @@ priv fn drain_outer_events(
                 if !st.notice.is_empty() && kind != terminal.KEY_RELEASE {
                     st.notice = ""
                     st.notice_until_ns = 0u64
+                    st.notice_is_cfg_err = false
                     st.status_dirty = true
                     st.has_unrendered = true
+                }
+                if st.picker.open {
+                    handle_picker_key(mut st, code, mods, kind, key, client)
+                    continue
                 }
                 if !(st.prompt is .None) {
                     handle_prompt_key(mut st, code, mods, kind, key, client)
@@ -1035,12 +1319,12 @@ priv fn drain_outer_events(
                     st.prefix.active = false
                     st.status_dirty = true
                     st.has_unrendered = true
-                    if lookup_prefix_binding(st.bindings.view_of(), code, mods, key) is .Some(action) {
+                    if lookup_prefix_binding(st.config.bindings.view_of(), code, mods, key) is .Some(action) {
                         handle_prefix_action(mut st, action, client, screen.keys.form.kitty_active, now_ns)
                     }
                     continue
                 }
-                if is_prefix_trigger(code, mods, kind, key) {
+                if is_prefix_trigger(st.config.prefix, code, mods, kind, key) {
                     st.prefix.active = true
                     st.status_dirty = true
                     st.has_unrendered = true
@@ -1067,6 +1351,28 @@ priv fn drain_outer_events(
             },
             .Paste { span } => {
                 st.last_input_ns = now_ns
+                if st.picker.open {
+                    let off: u64 = span.off.to_u64()
+                    let len: u64 = span.len.to_u64()
+                    if off <= screen.rx.len() && len <= screen.rx.len() - off && len > 0u64 {
+                        let pasted: str = std.text.from_utf8_lossy(screen.rx.view_of()[off..(off + len)])
+                        let clean: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pasted.len())
+                        let pi: u64 = 0u64
+                        while pi < pasted.len() {
+                            let b: u8 = pasted.byte(pi)
+                            if b != '\r' && b != '\n' {
+                                clean.push_byte(b)
+                            }
+                            pi += 1u64
+                        }
+                        let next: str = st.picker.query.clone()
+                        next.push(clean.into_str_lossy())
+                        st.picker.query = next
+                        picker_refilter(mut st.picker)
+                        st.has_unrendered = true
+                    }
+                    continue
+                }
                 if !(st.prompt is .None) {
                     let off: u64 = span.off.to_u64()
                     let len: u64 = span.len.to_u64()
@@ -1144,40 +1450,44 @@ priv fn present_screen_frame(
             terminal.hide_cursor(mut screen.grid)
         }
 
-        let pi: u64 = 0u64
-        while pi < st.layout.panes.len() {
-            let pr: PaneCellRect = st.layout.panes[pi]
-            let is_focused: bool = pr.pane_id == fpid
-            if find_pane_term_idx(st, pr.pane_id) is .Some(pti) {
-                let term_screen: vt.ActiveScreen = st.pane_terms[pti].term.modes.screen
-                let term_rev: bool = st.pane_terms[pti].term.modes.reverse_video
-                let term_scroll: u64 = st.pane_terms[pti].term.viewport_offset()
-                let force: bool = st.force_full_render
-                    || st.pane_terms[pti].force_redraw
-                    || term_screen != st.pane_terms[pti].prev_screen
-                    || term_rev != st.pane_terms[pti].prev_reverse_video
-                    || term_scroll != st.pane_terms[pti].prev_scroll_offset
-                render_vt_in_rect(
-                    st.pane_terms[pti].term,
-                    pr.rect,
-                    is_focused && (st.prompt is .None) && !st.help_open,
-                    mut screen.grid,
-                    force,
-                    mut st.render_scratch,
-                )
-                st.pane_terms[pti].term.clear_dirty()
-                st.pane_terms[pti].prev_screen = term_screen
-                st.pane_terms[pti].prev_reverse_video = term_rev
-                st.pane_terms[pti].prev_scroll_offset = term_scroll
-                st.pane_terms[pti].force_redraw = false
+        if st.session_id != 0u64 {
+            let pi: u64 = 0u64
+            while pi < st.layout.panes.len() {
+                let pr: PaneCellRect = st.layout.panes[pi]
+                let is_focused: bool = pr.pane_id == fpid
+                if find_pane_term_idx(st, pr.pane_id) is .Some(pti) {
+                    let term_screen: vt.ActiveScreen = st.pane_terms[pti].term.modes.screen
+                    let term_rev: bool = st.pane_terms[pti].term.modes.reverse_video
+                    let term_scroll: u64 = st.pane_terms[pti].term.viewport_offset()
+                    let force: bool = st.force_full_render
+                        || st.pane_terms[pti].force_redraw
+                        || term_screen != st.pane_terms[pti].prev_screen
+                        || term_rev != st.pane_terms[pti].prev_reverse_video
+                        || term_scroll != st.pane_terms[pti].prev_scroll_offset
+                    render_vt_in_rect(
+                        st.pane_terms[pti].term,
+                        pr.rect,
+                        is_focused && (st.prompt is .None) && !st.help_open && !st.picker.open,
+                        mut screen.grid,
+                        force,
+                        mut st.render_scratch,
+                    )
+                    st.pane_terms[pti].term.clear_dirty()
+                    st.pane_terms[pti].prev_screen = term_screen
+                    st.pane_terms[pti].prev_reverse_video = term_rev
+                    st.pane_terms[pti].prev_scroll_offset = term_scroll
+                    st.pane_terms[pti].force_redraw = false
+                }
+                pi += 1u64
             }
-            pi += 1u64
+
+            render_dividers(st.layout, fpid, st.inner_cols.to_u64(), st.inner_rows.to_u64(), mut screen.grid)
         }
 
-        render_dividers(st.layout, fpid, st.inner_cols.to_u64(), st.inner_rows.to_u64(), mut screen.grid)
-
-        if st.help_open {
-            let lines: Vec<str> = help_overlay_lines(st.bindings.view_of())
+        if st.picker.open {
+            render_picker_overlay(st.picker, st.inner_cols.to_u64(), st.inner_rows.to_u64(), mut screen.grid)
+        } else if st.help_open {
+            let lines: Vec<str> = help_overlay_lines(st.config.prefix, st.config.bindings.view_of())
             render_help_overlay(lines.view_of(), st.inner_cols.to_u64(), st.inner_rows.to_u64(), mut screen.grid)
         }
 
@@ -1193,6 +1503,7 @@ priv fn present_screen_frame(
                 st.active_tab,
                 st.panes_info.view_of(),
                 st.prefix.active,
+                format_key_short(st.config.prefix),
                 st.notice,
                 plabel,
                 ptext,
@@ -1216,7 +1527,7 @@ priv fn present_screen_frame(
         return false
     }
 
-    let want_shape: terminal.CursorShape = if !(st.prompt is .None) {
+    let want_shape: terminal.CursorShape = if !(st.prompt is .None) || st.picker.open {
         .Bar
     } else if focused_pane_id(st) is .Some(fpid) {
         match find_pane_term_idx(st, fpid) {
@@ -1268,6 +1579,7 @@ priv fn enclosing_session(
 priv fn switch_from_inside(
     mode: AttachMode,
     pipe_flag: Option<str>,
+    config_flag: Option<str>,
 ) -> Result<bool, CmdFail> needs { pipe.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let .Some(raw_pane) = std.sys.Env.var("BMUX_PANE") else { return .Ok(false) }
     let .Some(from_pane_id) = parse_u64_strict(raw_pane.trim()) else { return .Ok(false) }
@@ -1283,17 +1595,19 @@ priv fn switch_from_inside(
         .Auto => {
             return .Err(CmdFail { code: EXIT_ERROR, message: "already inside session '${current.name}'" })
         },
+        .Pick => 0u64,
         .Named(name) => match find_session(sessions.view_of(), name) {
             .Ok(s) => s.session_id,
             .Err(_) => { return .Err(CmdFail { code: EXIT_NOT_FOUND, message: not_found_attach_message(name) }) },
         },
         .CreateNew { name, dir, program, args, auto_restore } => {
+            let eff_prog: str = if program.is_empty() { load_command_shell(config_flag) } else { program.clone() }
             let rid: u64 = client.alloc_req_id()
             let reply: session.MxHostMsg = ask(mut client, rid, .CreateSession(session.MxCreateSessionReq {
                 request_id: rid,
                 name: clone_opt_str(name),
                 folder: start_folder(dir),
-                program: program.clone(),
+                program: eff_prog,
                 args: args.clone(),
                 env: capture_spawn_env(),
                 size: session.SpTermSize { rows: CMD_DEFAULT_ROWS, cols: CMD_DEFAULT_COLS },
@@ -1345,6 +1659,8 @@ priv fn run_screen_loop(
     mut screen: terminal.Screen,
     mut wch: terminal.WakeChannel,
     client: view session.MxClientHandle,
+    scan_req: std.sync.Channel<PickerScanReq>,
+    scan_ch: std.sync.Channel<PickerScanResult>,
 ) needs {
     pipe.Sys, terminal.HostSys, terminal.TermWakeCtlSys,
     std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs,
@@ -1357,10 +1673,40 @@ priv fn run_screen_loop(
         if st.notice_until_ns != 0u64 && now >= st.notice_until_ns {
             st.notice = ""
             st.notice_until_ns = 0u64
+            st.notice_is_cfg_err = false
             st.status_dirty = true
             st.has_unrendered = true
         }
-        handle_worker_events(mut st, client, now)
+        if st.next_cfg_poll_ns != 0u64 && now >= st.next_cfg_poll_ns {
+            st.next_cfg_poll_ns = now.saturating_add(SCREEN_CFG_POLL_NS)
+            let poll_res: ConfigPollResult = config_store_poll(mut st.cfg_store, st.config)
+            match move poll_res {
+                .Unchanged => {},
+                .Reloaded(next_cfg) => {
+                    st.config = move next_cfg
+                    if st.notice_is_cfg_err {
+                        st.notice = ""
+                        st.notice_until_ns = 0u64
+                        st.notice_is_cfg_err = false
+                    }
+                    st.status_dirty = true
+                    if st.help_open {
+                        st.force_full_render = true
+                    }
+                    if st.picker.open {
+                        let rid: u64 = alloc_req(mut st)
+                        st.picker.pending_list_req = rid
+                        session.mx_push_cmd(client, .ListSessions { request_id: rid })
+                    }
+                    st.has_unrendered = true
+                },
+                .Error(msg) => {
+                    set_cfg_error_notice(mut st, msg, now)
+                },
+            }
+        }
+        drain_picker_scan_results(mut st, scan_ch)
+        handle_worker_events(mut st, client, scan_req, now)
         if !st.running { break }
 
         if st.has_unrendered {
@@ -1373,7 +1719,8 @@ priv fn run_screen_loop(
             break
         }
 
-        let dl: u64 = screen.wait_deadline(st.notice_until_ns)
+        let extra_dl: u64 = earliest_deadline(st.notice_until_ns, st.next_cfg_poll_ns)
+        let dl: u64 = screen.wait_deadline(extra_dl)
         host.sync_input_deadline(screen.esc_due)
         let wait_ns: i64 = if dl == 0u64 {
             -1i64
@@ -1411,16 +1758,17 @@ priv fn run_screen_loop(
     }
 }
 
-/// Runs interactive `bmux` attach/create on screen (or switches the outer session when `$BMUX_PANE` is set).
+/// Runs interactive `bmux` attach/create/pick on screen (or switches the outer session when `$BMUX_PANE` is set).
 pub fn run_attach(
     mode: AttachMode,
     pipe_flag: Option<str>,
+    config_flag: Option<str>,
 ) -> u8 needs {
     pipe.Sys, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
     std.os.Libc, std.os.ExitCleanup, std.sys.Clock, std.sys.Env, std.sys.Fs,
     std.sys.Process, std.sys.Stdio, std.tasks.Tasks,
 } {
-    match switch_from_inside(mode, pipe_flag) {
+    match switch_from_inside(mode, pipe_flag, config_flag) {
         .Ok(true) => { return EXIT_OK },
         .Ok(false) => {},
         .Err(f) => {
@@ -1428,6 +1776,11 @@ pub fn run_attach(
             return f.code
         },
     }
+
+    let (init_cfg, cfg_store, init_cfg_err): (BmuxConfig, ConfigStore, Option<str>) = config_store_load(
+        resolve_config_path(config_flag),
+        resolve_bloodterm_config_path(),
+    )
 
     let pipe_name: str = match resolve_pipe_override(pipe_flag, std.sys.Env.var("BMUX_PIPE")) {
         .Some(p) => p,
@@ -1478,6 +1831,7 @@ pub fn run_attach(
         return EXIT_ERROR
     }
     let waker: terminal.Waker = wch.waker()
+    let scan_waker: terminal.Waker = wch.waker()
     let shared: std.sync.Shared<std.sync.Mutex<Vec<session.MxClientShared>>> = session.mx_new_shared()
     let cfg: session.MxClientConfig = session.MxClientConfig {
         connect: session.MxConnectConfig {
@@ -1492,16 +1846,23 @@ pub fn run_attach(
     let exit_msg: str = ""
     let err_msg: str = ""
 
+    let scan_req_ch: std.sync.Channel<PickerScanReq> = std.sync.Channel.unbounded<PickerScanReq>()
+    let scan_res_ch: std.sync.Channel<PickerScanResult> = std.sync.Channel.unbounded<PickerScanResult>()
+
     scope {
         let worker_task = fork {
             provide { BmuxTermWake(waker) } {
                 session.mx_worker_main(parent_tid, cfg, wake_h, shared.share())
             }
         }
+        let scanner_task = fork {
+            picker_scanner_main(scan_req_ch, scan_res_ch, scan_waker)
+        }
         let client: session.MxClientHandle = session.MxClientHandle { shared: shared.share(), wake_handle: wake_h }
         session.mx_set_hosts(client, [1u64])
 
-        match wait_worker_ready(client, wch) {
+        let ready_res: StartupWaitOutcome = wait_worker_ready(client, wch)
+        match move ready_res {
             .Fallback(notice) => {
                 if mode is .Named(target) {
                     err_msg = not_found_attach_message(target)
@@ -1516,7 +1877,8 @@ pub fn run_attach(
                 exit_code = EXIT_ERROR
             },
             .Ready(sessions) => {
-                let plan: AttachPlan = plan_attach(mode, sessions.view_of())
+                let is_pick: bool = mode is .Pick
+                let plan: AttachPlan = if is_pick { .CreateNew } else { plan_attach(mode, sessions.view_of()) }
                 match plan {
                     .NotFound { name } => {
                         err_msg = not_found_attach_message(name)
@@ -1537,44 +1899,67 @@ pub fn run_attach(
                             }
                             let screen: terminal.Screen = terminal.Screen.from_caps(caps, ui.tokens.Theme.Dark, ws.ws_col, ws.ws_row)
                             let (ic, ir): (u16, u16) = screen_inner_dims(screen.cols, screen.rows)
+                            let now0: u64 = host.now()
                             let st: ScreenState = ScreenState {
-                                bindings: default_prefix_bindings(),
+                                config: move init_cfg,
+                                cfg_store: move cfg_store,
+                                next_cfg_poll_ns: now0.saturating_add(SCREEN_CFG_POLL_NS),
+                                standalone_pick: is_pick,
+                                awaiting_attach_state: !is_pick,
                                 outer_cols: screen.cols,
                                 outer_rows: screen.rows,
                                 inner_cols: ic,
                                 inner_rows: ir,
                                 outer_ws: ws,
                             }
-                            let rid: u64 = alloc_req(mut st)
-                            st.pending_attach_req = rid
-                            st.awaiting_attach_state = true
-                            match plan {
-                                .Attach { session_id } => {
-                                    session.mx_push_cmd(client, .AttachSession { request_id: rid, session_id })
-                                },
-                                .CreateNew => {
-                                    let (cname, cdir, cprog, cargs, crestore): (Option<str>, Option<str>, str, Vec<str>, bool) = match mode {
-                                        .CreateNew { name, dir, program, args, auto_restore } => {
-                                            (clone_opt_str(name), clone_opt_str(dir), program.clone(), args.clone(), auto_restore)
-                                        },
-                                        _ => (.None, .None, "", Vec.new<str>(), true),
-                                    }
-                                    session.mx_push_cmd(client, .CreateSession(session.MxCreateSessionReq {
-                                        request_id: rid,
-                                        name: cname,
-                                        folder: start_folder(cdir),
-                                        program: cprog,
-                                        args: cargs,
-                                        env: capture_spawn_env(),
-                                        size: session.SpTermSize { rows: ir, cols: ic },
-                                        attach: true,
-                                        auto_restore: crestore,
-                                    }))
-                                },
-                                .NotFound { .. } => {},
+                            if init_cfg_err is .Some(cmsg) {
+                                set_cfg_error_notice(mut st, cmsg, now0)
+                            }
+                            if is_pick {
+                                st.picker.open = true
+                                st.picker.current_session_id = 0u64
+                                st.picker.home = user_home_dir()
+                                let pbox: PickerBox = compute_picker_box(ic.to_u64(), ir.to_u64())
+                                let imm: Vec<session.SessionizerItem> = session_items_only(sessions.view_of())
+                                picker_set_items(mut st.picker, move imm, pbox.visible_rows)
+                                start_picker_scan(mut st, move sessions, scan_req_ch)
+                            } else {
+                                let rid: u64 = alloc_req(mut st)
+                                st.pending_attach_req = rid
+                                st.awaiting_attach_state = true
+                                match plan {
+                                    .Attach { session_id } => {
+                                        session.mx_push_cmd(client, .AttachSession { request_id: rid, session_id })
+                                    },
+                                    .CreateNew => {
+                                        let (cname, cdir, cprog, cargs, crestore): (Option<str>, Option<str>, str, Vec<str>, bool) = match mode {
+                                            .CreateNew { name, dir, program, args, auto_restore } => {
+                                                (clone_opt_str(name), clone_opt_str(dir), program.clone(), args.clone(), auto_restore)
+                                            },
+                                            _ => (.None, .None, "", Vec.new<str>(), true),
+                                        }
+                                        let eff_prog: str = if cprog.is_empty() {
+                                            resolve_configured_shell(st.config.shell)
+                                        } else {
+                                            cprog
+                                        }
+                                        session.mx_push_cmd(client, .CreateSession(session.MxCreateSessionReq {
+                                            request_id: rid,
+                                            name: cname,
+                                            folder: start_folder(cdir),
+                                            program: eff_prog,
+                                            args: cargs,
+                                            env: capture_spawn_env(),
+                                            size: session.SpTermSize { rows: ir, cols: ic },
+                                            attach: true,
+                                            auto_restore: crestore,
+                                        }))
+                                    },
+                                    .NotFound { .. } => {},
+                                }
                             }
 
-                            run_screen_loop(mut st, mut host, mut screen, mut wch, client)
+                            run_screen_loop(mut st, mut host, mut screen, mut wch, client, scan_req_ch, scan_res_ch)
                             let _ = terminal.Host.close(move host)
 
                             if st.fail_error is .Some(f) {
@@ -1596,11 +1981,15 @@ pub fn run_attach(
             },
         }
 
+        scan_req_ch.close()
         session.mx_release_handle(move client)
         session.mx_signal_shutdown(shared, wake_h)
         std.tasks.Task.join_ok(move worker_task)
+        std.tasks.Task.join_ok(move scanner_task)
     }
 
+    std.sync.Channel.release<PickerScanReq>(move scan_req_ch)
+    std.sync.Channel.release<PickerScanResult>(move scan_res_ch)
     session.mx_release_shared(move shared)
     terminal.WakeChannel.close(move wch)
     pipe.WakeEvent.close(move wake_ev)

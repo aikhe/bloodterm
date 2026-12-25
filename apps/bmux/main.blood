@@ -7,13 +7,13 @@ pub enum CliAction {
     Help,
     SessionHost { pipe_name: Option<str> },
     Command(BmuxCommand),
-    Attach { mode: AttachMode, pipe_name: Option<str> },
+    Attach { mode: AttachMode, pipe_name: Option<str>, config_path: Option<str> },
 }
 
-/// Parses `bmux` CLI arguments into help, `--session-host`, scripting commands, or interactive attach.
+/// Parses `bmux` CLI arguments into help, `--session-host`, scripting commands, or interactive attach/pick.
 pub fn parse_cli(raw: [str]) -> Result<CliAction, str> {
     if raw.len() == 0u64 {
-        return .Ok(.Attach { mode: .Auto, pipe_name: .None })
+        return .Ok(.Attach { mode: .Auto, pipe_name: .None, config_path: .None })
     }
     let a0: str = raw[0u64]
     if a0 == "-h" || a0 == "--help" {
@@ -30,7 +30,7 @@ pub fn parse_cli(raw: [str]) -> Result<CliAction, str> {
         return .Ok(.SessionHost { pipe_name })
     }
 
-    // Check subcommands first (including leading `--pipe <name>`).
+    // Check subcommands first (including leading `--pipe` / `--config`).
     if parse_subcommand(raw)? is .Some(cmd) {
         match cmd {
             .Attach(att) => {
@@ -38,7 +38,18 @@ pub fn parse_cli(raw: [str]) -> Result<CliAction, str> {
                     .Some(name) => .Named(name.clone()),
                     .None => .Auto,
                 }
-                return .Ok(.Attach { mode, pipe_name: clone_opt_str(att.pipe_name) })
+                return .Ok(.Attach {
+                    mode,
+                    pipe_name: clone_opt_str(att.pipe_name),
+                    config_path: clone_opt_str(att.config_path),
+                })
+            },
+            .Pick(pc) => {
+                return .Ok(.Attach {
+                    mode: .Pick,
+                    pipe_name: clone_opt_str(pc.pipe_name),
+                    config_path: clone_opt_str(pc.config_path),
+                })
             },
             .New(nc) if !nc.detached => {
                 let auto_restore: bool = nc.program.is_empty() && (nc.dir is .None)
@@ -51,6 +62,7 @@ pub fn parse_cli(raw: [str]) -> Result<CliAction, str> {
                         auto_restore,
                     },
                     pipe_name: clone_opt_str(nc.pipe_name),
+                    config_path: clone_opt_str(nc.config_path),
                 })
             },
             other => {
@@ -59,14 +71,23 @@ pub fn parse_cli(raw: [str]) -> Result<CliAction, str> {
         }
     }
 
-    // Handle `[--pipe <name>] --cmd <program> [args...]` and `[--pipe <name>] -- <program> [args...]`.
+    // Handle `[--pipe <name>] [--config <file>] --cmd <program> [args...]` and `-- <program> [args...]`.
     let idx: u64 = 0u64
     let pipe_name: Option<str> = .None
-    let (f0, v0) = split_long_opt(raw[0u64])
-    if f0 == "--pipe" {
-        let v: str = take_opt_value(raw, mut idx, f0, v0)?
-        pipe_name = .Some(parse_pipe_value(v)?)
-        idx += 1u64
+    let config_path: Option<str> = .None
+    while idx < raw.len() {
+        let (f, v_opt) = split_long_opt(raw[idx])
+        if f == "--pipe" {
+            let v: str = take_opt_value(raw, mut idx, f, v_opt)?
+            pipe_name = .Some(parse_pipe_value(v)?)
+            idx += 1u64
+        } else if f == "--config" {
+            let v: str = take_opt_value(raw, mut idx, f, v_opt)?
+            config_path = .Some(parse_config_value(v)?)
+            idx += 1u64
+        } else {
+            break
+        }
     }
     if idx < raw.len() && (raw[idx] == "--cmd" || raw[idx] == "--") {
         let flag: str = raw[idx]
@@ -87,6 +108,7 @@ pub fn parse_cli(raw: [str]) -> Result<CliAction, str> {
                 auto_restore: false,
             },
             pipe_name,
+            config_path,
         })
     }
 
@@ -106,7 +128,7 @@ pub fn main() -> u8 {
             .Ok(.Help) => run_bmux_command(.Help(.Main)),
             .Ok(.SessionHost { pipe_name }) => session.mx_run_cli(pipe_name),
             .Ok(.Command(cmd)) => run_bmux_command(cmd),
-            .Ok(.Attach { mode, pipe_name }) => run_attach(mode, pipe_name),
+            .Ok(.Attach { mode, pipe_name, config_path }) => run_attach(mode, pipe_name, config_path),
         }
     }
 }

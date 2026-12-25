@@ -31,12 +31,14 @@ pub enum CmdHelpTopic {
     List,
     Kill,
     Detach,
+    Pick,
 }
 
 @derive(Eq, Show)
 pub struct AttachCmd {
     pub name: Option<str> = .None,
     pub pipe_name: Option<str> = .None,
+    pub config_path: Option<str> = .None,
 }
 
 @derive(Eq, Show)
@@ -48,6 +50,7 @@ pub struct NewCmd {
     pub rows: u16 = CMD_DEFAULT_ROWS,
     pub json: bool = false,
     pub pipe_name: Option<str> = .None,
+    pub config_path: Option<str> = .None,
     pub program: str = "",
     pub args: Vec<str> = Vec.new<str>(),
 }
@@ -60,6 +63,7 @@ pub struct SplitCmd {
     pub percent: u64 = 50u64,
     pub json: bool = false,
     pub pipe_name: Option<str> = .None,
+    pub config_path: Option<str> = .None,
     pub program: str = "",
     pub args: Vec<str> = Vec.new<str>(),
 }
@@ -77,6 +81,7 @@ pub struct SendCmd {
     pub enter: bool = false,
     pub json: bool = false,
     pub pipe_name: Option<str> = .None,
+    pub config_path: Option<str> = .None,
     pub items: Vec<SendItem> = Vec.new<SendItem>(),
 }
 
@@ -90,6 +95,7 @@ pub struct ReadCmd {
     pub timeout_ms: u32 = 0u32,
     pub json: bool = false,
     pub pipe_name: Option<str> = .None,
+    pub config_path: Option<str> = .None,
 }
 
 @derive(Eq, Show)
@@ -98,6 +104,7 @@ pub struct ListCmd {
     pub session: Option<str> = .None,
     pub json: bool = false,
     pub pipe_name: Option<str> = .None,
+    pub config_path: Option<str> = .None,
 }
 
 @derive(Eq, Show)
@@ -112,6 +119,7 @@ pub struct KillCmd {
     pub mode: KillMode,
     pub json: bool = false,
     pub pipe_name: Option<str> = .None,
+    pub config_path: Option<str> = .None,
 }
 
 @derive(Eq, Show)
@@ -119,6 +127,13 @@ pub struct DetachCmd {
     pub target: Option<str> = .None,
     pub json: bool = false,
     pub pipe_name: Option<str> = .None,
+    pub config_path: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct PickCmd {
+    pub pipe_name: Option<str> = .None,
+    pub config_path: Option<str> = .None,
 }
 
 @derive(Eq, Show)
@@ -132,6 +147,7 @@ pub enum BmuxCommand {
     List(ListCmd),
     Kill(KillCmd),
     Detach(DetachCmd),
+    Pick(PickCmd),
 }
 
 /// Why a command stopped: its exit code and the message for the user.
@@ -164,15 +180,16 @@ pub struct PaneRow {
 /// Returns short main help or per-command help text.
 pub fn cmd_help_text(topic: CmdHelpTopic) -> str {
     match topic {
-        .Main => "usage: bmux [--pipe <name>] [attach [name]]\n       bmux [--pipe <name>] <command> [options]\n       bmux [--pipe <name>] --cmd <program> [args...]\n       bmux --session-host [--session-pipe <name>]\n\ncommands:\n  attach  attach to a session on screen (or switch inside bmux/Bloodterm)\n  new     create a new session (attached by default, -d for detached)\n  split   split a pane (top/bottom by default, -h for side-by-side)\n  send    send text, keys, or stdin to a pane\n  read    read pane text or wait for exit, command, or idle\n  list    list sessions or panes\n  kill    close a pane, session, or all sessions\n  detach  detach the active client from a session\n\nrun 'bmux <command> --help' for command options.\n",
-        .Attach => "usage: bmux [attach] [name] [--pipe <name>]\n\nAttach to a session on screen (starts the host if needed).\n  name             session to attach (takes over if open elsewhere)\n  --pipe <name>    connect to a specific host pipe\n\nWithout a name, opens the most recently active unattached session or creates one.\n",
-        .New => "usage: bmux new [name] [-d] [-c <dir>] [--cols N] [--rows N] [--json] [--pipe <name>] [-- cmd...]\n\nCreate a new session in the background host (starts the host if needed).\n  -d               create detached instead of attaching on screen\n  -c <dir>         starting directory (resolved from current directory)\n  --cols N         terminal width for -d (1..4096, default 100)\n  --rows N         terminal height for -d (1..4096, default 30)\n  --json           print JSON {\"session_id\",\"name\",\"tab_id\",\"pane_id\"} (requires -d)\n  --pipe <name>    connect to a specific host pipe\n  -- cmd...        run a program instead of the default shell\n",
-        .Split => "usage: bmux split [-t <target>] [-h|--right|-v|--down] [-c <dir>] [-p <10..90>] [--json] [--pipe <name>] [-- cmd...]\n\nSplit a pane (defaults to top/bottom, like tmux).\n  -t <target>      target pane (<id>, %<id>, <session>, <session>:<tab>; default $$BMUX_PANE)\n  -v, --down       split top and bottom (default)\n  -h, --right      split left and right\n  -c <dir>         starting directory (resolved from current directory)\n  -p <10..90>      new pane size in percent (default 50)\n  --json           print JSON {\"session_id\",\"tab_id\",\"pane_id\"}\n  --pipe <name>    connect to a specific host pipe\n  -- cmd...        run a program instead of the default shell\n",
-        .Send => "usage: bmux send [-t <target>] [-e|--enter] [--key <name>] [--json] [--pipe <name>] [<text | ->]\n\nSend UTF-8 bytes, named keys, or stdin to a pane.\n  -t <target>      target pane (default $$BMUX_PANE)\n  -e, --enter      append carriage return (\\r)\n  --key <name>     Enter, C-c, C-d, C-z, Esc, Tab, BSpace, Up, Down, Left, Right\n  -                read bytes from stdin (4 MiB limit; also used if text omitted on a pipe)\n  --json           print JSON {\"pane_id\",\"bytes\"}\n  --pipe <name>    connect to a specific host pipe\n",
-        .Read => "usage: bmux read [-t <target>] [-n <lines>] [--scrollback] [--vt] [--wait-exit|--wait-command|--wait-idle <ms>] [--timeout <ms>] [--json] [--pipe <name>]\n\nRead text from a pane, optionally waiting for it to finish.\n  -t <target>      target pane (default $$BMUX_PANE)\n  -n <lines>       return last N lines across scrollback and screen\n  --scrollback     return full retained scrollback and screen\n  --vt             return raw VT stream instead of plain text\n  --wait-exit      wait until the pane exits\n  --wait-command   wait for the last command mark (OSC 133)\n  --wait-idle <ms> wait until the pane is quiet for <ms> milliseconds\n  --timeout <ms>   exit 4 if the wait exceeds <ms> milliseconds\n  --json           print JSON {\"pane_id\",\"state\",\"exit_code\",\"alt_screen\",\"text\"}\n  --pipe <name>    connect to a specific host pipe\n",
-        .List => "usage: bmux list [--panes] [--session <name>] [--json] [--pipe <name>]\n\nList hosted sessions or panes (exits 0 with empty output when no host is running).\n  --panes          list panes instead of sessions\n  --session <name> filter to one session (by name or id)\n  --json           print a JSON array\n  --pipe <name>    connect to a specific host pipe\n",
-        .Kill => "usage: bmux kill [-t <target> | --session <name> | --all] [--json] [--pipe <name>]\n\nClose a pane, a session, or all sessions.\n  -t <target>      close a pane (default $$BMUX_PANE)\n  --session <name> kill a whole session (by name or id)\n  --all            kill all sessions\n  --json           print JSON {\"killed\":[...]}\n  --pipe <name>    connect to a specific host pipe\n",
-        .Detach => "usage: bmux detach [-t <session>] [--json] [--pipe <name>]\n\nDetach any client attached to a session while keeping its shells running.\n  -t <session>     target session by name or id (default $$BMUX_SESSION)\n  --json           print JSON {\"session_id\"}\n  --pipe <name>    connect to a specific host pipe\n",
+        .Main => "usage: bmux [--pipe <name>] [--config <file>] [attach [name]]\n       bmux [--pipe <name>] [--config <file>] <command> [options]\n       bmux [--pipe <name>] [--config <file>] --cmd <program> [args...]\n       bmux --session-host [--session-pipe <name>]\n\ncommands:\n  attach  attach to a session on screen (or switch inside bmux/Bloodterm)\n  pick    open the session and project picker (or trigger it inside bmux/Bloodterm)\n  new     create a new session (attached by default, -d for detached)\n  split   split a pane (top/bottom by default, -h for side-by-side)\n  send    send text, keys, or stdin to a pane\n  read    read pane text or wait for exit, command, or idle\n  list    list sessions or panes\n  kill    close a pane, session, or all sessions\n  detach  detach the active client from a session\n\nrun 'bmux <command> --help' for command options.\n",
+        .Attach => "usage: bmux [attach] [name] [--pipe <name>] [--config <file>]\n\nAttach to a session on screen (starts the host if needed).\n  name             session to attach (takes over if open elsewhere)\n  --pipe <name>    connect to a specific host pipe\n  --config <file>  use an alternate config file (or set $$BMUX_CONFIG)\n\nWithout a name, opens the most recently active unattached session or creates one.\n",
+        .Pick => "usage: bmux pick [--pipe <name>] [--config <file>]\n\nOpen the interactive session and project picker (or trigger the outer picker inside bmux/Bloodterm).\n  --pipe <name>    connect to a specific host pipe\n  --config <file>  use an alternate config file (or set $$BMUX_CONFIG)\n",
+        .New => "usage: bmux new [name] [-d] [-c <dir>] [--cols N] [--rows N] [--json] [--pipe <name>] [--config <file>] [-- cmd...]\n\nCreate a new session in the background host (starts the host if needed).\n  -d               create detached instead of attaching on screen\n  -c <dir>         starting directory (resolved from current directory)\n  --cols N         terminal width for -d (1..4096, default 100)\n  --rows N         terminal height for -d (1..4096, default 30)\n  --json           print JSON {\"session_id\",\"name\",\"tab_id\",\"pane_id\"} (requires -d)\n  --pipe <name>    connect to a specific host pipe\n  --config <file>  use an alternate config file (or set $$BMUX_CONFIG)\n  -- cmd...        run a program instead of the default shell\n",
+        .Split => "usage: bmux split [-t <target>] [-h|--right|-v|--down] [-c <dir>] [-p <10..90>] [--json] [--pipe <name>] [--config <file>] [-- cmd...]\n\nSplit a pane (defaults to top/bottom, like tmux).\n  -t <target>      target pane (<id>, %<id>, <session>, <session>:<tab>; default $$BMUX_PANE)\n  -v, --down       split top and bottom (default)\n  -h, --right      split left and right\n  -c <dir>         starting directory (resolved from current directory)\n  -p <10..90>      new pane size in percent (default 50)\n  --json           print JSON {\"session_id\",\"tab_id\",\"pane_id\"}\n  --pipe <name>    connect to a specific host pipe\n  --config <file>  use an alternate config file (or set $$BMUX_CONFIG)\n  -- cmd...        run a program instead of the default shell\n",
+        .Send => "usage: bmux send [-t <target>] [-e|--enter] [--key <name>] [--json] [--pipe <name>] [--config <file>] [<text | ->]\n\nSend UTF-8 bytes, named keys, or stdin to a pane.\n  -t <target>      target pane (default $$BMUX_PANE)\n  -e, --enter      append carriage return (\\r)\n  --key <name>     Enter, C-c, C-d, C-z, Esc, Tab, BSpace, Up, Down, Left, Right\n  -                read bytes from stdin (4 MiB limit; also used if text omitted on a pipe)\n  --json           print JSON {\"pane_id\",\"bytes\"}\n  --pipe <name>    connect to a specific host pipe\n  --config <file>  use an alternate config file (or set $$BMUX_CONFIG)\n",
+        .Read => "usage: bmux read [-t <target>] [-n <lines>] [--scrollback] [--vt] [--wait-exit|--wait-command|--wait-idle <ms>] [--timeout <ms>] [--json] [--pipe <name>] [--config <file>]\n\nRead text from a pane, optionally waiting for it to finish.\n  -t <target>      target pane (default $$BMUX_PANE)\n  -n <lines>       return last N lines across scrollback and screen\n  --scrollback     return full retained scrollback and screen\n  --vt             return raw VT stream instead of plain text\n  --wait-exit      wait until the pane exits\n  --wait-command   wait for the last command mark (OSC 133)\n  --wait-idle <ms> wait until the pane is quiet for <ms> milliseconds\n  --timeout <ms>   exit 4 if the wait exceeds <ms> milliseconds\n  --json           print JSON {\"pane_id\",\"state\",\"exit_code\",\"alt_screen\",\"text\"}\n  --pipe <name>    connect to a specific host pipe\n  --config <file>  use an alternate config file (or set $$BMUX_CONFIG)\n",
+        .List => "usage: bmux list [--panes] [--session <name>] [--json] [--pipe <name>] [--config <file>]\n\nList hosted sessions or panes (exits 0 with empty output when no host is running).\n  --panes          list panes instead of sessions\n  --session <name> filter to one session (by name or id)\n  --json           print a JSON array\n  --pipe <name>    connect to a specific host pipe\n  --config <file>  use an alternate config file (or set $$BMUX_CONFIG)\n",
+        .Kill => "usage: bmux kill [-t <target> | --session <name> | --all] [--json] [--pipe <name>] [--config <file>]\n\nClose a pane, a session, or all sessions.\n  -t <target>      close a pane (default $$BMUX_PANE)\n  --session <name> kill a whole session (by name or id)\n  --all            kill all sessions\n  --json           print JSON {\"killed\":[...]}\n  --pipe <name>    connect to a specific host pipe\n  --config <file>  use an alternate config file (or set $$BMUX_CONFIG)\n",
+        .Detach => "usage: bmux detach [-t <session>] [--json] [--pipe <name>] [--config <file>]\n\nDetach any client attached to a session while keeping its shells running.\n  -t <session>     target session by name or id (default $$BMUX_SESSION)\n  --json           print JSON {\"session_id\"}\n  --pipe <name>    connect to a specific host pipe\n  --config <file>  use an alternate config file (or set $$BMUX_CONFIG)\n",
     }
 }
 
@@ -259,6 +276,13 @@ priv fn parse_pipe_value(val: str) -> Result<str, str> {
     .Ok(val.clone())
 }
 
+priv fn parse_config_value(val: str) -> Result<str, str> {
+    if val.trim().is_empty() {
+        return .Err("--config requires a non-empty file path")
+    }
+    .Ok(val.clone())
+}
+
 /// Maps a `--key <name>` argument (case-insensitive) to PTY wire bytes.
 pub fn parse_key_name(name: str) -> Option<Vec<u8>> {
     if std.text.eq_ignore_ascii_case(name, "Enter") {
@@ -288,8 +312,8 @@ pub fn parse_key_name(name: str) -> Option<Vec<u8>> {
     }
 }
 
-priv fn parse_new_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxCommand, str> {
-    let cmd: NewCmd = NewCmd { pipe_name: clone_opt_str(initial_pipe) }
+priv fn parse_new_cmd(raw: [str], initial_pipe: Option<str>, initial_cfg: Option<str>) -> Result<BmuxCommand, str> {
+    let cmd: NewCmd = NewCmd { pipe_name: clone_opt_str(initial_pipe), config_path: clone_opt_str(initial_cfg) }
     let i: u64 = 0u64
     while i < raw.len() {
         let arg: str = raw[i]
@@ -329,6 +353,9 @@ priv fn parse_new_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxComma
         } else if flag == "--pipe" {
             let v: str = take_opt_value(raw, mut i, flag, inline_val)?
             cmd.pipe_name = .Some(parse_pipe_value(v)?)
+        } else if flag == "--config" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            cmd.config_path = .Some(parse_config_value(v)?)
         } else if arg.starts_with("-") {
             return .Err("unknown option for 'new': $arg")
         } else if cmd.name is .None {
@@ -347,8 +374,8 @@ priv fn parse_new_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxComma
     .Ok(.New(cmd))
 }
 
-priv fn parse_attach_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxCommand, str> {
-    let cmd: AttachCmd = AttachCmd { pipe_name: clone_opt_str(initial_pipe) }
+priv fn parse_attach_cmd(raw: [str], initial_pipe: Option<str>, initial_cfg: Option<str>) -> Result<BmuxCommand, str> {
+    let cmd: AttachCmd = AttachCmd { pipe_name: clone_opt_str(initial_pipe), config_path: clone_opt_str(initial_cfg) }
     let i: u64 = 0u64
     while i < raw.len() {
         let arg: str = raw[i]
@@ -359,6 +386,9 @@ priv fn parse_attach_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxCo
         } else if flag == "--pipe" {
             let v: str = take_opt_value(raw, mut i, flag, inline_val)?
             cmd.pipe_name = .Some(parse_pipe_value(v)?)
+        } else if flag == "--config" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            cmd.config_path = .Some(parse_config_value(v)?)
         } else if arg.starts_with("-") {
             return .Err("unknown option for 'attach': $arg")
         } else if cmd.name is .None {
@@ -374,8 +404,31 @@ priv fn parse_attach_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxCo
     .Ok(.Attach(cmd))
 }
 
-priv fn parse_split_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxCommand, str> {
-    let cmd: SplitCmd = SplitCmd { pipe_name: clone_opt_str(initial_pipe) }
+priv fn parse_pick_cmd(raw: [str], initial_pipe: Option<str>, initial_cfg: Option<str>) -> Result<BmuxCommand, str> {
+    let cmd: PickCmd = PickCmd { pipe_name: clone_opt_str(initial_pipe), config_path: clone_opt_str(initial_cfg) }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let arg: str = raw[i]
+        let (flag, inline_val) = split_long_opt(arg)
+        if flag == "--help" || flag == "-h" {
+            reject_inline_value(flag, inline_val)?
+            return .Ok(.Help(.Pick))
+        } else if flag == "--pipe" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            cmd.pipe_name = .Some(parse_pipe_value(v)?)
+        } else if flag == "--config" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            cmd.config_path = .Some(parse_config_value(v)?)
+        } else {
+            return .Err("unknown argument for 'pick': $arg")
+        }
+        i += 1u64
+    }
+    .Ok(.Pick(cmd))
+}
+
+priv fn parse_split_cmd(raw: [str], initial_pipe: Option<str>, initial_cfg: Option<str>) -> Result<BmuxCommand, str> {
+    let cmd: SplitCmd = SplitCmd { pipe_name: clone_opt_str(initial_pipe), config_path: clone_opt_str(initial_cfg) }
     let saw_h: bool = false
     let saw_v: bool = false
     let i: u64 = 0u64
@@ -432,6 +485,9 @@ priv fn parse_split_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxCom
         } else if flag == "--pipe" {
             let v: str = take_opt_value(raw, mut i, flag, inline_val)?
             cmd.pipe_name = .Some(parse_pipe_value(v)?)
+        } else if flag == "--config" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            cmd.config_path = .Some(parse_config_value(v)?)
         } else {
             return .Err("unknown argument for 'split': $arg")
         }
@@ -440,8 +496,8 @@ priv fn parse_split_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxCom
     .Ok(.Split(cmd))
 }
 
-priv fn parse_send_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxCommand, str> {
-    let cmd: SendCmd = SendCmd { pipe_name: clone_opt_str(initial_pipe) }
+priv fn parse_send_cmd(raw: [str], initial_pipe: Option<str>, initial_cfg: Option<str>) -> Result<BmuxCommand, str> {
+    let cmd: SendCmd = SendCmd { pipe_name: clone_opt_str(initial_pipe), config_path: clone_opt_str(initial_cfg) }
     let saw_positional: bool = false
     let after_dd: bool = false
     let i: u64 = 0u64
@@ -488,6 +544,11 @@ priv fn parse_send_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxComm
                 cmd.pipe_name = .Some(parse_pipe_value(v)?)
                 i += 1u64
                 continue
+            } else if flag == "--config" {
+                let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+                cmd.config_path = .Some(parse_config_value(v)?)
+                i += 1u64
+                continue
             } else if arg != "-" && arg.starts_with("-") {
                 return .Err("unknown option for 'send': $arg")
             }
@@ -506,8 +567,8 @@ priv fn parse_send_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxComm
     .Ok(.Send(cmd))
 }
 
-priv fn parse_read_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxCommand, str> {
-    let cmd: ReadCmd = ReadCmd { pipe_name: clone_opt_str(initial_pipe) }
+priv fn parse_read_cmd(raw: [str], initial_pipe: Option<str>, initial_cfg: Option<str>) -> Result<BmuxCommand, str> {
+    let cmd: ReadCmd = ReadCmd { pipe_name: clone_opt_str(initial_pipe), config_path: clone_opt_str(initial_cfg) }
     let wait_set: bool = false
     let i: u64 = 0u64
     while i < raw.len() {
@@ -562,6 +623,9 @@ priv fn parse_read_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxComm
         } else if flag == "--pipe" {
             let v: str = take_opt_value(raw, mut i, flag, inline_val)?
             cmd.pipe_name = .Some(parse_pipe_value(v)?)
+        } else if flag == "--config" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            cmd.config_path = .Some(parse_config_value(v)?)
         } else {
             return .Err("unknown argument for 'read': $arg")
         }
@@ -573,8 +637,8 @@ priv fn parse_read_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxComm
     .Ok(.Read(cmd))
 }
 
-priv fn parse_list_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxCommand, str> {
-    let cmd: ListCmd = ListCmd { pipe_name: clone_opt_str(initial_pipe) }
+priv fn parse_list_cmd(raw: [str], initial_pipe: Option<str>, initial_cfg: Option<str>) -> Result<BmuxCommand, str> {
+    let cmd: ListCmd = ListCmd { pipe_name: clone_opt_str(initial_pipe), config_path: clone_opt_str(initial_cfg) }
     let i: u64 = 0u64
     while i < raw.len() {
         let arg: str = raw[i]
@@ -597,6 +661,9 @@ priv fn parse_list_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxComm
         } else if flag == "--pipe" {
             let v: str = take_opt_value(raw, mut i, flag, inline_val)?
             cmd.pipe_name = .Some(parse_pipe_value(v)?)
+        } else if flag == "--config" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            cmd.config_path = .Some(parse_config_value(v)?)
         } else {
             return .Err("unknown argument for 'list': $arg")
         }
@@ -605,12 +672,13 @@ priv fn parse_list_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxComm
     .Ok(.List(cmd))
 }
 
-priv fn parse_kill_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxCommand, str> {
+priv fn parse_kill_cmd(raw: [str], initial_pipe: Option<str>, initial_cfg: Option<str>) -> Result<BmuxCommand, str> {
     let target: Option<str> = .None
     let session_arg: Option<str> = .None
     let all: bool = false
     let json: bool = false
     let pipe_name: Option<str> = clone_opt_str(initial_pipe)
+    let config_path: Option<str> = clone_opt_str(initial_cfg)
     let i: u64 = 0u64
     while i < raw.len() {
         let arg: str = raw[i]
@@ -639,6 +707,9 @@ priv fn parse_kill_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxComm
         } else if flag == "--pipe" {
             let v: str = take_opt_value(raw, mut i, flag, inline_val)?
             pipe_name = .Some(parse_pipe_value(v)?)
+        } else if flag == "--config" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            config_path = .Some(parse_config_value(v)?)
         } else {
             return .Err("unknown argument for 'kill': $arg")
         }
@@ -657,11 +728,11 @@ priv fn parse_kill_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxComm
     } else {
         .Pane(target)
     }
-    .Ok(.Kill(KillCmd { mode, json, pipe_name }))
+    .Ok(.Kill(KillCmd { mode, json, pipe_name, config_path }))
 }
 
-priv fn parse_detach_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxCommand, str> {
-    let cmd: DetachCmd = DetachCmd { pipe_name: clone_opt_str(initial_pipe) }
+priv fn parse_detach_cmd(raw: [str], initial_pipe: Option<str>, initial_cfg: Option<str>) -> Result<BmuxCommand, str> {
+    let cmd: DetachCmd = DetachCmd { pipe_name: clone_opt_str(initial_pipe), config_path: clone_opt_str(initial_cfg) }
     let i: u64 = 0u64
     while i < raw.len() {
         let arg: str = raw[i]
@@ -681,6 +752,9 @@ priv fn parse_detach_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxCo
         } else if flag == "--pipe" {
             let v: str = take_opt_value(raw, mut i, flag, inline_val)?
             cmd.pipe_name = .Some(parse_pipe_value(v)?)
+        } else if flag == "--config" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            cmd.config_path = .Some(parse_config_value(v)?)
         } else {
             return .Err("unknown argument for 'detach': $arg")
         }
@@ -689,48 +763,58 @@ priv fn parse_detach_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxCo
     .Ok(.Detach(cmd))
 }
 
-/// Parses a `bmux` subcommand (`attach`, `new`, `split`, `send`, `read`, `list`, `kill`, `detach`),
-/// with optional leading `--pipe <name>`. Returns `.Ok(.None)` for plain `bmux`, `--cmd`, `--`,
-/// `--session-host`, and `-h`/`--help` so `parse_cli` handles them.
+/// Parses a `bmux` subcommand (`attach`, `pick`, `new`, `split`, `send`, `read`, `list`, `kill`,
+/// `detach`), with optional leading `--pipe <name>` and `--config <file>`. Returns `.Ok(.None)` for
+/// plain `bmux`, `--cmd`, `--`, `--session-host`, and `-h`/`--help` so `parse_cli` handles them.
 pub fn parse_subcommand(raw: [str]) -> Result<Option<BmuxCommand>, str> {
     if raw.len() == 0u64 {
         return .Ok(.None)
     }
     let idx: u64 = 0u64
     let leading_pipe: Option<str> = .None
-    let (first_flag, first_inline) = split_long_opt(raw[0u64])
-    if first_flag == "--pipe" {
-        let v: str = take_opt_value(raw, mut idx, first_flag, first_inline)?
-        leading_pipe = .Some(parse_pipe_value(v)?)
-        idx += 1u64
-        if idx >= raw.len() {
-            return .Ok(.Some(.Attach(AttachCmd { name: .None, pipe_name: leading_pipe })))
+    let leading_cfg: Option<str> = .None
+    while idx < raw.len() {
+        let (flag, inline_val) = split_long_opt(raw[idx])
+        if flag == "--pipe" {
+            let v: str = take_opt_value(raw, mut idx, flag, inline_val)?
+            leading_pipe = .Some(parse_pipe_value(v)?)
+            idx += 1u64
+        } else if flag == "--config" {
+            let v: str = take_opt_value(raw, mut idx, flag, inline_val)?
+            leading_cfg = .Some(parse_config_value(v)?)
+            idx += 1u64
+        } else {
+            break
         }
+    }
+    let has_leading: bool = (leading_pipe is .Some(_)) || (leading_cfg is .Some(_))
+    if idx >= raw.len() {
+        return .Ok(.Some(.Attach(AttachCmd { name: .None, pipe_name: leading_pipe, config_path: leading_cfg })))
     }
     let head: str = raw[idx]
     let rest: [str] = raw[idx + 1u64..raw.len()]
     if head == "attach" {
-        return .Ok(.Some(parse_attach_cmd(rest, leading_pipe)?))
-    } else if head == "new" {
-        return .Ok(.Some(parse_new_cmd(rest, leading_pipe)?))
-    } else if head == "split" {
-        return .Ok(.Some(parse_split_cmd(rest, leading_pipe)?))
-    } else if head == "send" {
-        return .Ok(.Some(parse_send_cmd(rest, leading_pipe)?))
-    } else if head == "read" {
-        return .Ok(.Some(parse_read_cmd(rest, leading_pipe)?))
-    } else if head == "list" {
-        return .Ok(.Some(parse_list_cmd(rest, leading_pipe)?))
-    } else if head == "kill" {
-        return .Ok(.Some(parse_kill_cmd(rest, leading_pipe)?))
-    } else if head == "detach" {
-        return .Ok(.Some(parse_detach_cmd(rest, leading_pipe)?))
+        return .Ok(.Some(parse_attach_cmd(rest, leading_pipe, leading_cfg)?))
     } else if head == "pick" {
-        return .Err("pick is not ready yet")
+        return .Ok(.Some(parse_pick_cmd(rest, leading_pipe, leading_cfg)?))
+    } else if head == "new" {
+        return .Ok(.Some(parse_new_cmd(rest, leading_pipe, leading_cfg)?))
+    } else if head == "split" {
+        return .Ok(.Some(parse_split_cmd(rest, leading_pipe, leading_cfg)?))
+    } else if head == "send" {
+        return .Ok(.Some(parse_send_cmd(rest, leading_pipe, leading_cfg)?))
+    } else if head == "read" {
+        return .Ok(.Some(parse_read_cmd(rest, leading_pipe, leading_cfg)?))
+    } else if head == "list" {
+        return .Ok(.Some(parse_list_cmd(rest, leading_pipe, leading_cfg)?))
+    } else if head == "kill" {
+        return .Ok(.Some(parse_kill_cmd(rest, leading_pipe, leading_cfg)?))
+    } else if head == "detach" {
+        return .Ok(.Some(parse_detach_cmd(rest, leading_pipe, leading_cfg)?))
     } else if head == "--cmd" || head == "--" {
         return .Ok(.None)
-    } else if leading_pipe is .Some(_) {
-        return .Err("unknown command after --pipe: $head")
+    } else if has_leading {
+        return .Err("unknown command after global options: $head")
     }
     .Ok(.None)
 }
@@ -1441,12 +1525,13 @@ priv fn read_stdin_bounded() -> Result<Vec<u8>, CmdFail> needs { std.sys.Stdio }
 priv fn run_new(cmd: NewCmd) -> Result<str, CmdFail> needs { pipe.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let client: session.MxRpcClient = open_client(cmd.pipe_name, true)?
     defer session.MxRpcClient.close(move client)
+    let program: str = if cmd.program.is_empty() { load_command_shell(cmd.config_path) } else { cmd.program.clone() }
     let rid: u64 = client.alloc_req_id()
     let reply: session.MxHostMsg = ask(mut client, rid, .CreateSession(session.MxCreateSessionReq {
         request_id: rid,
         name: clone_opt_str(cmd.name),
         folder: start_folder(cmd.dir),
-        program: cmd.program.clone(),
+        program,
         args: cmd.args.clone(),
         env: capture_spawn_env(),
         size: session.SpTermSize { rows: cmd.rows, cols: cmd.cols },
@@ -1464,6 +1549,7 @@ priv fn run_split(cmd: SplitCmd) -> Result<str, CmdFail> needs { pipe.Sys, std.s
     let client: session.MxRpcClient = open_client(cmd.pipe_name, false)?
     defer session.MxRpcClient.close(move client)
     let pane: PaneRow = locate_pane(mut client, target)?
+    let program: str = if cmd.program.is_empty() { load_command_shell(cmd.config_path) } else { cmd.program.clone() }
     let rid: u64 = client.alloc_req_id()
     let reply: session.MxHostMsg = ask(mut client, rid, .SplitPane(session.MxSplitPaneReq {
         request_id: rid,
@@ -1474,7 +1560,7 @@ priv fn run_split(cmd: SplitCmd) -> Result<str, CmdFail> needs { pipe.Sys, std.s
         dir: cmd.dir,
         ratio: split_ratio_from_percent(cmd.percent),
         folder: start_folder(cmd.dir_folder),
-        program: cmd.program.clone(),
+        program,
         args: cmd.args.clone(),
         env: capture_spawn_env(),
         size: session.SpTermSize { rows: pane.rows, cols: pane.cols },
@@ -1629,6 +1715,7 @@ pub fn run_bmux_command(
     let done: Result<str, CmdFail> = match cmd {
         .Help(topic) => .Ok(cmd_help_text(topic)),
         .Attach(_) => .Err(CmdFail { code: EXIT_ERROR, message: "internal error: attach must run via run_attach" }),
+        .Pick(_) => .Err(CmdFail { code: EXIT_ERROR, message: "internal error: pick must run via run_attach" }),
         .New(c) => run_new(c),
         .Split(c) => run_split(c),
         .Send(c) => run_send(c),

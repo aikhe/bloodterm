@@ -1,0 +1,664 @@
+/// Configuration parsing, Bloodterm `projects` fallback, path resolution, and live reload polling
+/// for `bmux`. Optional `%APPDATA%\bmux\config.toml` (never created by `bmux`).
+namespace bmux
+
+priv const BMUX_MAX_CONFIG_BYTES: u64 = 1_048_576u64
+
+/// Validated `bmux` configuration.
+@derive(Eq, Show)
+pub struct BmuxConfig {
+    pub prefix: KeySpec = default_prefix_key(),
+    pub shell: str = "",
+    pub projects: Vec<str> = Vec.new<str>(),
+    pub has_projects: bool = false,
+    pub key_overrides: Vec<KeyOverride> = Vec.new<KeyOverride>(),
+    pub bindings: Vec<KeyBinding> = default_prefix_bindings(),
+}
+
+/// A configuration error with a 1-based source line number (`0` when not tied to a line).
+@derive(Eq, Show)
+pub struct ConfigError {
+    pub line: u64,
+    pub message: str,
+}
+
+/// Returns the default `bmux` configuration.
+pub fn default_config() -> BmuxConfig {
+    BmuxConfig {
+        prefix: default_prefix_key(),
+        shell: "",
+        projects: Vec.new<str>(),
+        has_projects: false,
+        key_overrides: Vec.new<KeyOverride>(),
+        bindings: default_prefix_bindings(),
+    }
+}
+
+/// Formats `err` as one short line for the status bar, including the line number when known.
+pub fn format_config_error(err: ConfigError) -> str {
+    if err.line > 0u64 {
+        "config line ${err.line}: ${err.message}"
+    } else {
+        "config: ${err.message}"
+    }
+}
+
+/// Strips a leading UTF-8 BOM so files saved by Windows editors parse cleanly.
+priv fn strip_utf8_bom(src: str) -> str {
+    if src.len() >= 3u64 && src.byte(0u64) == 0xEFu8 && src.byte(1u64) == 0xBBu8 && src.byte(2u64) == 0xBFu8 {
+        src[3u64..src.len()].clone()
+    } else {
+        src.clone()
+    }
+}
+
+/// Converts a byte offset in `src` into a 1-based line number.
+priv fn byte_offset_to_line(src: str, offset: u64) -> u64 {
+    let lim: u64 = if offset < src.len() { offset } else { src.len() }
+    let line: u64 = 1u64
+    let i: u64 = 0u64
+    while i < lim {
+        if src.byte(i) == '\n' {
+            line += 1u64
+        }
+        i += 1u64
+    }
+    line
+}
+
+/// Finds the 1-based line number of top-level `key_name` (when `section_name` is `""`) or
+/// `[section_name]` entry `key_name` inside `doc`, supporting headers, dotted keys, and inline tables.
+priv fn find_cst_line(doc: toml.CstDoc, src: str, section_name: str, key_name: str) -> u64 {
+    let si: u64 = 0u64
+    while si < doc.sections.len() {
+        let sec: toml.CstSection = doc.sections[si]
+        if section_name.is_empty() {
+            if sec.kind is .Root {
+                let ii: u64 = 0u64
+                while ii < sec.items.len() {
+                    if sec.items[ii] is .Entry { entry } {
+                        if entry.keys.len() > 0u64 && entry.keys[0u64].name == key_name {
+                            return byte_offset_to_line(src, entry.key_span.start)
+                        }
+                    }
+                    ii += 1u64
+                }
+            } else if sec.addr.len() > 0u64 && sec.addr[0u64].key == key_name {
+                return byte_offset_to_line(src, sec.header_line_span.start)
+            }
+        } else if sec.kind is .Root {
+            let ii: u64 = 0u64
+            while ii < sec.items.len() {
+                if sec.items[ii] is .Entry { entry } {
+                    if entry.keys.len() >= 2u64
+                        && entry.keys[0u64].name == section_name
+                        && entry.keys[1u64].name == key_name
+                    {
+                        return byte_offset_to_line(src, entry.key_span.start)
+                    }
+                    if entry.keys.len() == 1u64 && entry.keys[0u64].name == section_name {
+                        if entry.value is .InlineTable { table } {
+                            let ei: u64 = 0u64
+                            while ei < table.entries.len() {
+                                let ie: toml.CstInlineEntry = table.entries[ei]
+                                if ie.keys.len() > 0u64 && ie.keys[0u64].name == key_name {
+                                    return byte_offset_to_line(src, ie.key_span.start)
+                                }
+                                ei += 1u64
+                            }
+                        }
+                    }
+                }
+                ii += 1u64
+            }
+        } else if sec.addr.len() == 1u64 && sec.addr[0u64].key == section_name {
+            let ii: u64 = 0u64
+            while ii < sec.items.len() {
+                if sec.items[ii] is .Entry { entry } {
+                    if entry.keys.len() > 0u64 && entry.keys[0u64].name == key_name {
+                        return byte_offset_to_line(src, entry.key_span.start)
+                    }
+                }
+                ii += 1u64
+            }
+        }
+        si += 1u64
+    }
+    if !section_name.is_empty() {
+        return find_cst_line(doc, src, "", section_name)
+    }
+    1u64
+}
+
+priv fn extract_projects_value(val: toml.Value) -> Option<Vec<str>> {
+    match val {
+        .Str(s) => {
+            let out: Vec<str> = Vec.new<str>()
+            let t: str = s.trim()
+            if !t.is_empty() {
+                out.push(t)
+            }
+            .Some(out)
+        },
+        .Array(items) => {
+            let out: Vec<str> = Vec.new<str>()
+            let i: u64 = 0u64
+            while i < items.len() {
+                match items[i] {
+                    .Str(s) => {
+                        let t: str = s.trim()
+                        if !t.is_empty() {
+                            out.push(t)
+                        }
+                    },
+                    _ => { return .None },
+                }
+                i += 1u64
+            }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+/// Parses and validates `bmux`'s `config.toml`, returning an exact 1-based line number on any error.
+/// Supported settings: `prefix`, `shell`, `projects` (string or list), and `[keys]`.
+pub fn parse_bmux_config(src: str) -> Result<BmuxConfig, ConfigError> {
+    let clean: str = strip_utf8_bom(src)
+    let doc_res: Result<toml.Value, ConfigError> = try {
+        .Ok(toml.parse(clean)?)
+    } catch {
+        e => .Err(ConfigError { line: e.line, message: e.msg }),
+    }
+    let doc: toml.Value = match move doc_res {
+        .Ok(v) => v,
+        .Err(err) => { return .Err(err) },
+    }
+    let cst_res: Result<toml.CstDoc, ConfigError> = try {
+        .Ok(toml.parse_cst_bytes_with(std.bytes.of_str(clean).view_of(), toml.Spec.V1_1)?)
+    } catch {
+        e => .Err(ConfigError { line: e.line, message: e.msg }),
+    }
+    let cst: toml.CstDoc = match move cst_res {
+        .Ok(c) => c,
+        .Err(err) => { return .Err(err) },
+    }
+
+    let .Table(entries) = doc else {
+        return .Err(ConfigError { line: 1u64, message: "expected top-level table" })
+    }
+
+    let cfg: BmuxConfig = default_config()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let key: str = entries[i].key
+        let val: toml.Value = entries[i].value
+        match key {
+            "prefix" => match val {
+                .Str(raw) => match parse_key_spec(raw) {
+                    .Some(spec) => { cfg.prefix = spec },
+                    .None => {
+                        let line: u64 = find_cst_line(cst, clean, "", "prefix")
+                        return .Err(ConfigError { line, message: "invalid prefix '${raw}'" })
+                    },
+                },
+                _ => {
+                    let line: u64 = find_cst_line(cst, clean, "", "prefix")
+                    return .Err(ConfigError { line, message: "prefix must be a string" })
+                },
+            },
+            "shell" => match val {
+                .Str(raw) => { cfg.shell = raw.trim() },
+                _ => {
+                    let line: u64 = find_cst_line(cst, clean, "", "shell")
+                    return .Err(ConfigError { line, message: "shell must be a string" })
+                },
+            },
+            "projects" => match extract_projects_value(val) {
+                .Some(dirs) => {
+                    cfg.has_projects = dirs.len() > 0u64
+                    cfg.projects = move dirs
+                },
+                .None => {
+                    let line: u64 = find_cst_line(cst, clean, "", "projects")
+                    return .Err(ConfigError { line, message: "projects must be a folder or list of folders" })
+                },
+            },
+            "keys" => match val {
+                .Table(kentries) => {
+                    let ki: u64 = 0u64
+                    while ki < kentries.len() {
+                        let kraw: str = kentries[ki].key
+                        let kval: toml.Value = kentries[ki].value
+                        let line: u64 = find_cst_line(cst, clean, "keys", kraw)
+                        let .Some(kspec) = parse_key_spec(kraw) else {
+                            return .Err(ConfigError { line, message: "invalid key '${kraw}'" })
+                        }
+                        let .Str(act_raw) = kval else {
+                            return .Err(ConfigError { line, message: "key '${kraw}' must map to an action name" })
+                        }
+                        let .Some(act_spec) = parse_action_name(act_raw) else {
+                            return .Err(ConfigError { line, message: "unknown action '${act_raw}'" })
+                        }
+                        cfg.key_overrides.push(KeyOverride { key: kspec, action: act_spec })
+                        ki += 1u64
+                    }
+                },
+                _ => {
+                    let line: u64 = find_cst_line(cst, clean, "", "keys")
+                    return .Err(ConfigError { line, message: "keys must be a table" })
+                },
+            },
+            other => {
+                let line: u64 = find_cst_line(cst, clean, "", other)
+                return .Err(ConfigError { line, message: "unknown setting '${other}'" })
+            },
+        }
+        i += 1u64
+    }
+
+    cfg.bindings = apply_key_overrides(cfg.prefix, cfg.key_overrides.view_of())
+    .Ok(cfg)
+}
+
+/// Extracts only `shell` from a `bmux` config file, ignoring unrelated mistakes for CLI commands.
+pub fn parse_shell_only(src: str) -> str {
+    let clean: str = strip_utf8_bom(src)
+    let doc: toml.Value = try { toml.parse(clean)? } catch { _ => { return "" } }
+    match doc.get_str("shell") {
+        .Some(s) => s.trim(),
+        .None => "",
+    }
+}
+
+/// Extracts only `projects` (string or list of strings) from a Bloodterm `config.toml`.
+pub fn parse_projects_only(src: str) -> Vec<str> {
+    let clean: str = strip_utf8_bom(src)
+    let doc: toml.Value = try { toml.parse(clean)? } catch { _ => { return Vec.new<str>() } }
+    let .Some(val) = doc.get("projects") else { return Vec.new<str>() }
+    extract_projects_value(val) ?? Vec.new<str>()
+}
+
+/// Applies Bloodterm's `projects` when `bmux` has none configured.
+pub fn merge_projects_fallback(mut cfg: BmuxConfig, bloodterm_projects: [str]) {
+    if cfg.projects.len() == 0u64 && bloodterm_projects.len() > 0u64 {
+        let i: u64 = 0u64
+        while i < bloodterm_projects.len() {
+            let t: str = bloodterm_projects[i].trim()
+            if !t.is_empty() {
+                cfg.projects.push(t)
+            }
+            i += 1u64
+        }
+    }
+}
+
+/// Resolves the `bmux` config path from `--config`, `$BMUX_CONFIG`, or the platform default.
+pub fn resolve_config_path_pure(
+    flag: Option<str>,
+    env_cfg: Option<str>,
+    appdata: Option<str>,
+    xdg: Option<str>,
+    home: Option<str>,
+    is_windows: bool,
+) -> Option<str> {
+    if flag is .Some(p) && !p.trim().is_empty() {
+        return .Some(p.trim())
+    }
+    if env_cfg is .Some(p) && !p.trim().is_empty() {
+        return .Some(p.trim())
+    }
+    if is_windows {
+        if appdata is .Some(a) && !a.trim().is_empty() {
+            return .Some(session.join_rel(a.trim(), "bmux\\config.toml", '\\'))
+        }
+        return .None
+    }
+    if xdg is .Some(x) && !x.trim().is_empty() {
+        return .Some(session.join_rel(x.trim(), "bmux/config.toml", '/'))
+    }
+    if home is .Some(h) && !h.trim().is_empty() {
+        return .Some(session.join_rel(h.trim(), ".config/bmux/config.toml", '/'))
+    }
+    .None
+}
+
+/// Resolves Bloodterm's read-only `config.toml` path for the `projects` fallback.
+pub fn resolve_bloodterm_config_path_pure(
+    appdata: Option<str>,
+    xdg: Option<str>,
+    home: Option<str>,
+    is_windows: bool,
+) -> Option<str> {
+    if is_windows {
+        if appdata is .Some(a) && !a.trim().is_empty() {
+            return .Some(session.join_rel(a.trim(), "bloodterm\\config.toml", '\\'))
+        }
+        return .None
+    }
+    if xdg is .Some(x) && !x.trim().is_empty() {
+        return .Some(session.join_rel(x.trim(), "bloodterm/config.toml", '/'))
+    }
+    if home is .Some(h) && !h.trim().is_empty() {
+        return .Some(session.join_rel(h.trim(), ".config/bloodterm/config.toml", '/'))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem loading, shell resolution, and live reload polling
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct ConfigFileStamp {
+    exists: bool,
+    len: u64,
+    mtime_ns: i64,
+    inode: u64,
+}
+
+priv fn empty_file_stamp() -> ConfigFileStamp {
+    ConfigFileStamp { exists: false, len: 0u64, mtime_ns: 0i64, inode: 0u64 }
+}
+
+priv enum StatCheck {
+    Missing,
+    Present(ConfigFileStamp),
+    Err(str),
+}
+
+priv fn stat_config_file(path: str) -> StatCheck needs { std.sys.Fs } {
+    if path.is_empty() {
+        return .Missing
+    }
+    try {
+        let st: std.sys.Stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        .Present(ConfigFileStamp {
+            exists: true,
+            len: st.len,
+            mtime_ns: st.modified.ns,
+            inode: st.inode,
+        })
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                .Missing
+            } else {
+                .Err("config: ${std.sys.IoKind.message(kind)}")
+            }
+        },
+    }
+}
+
+priv fn read_config_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let bytes: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(path, BMUX_MAX_CONFIG_BYTES)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return .Err("config: ${std.sys.IoKind.message(kind)}")
+        },
+    }
+    try {
+        .Ok(std.bytes.to_str(bytes.view_of())?)
+    } catch {
+        std.Malformed { .. } => .Err("config: file is not valid UTF-8"),
+    }
+}
+
+/// Resolves the `bmux` config path using process environment variables.
+pub fn resolve_config_path(flag: Option<str>) -> Option<str> needs { std.sys.Env } {
+    resolve_config_path_pure(
+        flag,
+        std.sys.Env.var("BMUX_CONFIG"),
+        std.sys.Env.var("APPDATA"),
+        std.sys.Env.var("XDG_CONFIG_HOME"),
+        std.sys.Env.var("HOME"),
+        std.os.target() is .Windows,
+    )
+}
+
+/// Resolves Bloodterm's config path using process environment variables.
+pub fn resolve_bloodterm_config_path() -> Option<str> needs { std.sys.Env } {
+    resolve_bloodterm_config_path_pure(
+        std.sys.Env.var("APPDATA"),
+        std.sys.Env.var("XDG_CONFIG_HOME"),
+        std.sys.Env.var("HOME"),
+        std.os.target() is .Windows,
+    )
+}
+
+/// Returns the user's home directory (`USERPROFILE` on Windows, else `HOME`).
+pub fn user_home_dir() -> str needs { std.sys.Env } {
+    if std.os.target() is .Windows {
+        if std.sys.Env.var_non_empty("USERPROFILE") is .Some(up) {
+            return up
+        }
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(h) {
+        return h
+    }
+    ""
+}
+
+/// Resolves a configured `shell` setting to a launch program (`""` keeps the host's default shell).
+pub fn resolve_configured_shell(shell_setting: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let wanted: str = shell_setting.trim()
+    if wanted.is_empty() {
+        return ""
+    }
+    session.resolve_local_shell(wanted, "", std.os.target() is .Windows)
+}
+
+/// Loads only `shell` from the active config file for CLI commands, ignoring any unrelated errors.
+pub fn load_command_shell(config_flag: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = resolve_config_path(config_flag) else { return "" }
+    match read_config_text(path) {
+        .Ok(raw) => resolve_configured_shell(parse_shell_only(raw)),
+        .Err(_) => "",
+    }
+}
+
+priv fn load_bloodterm_projects(bt_path: str) -> (Vec<str>, ConfigFileStamp) needs { std.sys.Fs } {
+    if bt_path.is_empty() {
+        return (Vec.new<str>(), empty_file_stamp())
+    }
+    let stamp: ConfigFileStamp = match stat_config_file(bt_path) {
+        .Present(st) => st,
+        .Missing | .Err(_) => { return (Vec.new<str>(), empty_file_stamp()) },
+    }
+    match read_config_text(bt_path) {
+        .Ok(raw) => (parse_projects_only(raw), stamp),
+        .Err(_) => (Vec.new<str>(), stamp),
+    }
+}
+
+/// Live-reload state for `bmux`'s config file and read-only Bloodterm `projects` fallback.
+pub struct ConfigStore {
+    pub path: str,
+    pub bloodterm_path: str,
+    stamp: ConfigFileStamp,
+    bt_stamp: ConfigFileStamp,
+    bt_projects: Vec<str>,
+    raw: str,
+    last_error: str,
+    missing_once: bool = false,
+    empty_once: bool = false,
+}
+
+/// Outcome of polling `ConfigStore` for file edits.
+@derive(Eq, Show)
+pub enum ConfigPollResult {
+    Unchanged,
+    Reloaded(BmuxConfig),
+    Error(str),
+}
+
+/// Loads the initial `BmuxConfig` (never creating the file) plus a `ConfigStore` for live reloads.
+/// Returns an optional short error line when the file exists but has a mistake.
+pub fn config_store_load(
+    path_opt: Option<str>,
+    bt_path_opt: Option<str>,
+) -> (BmuxConfig, ConfigStore, Option<str>) needs { std.sys.Fs } {
+    let path: str = match path_opt {
+        .Some(p) => p.clone(),
+        .None => "",
+    }
+    let bt_path: str = match bt_path_opt {
+        .Some(p) => p.clone(),
+        .None => "",
+    }
+    let (bt_projects, bt_stamp): (Vec<str>, ConfigFileStamp) = load_bloodterm_projects(bt_path)
+
+    let cfg: BmuxConfig = default_config()
+    merge_projects_fallback(mut cfg, bt_projects.view_of())
+
+    let store: ConfigStore = ConfigStore {
+        path: path.clone(),
+        bloodterm_path: bt_path.clone(),
+        stamp: empty_file_stamp(),
+        bt_stamp,
+        bt_projects,
+        raw: "",
+        last_error: "",
+    }
+    if path.is_empty() {
+        return (cfg, store, .None)
+    }
+    match stat_config_file(path) {
+        .Missing => { return (cfg, store, .None) },
+        .Err(msg) => {
+            store.last_error = msg.clone()
+            return (cfg, store, .Some(msg))
+        },
+        .Present(st) => { store.stamp = st },
+    }
+    let raw: str = match read_config_text(path) {
+        .Ok(text) => text,
+        .Err(msg) => {
+            store.last_error = msg.clone()
+            return (cfg, store, .Some(msg))
+        },
+    }
+    store.raw = raw.clone()
+    let parsed_res: Result<BmuxConfig, ConfigError> = parse_bmux_config(raw)
+    match move parsed_res {
+        .Ok(parsed) => {
+            let next: BmuxConfig = move parsed
+            merge_projects_fallback(mut next, store.bt_projects.view_of())
+            (next, store, .None)
+        },
+        .Err(err) => {
+            let msg: str = format_config_error(err)
+            store.last_error = msg.clone()
+            (cfg, store, .Some(msg))
+        },
+    }
+}
+
+/// Polls `store` for changes on disk, keeping last-good settings on error and handling transient
+/// missing/empty states during editor atomic or in-place saves.
+pub fn config_store_poll(mut store: ConfigStore, cur_cfg: BmuxConfig) -> ConfigPollResult needs { std.sys.Fs } {
+    let bt_changed: bool = false
+    if !store.bloodterm_path.is_empty() {
+        let cur_bt_stamp: ConfigFileStamp = match stat_config_file(store.bloodterm_path) {
+            .Present(st) => st,
+            .Missing | .Err(_) => empty_file_stamp(),
+        }
+        if cur_bt_stamp != store.bt_stamp {
+            let (next_bt, next_stamp): (Vec<str>, ConfigFileStamp) = load_bloodterm_projects(store.bloodterm_path)
+            store.bt_stamp = next_stamp
+            if next_bt != store.bt_projects {
+                store.bt_projects = move next_bt
+                bt_changed = true
+            }
+        }
+    }
+
+    if !store.path.is_empty() {
+        match stat_config_file(store.path) {
+            .Missing => {
+                let had_file: bool = store.stamp.exists || !store.last_error.is_empty()
+                if had_file && !store.missing_once {
+                    store.missing_once = true
+                    return .Unchanged
+                }
+                store.missing_once = false
+                store.empty_once = false
+                if had_file {
+                    store.stamp = empty_file_stamp()
+                    store.raw = ""
+                    store.last_error = ""
+                    let def: BmuxConfig = default_config()
+                    merge_projects_fallback(mut def, store.bt_projects.view_of())
+                    return .Reloaded(def)
+                }
+            },
+            .Err(msg) => {
+                store.missing_once = false
+                store.empty_once = false
+                if msg != store.last_error {
+                    store.last_error = msg.clone()
+                    return .Error(msg)
+                }
+                return .Unchanged
+            },
+            .Present(next_stamp) => {
+                let was_missing: bool = store.missing_once
+                store.missing_once = false
+                if next_stamp != store.stamp || was_missing || store.empty_once {
+                    let raw: str = match read_config_text(store.path) {
+                        .Ok(text) => text,
+                        .Err(msg) => {
+                            store.empty_once = false
+                            if msg != store.last_error {
+                                store.last_error = msg.clone()
+                                return .Error(msg)
+                            }
+                            return .Unchanged
+                        },
+                    }
+                    // Wait one extra poll if a non-empty file is briefly truncated to 0 bytes during save.
+                    if raw.is_empty() && store.stamp.exists && !store.raw.is_empty() && !store.empty_once {
+                        store.empty_once = true
+                        return .Unchanged
+                    }
+                    store.empty_once = false
+                    store.stamp = next_stamp
+                    let same_raw: bool = raw == store.raw && !store.last_error.is_empty()
+                    store.raw = raw.clone()
+                    let parsed_res: Result<BmuxConfig, ConfigError> = parse_bmux_config(raw)
+                    match move parsed_res {
+                        .Ok(parsed) => {
+                            let next: BmuxConfig = move parsed
+                            store.last_error = ""
+                            merge_projects_fallback(mut next, store.bt_projects.view_of())
+                            return .Reloaded(next)
+                        },
+                        .Err(err) => {
+                            let msg: str = format_config_error(err)
+                            if !same_raw || msg != store.last_error {
+                                store.last_error = msg.clone()
+                                return .Error(msg)
+                            }
+                            return .Unchanged
+                        },
+                    }
+                }
+            },
+        }
+    }
+
+    if bt_changed && !cur_cfg.has_projects {
+        let next_cfg: BmuxConfig = BmuxConfig {
+            prefix: cur_cfg.prefix,
+            shell: cur_cfg.shell.clone(),
+            projects: Vec.new<str>(),
+            has_projects: false,
+            key_overrides: cur_cfg.key_overrides.clone(),
+            bindings: cur_cfg.bindings.clone(),
+        }
+        merge_projects_fallback(mut next_cfg, store.bt_projects.view_of())
+        return .Reloaded(next_cfg)
+    }
+    .Unchanged
+}

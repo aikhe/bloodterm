@@ -196,8 +196,10 @@ test "status bar renders monochrome session/tabs, tracks clickable tab spans, an
         },
     ]
 
-    let bar: StatusBarLayout = build_status_bar("work", tabs.view_of(), 11u64, panes.view_of(), true, "", "", "", 80u64)
+    let bar: StatusBarLayout = build_status_bar("work", tabs.view_of(), 11u64, panes.view_of(), true, "C-b", "", "", "", 80u64)
     assert bar.right == "[C-b] "
+    let custom_bar: StatusBarLayout = build_status_bar("work", tabs.view_of(), 11u64, panes.view_of(), true, "C-a", "", "", "", 80u64)
+    assert custom_bar.right == "[C-a] "
     assert bar.tab_hits.len() == 2u64
     // Tab 1 is "1:edit", Tab 2 falls back to folder basename "logs" and has "*Z" for active+zoomed.
     assert hit_test_status_tab(bar.tab_hits.view_of(), bar.tab_hits[0u64].start_col) == .Some(10u64)
@@ -217,18 +219,19 @@ test "status bar renders monochrome session/tabs, tracks clickable tab spans, an
     assert tab_display_title(tabs[1u64], panes.view_of()) == "cmd.exe - ping"
 
     // Inline prompt places cursor on the status row.
-    let pbar: StatusBarLayout = build_status_bar("work", tabs.view_of(), 10u64, panes.view_of(), false, "", "rename tab", "dev", 80u64)
+    let pbar: StatusBarLayout = build_status_bar("work", tabs.view_of(), 10u64, panes.view_of(), false, "C-b", "", "rename tab", "dev", 80u64)
     assert pbar.prompt_cursor_col == .Some(16u64)
     render_status_row(pbar, 5u64, mut g)
     assert g.cursor_visible && g.cursor_row == 4u64 && g.cursor_col == 16u64
 }
 
 test "prefix key table covers all tmux bindings including shifted symbols and Ctrl+arrows" {
+    let pref: KeySpec = default_prefix_key()
     let table: Vec<KeyBinding> = default_prefix_bindings()
     let b: [KeyBinding] = table.view_of()
 
-    assert is_prefix_trigger('b', terminal.MOD_CTRL, terminal.KEY_PRESS, 'b')
-    assert !is_prefix_trigger('b', terminal.MOD_CTRL, terminal.KEY_RELEASE, 'b')
+    assert is_prefix_trigger(pref, 'b', terminal.MOD_CTRL, terminal.KEY_PRESS, 'b')
+    assert !is_prefix_trigger(pref, 'b', terminal.MOD_CTRL, terminal.KEY_RELEASE, 'b')
 
     assert lookup_prefix_binding(b, 'c', 0u8, 'c') == .Some(.NewTab)
     assert lookup_prefix_binding(b, 'n', 0u8, 'n') == .Some(.NextTab)
@@ -252,8 +255,9 @@ test "prefix key table covers all tmux bindings including shifted symbols and Ct
     assert lookup_prefix_binding(b, terminal.KEY_DOWN, terminal.MOD_CTRL, terminal.KEY_DOWN) == .Some(.ResizePane(.Down))
     assert lookup_prefix_binding(b, 'q', 0u8, 'q') is .None
 
-    let help: Vec<str> = help_overlay_lines(b)
+    let help: Vec<str> = help_overlay_lines(pref, b)
     assert help.len() > 10u64
+    assert help[0u64].contains("Prefix: Ctrl+B")
     let g: terminal.Grid = terminal.new_grid(60u64, 25u64)
     render_help_overlay(help.view_of(), 60u64, 24u64, mut g)
     assert terminal.verify_invariants(g) && !g.cursor_visible
@@ -334,18 +338,34 @@ test "pick_auto_session, plan_attach, and format_exit_message follow attach rule
     assert format_exit_message(.HostGone, "work") == "session host disconnected"
 }
 
-test "parse_cli handles plain bmux, attach, new, --cmd, --pipe, and --session-host" {
-    assert parse_cli([]) == .Ok(.Attach { mode: .Auto, pipe_name: .None })
-    assert parse_cli(["--pipe", "\\\\.\\pipe\\p"]) == .Ok(.Attach { mode: .Auto, pipe_name: .Some("\\\\.\\pipe\\p") })
-    assert parse_cli(["attach"]) == .Ok(.Attach { mode: .Auto, pipe_name: .None })
-    assert parse_cli(["attach", "work", "--pipe", "\\\\.\\pipe\\p"]) == .Ok(.Attach { mode: .Named("work"), pipe_name: .Some("\\\\.\\pipe\\p") })
+test "parse_cli handles plain bmux, attach, pick, new, --cmd, --pipe, --config, and --session-host" {
+    assert parse_cli([]) == .Ok(.Attach { mode: .Auto, pipe_name: .None, config_path: .None })
+    assert parse_cli(["--pipe", "\\\\.\\pipe\\p"]) == .Ok(.Attach { mode: .Auto, pipe_name: .Some("\\\\.\\pipe\\p"), config_path: .None })
+    assert parse_cli(["--config", "C:\\tmp\\bmux.toml", "--pipe", "\\\\.\\pipe\\p"]) == .Ok(.Attach {
+        mode: .Auto,
+        pipe_name: .Some("\\\\.\\pipe\\p"),
+        config_path: .Some("C:\\tmp\\bmux.toml"),
+    })
+    assert parse_cli(["attach"]) == .Ok(.Attach { mode: .Auto, pipe_name: .None, config_path: .None })
+    assert parse_cli(["attach", "work", "--pipe", "\\\\.\\pipe\\p", "--config", "my.toml"]) == .Ok(.Attach {
+        mode: .Named("work"),
+        pipe_name: .Some("\\\\.\\pipe\\p"),
+        config_path: .Some("my.toml"),
+    })
+    assert parse_cli(["pick", "--pipe", "\\\\.\\pipe\\p", "--config=my.toml"]) == .Ok(.Attach {
+        mode: .Pick,
+        pipe_name: .Some("\\\\.\\pipe\\p"),
+        config_path: .Some("my.toml"),
+    })
     assert parse_cli(["new", "dev"]) == .Ok(.Attach {
         mode: .CreateNew { name: .Some("dev"), dir: .None, program: "", args: [], auto_restore: true },
         pipe_name: .None,
+        config_path: .None,
     })
-    assert parse_cli(["--pipe", "\\\\.\\pipe\\p", "--cmd", "cmd.exe", "/k", "echo hi"]) == .Ok(.Attach {
+    assert parse_cli(["--pipe", "\\\\.\\pipe\\p", "--config", "c.toml", "--cmd", "cmd.exe", "/k", "echo hi"]) == .Ok(.Attach {
         mode: .CreateNew { name: .None, dir: .None, program: "cmd.exe", args: ["/k", "echo hi"], auto_restore: false },
         pipe_name: .Some("\\\\.\\pipe\\p"),
+        config_path: .Some("c.toml"),
     })
 
     let .Ok(.SessionHost { pipe_name: p1 }) = parse_cli(["--session-host"]) else { assert false; return }
@@ -356,4 +376,207 @@ test "parse_cli handles plain bmux, attach, new, --cmd, --pipe, and --session-ho
     assert parse_cli(["--session-host", "--session-pipe", ""]) is .Err(_)
     assert parse_cli(["--cmd"]) is .Err(_)
     assert parse_cli(["bogus"]) is .Err(_)
+}
+
+test "key parsing, snake_case action names, overrides, and dynamic help list" {
+    assert parse_key_spec("ctrl+b") == .Some(KeySpec { code: 'b', mods: terminal.MOD_CTRL })
+    assert parse_key_spec("Ctrl+A") == .Some(KeySpec { code: 'a', mods: terminal.MOD_CTRL })
+    assert parse_key_spec("C-a") == .Some(KeySpec { code: 'a', mods: terminal.MOD_CTRL })
+    assert parse_key_spec("alt+left") == .Some(KeySpec { code: terminal.KEY_LEFT, mods: terminal.MOD_ALT })
+    assert parse_key_spec("ctrl+space") == .Some(KeySpec { code: ' ', mods: terminal.MOD_CTRL })
+    assert parse_key_spec("|") == .Some(KeySpec { code: '|', mods: 0u8 })
+    assert parse_key_spec("-") == .Some(KeySpec { code: '-', mods: 0u8 })
+    assert parse_key_spec("shift+h") == .Some(KeySpec { code: 'H', mods: 0u8 })
+    assert parse_key_spec("ctrl++") == .Some(KeySpec { code: '+', mods: terminal.MOD_CTRL })
+    assert parse_key_spec("") is .None
+    assert parse_key_spec("ctrl+") is .None
+    assert parse_key_spec("bogus+x") is .None
+    assert parse_key_spec("ctrl+notakey") is .None
+
+    assert parse_action_name("none") == .Some(.None)
+    assert parse_action_name("split_right") == .Some(.Action(.SplitHorizontal))
+    assert parse_action_name("split_down") == .Some(.Action(.SplitVertical))
+    assert parse_action_name("open_picker") == .Some(.Action(.OpenPicker))
+    assert parse_action_name("select_tab_9") == .Some(.Action(.SelectTab(9u8)))
+    assert parse_action_name("resize_left") == .Some(.Action(.ResizePane(.Left)))
+    assert parse_action_name("focus_up") == .Some(.Action(.FocusPane(.Up)))
+    assert parse_action_name("send_prefix") == .Some(.Action(.SendPrefix))
+    assert parse_action_name("show_help") == .Some(.Action(.ShowHelp))
+    assert parse_action_name("unknown_action") is .None
+
+    let pref: KeySpec = KeySpec { code: 'a', mods: terminal.MOD_CTRL }
+    assert format_key_short(pref) == "C-a"
+    assert format_key_long(pref) == "Ctrl+A"
+    let overrides: Vec<KeyOverride> = [
+        KeyOverride { key: KeySpec { code: '|', mods: 0u8 }, action: .Action(.SplitHorizontal) },
+        KeyOverride { key: KeySpec { code: '-', mods: 0u8 }, action: .Action(.SplitVertical) },
+        KeyOverride { key: KeySpec { code: 'x', mods: 0u8 }, action: .None },
+    ]
+    let bindings: Vec<KeyBinding> = apply_key_overrides(pref, overrides.view_of())
+    assert lookup_prefix_binding(bindings.view_of(), '|', terminal.MOD_SHIFT, '\\') == .Some(.SplitHorizontal)
+    assert lookup_prefix_binding(bindings.view_of(), '-', 0u8, '-') == .Some(.SplitVertical)
+    assert lookup_prefix_binding(bindings.view_of(), 'x', 0u8, 'x') is .None
+    assert lookup_prefix_binding(bindings.view_of(), 'a', terminal.MOD_CTRL, 'a') == .Some(.SendPrefix)
+    assert lookup_prefix_binding(bindings.view_of(), 'b', terminal.MOD_CTRL, 'b') is .None
+
+    let help: Vec<str> = help_overlay_lines(pref, bindings.view_of())
+    assert help[0u64].contains("Prefix: Ctrl+A")
+    let joined: str = std.text.join(help, "\n")
+    assert joined.contains("  |         split left/right")
+    assert joined.contains("  -         split top/bottom")
+    assert joined.contains("  C-a       send Ctrl+A")
+    assert !joined.contains("close pane")
+}
+
+test "config parsing, exact error line numbers, Bloodterm fallback, and live reload polling" {
+    let valid_toml: str = "prefix = \"ctrl+a\"\nshell = \"cmd.exe\"\nprojects = [\"~/code\", \"D:\\\\work\"]\n\n[keys]\n\"|\" = \"split_right\"\n\"-\" = \"split_down\"\n\"x\" = \"none\"\n"
+    let .Ok(cfg) = parse_bmux_config(valid_toml) else { assert false; return }
+    assert cfg.prefix == KeySpec { code: 'a', mods: terminal.MOD_CTRL }
+    assert cfg.shell == "cmd.exe"
+    assert cfg.has_projects && cfg.projects == ["~/code", "D:\\work"]
+    assert lookup_prefix_binding(cfg.bindings.view_of(), '|', 0u8, '|') == .Some(.SplitHorizontal)
+    assert lookup_prefix_binding(cfg.bindings.view_of(), 'x', 0u8, 'x') is .None
+
+    // Single string `projects` works too.
+    let .Ok(cfg_str_proj) = parse_bmux_config("projects = \"~/dev\"\n") else { assert false; return }
+    assert cfg_str_proj.has_projects && cfg_str_proj.projects == ["~/dev"]
+
+    // Empty projects falls back to Bloodterm's projects.
+    let .Ok(cfg_empty) = parse_bmux_config("projects = []\n") else { assert false; return }
+    assert !cfg_empty.has_projects && cfg_empty.projects.len() == 0u64
+    let bt_proj: Vec<str> = parse_projects_only("font_size = 14\nprojects = \"~/bt-projects\"\n")
+    assert bt_proj == ["~/bt-projects"]
+    merge_projects_fallback(mut cfg_empty, bt_proj.view_of())
+    assert cfg_empty.projects == ["~/bt-projects"]
+
+    // Unrelated mistakes do not stop parse_shell_only (used by CLI commands).
+    assert parse_shell_only("shell = \"pwsh.exe\"\nprefix = \"bogus\"\nunknown = 123\n") == "pwsh.exe"
+    assert parse_shell_only("broken = [") == ""
+
+    // Exact 1-based line numbers for syntax and semantic errors.
+    let .Err(e_syn) = parse_bmux_config("prefix = \"ctrl+b\"\nbroken = [1 2]\n") else { assert false; return }
+    assert e_syn.line == 2u64
+    assert format_config_error(e_syn).starts_with("config line 2:")
+
+    let .Err(e_pref) = parse_bmux_config("# comment\nshell = \"cmd.exe\"\nprefix = \"bogus_key\"\n") else { assert false; return }
+    assert e_pref.line == 3u64
+    assert format_config_error(e_pref).contains("line 3")
+
+    let .Err(e_act) = parse_bmux_config("prefix = \"ctrl+b\"\n\n[keys]\n\"|\" = \"split_right\"\n\"f\" = \"not_an_action\"\n") else { assert false; return }
+    assert e_act.line == 5u64
+    assert format_config_error(e_act).contains("line 5")
+
+    let .Err(e_unk) = parse_bmux_config("prefix = \"ctrl+b\"\nfont_size = 14\n") else { assert false; return }
+    assert e_unk.line == 2u64
+
+    // Path resolution honors --config > $BMUX_CONFIG > %APPDATA%\bmux\config.toml on Windows.
+    assert resolve_config_path_pure(.Some("a.toml"), .Some("b.toml"), .Some("C:\\AppData"), .None, .None, true) == .Some("a.toml")
+    assert resolve_config_path_pure(.None, .Some("b.toml"), .Some("C:\\AppData"), .None, .None, true) == .Some("b.toml")
+    assert resolve_config_path_pure(.None, .None, .Some("C:\\AppData"), .None, .Some("/home/u"), true) == .Some("C:\\AppData\\bmux\\config.toml")
+    assert resolve_bloodterm_config_path_pure(.Some("C:\\AppData"), .None, .Some("/home/u"), true) == .Some("C:\\AppData\\bloodterm\\config.toml")
+
+    // Live reload polling against real temp files.
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bmux-cfg")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)?; true } catch { _ => false } }
+        let root: str = tmp.path().clone()
+        let cfg_file: str = session.join_rel(root, "bmux.toml", '\\')
+        let bt_file: str = session.join_rel(root, "bloodterm.toml", '\\')
+        std.sys.write_text(bt_file, "projects = \"~/from-bloodterm\"\n")?
+
+        // Missing bmux config -> defaults + Bloodterm projects fallback, file never created.
+        let (c0, store, err0) = config_store_load(.Some(cfg_file.clone()), .Some(bt_file.clone()))
+        assert err0 is .None
+        assert c0.prefix == default_prefix_key()
+        assert c0.projects == ["~/from-bloodterm"]
+        assert !(std.sys.Fs.exists(cfg_file)?)
+
+        // Create bmux.toml -> poll reloads new prefix & keys.
+        std.sys.write_text(cfg_file, "prefix = \"ctrl+a\"\n[keys]\n\"|\" = \"split_right\"\n")?
+        let .Reloaded(c1) = config_store_poll(mut store, c0) else { assert false; return }
+        assert c1.prefix == KeySpec { code: 'a', mods: terminal.MOD_CTRL }
+        assert c1.projects == ["~/from-bloodterm"]
+        assert lookup_prefix_binding(c1.bindings.view_of(), '|', 0u8, '|') == .Some(.SplitHorizontal)
+
+        // Write broken config -> poll returns Error with line number, caller keeps c1.
+        std.sys.write_text(cfg_file, "prefix = \"ctrl+a\"\n[keys]\n\"|\" = \"no_such_action\"\n")?
+        let .Error(err_msg) = config_store_poll(mut store, c1) else { assert false; return }
+        assert err_msg.contains("line 3")
+        // Unchanged broken file does not repeat error every poll.
+        assert config_store_poll(mut store, c1) is .Unchanged
+    }
+}
+
+test "picker fuzzy filtering, ordering, selection persistence, hit testing, and rendering" {
+    let items: Vec<session.SessionizerItem> = [
+        session.SessionizerItem {
+            kind: .Session, session_id: 2u64, name: "recent-app", folder: "C:\\Users\\ike\\code\\recent-app",
+            branch: "", tab_count: 1u32, pane_count: 1u32, attached: true, attached_kind: .Some(.Tui),
+            in_window: false, last_active_ns: 500u64,
+        },
+        session.SessionizerItem {
+            kind: .Session, session_id: 1u64, name: "bloodterm", folder: "C:\\Users\\ike\\code\\bloodterm",
+            branch: "", tab_count: 1u32, pane_count: 1u32, attached: false, attached_kind: .None,
+            in_window: false, last_active_ns: 100u64,
+        },
+        session.SessionizerItem {
+            kind: .Project, session_id: 0u64, name: "app", folder: "C:\\Users\\ike\\work\\app",
+            branch: "main", tab_count: 0u32, pane_count: 0u32, attached: false, attached_kind: .None,
+            in_window: false, last_active_ns: 0u64,
+        },
+        session.SessionizerItem {
+            kind: .Project, session_id: 0u64, name: "apple-cli", folder: "C:\\Users\\ike\\work\\apple-cli",
+            branch: "main", tab_count: 0u32, pane_count: 0u32, attached: false, attached_kind: .None,
+            in_window: false, last_active_ns: 0u64,
+        },
+    ]
+
+    let home: str = "C:\\Users\\ike"
+    assert picker_short_folder("C:\\Users\\ike\\code\\bloodterm", home) == "~\\code\\bloodterm"
+    assert picker_short_folder("D:\\other", home) == "D:\\other"
+
+    // Empty query preserves original order (open sessions first, then projects).
+    let f_empty: Vec<u64> = filter_picker_items(items.view_of(), "", home)
+    assert f_empty == [0u64, 1u64, 2u64, 3u64]
+
+    // Exact match "app" beats prefix "apple-cli" and suffix "recent-app".
+    let f_app: Vec<u64> = filter_picker_items(items.view_of(), "app", home)
+    assert f_app.len() == 3u64
+    assert f_app[0u64] == 2u64
+    assert f_app[1u64] == 3u64
+    assert f_app[2u64] == 0u64
+
+    // Fuzzy subsequence "blt" matches "bloodterm".
+    let f_blt: Vec<u64> = filter_picker_items(items.view_of(), "blt", home)
+    assert f_blt == [1u64]
+
+    // Folder token matches project in work folder.
+    let f_work: Vec<u64> = filter_picker_items(items.view_of(), "work apple", home)
+    assert f_work == [3u64]
+
+    // Picker state, selection persistence when projects arrive, scrolling, hit test, and grid render.
+    let pk: PickerState = PickerState { open: true, current_session_id: 2u64, home }
+    let pbox: PickerBox = compute_picker_box(80u64, 24u64)
+    assert pbox.w > 0u64 && pbox.visible_rows > 3u64
+
+    // Start with sessions only, move to second session ("bloodterm"), then deliver full items with projects.
+    picker_set_items(mut pk, [items[0u64].clone(), items[1u64].clone()], pbox.visible_rows)
+    picker_move(mut pk, 1i64, pbox.visible_rows)
+    assert picker_selected_item(pk) is .Some(it1) && it1.name == "bloodterm"
+    picker_set_items(mut pk, items.clone(), pbox.visible_rows)
+    assert picker_selected_item(pk) is .Some(it2) && it2.name == "bloodterm"
+
+    // Hit testing rows and outside area.
+    assert picker_hit_test(pbox, pk, 0u64, 0u64) == .Outside
+    assert picker_hit_test(pbox, pk, pbox.x + 2u64, pbox.list_y) == .Row(0u64)
+    assert picker_hit_test(pbox, pk, pbox.x + 2u64, pbox.list_y + 1u64) == .Row(1u64)
+    assert picker_hit_test(pbox, pk, pbox.x + 2u64, pbox.y + 1u64) == .Inside
+
+    // Render monochrome box: cursor on prompt line, selected row inverted, current session marked '*'.
+    let g: terminal.Grid = terminal.new_grid(80u64, 25u64)
+    render_picker_overlay(pk, 80u64, 24u64, mut g)
+    assert terminal.verify_invariants(g)
+    assert g.cursor_visible && g.cursor_row == pbox.y + 1u64
+    assert terminal.attr_has(terminal.cell_style(g, pbox.x + 2u64, pbox.list_y + 1u64).attr, terminal.ATTR_REVERSE)
+    assert !terminal.attr_has(terminal.cell_style(g, pbox.x + 2u64, pbox.list_y).attr, terminal.ATTR_REVERSE)
 }
