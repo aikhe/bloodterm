@@ -135,7 +135,7 @@ pub fn PtyShell.spawn_with_env(
     }
     let options: pty.SpawnOptions = pty.SpawnOptions {
         cwd: cwd.clone(),
-        env: pty.EnvPolicy.Overlay(move overlay),
+        env: pty.EnvPolicy.Overlay { set: move overlay },
         size: pty_win_size(size, .None),
         raw_win_args: raw_win_args.clone(),
     }
