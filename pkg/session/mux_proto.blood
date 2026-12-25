@@ -1,9 +1,34 @@
-/// Binary wire protocol v2 (`namespace session`, prefix `Mx` / `mx_`) for the shared
-/// bmux/Bloodterm session host. Reuses v1 framing limits and primitive helpers from `proto.blood`
-/// and split-tree types from `layout.blood` while keeping v1 untouched.
+/// Binary wire protocol (`namespace session`, prefix `Mx` / `mx_`) for the shared
+/// bmux/Bloodterm session host.
+///
+/// Frame wire layout (every multi-byte integer is little-endian):
+/// - Bytes `0..4`: `payload_len: u32` — payload byte length ONLY (does NOT include
+///   the 4-byte length field or the 1-byte type tag).
+/// - Byte `4`: `msg_type: u8` — message type tag (`0x01..=0x11` client->host,
+///   `0x81..=0x8F` host->client).
+/// - Bytes `5..5 + payload_len`: message payload.
+///
+/// Total wire frame size is `5 + payload_len` bytes and MUST NOT exceed `SP_MAX_FRAME_LEN`
+/// (4 MiB + 13 bytes = 4,194,317 bytes, large enough for one 4 MiB `Input` frame), so
+/// `payload_len <= SP_MAX_PAYLOAD_LEN` (4,194,312 bytes). Host `Output`, `Snapshot`, and
+/// `PaneText` pieces remain capped within `SP_MAX_HOST_FRAME_LEN` (1 MiB).
 namespace session
 
 pub const MX_PROTOCOL_VERSION: u32 = 2u32
+
+pub const SP_HEADER_LEN: u64 = 5u64
+pub const SP_MAX_HOST_FRAME_LEN: u64 = 1_048_576u64
+priv const SP_MAX_INPUT_CHUNK: u64 = 4_194_304u64
+priv const SP_MAX_FRAME_LEN: u64 = SP_HEADER_LEN + 8u64 + SP_MAX_INPUT_CHUNK
+priv const SP_MAX_PAYLOAD_LEN: u64 = SP_MAX_FRAME_LEN - SP_HEADER_LEN
+priv const SP_MAX_DATA_CHUNK: u64 = SP_MAX_HOST_FRAME_LEN - SP_HEADER_LEN - 8u64
+priv const SP_MAX_SNAPSHOT_CHUNK: u64 = SP_MAX_HOST_FRAME_LEN - SP_HEADER_LEN - 9u64
+
+priv const SP_MAX_ARGS: u64 = 1024u64
+priv const SP_MAX_ENV_VARS: u64 = 1024u64
+priv const SP_MAX_SESSIONS: u64 = 1024u64
+priv const SP_MAX_ROWS: u16 = 4096u16
+priv const SP_MAX_COLS: u16 = 4096u16
 
 priv const MX_MAX_SPLIT_DEPTH: u64 = 64u64
 priv const MX_MAX_STR_LEN: u64 = 131_072u64
@@ -49,6 +74,36 @@ priv const MX_TAG_SESSION_DETACHED: u8 = 0x8Du8
 priv const MX_TAG_PANE_TEXT: u8 = 0x8Eu8
 priv const MX_TAG_SWITCH_REQUESTED: u8 = 0x8Fu8
 
+/// Terminal grid dimensions plus optional pixel dimensions (`0` means unspecified).
+@derive(Copy, Eq, Hash, Show)
+pub struct SpTermSize {
+    pub rows: u16,
+    pub cols: u16,
+    pub pixel_width: u32 = 0u32,
+    pub pixel_height: u32 = 0u32,
+}
+
+/// One environment variable pair passed in spawn requests.
+@derive(Eq, Show)
+pub struct SpEnvVar {
+    pub key: str,
+    pub value: str,
+}
+
+/// Lifecycle state of a hosted pane.
+@derive(Copy, Eq, Hash, Show)
+pub enum SpSessionState {
+    Running,
+    Exited(i32),
+}
+
+/// Reason a client lost attachment to a session in `MxHostMsg.SessionDetached`.
+@derive(Copy, Eq, Hash, Show)
+pub enum SpDetachReason {
+    TakenOver,
+    Closed,
+}
+
 /// Kind of client connected to the session host (`1=Gui`, `2=Tui`, `3=Cli`).
 @derive(Copy, Eq, Hash, Show)
 pub enum MxClientKind {
@@ -66,7 +121,6 @@ pub enum MxFailCode {
     VersionMismatch,
     LimitReached,
     Internal,
-    Conflict,
     TimedOut,
 }
 
@@ -112,7 +166,6 @@ pub struct MxCreateSessionReq {
 pub struct MxNewTabReq {
     pub request_id: u64,
     pub session_id: u64,
-    pub expected_rev: u64,
     pub title: Option<str>,
     pub folder: str,
     pub program: str,
@@ -126,7 +179,6 @@ pub struct MxNewTabReq {
 pub struct MxSplitPaneReq {
     pub request_id: u64,
     pub session_id: u64,
-    pub expected_rev: u64,
     pub target_pane_id: u64,
     pub dir: SplitDir,
     pub ratio: f32,
@@ -193,7 +245,6 @@ pub struct MxPaneInfo {
 pub struct MxSessionState {
     pub request_id: u64,
     pub session_id: u64,
-    pub revision: u64,
     pub name: str,
     pub folder: str,
     pub active_tab: u64,
@@ -201,7 +252,7 @@ pub struct MxSessionState {
     pub panes: Vec<MxPaneInfo>,
 }
 
-/// Typed messages sent from a client to the v2 session host.
+/// Typed messages sent from a client to the session host.
 @derive(Eq, Show)
 pub enum MxClientMsg {
     Hello { version: u32, client_kind: MxClientKind },
@@ -214,7 +265,7 @@ pub enum MxClientMsg {
     KillSession { request_id: u64, session_id: u64 },
     NewTab(MxNewTabReq),
     SplitPane(MxSplitPaneReq),
-    LayoutOp { request_id: u64, session_id: u64, expected_rev: u64, op: MxLayoutOp },
+    LayoutOp { request_id: u64, session_id: u64, op: MxLayoutOp },
     Input { pane_id: u64, data: Vec<u8> },
     SendInput { request_id: u64, pane_id: u64, data: Vec<u8> },
     Resize { pane_id: u64, size: SpTermSize },
@@ -223,7 +274,7 @@ pub enum MxClientMsg {
     RequestSwitch { request_id: u64, from_pane_id: u64, target_session_id: u64 },
 }
 
-/// Typed messages sent from the v2 session host to a client.
+/// Typed messages sent from the session host to a client.
 @derive(Eq, Show)
 pub enum MxHostMsg {
     Welcome { version: u32, flags: u32 },
@@ -251,7 +302,7 @@ pub enum MxHostMsg {
     SwitchRequested { from_session_id: u64, target_session_id: u64 },
 }
 
-/// Fatal v2 protocol errors that terminate a single client connection.
+/// Fatal protocol errors that terminate a single client connection.
 @derive(Copy, Eq, Hash, Show)
 pub enum MxError {
     FrameTooLarge { len: u64 },
@@ -268,14 +319,14 @@ pub enum MxError {
     InvalidTree,
 }
 
-/// Incremental streaming frame decoder for v2 frames accepting arbitrary byte chunks.
+/// Incremental streaming frame decoder for frames accepting arbitrary byte chunks.
 pub struct MxDecoder {
     priv buf: std.bytes.Bytes,
     priv read_pos: u64,
     priv poisoned: Option<MxError>,
 }
 
-/// Creates a fresh streaming v2 decoder with no buffered bytes.
+/// Creates a fresh streaming decoder with no buffered bytes.
 pub fn mx_decoder_new() -> MxDecoder {
     MxDecoder {
         buf: std.bytes.Bytes.new(),
@@ -305,18 +356,67 @@ pub fn mx_decoder_push(mut dec: MxDecoder, chunk: [u8]) {
     dec.buf.push_bytes(chunk)
 }
 
-priv fn mx_from_sp_err(e: SpError) -> MxError {
-    match e {
-        .FrameTooLarge { len } => .FrameTooLarge { len },
-        .UnknownType { tag } => .UnknownType { tag },
-        .TruncatedPayload => .TruncatedPayload,
-        .TrailingBytes { extra } => .TrailingBytes { extra },
-        .InvalidUtf8 => .InvalidUtf8,
-        .InvalidBool { raw } => .InvalidBool { raw },
-        .InvalidTag { raw } => .InvalidTag { raw },
-        .InvalidSize { rows, cols } => .InvalidSize { rows, cols },
-        .CountTooLarge { count, max } => .CountTooLarge { count, max },
+/// Returns true when `size` has valid terminal grid dimensions (`1..=4096`).
+priv fn sp_valid_size(size: SpTermSize) -> bool {
+    size.rows >= 1u16 && size.rows <= SP_MAX_ROWS && size.cols >= 1u16 && size.cols <= SP_MAX_COLS
+}
+
+priv fn sp_detach_reason_to_u8(reason: SpDetachReason) -> u8 {
+    match reason {
+        .TakenOver => 1u8,
+        .Closed => 2u8,
     }
+}
+
+priv fn sp_detach_reason_from_u8(raw: u8) -> Result<SpDetachReason, MxError> {
+    match raw {
+        1u8 => .Ok(.TakenOver),
+        2u8 => .Ok(.Closed),
+        _ => .Err(.InvalidTag { raw }),
+    }
+}
+
+priv fn sp_begin_frame(mut out: std.bytes.Bytes, tag: u8) -> u64 {
+    let start: u64 = out.len()
+    out.push_u32_le(0u32)
+    out.push_byte(tag)
+    start
+}
+
+priv fn sp_encode_stream_chunks(tag: u8, pane_id: u64, data: [u8], max_chunk: u64, mut out: std.bytes.Bytes) {
+    let total: u64 = data.len()
+    if total == 0u64 {
+        out.reserve(SP_HEADER_LEN + 8u64)
+        out.push_u32_le(8u32)
+        out.push_byte(tag)
+        out.push_u64_le(pane_id)
+        return
+    }
+    let frames: u64 = (total + max_chunk - 1u64) / max_chunk
+    out.reserve(total + frames * (SP_HEADER_LEN + 8u64))
+    let off: u64 = 0u64
+    while off < total {
+        let rem: u64 = total - off
+        let take: u64 = if rem > max_chunk { max_chunk } else { rem }
+        out.push_u32_le((8u64 + take).to_u32())
+        out.push_byte(tag)
+        out.push_u64_le(pane_id)
+        out.push_bytes(data[off..off + take])
+        off += take
+    }
+}
+
+priv fn sp_read_tail_bytes(mut r: std.bytes.Reader) -> Vec<u8> {
+    let rem: u64 = r.remaining()
+    if rem == 0u64 {
+        return Vec.new<u8>()
+    }
+    let .Some(sl) = r.take(rem) else {
+        return Vec.new<u8>()
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rem)
+    b.push_bytes(sl)
+    b.into_vec()
 }
 
 priv fn mx_client_kind_to_u8(kind: MxClientKind) -> u8 {
@@ -344,8 +444,7 @@ priv fn mx_fail_code_to_u8(code: MxFailCode) -> u8 {
         .VersionMismatch => 4u8,
         .LimitReached => 5u8,
         .Internal => 6u8,
-        .Conflict => 7u8,
-        .TimedOut => 8u8,
+        .TimedOut => 7u8,
     }
 }
 
@@ -357,8 +456,7 @@ priv fn mx_fail_code_from_u8(raw: u8) -> Result<MxFailCode, MxError> {
         4u8 => .Ok(.VersionMismatch),
         5u8 => .Ok(.LimitReached),
         6u8 => .Ok(.Internal),
-        7u8 => .Ok(.Conflict),
-        8u8 => .Ok(.TimedOut),
+        7u8 => .Ok(.TimedOut),
         _ => .Err(.InvalidTag { raw }),
     }
 }
@@ -417,10 +515,14 @@ priv fn mx_push_opt_str(mut out: std.bytes.Bytes, opt: Option<str>) -> Result<()
 }
 
 priv fn mx_push_size(mut out: std.bytes.Bytes, size: SpTermSize) -> Result<(), MxError> {
-    match sp_push_size(mut out, size) {
-        .Ok(_) => .Ok(()),
-        .Err(e) => .Err(mx_from_sp_err(e)),
+    if !sp_valid_size(size) {
+        return .Err(.InvalidSize { rows: size.rows, cols: size.cols })
     }
+    out.push_u16_le(size.rows)
+    out.push_u16_le(size.cols)
+    out.push_u32_le(size.pixel_width)
+    out.push_u32_le(size.pixel_height)
+    .Ok(())
 }
 
 priv fn mx_push_ratio(mut out: std.bytes.Bytes, ratio: f32) -> Result<(), MxError> {
@@ -488,10 +590,13 @@ priv fn mx_push_spawn_fields(
 }
 
 priv fn mx_finish_frame(mut out: std.bytes.Bytes, start: u64) -> Result<(), MxError> {
-    match sp_finish_frame(mut out, start) {
-        .Ok(_) => .Ok(()),
-        .Err(e) => .Err(mx_from_sp_err(e)),
+    let payload_len: u64 = out.len() - start - SP_HEADER_LEN
+    if payload_len > SP_MAX_PAYLOAD_LEN {
+        out.truncate(start)
+        return .Err(.FrameTooLarge { len: payload_len })
     }
+    out.put_u32_le(start, payload_len.to_u32())
+    .Ok(())
 }
 
 priv fn mx_u64_contains(xs: [u64], target: u64) -> bool {
@@ -550,17 +655,17 @@ priv fn mx_encode_tree_node(
     }
 }
 
-/// Encodes raw shell output bytes into one or more v2 `Output` frames (<= 1 MiB each) into `out`.
+/// Encodes raw shell output bytes into one or more `Output` frames (<= 1 MiB each) into `out`.
 priv fn mx_encode_output_chunks(pane_id: u64, data: [u8], mut out: std.bytes.Bytes) {
     sp_encode_stream_chunks(MX_TAG_OUTPUT, pane_id, data, SP_MAX_DATA_CHUNK, mut out)
 }
 
-/// Encodes raw client input bytes into one or more v2 `Input` frames (<= 4 MiB each) into `out`.
+/// Encodes raw client input bytes into one or more `Input` frames (<= 4 MiB each) into `out`.
 priv fn mx_encode_input_chunks(pane_id: u64, data: [u8], mut out: std.bytes.Bytes) {
     sp_encode_stream_chunks(MX_TAG_INPUT, pane_id, data, SP_MAX_INPUT_CHUNK, mut out)
 }
 
-/// Encodes raw snapshot bytes into one or more v2 `Snapshot` frames (<= 1 MiB each) into `out`,
+/// Encodes raw snapshot bytes into one or more `Snapshot` frames (<= 1 MiB each) into `out`,
 /// setting `more = true` on non-final chunks and `final_more` on the last chunk.
 priv fn mx_encode_snapshot_chunks_with_more(pane_id: u64, data: [u8], final_more: bool, mut out: std.bytes.Bytes) {
     let total: u64 = data.len()
@@ -589,7 +694,7 @@ priv fn mx_encode_snapshot_chunks_with_more(pane_id: u64, data: [u8], final_more
     }
 }
 
-/// Encodes `PaneText` bytes into one or more v2 `PaneText` frames (<= 1 MiB each) into `out`,
+/// Encodes `PaneText` bytes into one or more `PaneText` frames (<= 1 MiB each) into `out`,
 /// setting `more = true` on non-final chunks and `final_more` on the last chunk.
 priv fn mx_encode_pane_text_chunks_with_more(
     request_id: u64,
@@ -632,7 +737,7 @@ priv fn mx_encode_pane_text_chunks_with_more(
     }
 }
 
-/// Encodes one client-to-host v2 message into `out`, splitting oversized `Input` across frames.
+/// Encodes one client-to-host message into `out`, splitting oversized `Input` across frames.
 /// On error, `out` is restored to its starting length.
 pub fn mx_encode_client(msg: MxClientMsg, mut out: std.bytes.Bytes) -> Result<(), MxError> {
     let mark: u64 = out.len()
@@ -702,7 +807,6 @@ pub fn mx_encode_client(msg: MxClientMsg, mut out: std.bytes.Bytes) -> Result<()
             let start: u64 = sp_begin_frame(mut out, MX_TAG_NEW_TAB)
             out.push_u64_le(req.request_id)
             out.push_u64_le(req.session_id)
-            out.push_u64_le(req.expected_rev)
             if mx_push_opt_str(mut out, req.title) is .Err(e) {
                 .Err(e)
             } else if mx_push_spawn_fields(
@@ -717,7 +821,6 @@ pub fn mx_encode_client(msg: MxClientMsg, mut out: std.bytes.Bytes) -> Result<()
             let start: u64 = sp_begin_frame(mut out, MX_TAG_SPLIT_PANE)
             out.push_u64_le(req.request_id)
             out.push_u64_le(req.session_id)
-            out.push_u64_le(req.expected_rev)
             out.push_u64_le(req.target_pane_id)
             out.push_byte(mx_split_dir_to_u8(req.dir))
             if mx_push_ratio(mut out, req.ratio) is .Err(e) {
@@ -730,11 +833,10 @@ pub fn mx_encode_client(msg: MxClientMsg, mut out: std.bytes.Bytes) -> Result<()
                 mx_finish_frame(mut out, start)
             }
         },
-        .LayoutOp { request_id, session_id, expected_rev, op } => {
+        .LayoutOp { request_id, session_id, op } => {
             let start: u64 = sp_begin_frame(mut out, MX_TAG_LAYOUT_OP)
             out.push_u64_le(request_id)
             out.push_u64_le(session_id)
-            out.push_u64_le(expected_rev)
             let op_res: Result<(), MxError> = match op {
                 .SelectTab { tab_id } => {
                     out.push_byte(1u8)
@@ -896,7 +998,6 @@ priv fn mx_encode_session_state(st: MxSessionState, mut out: std.bytes.Bytes) ->
     let start: u64 = sp_begin_frame(mut out, MX_TAG_SESSION_STATE)
     out.push_u64_le(st.request_id)
     out.push_u64_le(st.session_id)
-    out.push_u64_le(st.revision)
     mx_push_str(mut out, st.name)?
     mx_push_str(mut out, st.folder)?
     out.push_u64_le(st.active_tab)
@@ -938,7 +1039,7 @@ priv fn mx_encode_session_state(st: MxSessionState, mut out: std.bytes.Bytes) ->
     mx_finish_frame(mut out, start)
 }
 
-/// Encodes one host-to-client v2 message into `out`, splitting oversized `Output`, `Snapshot`,
+/// Encodes one host-to-client message into `out`, splitting oversized `Output`, `Snapshot`,
 /// and `PaneText` across <= 1 MiB frames. On error, `out` is restored to its starting length.
 pub fn mx_encode_host(msg: MxHostMsg, mut out: std.bytes.Bytes) -> Result<(), MxError> {
     let mark: u64 = out.len()
@@ -1043,38 +1144,54 @@ pub fn mx_encode_host(msg: MxHostMsg, mut out: std.bytes.Bytes) -> Result<(), Mx
 }
 
 priv fn mx_read_u8(mut r: std.bytes.Reader) -> Result<u8, MxError> {
-    match sp_read_u8(mut r) {
-        .Ok(v) => .Ok(v),
-        .Err(e) => .Err(mx_from_sp_err(e)),
+    match r.u8() {
+        .Some(v) => .Ok(v),
+        .None => .Err(.TruncatedPayload),
     }
 }
 
 priv fn mx_read_bool(mut r: std.bytes.Reader) -> Result<bool, MxError> {
-    match sp_read_bool(mut r) {
-        .Ok(v) => .Ok(v),
-        .Err(e) => .Err(mx_from_sp_err(e)),
+    let raw: u8 = mx_read_u8(mut r)?
+    if raw == 0u8 {
+        .Ok(false)
+    } else if raw == 1u8 {
+        .Ok(true)
+    } else {
+        .Err(.InvalidBool { raw })
+    }
+}
+
+priv fn mx_read_u16(mut r: std.bytes.Reader) -> Result<u16, MxError> {
+    match r.u16_le() {
+        .Some(v) => .Ok(v),
+        .None => .Err(.TruncatedPayload),
     }
 }
 
 priv fn mx_read_u32(mut r: std.bytes.Reader) -> Result<u32, MxError> {
-    match sp_read_u32(mut r) {
-        .Ok(v) => .Ok(v),
-        .Err(e) => .Err(mx_from_sp_err(e)),
+    match r.u32_le() {
+        .Some(v) => .Ok(v),
+        .None => .Err(.TruncatedPayload),
     }
 }
 
 priv fn mx_read_u64(mut r: std.bytes.Reader) -> Result<u64, MxError> {
-    match sp_read_u64(mut r) {
-        .Ok(v) => .Ok(v),
-        .Err(e) => .Err(mx_from_sp_err(e)),
+    match r.u64_le() {
+        .Some(v) => .Ok(v),
+        .None => .Err(.TruncatedPayload),
     }
 }
 
 priv fn mx_read_size(mut r: std.bytes.Reader) -> Result<SpTermSize, MxError> {
-    match sp_read_size(mut r) {
-        .Ok(v) => .Ok(v),
-        .Err(e) => .Err(mx_from_sp_err(e)),
+    let rows: u16 = mx_read_u16(mut r)?
+    let cols: u16 = mx_read_u16(mut r)?
+    let pixel_width: u32 = mx_read_u32(mut r)?
+    let pixel_height: u32 = mx_read_u32(mut r)?
+    let sz: SpTermSize = SpTermSize { rows, cols, pixel_width, pixel_height }
+    if !sp_valid_size(sz) {
+        return .Err(.InvalidSize { rows, cols })
     }
+    .Ok(sz)
 }
 
 priv fn mx_read_ratio(mut r: std.bytes.Reader) -> Result<f32, MxError> {
@@ -1134,9 +1251,11 @@ priv fn mx_read_opt_i32(mut r: std.bytes.Reader) -> Result<Option<i32>, MxError>
 }
 
 priv fn mx_expect_eof(r: std.bytes.Reader) -> Result<(), MxError> {
-    match sp_expect_eof(r) {
-        .Ok(_) => .Ok(()),
-        .Err(e) => .Err(mx_from_sp_err(e)),
+    let extra: u64 = r.remaining()
+    if extra != 0u64 {
+        .Err(.TrailingBytes { extra })
+    } else {
+        .Ok(())
     }
 }
 
@@ -1324,14 +1443,12 @@ priv fn mx_decode_client_payload(tag: u8, payload: [u8]) -> Result<MxClientMsg, 
         MX_TAG_NEW_TAB => {
             let request_id: u64 = mx_read_u64(mut r)?
             let session_id: u64 = mx_read_u64(mut r)?
-            let expected_rev: u64 = mx_read_u64(mut r)?
             let title: Option<str> = mx_read_opt_str(mut r)?
             let sp: MxSpawnFields = mx_read_spawn_fields(mut r)?
             mx_expect_eof(r)?
             .Ok(.NewTab(MxNewTabReq {
                 request_id,
                 session_id,
-                expected_rev,
                 title,
                 folder: sp.folder,
                 program: sp.program,
@@ -1343,7 +1460,6 @@ priv fn mx_decode_client_payload(tag: u8, payload: [u8]) -> Result<MxClientMsg, 
         MX_TAG_SPLIT_PANE => {
             let request_id: u64 = mx_read_u64(mut r)?
             let session_id: u64 = mx_read_u64(mut r)?
-            let expected_rev: u64 = mx_read_u64(mut r)?
             let target_pane_id: u64 = mx_read_u64(mut r)?
             let dir: SplitDir = mx_split_dir_from_u8(mx_read_u8(mut r)?)?
             let ratio: f32 = mx_read_ratio(mut r)?
@@ -1352,7 +1468,6 @@ priv fn mx_decode_client_payload(tag: u8, payload: [u8]) -> Result<MxClientMsg, 
             .Ok(.SplitPane(MxSplitPaneReq {
                 request_id,
                 session_id,
-                expected_rev,
                 target_pane_id,
                 dir,
                 ratio,
@@ -1366,10 +1481,9 @@ priv fn mx_decode_client_payload(tag: u8, payload: [u8]) -> Result<MxClientMsg, 
         MX_TAG_LAYOUT_OP => {
             let request_id: u64 = mx_read_u64(mut r)?
             let session_id: u64 = mx_read_u64(mut r)?
-            let expected_rev: u64 = mx_read_u64(mut r)?
             let op: MxLayoutOp = mx_decode_layout_op(mut r)?
             mx_expect_eof(r)?
-            .Ok(.LayoutOp { request_id, session_id, expected_rev, op })
+            .Ok(.LayoutOp { request_id, session_id, op })
         },
         MX_TAG_INPUT => {
             let pane_id: u64 = mx_read_u64(mut r)?
@@ -1479,7 +1593,6 @@ priv fn mx_decode_session_list_payload(mut r: std.bytes.Reader) -> Result<MxHost
 priv fn mx_decode_session_state_payload(mut r: std.bytes.Reader) -> Result<MxHostMsg, MxError> {
     let request_id: u64 = mx_read_u64(mut r)?
     let session_id: u64 = mx_read_u64(mut r)?
-    let revision: u64 = mx_read_u64(mut r)?
     let name: str = mx_read_str(mut r)?
     let folder: str = mx_read_str(mut r)?
     let active_tab: u64 = mx_read_u64(mut r)?
@@ -1544,7 +1657,6 @@ priv fn mx_decode_session_state_payload(mut r: std.bytes.Reader) -> Result<MxHos
     .Ok(.SessionState(MxSessionState {
         request_id,
         session_id,
-        revision,
         name,
         folder,
         active_tab,
@@ -1624,10 +1736,7 @@ priv fn mx_decode_host_payload(tag: u8, payload: [u8]) -> Result<MxHostMsg, MxEr
         },
         MX_TAG_SESSION_DETACHED => {
             let session_id: u64 = mx_read_u64(mut r)?
-            let reason: SpDetachReason = match sp_detach_reason_from_u8(mx_read_u8(mut r)?) {
-                .Ok(v) => v,
-                .Err(e) => return .Err(mx_from_sp_err(e)),
-            }
+            let reason: SpDetachReason = sp_detach_reason_from_u8(mx_read_u8(mut r)?)?
             mx_expect_eof(r)?
             .Ok(.SessionDetached { session_id, reason })
         },
@@ -1687,7 +1796,7 @@ priv fn mx_advance_frame(mut dec: MxDecoder, payload_len: u64) {
     }
 }
 
-/// Decodes the next complete client-to-host v2 message from `dec`, or `.Ok(.None)` if incomplete.
+/// Decodes the next complete client-to-host message from `dec`, or `.Ok(.None)` if incomplete.
 pub fn mx_decoder_next_client(mut dec: MxDecoder) -> Result<Option<MxClientMsg>, MxError> {
     let ready: Option<(u64, u8)> = mx_peek_ready_frame(mut dec, false)?
     let .Some((payload_len, tag)) = ready else {
@@ -1706,7 +1815,7 @@ pub fn mx_decoder_next_client(mut dec: MxDecoder) -> Result<Option<MxClientMsg>,
     }
 }
 
-/// Decodes the next complete host-to-client v2 message from `dec`, or `.Ok(.None)` if incomplete.
+/// Decodes the next complete host-to-client message from `dec`, or `.Ok(.None)` if incomplete.
 pub fn mx_decoder_next_host(mut dec: MxDecoder) -> Result<Option<MxHostMsg>, MxError> {
     let ready: Option<(u64, u8)> = mx_peek_ready_frame(mut dec, true)?
     let .Some((payload_len, tag)) = ready else {

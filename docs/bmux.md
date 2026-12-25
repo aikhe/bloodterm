@@ -4,7 +4,7 @@ Technical design for the shared session host, protocol, CLI, and sessionizer use
 
 ## 1. Model
 
-Today one protocol "session" is one shell (`SsSession` in `src/session_store.blood`), tabs and splits live only in Bloodterm (`LyWorkspace` in `src/layout.blood`), and windows overwrite one opaque `SetLayout` blob (`bt_flush_saved_layout` in `src/main.blood`). In v2, the host owns the whole hierarchy:
+The host is a background process that owns every session, tab, split and shell. Bloodterm windows and `bmux` are clients that show them.
 
 - **Session**: a named set of tabs with an optional project `folder`, `session_id: u64`, unique `name: str`, `active_tab: u64`, monotonic `revision: u64`, `last_active_ns: u64`, `last_client_kind: Gui | Tui`, `in_window: bool`, and at most one `attached_client: Option<u64>`.
 - **Tab**: belongs to one session; has `tab_id: u64`, optional user `title`, `focused_pane: u64`, `zoomed_pane: Option<u64>`, and a binary split tree (`SplitDir`, clamped `ratio`, stable `split_id: u64`, leaves holding `pane_id: u64`).
@@ -13,16 +13,16 @@ Today one protocol "session" is one shell (`SsSession` in `src/session_store.blo
 
 Clients mirror the tree of their attached session, send edit requests, and apply host `SessionState` updates. One Bloodterm OS window attaches to one session; one Bloodterm process with several OS windows attaches to several sessions over its single pipe connection (each session still has at most one attached client).
 
-**Plain Bloodterm use** (never typing `bmux`) stays identical to today:
+**Plain Bloodterm use** (never typing `bmux`):
 
 - Opening Bloodterm with no `--cmd`/`--dir` reattaches every unattached session with `in_window` set as its own OS window, restoring exact tabs, splits, zoom, and titles. The host sets `in_window` when a `Gui` client attaches and keeps it when that window closes or crashes. Switching the window to another session, or a `Tui` client attaching, clears it. So five projects visited in one window come back as one window, not five, and the other four wait in the sessionizer.
 - If no such session exists, Bloodterm creates `"default"` (or `"default-2"`, ...) with one tab.
-- `--cmd` or `--dir` creates a standalone session marked `auto_restore = false`, matching `explicit` in `bt_apply_session_events` (`src/main.blood`).
-- Turning `persist_sessions = false` closes that window's session on window close, matching `sc_should_close_hosted_on_window_close` (`src/session_client.blood`).
+- `--cmd` or `--dir` creates a standalone session marked `auto_restore = false`.
+- Turning `persist_sessions = false` closes that window's session on window close.
 
-## 2. Protocol (v2)
+## 2. Protocol
 
-Framing is unchanged from `src/session_proto.blood`: 4-byte LE `payload_len`, 1-byte `msg_type`, payload; max frame 4 MiB + 13 B (`SP_MAX_FRAME_LEN`); host `Snapshot`, `Output`, and `PaneText` chunks <= 1 MiB (`SP_MAX_HOST_FRAME_LEN`). `SetLayout` is removed.
+Framing: 4-byte LE `payload_len`, 1-byte `msg_type`, payload; max frame 4 MiB + 13 B (`SP_MAX_FRAME_LEN`); host `Snapshot`, `Output`, and `PaneText` chunks <= 1 MiB (`SP_MAX_HOST_FRAME_LEN`).
 
 | Client -> Host | Fields / Meaning |
 | --- | --- |
@@ -34,9 +34,9 @@ Framing is unchanged from `src/session_proto.blood`: 4-byte LE `payload_len`, 1-
 | `DetachSession` | `request_id`, `session_id`, `switching: bool`. Keeps shells running; `switching` clears `in_window`; answers only on `Failed` |
 | `RenameSession` | `request_id`, `session_id`, `name` |
 | `KillSession` | `request_id`, `session_id`. Kills all panes and deletes the session |
-| `NewTab` | `request_id`, `session_id`, `expected_rev`, `title?`, `folder`, `program`, `args`, `env`, `size` |
-| `SplitPane` | `request_id`, `session_id`, `expected_rev`, `target_pane_id`, `dir`, `ratio`, `folder`, `program`, `args`, `env`, `size` |
-| `LayoutOp` | `request_id`, `session_id`, `expected_rev`, `op`: `SelectTab`, `MoveTab`, `RenameTab`, `FocusPane`, `ResizeSplit`, `Equalize`, `ToggleZoom`, `CloseTab`, `ClosePane` |
+| `NewTab` | `request_id`, `session_id`, `title?`, `folder`, `program`, `args`, `env`, `size` |
+| `SplitPane` | `request_id`, `session_id`, `target_pane_id`, `dir`, `ratio`, `folder`, `program`, `args`, `env`, `size` |
+| `LayoutOp` | `request_id`, `session_id`, `op`: `SelectTab`, `MoveTab`, `RenameTab`, `FocusPane`, `ResizeSplit`, `Equalize`, `ToggleZoom`, `CloseTab`, `ClosePane` |
 | `Input` | `pane_id`, `data`. Fire-and-forget typing from the attached client only |
 | `SendInput` | `request_id`, `pane_id`, `data`. Acknowledged write for CLI `bmux send` (allowed even while another client is attached) |
 | `Resize` | `pane_id`, `size`. From the attached client |
@@ -47,7 +47,7 @@ Framing is unchanged from `src/session_proto.blood`: 4-byte LE `payload_len`, 1-
 | Host -> Client | Fields / Meaning |
 | --- | --- |
 | `Welcome` | `version: u32` (2), `flags: u32` (0) |
-| `Ok` / `Failed` | Reply by `request_id`. `Failed` adds `Conflict` and `TimedOut` to `SpFailCode` |
+| `Ok` / `Failed` | Reply by `request_id`. `Failed` carries a code and a message |
 | `SessionList` | `request_id`, `sessions`: id, name, folder, tab/pane counts, attached, `attached_kind`, `in_window`, `last_active_ns` |
 | `SessionCreated` | `request_id`, `session_id`, `tab_id`, `pane_id` |
 | `PaneCreated` | `request_id`, `session_id`, `tab_id`, `pane_id` |
@@ -61,35 +61,35 @@ Framing is unchanged from `src/session_proto.blood`: 4-byte LE `payload_len`, 1-
 | `PaneText` | `request_id`, `pane_id`, `more`, `alt_screen`, `state`, `cmd_exit_code?`, `data`. Chunked response to `ReadPane`. `cmd_exit_code` is set for `--wait-command` |
 | `SwitchRequested` | `from_session_id`, `target_session_id`. Delivered to the client attached to `from_pane_id` |
 
-**Conflict avoidance**: The host runs a single-threaded event loop, so edits execute one after another. Every edit names its target by stable `pane_id`, `tab_id` or `split_id`, and all clients pass `expected_rev = 0`. Sending the last seen revision would make the second of two quick key presses fail. A window shows its own focus, zoom and resize edits at once, and holds back `SessionState` updates that are older than them.
+**Conflict avoidance**: The host runs a single-threaded event loop, so edits execute one after another. Every edit names its target by stable `pane_id`, `tab_id` or `split_id`, never a revision, because the second of two quick key presses would then fail. A window shows its own focus, zoom and resize edits at once, and holds back `SessionState` updates that are older than them.
 
-**Sizing**: Because v1 allows one attached client per session, that client decides all sizes. On `AttachSession`, the host sends `SessionState` + `Snapshot` at each pane's current host size; after the last `Snapshot` piece (`more = false`), the client computes pane rects from its viewport and split ratios (matching `sc_tab_pane_rects` in `src/session_client.blood` and `needs_resize_after_snapshot` in `src/main.blood`) and sends `Resize` for any pane whose size differs. Unattached sessions keep their creation size (`100x30` default).
+**Sizing**: A session has one attached client, and that client decides all sizes. On `AttachSession`, the host sends `SessionState` + `Snapshot` at each pane's current host size; after the last `Snapshot` piece (`more = false`), the client computes pane rects from its viewport and split ratios and sends `Resize` for any pane whose size differs. Unattached sessions keep their creation size (`100x30` default).
 
-**Versioning & old v1 host**: Bump `SP_PROTOCOL_VERSION` to `2` and use pipe name `\\.\pipe\bmux-<sid>-<rid>-v2` (today `format_default_name` in `pkg/pipe/win_pipe.blood` uses `bloodterm-<sid>-<rid>-v1`). Because the pipe names differ, an old v1 host keeps running Ike's existing shells untouched while v2 starts its own host; open v1 windows keep working and the v1 host exits via its 10 s idle timer (`SH_DEFAULT_IDLE_TIMEOUT_NS`) once its shells end. On startup, v2 Bloodterm does one 0 ms `pipe.connect` probe to the v1 pipe and shows a one-line toast if a v1 host is still running so detached v1 shells are not silently forgotten. The new version cannot show those shells, so `scripts/install.ps1` says so and asks before installing over a running v1 host. Rejected: carrying a v1 fallback client in v2 (doubles client maintenance for a one-time transition).
+**Versions**: The pipe is `\\.\pipe\bmux-<sid>-<rid>-v2`. Bloodterm before December 26, 2026 used `bloodterm-<sid>-<rid>-v1` with a host of its own, which this version does not read. Its shells keep working in windows that are already open, and `scripts/install.ps1` asks before installing over them.
 
 ## 3. Code structure
 
-Create a workspace member `pkg/session` (`namespace session`) depending **only** on `pipe`, `pty`, and `vt` — zero `ui`, `ui.terminal`, `desktop`, or `http`.
+`pkg/session` (`namespace session`) depends **only** on `pipe`, `pty`, and `vt` — zero `ui`, `ui.terminal`, `desktop`, or `http`.
 
-| File in `pkg/session` | Replaces / Origin | Responsibility |
-| --- | --- | --- |
-| `pty_shell.blood` | `ui.terminal.LocalSession` (`blood/pkg/ui/terminal/transport.blood`) | Linear `PtyShell` wrapping `pty.Pty` + 4 MiB `TxQueue` + 64 KiB POSIX read scratch + `O_NONBLOCK`. Same API (`poll_read`, `enqueue_write`, `flush_tx`, `resize`, `try_wait`, `line_mode`), zero `ui` imports |
-| `console_win.c` | `pkg/desktop/win/console_win.c` | Runs shells on Microsoft's newer console when `conpty.dll` and `OpenConsole.exe` sit beside the exe. Both programs need it, because either can be the host. The installer puts `bmux.exe` in the same folder as `bloodterm.exe`, so they share the two files |
-| `shell_env.blood` | Helpers in `src/args.blood`, `src/transport.blood`, `src/config_io.blood` | `resolve_local_shell`, `local_shell_command`, `shell_basename`, own `ShellKind` enum (replaces `ui.terminal.ShellKind`), `local_hostname`, `decode_osc7_cwd`, `powershell_integration_script`, `stage_shell_env` |
-| `layout.blood` | Moved from `src/` | Pure binary split tree, tabs, rects, directional focus (`LyWorkspace`, `SplitDir`, `ly_compute_rects`) |
-| `proto.blood` | `src/session_proto.blood` | v2 wire types, framing, incremental `SpDecoder` |
-| `store.blood` | `src/session_store.blood` | Host-owned Session -> Tab -> Split -> Pane store, `vt.Terminal`, snapshot builder, `vt.format_terminal_plain` reader |
-| `host.blood` | `src/session_host.blood` | Pipe server, ConPTY polling, ordered delivery, `ReadPane` wait queue, `run_host_cli` |
-| `client.blood` | Transport core of `src/session_client.blood` | Connect/auto-spawn, sync CLI RPC client, async pipe worker parameterized on a wake handle (no `DmHostPostSys`) |
-| `projects.blood` | `src/projects.blood` | `pj_find`, `pj_root`, `pj_branch`, `pj_folder`, plus `build_sessionizer_items` |
+| File in `pkg/session` | Responsibility |
+| --- | --- |
+| `pty_shell.blood` | A shell in a console, with a 4 MiB input queue. No `ui` imports |
+| `console_win.c` | Runs shells on Microsoft's newer console when `conpty.dll` and `OpenConsole.exe` sit beside the exe. Both programs need it, because either can be the host. The installer puts them in one folder, so they share the two files |
+| `shell_env.blood` | Picks the shell, its arguments and environment, and reads folders that shells report |
+| `layout.blood` | Tabs, split tree, rects and directional focus (`LyWorkspace`) |
+| `mux_proto.blood` | Messages, framing and the incremental decoder |
+| `mux_store.blood` | Sessions, tabs, splits and panes with their terminals, snapshots and plain text |
+| `mux_host.blood` | Pipe server, console polling, ordered delivery, `ReadPane` waits |
+| `mux_client.blood` | Connecting and starting the host, the CLI client, and the background worker for windows |
+| `projects.blood` | Finds Git projects and builds the sessionizer list |
 
-Bloodterm keeps a thin `src/session_bridge.blood` (mapping `SessionState` <-> `BtWinModel`, `sc_filter_snapshot_actions`, and `dm_wake_ui`) and removes the old `src/session_*.blood` files. `apps/bmux` pairs `session.client` with `pkg/terminal` (`terminal.Host` + `terminal.Wake`).
+Bloodterm maps `SessionState` to its windows in `src/session_bridge.blood`. `apps/bmux` pairs `pkg/session` with `pkg/terminal` (`terminal.Host` + `terminal.Wake`).
 
-**Host executable**: Both `bloodterm.exe` and `bmux.exe` compile `session.run_host_cli` for `--session-host` and connect to the same pipe `\\.\pipe\bmux-<sid>-<rid>-v2`. When `pipe.connect` returns `NotFound`, whichever binary started first spawns **itself** (`std.sys.Process.self_path()`) detached via `pipe.spawn_detached` with `--session-host`. `bloodterm.exe` already returns from `--session-host` before creating any window, GPU, or font state (`src/main.blood:8351`), and `FILE_FLAG_FIRST_PIPE_INSTANCE` guarantees one host per user and integrity level wherever either binary is installed, with zero `PATH` lookup. Rejected: a separate `bmux-host.exe` (adds a third binary to ship and version-match).
+**Host executable**: Both `bloodterm.exe` and `bmux.exe` run `session.mx_run_cli` for `--session-host` and connect to the same pipe `\\.\pipe\bmux-<sid>-<rid>-v2`. When `pipe.connect` returns `NotFound`, whichever binary started first spawns **itself** (`std.sys.Process.self_path()`) detached via `pipe.spawn_detached` with `--session-host`. `bloodterm.exe` does this before creating any window, GPU, or font state, and `FILE_FLAG_FIRST_PIPE_INSTANCE` guarantees one host per user and integrity level wherever either binary is installed, with zero `PATH` lookup. Rejected: a separate `bmux-host.exe` (adds a third binary to ship and version-match).
 
 ## 4. CLI commands
 
-Every shell spawned by the host receives `BMUX_PANE=<pane_id>`, `BMUX_SESSION=<session_id>`, and (only if a custom pipe is used) `BMUX_PIPE=<pipe_name>`. `TERM_PROGRAM` is passed by the spawning client (Bloodterm sends `"Bloodterm"`, `bmux` preserves the outer terminal's `TERM_PROGRAM` or sets `"bmux"`), fixing today's hardcoded `"Bloodterm"` in `sh_stage_shell_env` (`src/session_host.blood:634`). `BMUX_*` joins the variables that `sc_is_filtered_env_key` drops, so a program started from one pane never passes that pane's id on to new shells.
+Every shell spawned by the host receives `BMUX_PANE=<pane_id>`, `BMUX_SESSION=<session_id>`, and (only if a custom pipe is used) `BMUX_PIPE=<pipe_name>`. `TERM_PROGRAM` is passed by the spawning client (Bloodterm sends `"Bloodterm"`, `bmux` preserves the outer terminal's `TERM_PROGRAM` or sets `"bmux"`). `BMUX_*` is dropped from the environment that new shells get, so a program started from one pane never passes that pane's id on to new shells.
 
 **Target resolution (`-t <target>`)**: `<pane_id>` or `%<pane_id>` selects a pane; `<session_name>` selects that session's active tab's focused pane; `<session_name>:<1-based-tab>` selects that tab's focused pane. A bare number is always a pane id, so a session named `5` is reached as `5:1`. Session targets (`detach -t`, `kill --session`, `list --session`) match by exact session name first, then numeric `session_id` (matching `$BMUX_SESSION`). When `-t` is omitted, pane commands (`split`, `send`, `read`, `kill`) use `$BMUX_PANE` and session commands (`detach`) use `$BMUX_SESSION`; if unset, exit `2` (except `list`, `new`, `attach`).
 
@@ -138,14 +138,14 @@ Move `src/projects.blood` into `pkg/session/projects.blood` and add `build_sessi
   - `projects` (string or list of folder strings): project roots scanned by the picker. When missing or empty, `bmux` falls back read-only to `projects` in `%APPDATA%\bloodterm\config.toml`.
   - `[keys]` (table): adds, replaces, or removes (`"none"`) bindings after the prefix using snake_case action names (`new_tab`, `next_tab`, `prev_tab`, `select_tab_1`..`select_tab_9`, `split_down`, `split_right`, `focus_left`, `focus_right`, `focus_up`, `focus_down`, `resize_left`, `resize_right`, `resize_up`, `resize_down`, `toggle_zoom`, `close_pane`, `close_tab`, `rename_tab`, `rename_session`, `detach`, `send_prefix`, `open_picker`, `show_help`, `none`).
   Saving the file reloads it while `bmux` runs, updating keys, the prefix label in the status row, and the `?` help list live. Any syntax or setting mistake keeps the last good settings and shows one short error line with the line number in the status row; CLI commands ignore unrelated mistakes.
-- **Bloodterm `Ctrl+Shift+P`**: `bt_search_entries` (`src/main.blood:4817`) replaces its direct `pj_find` call with `session.build_sessionizer_items`, showing: (1) other tabs in the current window, (2) other open sessions (`BtPlace.Session`), (3) unopen Git projects (`BtPlace.Project`), (4) commands and themes. Picking a session or project attaches/creates it in the current Bloodterm window natively (or focuses another Bloodterm window if already open there). When `persist_sessions = false`, picking a project keeps today's `bt_exec_new_tab`.
+- **Bloodterm `Ctrl+Shift+P`**: `bt_search_entries_for_win` (`src/main.blood`) lists the window's other tabs, other open sessions (`BtPlace.Session`), Git projects that are not open yet (`BtPlace.Project`, from `session.build_sessionizer_items`), then commands. Picking a session or project opens it in the current window, or focuses the window that already has it open. With `persist_sessions = false`, picking a project opens a new tab in its folder.
 
 ## 6. Running bmux inside Bloodterm and bmux
 
 Because the host tracks `attached_kind` (`Gui`, `Tui`, or none) for every session and `$BMUX_PANE` identifies the calling shell's pane, detection is live even after a session moves between `bmux` and Bloodterm:
 
 - **`bmux attach <name>` or `bmux new <name>` (without `-d`) inside Bloodterm**: `bmux` sees `attached_kind == Gui`, does not enter raw mode, creates `<name>` if needed, sends `RequestSwitch { from_pane_id, target_session_id }`, and exits `0`. Bloodterm receives `SwitchRequested`, focuses the window already showing `target_session_id` or detaches `from_session_id` and attaches `target_session_id` natively in that window. `bmux pick` sends `target_session_id = 0` so Bloodterm opens `Ctrl+Shift+P`.
-- **`bmux` inside `bmux`**: `bmux attach <name>` uses the same `RequestSwitch` so the outer `bmux` switches cleanly without nesting. Bare `bmux` inside `bmux` prints `"bmux: already inside session '<name>'"` and exits `1` (no nested TUI in v1).
+- **`bmux` inside `bmux`**: `bmux attach <name>` uses the same `RequestSwitch` so the outer `bmux` switches cleanly without nesting. Bare `bmux` inside `bmux` prints `"bmux: already inside session '<name>'"` and exits `1` (no nested TUI).
 - **Non-interactive commands** (`new -d`, `split`, `send`, `read`, `list`, `kill`, `detach`): always run straight over the pipe and exit, inside Bloodterm, inside `bmux`, or outside both.
 - **Non-hosted Bloodterm (`persist_sessions = false`)**: `$BMUX_PANE` is unset, so `bmux` runs as a normal TUI inside that pane.
 
@@ -156,20 +156,20 @@ Every rule in `docs/session-host.md` and `pkg/pipe/win_pipe.blood` stays intact:
 - Pipe `\\.\pipe\bmux-<sid>-<rid>-v2` uses `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`, non-inheritable handles, protected single-user DACL `O:<sid>D:P(A;;GA;;;<sid>)`, and mandatory integrity label `S:(ML;;NWNR;;;S-1-16-<rid>)` (`build_user_only_sddl` in `pkg/pipe/win_pipe.blood:171`).
 - Both sides verify exact user SID (`EqualSid`) and exact token integrity RID (`win_pid_same_user_and_integrity` in `pkg/pipe/win_pipe.blood:454`), failing closed.
 - Elevated (High) and normal (Medium) processes get separate hosts and can never cross-connect in either direction.
-- Framing caps (4 MiB + 13 B), 4 MiB per-pane TX cap, 3 s `Hello` timeout, 5 s stall disconnect, and `SH_MAX_CLIENTS = 30` (`src/session_host.blood:18`) stay unchanged.
+- Framing caps (4 MiB + 13 B), 4 MiB per-pane TX cap, 3 s `Hello` timeout, 5 s stall disconnect, and `SH_MAX_CLIENTS = 30`.
 
-**What `SendInput` and `ReadPane` newly allow**: Today (`src/session_host.blood:1076`), `Input` is dropped if another client is attached, so a same-user process had to call `Attach` (visibly taking over the window) to inject input or read history. `SendInput` and `ReadPane` allow a same-user, same-integrity process to write to and read from a pane silently while it stays attached. This is acceptable because processes at the same user SID and integrity level already share one Windows security boundary (they can run commands, read user files, or inject Win32 input into same-integrity windows), while cross-user, remote, sandboxed (Low/AppContainer), and Medium-to-High access remain blocked by the kernel and peer check. Limits: `SendInput` enforces the 4 MiB atomic queue cap and rejects exited panes; `ReadPane` streams in <= 1 MiB chunks bounded by `scrollback_lines` (default 10,000); note that Windows ConPTY always reports `LineMode.Unknown` (`blood/pkg/pty/pty.blood:141`), so `ReadPane` cannot suppress password prompts on Windows — keep administrator shells on the elevated host.
+**What `SendInput` and `ReadPane` allow**: `Input` counts only from the attached client. `SendInput` and `ReadPane` allow a same-user, same-integrity process to write to and read from a pane silently while it stays attached. This is acceptable because processes at the same user SID and integrity level already share one Windows security boundary (they can run commands, read user files, or inject Win32 input into same-integrity windows), while cross-user, remote, sandboxed (Low/AppContainer), and Medium-to-High access remain blocked by the kernel and peer check. Limits: `SendInput` enforces the 4 MiB atomic queue cap and rejects exited panes; `ReadPane` streams in <= 1 MiB chunks bounded by `scrollback_lines` (default 10,000); note that Windows ConPTY always reports `LineMode.Unknown` (`blood/pkg/pty/pty.blood:141`), so `ReadPane` cannot suppress password prompts on Windows — keep administrator shells on the elevated host.
 
 ## 8. Speed
 
-Bloodterm's typing path (`docs/windows-latency.md`: 19.1 ms idle median, 33.3 ms flood median) is unchanged:
+Bloodterm's typing path (18 ms idle median, 34 ms beside a busy pane, the same as before sessions were shared):
 
-1. Key -> `bt_send_pty_bytes` (`src/main.blood:2556`) -> `sc_push_cmd(.Input)` (`src/session_client.blood:1407`) -> `WakeEvent` (no `input_dirty` on pass-through keys).
-2. `sc_worker_main` encodes `Input { pane_id, data }` (same 13-byte header as v1) and writes to overlapped pipe.
-3. Host wakes from `WaitForMultipleObjects`, writes to ConPTY, arms 0.5 ms `SH_FAST_POLL_NS` high-res timer (`pkg/pipe/win_pipe.blood:1503`), reads echo, feeds `vt.Terminal` once, writes `Output { pane_id, data }`.
-4. `sc_worker_main` wakes, pushes `ScEvent.Output`, calls `dm_wake_ui` (`blood_ui_post_event`); Bloodterm feeds `PaneState` and presents via `bt_echo_wait`.
+1. Key -> `bt_send_pty_bytes` -> `mx_push_cmd(.Input)` -> `WakeEvent` (no redraw for keys that go to the shell).
+2. `mx_worker_main` encodes `Input { pane_id, data }` and writes to the overlapped pipe.
+3. The host wakes, writes to the console, arms a 0.5 ms high-resolution timer, reads the echo, feeds `vt.Terminal` once and writes `Output { pane_id, data }`.
+4. `mx_worker_main` wakes and calls `dm_wake_ui`. Bloodterm feeds `PaneState` and presents through `bt_echo_wait`.
 
-No `SessionState`, revision check, or reply is ever sent on normal keystrokes or output; title/CWD changes send a tiny `PaneMeta` frame only when changed. Pending `ReadPane` waiters sit on a host list checked in `sh_compute_wait_ns` and never block shell I/O.
+No `SessionState` or reply is ever sent on normal keystrokes or output; title/CWD changes send a tiny `PaneMeta` frame only when changed. Pending `ReadPane` waiters sit on a host list checked in `sh_compute_wait_ns` and never block shell I/O.
 
 ## 9. SSH on Windows
 
@@ -183,20 +183,9 @@ The following SSH behaviors are **guesses** until tested on a real Windows OpenS
 
 **Tests to run on Windows**: (1) SSH in, run `bmux new -d ssh-test`, record host PID, disconnect both cleanly (`exit`) and abruptly (`~.`), reconnect and run `bmux list`. (2) Inspect the SSH shell's Job Object flags and `whoami /groups` integrity level vs local Bloodterm. (3) Start a session in local Bloodterm, then SSH in and run `bmux list` / `bmux attach`. (4) Repeat with the local desktop signed out.
 
-## 10. Order of work
+## 10. Left to do
 
-Every step keeps `bloodterm` building and passing `blood check` and `blood test`.
-
-| Step | Scope & File ownership | Parallel with | Verification check |
-| --- | --- | --- | --- |
-| 1 (done) | Move, not copy: `pkg/session/` with `pty_shell`, `shell_env`, `console_win.c`, `projects`, and the protocol, store, host and client files as they are. Bloodterm uses the package; messages and behaviour stay the same | - | All tests; no `ui` in `pkg/session/package.blood`; shells from before the change reattach; typing latency check |
-| 2 (done) | v2 messages in `mux_proto.blood`, beside v1 until step 7 | 3 | Round-trip and corrupt-frame tests |
-| 3 (done) | Host-owned sessions, tabs and splits in `mux_store.blood`, `layout.blood`; reading text; `build_sessionizer_items` | 2 | Tree edits, conflicts, plain read |
-| 4 (done) | v2 host and client beside v1 (`mux_host.blood`, `mux_client.blood`), on their own pipe | - | Real shells, no window; reconnect; send, read, results, waits |
-| 5 (done) | `bmux` commands, tabs, splits, picker, and config file in `apps/bmux/` | 6 | `blood test apps/bmux/`; ConPTY end-to-end & latency checks; a full day of use in WezTerm |
-| 6 (done) | Bloodterm on v2 (`src/session_bridge.blood`, `src/main.blood`) behind hidden `bmux_sessions = true` in `config.toml` (default `false`) | 5 | All tests with the setting on and off; `scripts/check-shared-sessions.py` |
-| 7 | v2 on by default, v1 files removed | - | Session started in WezTerm opens in Bloodterm with its splits, and back |
-| 8 | Run SSH checklist (§9) on Windows | — | Document verified results in `docs/bmux.md` |
+Run the SSH checklist (section 9) on Windows and write the results here.
 
 ## Decided
 

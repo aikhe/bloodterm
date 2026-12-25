@@ -143,8 +143,6 @@ priv fn make_il_sid(rid: u32) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 test "pure helpers: default name, SDDL with mandatory label, integrity RID, peer comparison, and program dir" {
-    assert format_default_name("S-1-5-21-100-200-1001", 8192u32, 1u32) == "\\\\.\\pipe\\bloodterm-S-1-5-21-100-200-1001-8192-v1"
-    assert format_default_name("S-1-5-21-1-2-3", 12288u32, 42u32) == "\\\\.\\pipe\\bloodterm-S-1-5-21-1-2-3-12288-v42"
     assert format_named_default("bmux", "S-1-5-21-100-200-1001", 8192u32, 2u32) == "\\\\.\\pipe\\bmux-S-1-5-21-100-200-1001-8192-v2"
     assert build_user_only_sddl("S-1-5-21-1-2-3", 8192u32) == "O:S-1-5-21-1-2-3D:P(A;;GA;;;S-1-5-21-1-2-3)S:(ML;;NWNR;;;S-1-16-8192)"
 
@@ -222,7 +220,7 @@ test "pure helpers: default name, SDDL with mandatory label, integrity RID, peer
 test "non-Windows returns Error.Unsupported cleanly" {
     if is_windows() { return }
     provide { Sys } {
-        let e1: bool = try { let _ = default_name(1u32)?; false } catch { err => err is Error.Unsupported }
+        let e1: bool = try { let _ = default_name_for("bmux", 1u32)?; false } catch { err => err is Error.Unsupported }
         let e2: bool = try {
             let s: Server = Server.listen("\\\\.\\pipe\\x")?
             Server.close(move s)
@@ -244,15 +242,13 @@ test "non-Windows returns Error.Unsupported cleanly" {
 // Live Windows integration tests
 // ---------------------------------------------------------------------------
 
-test "default_name formats per-user SID and integrity RID pipe name without touching default pipe" {
+test "default_name_for formats per-user SID and integrity RID pipe name without touching default pipe" {
     if !is_windows() { return }
     provide { Sys } {
         let (sid, rid): (str, u32) = win_current_user_sid_and_rid()?
         assert is_valid_sid_text(sid)
         assert rid > 0u32
         assert current_user_sid()? == sid
-        let name: str = default_name(3u32)?
-        assert name == "\\\\.\\pipe\\bloodterm-${sid}-${rid}-v3"
         let bmux_name: str = default_name_for("bmux", 2u32)?
         assert bmux_name == "\\\\.\\pipe\\bmux-${sid}-${rid}-v2"
     }

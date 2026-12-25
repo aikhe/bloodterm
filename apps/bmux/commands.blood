@@ -1554,8 +1554,6 @@ priv fn run_split(cmd: SplitCmd) -> Result<str, CmdFail> needs { pipe.Sys, std.s
     let reply: session.MxHostMsg = ask(mut client, rid, .SplitPane(session.MxSplitPaneReq {
         request_id: rid,
         session_id: pane.session_id,
-        // The pane is named, so the split applies whatever else changed in the session.
-        expected_rev: 0u64,
         target_pane_id: pane.pane_id,
         dir: cmd.dir,
         ratio: split_ratio_from_percent(cmd.percent),
@@ -1666,7 +1664,6 @@ priv fn run_kill(cmd: KillCmd) -> Result<str, CmdFail> needs { pipe.Sys, std.sys
         let _ = ask(mut client, rid, .LayoutOp {
             request_id: rid,
             session_id: pane.session_id,
-            expected_rev: 0u64,
             op: .ClosePane { pane_id: pane.pane_id },
         })?
         return .Ok(format_kill_output([pane.pane_id], cmd.json))

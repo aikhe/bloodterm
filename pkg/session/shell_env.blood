@@ -26,6 +26,11 @@ priv fn is_sep(b: u8) -> bool {
     b == '/' || b == '\\'
 }
 
+/// Returns `true` when `key` starts with `BMUX_` (ASCII case-insensitive).
+priv fn sh_is_bmux_env_key(key: str) -> bool {
+    key.len() >= 5u64 && std.text.eq_ignore_ascii_case(key[0u64..5u64], "BMUX_")
+}
+
 /// Joins `base` and `rel` with `sep`, stripping trailing path separators from `base`.
 pub fn join_rel(base: str, rel: str, sep: u8) -> str {
     let end: u64 = base.len()

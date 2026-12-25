@@ -179,3 +179,96 @@ test "mx clients: a missing host fails a command at once and never delays closin
         assert took_ms < 1000u64
     }
 }
+
+
+priv layer SctNoopWake: ScWake {
+    fn wake(_handle: u64) -> bool {
+        false
+    }
+}
+
+priv fn sct_pad3(n: u64) -> str {
+    let out: str = std.text.with_capacity(3u64)
+    if n < 10u64 { out.push("00") }
+    else if n < 100u64 { out.push("0") }
+    std.text.push_u64(mut out, n)
+    out
+}
+
+test "sc early input buffering and post-spawn resize handle typing and WM resize before creation" {
+    let buf: Vec<u8> = Vec.new<u8>()
+    assert sc_buffer_early_input(mut buf, b"ls ")
+    assert sc_buffer_early_input(mut buf, b"-la\r")
+    assert std.bytes.eq(buf.view_of(), b"ls -la\r")
+
+    let big: std.bytes.Bytes = std.bytes.Bytes.zeroed(SC_MAX_EARLY_INPUT_BYTES)
+    assert !sc_buffer_early_input(mut buf, big.view_of())
+    assert std.bytes.eq(buf.view_of(), b"ls -la\r")
+
+    let initial: SpTermSize = SpTermSize { rows: 30u16, cols: 100u16 }
+    assert !sc_needs_post_spawn_resize(initial, SpTermSize { rows: 30u16, cols: 100u16 })
+    assert sc_needs_post_spawn_resize(initial, SpTermSize { rows: 42u16, cols: 88u16 })
+    assert sc_needs_post_spawn_resize(initial, SpTermSize { rows: 30u16, cols: 100u16, pixel_width: 800u32, pixel_height: 600u32 })
+}
+
+test "sc_spawn_folder resolves folders against the window's folder, not the host's" {
+    assert sc_spawn_folder("C:\\work\\app", "") == "C:\\work\\app"
+    assert sc_spawn_folder("C:\\work\\app", ".") == "C:\\work\\app"
+    assert sc_spawn_folder("C:\\work\\app", "..\\lib") == "C:\\work\\lib"
+    assert sc_spawn_folder("C:\\work\\app", "D:\\other") == "D:\\other"
+    assert sc_spawn_folder("", "D:\\other") == "D:\\other"
+}
+
+test "sc persist_sessions toggle closes hosted shells when turned off and detaches when on" {
+    assert !sc_should_close_hosted_on_window_close(true)
+    assert sc_should_close_hosted_on_window_close(false)
+}
+
+test "sc_input_fits_hosted_queue allows bracketed pastes up to 4 MiB atomically and rejects larger whole" {
+    let ok_paste: std.bytes.Bytes = std.bytes.Bytes.new()
+    ok_paste.push_str("\x1b[200~hello world\x1b[201~")
+    assert sc_input_fits_hosted_queue(ok_paste.view_of(), 0u64)
+
+    let two_mb_paste: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2_097_152u64)
+    two_mb_paste.push_str("\x1b[200~")
+    let fill2: std.bytes.Bytes = std.bytes.Bytes.zeroed(2_097_140u64)
+    two_mb_paste.push_bytes(fill2.view_of())
+    two_mb_paste.push_str("\x1b[201~")
+    assert sc_input_fits_hosted_queue(two_mb_paste.view_of(), 0u64)
+
+    let exact_4m: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SP_MAX_INPUT_CHUNK)
+    exact_4m.push_str("\x1b[200~")
+    let fill4: std.bytes.Bytes = std.bytes.Bytes.zeroed(SP_MAX_INPUT_CHUNK - 12u64)
+    exact_4m.push_bytes(fill4.view_of())
+    exact_4m.push_str("\x1b[201~")
+    assert exact_4m.len() == SP_MAX_INPUT_CHUNK
+    assert sc_input_fits_hosted_queue(exact_4m.view_of(), 0u64)
+
+    let over_4m: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SP_MAX_INPUT_CHUNK + 1u64)
+    over_4m.push_str("\x1b[200~")
+    let fill_over: std.bytes.Bytes = std.bytes.Bytes.zeroed(SP_MAX_INPUT_CHUNK - 11u64)
+    over_4m.push_bytes(fill_over.view_of())
+    over_4m.push_str("\x1b[201~")
+    assert !sc_input_fits_hosted_queue(over_4m.view_of(), 0u64)
+
+    let two_mb: std.bytes.Bytes = std.bytes.Bytes.zeroed(2_097_152u64)
+    assert sc_input_fits_hosted_queue(two_mb.view_of(), 0u64)
+    assert !sc_input_fits_hosted_queue(two_mb.view_of(), 3_000_000u64)
+}
+
+test "mx_capture_client_env filters BMUX_* and sets or preserves TERM_PROGRAM" {
+    provide { std.sys.SystemEnv } {
+        let gui_env: Vec<SpEnvVar> = mx_capture_client_env(.Some("Bloodterm"))
+        let saw_tp: bool = false
+        let saw_tpv: bool = false
+        for v in gui_env {
+            assert !sh_is_bmux_env_key(v.key)
+            assert !std.text.eq_ignore_ascii_case(v.key, "TERM")
+            assert !std.text.eq_ignore_ascii_case(v.key, "COLORTERM")
+            assert !std.text.eq_ignore_ascii_case(v.key, "BLOODTERM_PS_HOOK")
+            if v.key == "TERM_PROGRAM" && v.value == "Bloodterm" { saw_tp = true }
+            if v.key == "TERM_PROGRAM_VERSION" && v.value == VERSION_TRIPLE { saw_tpv = true }
+        }
+        assert saw_tp && saw_tpv
+    }
+}

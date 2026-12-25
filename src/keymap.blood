@@ -92,9 +92,9 @@ priv enum BtPlace {
     Tab(u64),
     /// A folder to open in a new tab.
     Folder(str),
-    /// An open shared v2 session, by its `session_id`.
+    /// An open shared session, by its `session_id`.
     Session(u64),
-    /// An unopen Git project to create as a shared v2 session (`name`, `folder`).
+    /// An unopen Git project to create as a shared session (`name`, `folder`).
     Project { name: str, folder: str },
 }
 

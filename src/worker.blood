@@ -1412,34 +1412,6 @@ priv fn bt_mux_send_tx_slot(
     }
 }
 
-priv fn bt_mux_send_slot(
-    mut local: ui.terminal.LocalSession,
-    data: [u8],
-) needs { pty.PtySys, std.os.Libc, std.Log } {
-    if data.len == 0u64 {
-        return
-    }
-    if local.has_pending_tx() {
-        let (_, flush_err) = dm_flush_local_tx_status(mut local)
-        if flush_err {
-            local.clear_tx()
-            return
-        }
-    }
-    try {
-        let _ = local.send(data)?
-    } catch {
-        err => {
-            if err.kind is std.sys.IoKind.WouldBlock {
-                dm_report_io("PTY outbound queue full", err)
-            } else {
-                dm_report_io("PTY write failed", err)
-                local.clear_tx()
-            }
-        }
-    }
-}
-
 priv fn bt_mux_push_output_slice(mut out: Vec<BtMuxEvent>, mux_id: u64, data: [u8]) {
     if data.len == 0u64 {
         return

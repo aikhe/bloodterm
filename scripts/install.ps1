@@ -1,15 +1,24 @@
 # Installs bloodterm for the current user: the app, a Start menu shortcut and the `bloodterm` and `bmux` commands.
 #   scripts\install.ps1                                  builds first
 #   scripts\install.ps1 -Exe build\install\Bloodterm.exe installs an existing build, with the bmux.exe beside it if any
+#   scripts\install.ps1 -Force                           does not ask when an older version still has shells
 # Task Manager shows the name the file was built with, so build it as Bloodterm.exe.
 param(
     [string]$Exe,
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "Programs\bloodterm"),
     [string]$StartMenu = [Environment]::GetFolderPath("Programs"),
-    [switch]$SkipPath
+    [switch]$SkipPath,
+    [switch]$Force
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot
+
+# Versions before bmux kept their shells in a program of their own, which this one can't open.
+$oldShells = @(Get-ChildItem "\\.\pipe\" | Where-Object Name -like "bloodterm-*-v1").Count -gt 0
+if ($oldShells -and -not $Force) {
+    Write-Warning "An older Bloodterm still has shells running. They keep working in windows that are already open, but the new version can't bring them back once you close those windows."
+    if ((Read-Host "Install anyway? [y/N]") -notmatch "^y") { return "Nothing was installed." }
+}
 
 if (-not $Exe) {
     $Exe = Join-Path $root "build\install\Bloodterm.exe"

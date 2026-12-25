@@ -172,11 +172,6 @@ priv fn format_named_default(prefix: str, sid: str, integrity_rid: u32, protocol
     "\\\\.\\pipe\\${prefix}-${sid}-${integrity_rid}-v${protocol_version}"
 }
 
-/// Formats `\\.\pipe\bloodterm-<sid>-<integrity_rid>-v<protocol_version>`.
-priv fn format_default_name(sid: str, integrity_rid: u32, protocol_version: u32) -> str {
-    format_named_default("bloodterm", sid, integrity_rid, protocol_version)
-}
-
 /// Builds a protected SDDL granting access only to `user_sid` (no Everyone, Anonymous, SYSTEM,
 /// or Administrators) plus a mandatory label at `integrity_rid` blocking lower-integrity reads
 /// and writes (`NWNR`).

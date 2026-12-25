@@ -99,7 +99,6 @@ priv struct BtConfig {
     shell_integration: bool = true,
     confirm_close: bool = true,
     persist_sessions: bool = true,
-    bmux_sessions: bool = false,
     window_columns: u64 = 100u64,
     window_rows: u64 = 30u64,
     window_maximized: bool = false,
@@ -136,7 +135,7 @@ priv fn cfg_default() -> BtConfig {
 
 /// Returns when a change to the given configuration field takes effect.
 priv fn cfg_field_scope(path: str) -> BtConfigScope {
-    if path == "persist_sessions" || path == "bmux_sessions" || path.starts_with("window_") {
+    if path == "persist_sessions" || path.starts_with("window_") {
         .NextLaunch
     } else if path == "scrollback_lines" || path == "shell" || path == "shell_integration" || path == "start_folder" || path == "env" {
         .NewPane
@@ -496,9 +495,6 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
         },
         "persist_sessions" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
             cfg.persist_sessions = v
-        },
-        "bmux_sessions" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
-            cfg.bmux_sessions = v
         },
         "copy_on_select" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
             cfg.copy_on_select = v
@@ -1162,7 +1158,6 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         shell_integration,
         confirm_close,
         persist_sessions,
-        bmux_sessions,
         window_columns,
         window_rows,
         window_maximized,
@@ -1211,7 +1206,6 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         shell_integration: d_shell_integration,
         confirm_close: d_confirm_close,
         persist_sessions: d_persist_sessions,
-        bmux_sessions: d_bmux_sessions,
         window_columns: d_window_columns,
         window_rows: d_window_rows,
         window_maximized: d_window_maximized,
@@ -1318,9 +1312,6 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
     }
     if include_defaults || persist_sessions != d_persist_sessions {
         cfg_push_kv_bool(mut out, "persist_sessions", persist_sessions)
-    }
-    if bmux_sessions != d_bmux_sessions || (include_defaults && bmux_sessions) {
-        cfg_push_kv_bool(mut out, "bmux_sessions", bmux_sessions)
     }
     if include_defaults || window_columns != d_window_columns {
         cfg_push_kv_u64(mut out, "window_columns", window_columns)

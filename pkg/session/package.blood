@@ -23,14 +23,10 @@ Package {
         Batch { name: "pty_shell", include: ["pkg/session/pty_shell.blood"] }
         Batch { name: "shell_env", include: ["pkg/session/shell_env.blood"] }
         Batch { name: "layout", include: ["pkg/session/layout.blood"] }
-        Batch { name: "proto", include: ["pkg/session/proto.blood"] }
         Batch { name: "mux_proto", include: ["pkg/session/mux_proto.blood"] }
-        Batch { name: "store", include: ["pkg/session/store.blood"] }
         Batch { name: "mux_store", include: ["pkg/session/mux_store.blood"] }
         Batch { name: "projects", include: ["pkg/session/projects.blood"] }
-        Batch { name: "host", include: ["pkg/session/host.blood"] }
         Batch { name: "mux_host", include: ["pkg/session/mux_host.blood"] }
-        Batch { name: "client", include: ["pkg/session/client.blood"] }
         Batch { name: "mux_client", include: ["pkg/session/mux_client.blood"] }
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/session/*_tests.blood"] }
     ]

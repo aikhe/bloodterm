@@ -153,7 +153,6 @@ priv struct BtPaneEntry {
     a11y_tracker: DmA11yTracker,
     is_hosted: bool = false,
     session_id: u64 = 0u64,
-    pending_spawn_req: u64 = 0u64,
     in_snapshot: bool = false,
     was_exited_before_attach: bool = false,
     pending_ack_exit: bool = false,
@@ -519,10 +518,6 @@ priv fn ch_bg(pal: ChPalette, a: f32) -> ui.Color {
     ui.terminal.srgb_to_ui(pal.bg, a)
 }
 
-priv fn ch_fg(pal: ChPalette, a: f32) -> ui.Color {
-    ui.terminal.srgb_to_ui(pal.fg, a)
-}
-
 priv fn ch_tone(pal: ChPalette, dark: u32, light: u32) -> ui.Color {
     ui.Color.from_rgb(if pal.is_dark { dark } else { light }, 1.0)
 }
@@ -576,14 +571,6 @@ priv fn ch_hairline_h(mut v: ui.View<BtMsg>, key: str, pal: ChPalette, alpha: f3
     v.rect(key, ui.Box {
         h: .Fixed { pt: 0.5 },
         style: v.style(ui.Style { bg: .Some(ch_line(pal, alpha)) }),
-    })
-    v.decorative()
-}
-
-priv fn ch_hairline_v(mut v: ui.View<BtMsg>, key: str, pal: ChPalette, height: ui.Sizing) {
-    v.rect(key, ui.Box {
-        w: .Fixed { pt: 0.5 }, h: height,
-        style: v.style(ui.Style { bg: .Some(ch_line(pal, 0.14)) }),
     })
     v.decorative()
 }

@@ -548,7 +548,7 @@ priv fn push_layout_op(
     move op: session.MxLayoutOp,
 ) needs { pipe.Sys } {
     let request_id: u64 = alloc_req(mut st)
-    session.mx_push_cmd(client, .LayoutOp { request_id, session_id: st.session_id, expected_rev: 0u64, op: move op })
+    session.mx_push_cmd(client, .LayoutOp { request_id, session_id: st.session_id, op: move op })
 }
 
 /// Resizes any pane whose `snap_done` is true and whose current `vt.Terminal` dimensions differ
@@ -899,7 +899,6 @@ priv fn handle_prefix_action(
             session.mx_push_cmd(client, .NewTab(session.MxNewTabReq {
                 request_id: rid,
                 session_id: st.session_id,
-                expected_rev: 0u64,
                 title: .None,
                 folder,
                 program: resolve_configured_shell(st.config.shell),
@@ -947,7 +946,6 @@ priv fn handle_prefix_action(
                 session.mx_push_cmd(client, .SplitPane(session.MxSplitPaneReq {
                     request_id: rid,
                     session_id: st.session_id,
-                    expected_rev: 0u64,
                     target_pane_id,
                     dir,
                     ratio: 0.5f32,

@@ -1,5 +1,5 @@
 /// Focused tests for `mux_store.blood`: unique session naming & collisions, tree edits & all
-/// LayoutOps, revision conflict handling, Gui/Tui/auto_restore/in_window rules, active-tab-first
+/// LayoutOps, Gui/Tui/auto_restore/in_window rules, active-tab-first
 /// attach snapshots, pane exit & collapse, CLI target resolution, plain/VT text reading,
 /// OSC 133 command counting/output extraction, and CLI result retention limits & expiry.
 namespace session
@@ -29,13 +29,11 @@ test "mx session naming handles default, default-2, folder basename, parent/name
     let .Ok(s6) = mx_create_session(mut store, .Some("default"), "", mst_sz(), false, true, 1u64, .Gui, 60u64) else { assert false; return }
     assert s6.name == "default-3"
 
-    // Rename rejects empty or duplicate names, succeeds on unique name, and bumps revision.
+    // Rename rejects empty or duplicate names and succeeds on unique name.
     assert mx_rename_session(mut store, s1.session_id, "   ", 70u64) is .Err(.InvalidRequest)
     assert mx_rename_session(mut store, s1.session_id, "app", 70u64) is .Err(.NameInUse)
-    let .Ok(same_rev) = mx_rename_session(mut store, s1.session_id, "default", 70u64) else { assert false; return }
-    assert same_rev == 1u64
-    let .Ok(new_rev) = mx_rename_session(mut store, s1.session_id, "main", 80u64) else { assert false; return }
-    assert new_rev == 2u64
+    assert mx_rename_session(mut store, s1.session_id, "default", 70u64) is .Ok(_)
+    assert mx_rename_session(mut store, s1.session_id, "main", 80u64) is .Ok(_)
     assert mx_find_session_by_name(store, "main") == .Some(s1.session_id)
     assert mx_find_session_by_name(store, "default") is .None
 
@@ -45,48 +43,38 @@ test "mx session naming handles default, default-2, folder basename, parent/name
     assert mx_session_count(store) == 5u64
 }
 
-test "mx tree edits, revision conflicts, expected_rev=0 override, and all LayoutOps" {
+test "mx tree edits and all LayoutOps" {
     let store: MxStore = mx_store_new(100u64)
     let .Ok(s) = mx_create_session(mut store, .Some("dev"), "C:\\dev", mst_sz(), true, true, 10u64, .Gui, 100u64) else { assert false; return }
     let sid: u64 = s.session_id
     let t1: u64 = s.tab_id
     let p1: u64 = s.pane_id
 
-    // Wrong expected_rev fails with Conflict without mutating.
-    assert mx_new_tab(mut store, sid, 99u64, .Some("logs"), "C:\\dev", mst_sz(), .Gui, 110u64) is .Err(.Conflict)
-
-    // Matching expected_rev creates tab 2 and bumps rev to 2.
-    let .Ok(nt) = mx_new_tab(mut store, sid, 1u64, .Some("logs"), "C:\\dev", mst_sz(), .Gui, 120u64) else { assert false; return }
+    let .Ok(nt) = mx_new_tab(mut store, sid, .Some("logs"), "C:\\dev", mst_sz(), .Gui, 120u64) else { assert false; return }
     let t2: u64 = nt.tab_id
     let p2: u64 = nt.pane_id
-    assert nt.revision == 2u64
 
-    // CLI override expected_rev=0 splits p1 (in non-active tab 1) and bumps rev to 3.
-    let .Ok(sp) = mx_split_pane(mut store, sid, 0u64, p1, .Horizontal, 0.35f32, "C:\\dev", mst_sz(), .Cli, 130u64) else { assert false; return }
+    // Split p1 (in non-active tab 1).
+    let .Ok(sp) = mx_split_pane(mut store, sid, p1, .Horizontal, 0.35f32, "C:\\dev", mst_sz(), .Cli, 130u64) else { assert false; return }
     let p3: u64 = sp.pane_id
     assert sp.tab_id == t1
-    assert sp.revision == 3u64
-
-    // Stale expected_rev=2 on LayoutOp fails with Conflict.
-    assert mx_apply_layout_op(mut store, sid, 2u64, .SelectTab { tab_id: t1 }, 140u64) is .Err(.Conflict)
 
     // SelectTab, MoveTab, RenameTab, FocusPane, ResizeSplit, Equalize, ToggleZoom.
-    let .Ok(r1) = mx_apply_layout_op(mut store, sid, 3u64, .SelectTab { tab_id: t1 }, 150u64) else { assert false; return }
-    assert r1.changed && r1.revision == 4u64
-    let .Ok(r2) = mx_apply_layout_op(mut store, sid, 4u64, .MoveTab { tab_id: t2, to_index: 0u32 }, 160u64) else { assert false; return }
-    assert r2.revision == 5u64
-    let .Ok(r3) = mx_apply_layout_op(mut store, sid, 5u64, .RenameTab { tab_id: t1, title: .Some("code") }, 170u64) else { assert false; return }
-    assert r3.revision == 6u64
-    let .Ok(r4) = mx_apply_layout_op(mut store, sid, 6u64, .FocusPane { pane_id: p1 }, 180u64) else { assert false; return }
-    assert r4.revision == 7u64
-    let .Ok(r5) = mx_apply_layout_op(mut store, sid, 7u64, .ResizeSplit { split_id: 1u64, ratio: 0.7f32 }, 190u64) else { assert false; return }
-    assert r5.revision == 8u64
-    let .Ok(r6) = mx_apply_layout_op(mut store, sid, 8u64, .ToggleZoom { tab_id: t1 }, 200u64) else { assert false; return }
-    assert r6.changed && r6.revision == 9u64
+    let .Ok(r1) = mx_apply_layout_op(mut store, sid, .SelectTab { tab_id: t1 }, 150u64) else { assert false; return }
+    assert r1.changed
+    let .Ok(r2) = mx_apply_layout_op(mut store, sid, .MoveTab { tab_id: t2, to_index: 0u32 }, 160u64) else { assert false; return }
+    assert r2.changed
+    let .Ok(r3) = mx_apply_layout_op(mut store, sid, .RenameTab { tab_id: t1, title: .Some("code") }, 170u64) else { assert false; return }
+    assert r3.changed
+    let .Ok(r4) = mx_apply_layout_op(mut store, sid, .FocusPane { pane_id: p1 }, 180u64) else { assert false; return }
+    assert r4.changed
+    let .Ok(r5) = mx_apply_layout_op(mut store, sid, .ResizeSplit { split_id: 1u64, ratio: 0.7f32 }, 190u64) else { assert false; return }
+    assert r5.changed
+    let .Ok(r6) = mx_apply_layout_op(mut store, sid, .ToggleZoom { tab_id: t1 }, 200u64) else { assert false; return }
+    assert r6.changed
 
     let .Ok(st) = mx_build_session_state(store, sid, 55u64) else { assert false; return }
     assert st.request_id == 55u64
-    assert st.revision == 9u64
     assert st.active_tab == t1
     assert st.tabs.len() == 2u64
     assert st.tabs[0u64].tab_id == t2
@@ -97,8 +85,8 @@ test "mx tree edits, revision conflicts, expected_rev=0 override, and all Layout
     assert st.panes.len() == 3u64
 
     // Equalize resets split ratio back to 0.5.
-    let .Ok(r7) = mx_apply_layout_op(mut store, sid, 9u64, .Equalize { tab_id: t1 }, 210u64) else { assert false; return }
-    assert r7.revision == 10u64
+    let .Ok(r7) = mx_apply_layout_op(mut store, sid, .Equalize { tab_id: t1 }, 210u64) else { assert false; return }
+    assert r7.changed
     let .Ok(st2) = mx_build_session_state(store, sid, 0u64) else { assert false; return }
     if st2.tabs[1u64].nodes[st2.tabs[1u64].root] is .Split { ratio, .. } {
         assert std.f32.abs(ratio - 0.5f32) < 0.001f32
@@ -106,22 +94,12 @@ test "mx tree edits, revision conflicts, expected_rev=0 override, and all Layout
         assert false
     }
 
-    // Target resolution: pane_id, %pane_id, session_name, session_name:1-based-tab.
-    assert mx_resolve_target(store, "${p3}") == .Ok(MxTargetRef { session_id: sid, tab_id: t1, pane_id: p3 })
-    assert mx_resolve_target(store, "%${p2}") == .Ok(MxTargetRef { session_id: sid, tab_id: t2, pane_id: p2 })
-    assert mx_resolve_target(store, "dev") == .Ok(MxTargetRef { session_id: sid, tab_id: t1, pane_id: p1 })
-    assert mx_resolve_target(store, "dev:1") == .Ok(MxTargetRef { session_id: sid, tab_id: t2, pane_id: p2 })
-    assert mx_resolve_target(store, "dev:2") == .Ok(MxTargetRef { session_id: sid, tab_id: t1, pane_id: p1 })
-    assert mx_resolve_target(store, "dev:0") is .Err(.NotFound)
-    assert mx_resolve_target(store, "dev:3") is .Err(.NotFound)
-    assert mx_list_panes(store, .Some(sid)).len() == 3u64
-
     // CloseTab removes t2 and its pane; ClosePane collapses split and then closes session on last pane.
-    let .Ok(ct) = mx_apply_layout_op(mut store, sid, 0u64, .CloseTab { tab_id: t2 }, 220u64) else { assert false; return }
+    let .Ok(ct) = mx_apply_layout_op(mut store, sid, .CloseTab { tab_id: t2 }, 220u64) else { assert false; return }
     assert !ct.session_closed && ct.closed_pane_ids.len() == 1u64 && ct.closed_pane_ids[0u64] == p2
-    let .Ok(cp1) = mx_apply_layout_op(mut store, sid, 0u64, .ClosePane { pane_id: p3 }, 230u64) else { assert false; return }
+    let .Ok(cp1) = mx_apply_layout_op(mut store, sid, .ClosePane { pane_id: p3 }, 230u64) else { assert false; return }
     assert !cp1.session_closed && mx_pane_count(store) == 1u64
-    let .Ok(cp2) = mx_apply_layout_op(mut store, sid, 0u64, .ClosePane { pane_id: p1 }, 240u64) else { assert false; return }
+    let .Ok(cp2) = mx_apply_layout_op(mut store, sid, .ClosePane { pane_id: p1 }, 240u64) else { assert false; return }
     assert cp2.session_closed && cp2.detached_client == .Some(10u64)
     assert mx_session_count(store) == 0u64 && mx_pane_count(store) == 0u64
 }
@@ -152,7 +130,7 @@ test "mx attach/detach in_window and auto_restore rules and active-tab-first sna
     // Re-attach as Gui sets in_window=true again; Tui takeover displaces Gui and clears in_window.
     assert mx_attach_session(mut store, s1.session_id, 2u64, .Gui, 50u64) is .Ok(_)
     assert mx_build_session_list(store)[0u64].in_window
-    let .Ok(nt) = mx_new_tab(mut store, s1.session_id, 0u64, .None, "", mst_sz(), .Gui, 55u64) else { assert false; return }
+    let .Ok(nt) = mx_new_tab(mut store, s1.session_id, .None, "", mst_sz(), .Gui, 55u64) else { assert false; return }
     let .Ok(att) = mx_attach_session(mut store, s1.session_id, 3u64, .Tui, 60u64) else { assert false; return }
     assert att.displaced_client == .Some(2u64)
     assert !mx_build_session_list(store)[0u64].in_window
@@ -265,7 +243,7 @@ test "mx ack_exit collapses splits/tabs/sessions and retains Cli pane results fo
     let gui_pane: u64 = s.pane_id
 
     // Split with a Cli-started pane and feed 1,050 lines so retention caps to the last 1,000 lines.
-    let .Ok(sp) = mx_split_pane(mut store, sid, 0u64, gui_pane, .Vertical, 0.5f32, "", mst_sz(), .Cli, 20u64) else { assert false; return }
+    let .Ok(sp) = mx_split_pane(mut store, sid, gui_pane, .Vertical, 0.5f32, "", mst_sz(), .Cli, 20u64) else { assert false; return }
     let cli_pane: u64 = sp.pane_id
     let big: std.bytes.Bytes = std.bytes.Bytes.new()
     let li: u64 = 1u64
@@ -302,7 +280,7 @@ test "mx ack_exit collapses splits/tabs/sessions and retains Cli pane results fo
     let last_cli_id: u64 = 0u64
     let k: u64 = 0u64
     while k < 35u64 {
-        let .Ok(c) = mx_split_pane(mut store, sid, 0u64, gui_pane, .Horizontal, 0.5f32, "", mst_sz(), .Cli, 1000u64 + k) else { assert false; return }
+        let .Ok(c) = mx_split_pane(mut store, sid, gui_pane, .Horizontal, 0.5f32, "", mst_sz(), .Cli, 1000u64 + k) else { assert false; return }
         if k == 0u64 { first_cli_id = c.pane_id }
         last_cli_id = c.pane_id
         assert mx_mark_pane_exited(mut store, c.pane_id, k.to_i32(), 2000u64 + k) is .Ok(_)
@@ -344,10 +322,375 @@ test "mx resize, password state, switch routing, and fail-code mapping" {
 
     // Error mapping covers every variant.
     assert mx_store_error_to_fail_code(.NotFound) == .NotFound
-    assert mx_store_error_to_fail_code(.Conflict) == .Conflict
     assert mx_store_error_to_fail_code(.LimitReached) == .LimitReached
     assert mx_store_error_to_fail_code(.InvalidSize) == .InvalidRequest
     assert mx_store_error_to_fail_code(.InvalidRequest) == .InvalidRequest
     assert mx_store_error_to_fail_code(.NameInUse) == .InvalidRequest
     assert mx_store_error_to_fail_code(.NoPromptMarks) == .InvalidRequest
+}
+
+
+// ---------------------------------------------------------------------------
+// Per-pane VT snapshot parity and terminal state tests (`SsStore`)
+// ---------------------------------------------------------------------------
+
+priv fn sst_feed(mut store: SsStore, sid: u64, data: [u8]) -> Result<SsFeedResult, SsError> {
+    let marks: Vec<vt.PromptEvent> = Vec.new<vt.PromptEvent>()
+    ss_feed_output_marks(mut store, sid, data, mut marks)
+}
+
+priv fn sst_make_term(rows: u64, cols: u64, scrollback_lines: u64) -> vt.Terminal {
+    let sb: vt.Scrollback = if scrollback_lines == 0u64 { .Disabled } else { .Lines(scrollback_lines) }
+    vt.Terminal.with_config(vt.Config {
+        size: vt.GridSize.new(rows, cols),
+        scrollback: sb,
+        color_scheme: .Dark,
+    })
+}
+
+priv fn sst_assert_screens_match(hs: vt.Screen, cs: vt.Screen) {
+    assert cs.scroll_top == hs.scroll_top
+    assert cs.scroll_bottom == hs.scroll_bottom
+    assert cs.scroll_left == hs.scroll_left
+    assert cs.scroll_right == hs.scroll_right
+    assert cs.style == hs.style
+    assert cs.g0 == hs.g0
+    assert cs.g1 == hs.g1
+    assert cs.active_charset == hs.active_charset
+    assert cs.saved == hs.saved
+    let tc: u64 = 0u64
+    while tc < hs.cols {
+        assert cs.has_tab(tc) == hs.has_tab(tc)
+        tc += 1u64
+    }
+}
+
+priv fn sst_assert_terms_match(host: vt.Terminal, client: vt.Terminal) {
+    assert client.rows() == host.rows()
+    assert client.cols() == host.cols()
+    assert client.is_alt_screen() == host.is_alt_screen()
+    assert client.modes() == host.modes()
+    assert client.cursor() == host.cursor()
+    assert client.kitty_flags() == host.kitty_flags()
+    assert client.title() == host.title()
+    assert client.icon_title() == host.icon_title()
+    assert client.cwd() == host.cwd()
+    assert client.scrollback_len() == host.scrollback_len()
+
+    let sb: u64 = host.scrollback_len()
+    let sr: u64 = 0u64
+    while sr < sb {
+        assert client.scrollback_row_text(sr) == host.scrollback_row_text(sr)
+        sr += 1u64
+    }
+
+    let r: u64 = 0u64
+    while r < host.rows() {
+        assert client.row_text(r) == host.row_text(r)
+        assert client.row_wrapped(r) == host.row_wrapped(r)
+        let c: u64 = 0u64
+        while c < host.cols() {
+            assert client.style_at(r, c) == host.style_at(r, c)
+            assert client.hyperlink_at(r, c) == host.hyperlink_at(r, c)
+            assert client.grapheme_at(r, c) == host.grapheme_at(r, c)
+            c += 1u64
+        }
+        r += 1u64
+    }
+
+    if host.is_alt_screen() {
+        sst_assert_screens_match(host.alt, client.alt)
+    } else {
+        sst_assert_screens_match(host.primary, client.primary)
+    }
+}
+
+priv fn sst_replay_check(rows: u16, cols: u16, sb_lines: u64, before: [u8], after: [u8]) {
+    let store: SsStore = ss_store_new(sb_lines)
+    let sz: SpTermSize = SpTermSize { rows, cols }
+    let .Ok(sid) = ss_create_session(mut store, "C:\\work", "shell", sz) else { assert false; return }
+    assert sst_feed(mut store, sid, before) is .Ok(_)
+
+    let .Ok(att) = ss_attach(mut store, sid, 1u64) else { assert false; return }
+    let client: vt.Terminal = sst_make_term(rows.to_u64(), cols.to_u64(), sb_lines)
+    client.feed(att.snapshot.view_of())
+
+    if after.len() > 0u64 {
+        let .Ok(res) = sst_feed(mut store, sid, after) else { assert false; return }
+        assert res.target_client == .Some(1u64)
+        assert res.replies.len() == 0u64
+        client.feed(after)
+    }
+
+    let .Some(host_view) = ss_terminal_view(store, sid) else { assert false; return }
+    sst_assert_terms_match(host_view, client)
+}
+
+test "ss replay matches host for plain output, colours, wide and combining chars, and wrapped lines" {
+    sst_replay_check(
+        10u16, 40u16, 100u64,
+        b"PS C:\\work> echo hello\r\nhello\r\nPS C:\\work> ",
+        b"dir\r\nfile.txt\r\n",
+    )
+
+    let styled_before: str = "\x1b]4;1;rgb:1111/2222/3333\x1b\\\x1b]10;rgb:aaaa/bbbb/cccc\x1b\\\x1b]11;rgb:1010/2020/3030\x1b\\\x1b]12;rgb:ffff/0000/8888\x1b\\\x1b[1;3;38;2;255;128;64;48;5;236;4:3;58;2;0;255;128mStyled\x1b[0m \x1b]8;id=k1;https://example.com\x1b\\link"
+    let styled_after: str = " more\x1b]8;;\x1b\\ plain\r\n"
+    let store: SsStore = ss_store_new(100u64)
+    let .Ok(sid) = ss_create_session(mut store, "", "", SpTermSize { rows: 10u16, cols: 50u16 }) else { assert false; return }
+    assert sst_feed(mut store, sid, styled_before) is .Ok(_)
+    let .Ok(att) = ss_attach(mut store, sid, 1u64) else { assert false; return }
+    let client: vt.Terminal = sst_make_term(10u64, 50u64, 100u64)
+    client.feed(att.snapshot.view_of())
+    assert sst_feed(mut store, sid, styled_after) is .Ok(_)
+    client.feed(styled_after)
+    let .Some(host_view) = ss_terminal_view(store, sid) else { assert false; return }
+    sst_assert_terms_match(host_view, client)
+    assert client.palette_color(.Palette(1u8)) == vt.Rgb.new(0x11u8, 0x22u8, 0x33u8)
+    assert client.palette_color(.Foreground) == vt.Rgb.new(0xAAu8, 0xBBu8, 0xCCu8)
+    assert client.palette_color(.Background) == vt.Rgb.new(0x10u8, 0x20u8, 0x30u8)
+    assert client.palette_color(.Cursor) == vt.Rgb.new(0xFFu8, 0x00u8, 0x88u8)
+
+    sst_replay_check(
+        8u16, 20u16, 100u64,
+        "Hello 日本語 cafe\u{0301} 👨‍👩‍👧‍👦 ",
+        "世界 e\u{0301}\u{0327}!\r\n",
+    )
+
+    sst_replay_check(
+        6u16, 10u16, 100u64,
+        "0123456789abcdefghij123456789中",
+        "XYZ\r\nend",
+    )
+}
+
+test "ss replay matches host for scrollback, modes, scroll region, tabs, title, folder, kitty, and saved cursor" {
+    let before: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 30u64 {
+        before.push_str("line-")
+        before.push_u64(i)
+        before.push_str("\r\n")
+        i += 1u64
+    }
+    before.push_str("\x1b[3g\x1b[1;5H\x1bH\x1b[1;13H\x1bH")
+    before.push_str("\x1b]2;my-title\x1b\\\x1b]1;my-icon\x1b\\\x1b]7;file:///C:/repo\x1b\\")
+    before.push_str("\x1b[2;5r\x1b[3;4H\x1b[32m\x1b7\x1b[0m\x1b[5 q\x1b[?1h\x1b[?1002h\x1b[?1006h\x1b[?2004h\x1b[?1004h\x1b=\x1b[>4;2m\x1b[>5u\x1b[4;2H")
+
+    let after: [u8] = b"\tTAB\x1b8RESTORED"
+    sst_replay_check(6u16, 30u16, 200u64, before.view_of(), after)
+}
+
+test "ss replay while in alternate screen preserves both alternate screen and underlying primary + scrollback" {
+    let before: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 15u64 {
+        before.push_str("hist-")
+        before.push_u64(i)
+        before.push_str("\r\n")
+        i += 1u64
+    }
+    before.push_str("primary-prompt> ")
+    before.push_str("\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[?2004h\x1b[1;1H\x1b[34m~ VIM BUFFER\x1b[0m\x1b[3;4Hcursor")
+
+    let store: SsStore = ss_store_new(100u64)
+    let .Ok(sid) = ss_create_session(mut store, "C:\\work", "", SpTermSize { rows: 6u16, cols: 30u16 }) else { assert false; return }
+    assert sst_feed(mut store, sid, before.view_of()) is .Ok(_)
+
+    let .Ok(att) = ss_attach(mut store, sid, 1u64) else { assert false; return }
+    let client: vt.Terminal = sst_make_term(6u64, 30u64, 100u64)
+    client.feed(att.snapshot.view_of())
+
+    if ss_terminal_view(store, sid) is .Some(hv1) {
+        assert hv1.is_alt_screen()
+        sst_assert_terms_match(hv1, client)
+    } else {
+        assert false
+        return
+    }
+
+    let exit_vim: [u8] = b"\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?1049lafter-vim\r\n"
+    assert sst_feed(mut store, sid, exit_vim) is .Ok(_)
+    client.feed(exit_vim)
+
+    if ss_terminal_view(store, sid) is .Some(hv2) {
+        assert !hv2.is_alt_screen()
+        assert hv2.scrollback_len() > 0u64
+        sst_assert_terms_match(hv2, client)
+    } else {
+        assert false
+        return
+    }
+}
+
+test "ss attach at every byte offset of a stream with escape sequences and multi-byte UTF-8 matches host" {
+    let sample_str: str = "A\x1b[1;4:3;38;2;12;34;56m中e\u{0301}🚀\x1b]0;WinTitle\x1b\\\x1b]2;BelTitle\x07\x1b[?2004h\x1b[2;3H\x1b(0q\x1b(B\x1b[0mZ"
+    let sample: [u8] = sample_str[0u64..sample_str.len()]
+    let n: u64 = sample.len()
+    assert n > 0u64
+    let cut: u64 = 0u64
+    while cut <= n {
+        sst_replay_check(6u16, 30u16, 50u64, sample[0u64..cut], sample[cut..n])
+        cut += 1u64
+    }
+    assert cut == n + 1u64
+}
+
+test "ss resize, password mode, and zero scrollback limit" {
+    let store: SsStore = ss_store_new(0u64)
+    let .Ok(sid) = ss_create_session(mut store, "C:\\start", "init", SpTermSize { rows: 4u16, cols: 20u16 }) else { assert false; return }
+    assert sst_feed(mut store, sid, b"1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9\r\n10") is .Ok(_)
+    if ss_terminal_view(store, sid) is .Some(hv) {
+        assert hv.scrollback_len() == 0u64
+    } else {
+        assert false
+        return
+    }
+
+    assert ss_set_password_hidden(mut store, sid, true) == .Ok(.None)
+    let .Ok(att) = ss_attach(mut store, sid, 9u64) else { assert false; return }
+    assert att.password_hidden
+    assert ss_set_password_hidden(mut store, sid, true) == .Ok(.None)
+    assert ss_set_password_hidden(mut store, sid, false) == .Ok(.Some(9u64))
+
+    assert sst_feed(mut store, sid, b"\x1b[?2048h") is .Ok(_)
+    let new_sz: SpTermSize = SpTermSize { rows: 12u16, cols: 60u16, pixel_width: 480u32, pixel_height: 216u32 }
+    let .Ok(r_att) = ss_resize(mut store, sid, new_sz) else { assert false; return }
+    assert r_att.len() == 0u64
+    if ss_session_info(store, sid) is .Some(info_att) {
+        assert info_att.attached
+    } else {
+        assert false
+    }
+
+    assert ss_detach(mut store, sid, 9u64) == .Ok(true)
+    let sz2: SpTermSize = SpTermSize { rows: 15u16, cols: 70u16, pixel_width: 560u32, pixel_height: 270u32 }
+    let .Ok(r_unatt) = ss_resize(mut store, sid, sz2) else { assert false; return }
+    assert r_unatt.len() == 1u64
+    assert std.bytes.eq(r_unatt[0u64].view_of(), b"\x1b[48;15;70;270;560t")
+
+    if ss_session_info(store, sid) is .Some(info) {
+        assert info.id == sid
+        assert info.folder == "C:\\start"
+        assert info.title == "init"
+        assert info.size == sz2
+        assert info.state == .Running
+        assert !info.attached
+    } else {
+        assert false
+    }
+}
+
+test "ss takeover displaces previous client and detach keeps pane alive" {
+    let store: SsStore = ss_store_new(100u64)
+    let .Ok(sid) = ss_create_session(mut store, "C:\\proj", "pwsh", SpTermSize { rows: 24u16, cols: 80u16 }) else { assert false; return }
+    assert sst_feed(mut store, sid, b"hello\r\n") is .Ok(_)
+
+    let .Ok(a1) = ss_attach(mut store, sid, 10u64) else { assert false; return }
+    assert a1.displaced_client is .None
+    assert ss_attached_client(store, sid) == .Some(10u64)
+
+    let .Ok(a1_again) = ss_attach(mut store, sid, 10u64) else { assert false; return }
+    assert a1_again.displaced_client is .None
+
+    let .Ok(a2) = ss_attach(mut store, sid, 20u64) else { assert false; return }
+    assert a2.displaced_client == .Some(10u64)
+    assert ss_attached_client(store, sid) == .Some(20u64)
+
+    assert ss_detach(mut store, sid, 10u64) == .Ok(false)
+    assert ss_attached_client(store, sid) == .Some(20u64)
+
+    assert ss_detach(mut store, sid, 20u64) == .Ok(true)
+    assert ss_attached_client(store, sid) is .None
+    assert ss_session_count(store) == 1u64
+    let .Ok(a3) = ss_attach(mut store, sid, 30u64) else { assert false; return }
+    assert a3.displaced_client is .None
+    let client: vt.Terminal = sst_make_term(24u64, 80u64, 100u64)
+    client.feed(a3.snapshot.view_of())
+    assert client.row_text(0u64) == "hello"
+}
+
+test "ss exit code is kept until AckExit and reported exactly once" {
+    let store: SsStore = ss_store_new(100u64)
+    let .Ok(sid) = ss_create_session(mut store, "C:\\proj", "cmd", SpTermSize { rows: 24u16, cols: 80u16 }) else { assert false; return }
+
+    assert ss_attach(mut store, sid, 1u64) is .Ok(_)
+    assert ss_mark_exited(mut store, sid, 42i32) == .Ok(.Some(1u64))
+    assert ss_mark_exited(mut store, sid, 99i32) == .Ok(.None)
+
+    assert ss_detach(mut store, sid, 1u64) == .Ok(true)
+    let .Ok(a2) = ss_attach(mut store, sid, 2u64) else { assert false; return }
+    assert a2.pending_exit == .Some(42i32)
+
+    assert ss_ack_exit(mut store, sid) == .Ok(true)
+    assert ss_ack_exit(mut store, sid) == .Ok(false)
+
+    let .Ok(a3) = ss_attach(mut store, sid, 3u64) else { assert false; return }
+    assert a3.pending_exit is .None
+
+    let .Ok(sid2) = ss_create_session(mut store, "C:\\proj", "cmd", SpTermSize { rows: 24u16, cols: 80u16 }) else { assert false; return }
+    assert ss_mark_exited(mut store, sid2, 7i32) == .Ok(.None)
+    let .Ok(b1) = ss_attach(mut store, sid2, 4u64) else { assert false; return }
+    assert b1.pending_exit == .Some(7i32)
+    assert ss_ack_exit(mut store, sid2) == .Ok(true)
+    let .Ok(b2) = ss_attach(mut store, sid2, 5u64) else { assert false; return }
+    assert b2.pending_exit is .None
+}
+
+test "ss terminal queries are answered unattached, suppressed attached, and never duplicated across attach" {
+    let store: SsStore = ss_store_new(100u64)
+    let .Ok(sid) = ss_create_session(mut store, "", "", SpTermSize { rows: 24u16, cols: 80u16 }) else { assert false; return }
+
+    let .Ok(r_unatt) = sst_feed(mut store, sid, b"Hi\x1b[c\x1b[6n") else { assert false; return }
+    assert r_unatt.target_client is .None
+    assert r_unatt.replies.len() == 2u64
+    assert std.bytes.eq(r_unatt.replies[0u64].view_of(), b"\x1b[?62;22c")
+    assert std.bytes.eq(r_unatt.replies[1u64].view_of(), b"\x1b[1;3R")
+
+    let .Ok(r_part1) = sst_feed(mut store, sid, b"\x1b[6") else { assert false; return }
+    assert r_part1.replies.len() == 0u64
+
+    let .Ok(att) = ss_attach(mut store, sid, 1u64) else { assert false; return }
+    let client: vt.Terminal = sst_make_term(24u64, 80u64, 100u64)
+    client.feed(att.snapshot.view_of())
+    let snap_evs: Vec<vt.Event> = Vec.new<vt.Event>()
+    client.drain_events(mut snap_evs)
+    let snap_replies: u64 = 0u64
+    let si: u64 = 0u64
+    while si < snap_evs.len() {
+        if snap_evs[si] is .Reply(_) { snap_replies += 1u64 }
+        si += 1u64
+    }
+    assert snap_replies == 0u64
+
+    let .Ok(r_part2) = sst_feed(mut store, sid, b"n") else { assert false; return }
+    assert r_part2.target_client == .Some(1u64)
+    assert r_part2.replies.len() == 0u64
+
+    client.feed(b"n")
+    let out_evs: Vec<vt.Event> = Vec.new<vt.Event>()
+    client.drain_events(mut out_evs)
+    let client_replies: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    for ev in move out_evs {
+        if ev is .Reply(b) {
+            client_replies.push(b.into_vec())
+        }
+    }
+    assert client_replies.len() == 1u64
+    assert std.bytes.eq(client_replies[0u64].view_of(), b"\x1b[1;3R")
+
+    let .Ok(r_att) = sst_feed(mut store, sid, b"\x1b[c") else { assert false; return }
+    assert r_att.replies.len() == 0u64
+}
+
+test "ss close pane frees state and rejects subsequent operations" {
+    let store: SsStore = ss_store_new(100u64)
+    let .Ok(sid) = ss_create_session(mut store, "C:\\a", "t", SpTermSize { rows: 24u16, cols: 80u16 }) else { assert false; return }
+    assert ss_attach(mut store, sid, 7u64) is .Ok(_)
+    assert ss_session_count(store) == 1u64
+    assert ss_close_session(mut store, sid) == .Ok(.Some(7u64))
+    assert ss_session_count(store) == 0u64
+    assert ss_session_info(store, sid) is .None
+    assert ss_attach(mut store, sid, 8u64) is .Err(.NotFound)
+    assert sst_feed(mut store, sid, b"x") is .Err(.NotFound)
+    assert ss_close_session(mut store, sid) is .Err(.NotFound)
 }

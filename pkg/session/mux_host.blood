@@ -1,13 +1,13 @@
-/// Background v2 bmux/Bloodterm session host (`namespace session`, prefix `mx_`).
-/// Single-threaded `pipe.WaitSet` event loop sharing pipe client queues, PTY polling, shell
-/// spawning, backpressure, and adaptive 0.5 ms fast polling with v1 (`host.blood`), backed by
+/// Background bmux/Bloodterm session host (`namespace session`, prefix `mx_`).
+/// Single-threaded `pipe.WaitSet` event loop for pipe client queues, PTY polling, shell
+/// spawning, backpressure, and adaptive 0.5 ms fast polling, backed by
 /// `MxStore` (`mux_store.blood`) and `mux_proto.blood`.
 namespace session
 
 priv const MX_MAX_READ_WAITERS_PER_CLIENT: u64 = 64u64
 priv const MX_PANE_TEXT_HEADER_OVERHEAD: u64 = SP_HEADER_LEN + 28u64
 
-/// Returns the default v2 per-user, per-integrity-level pipe name
+/// Returns the default per-user, per-integrity-level pipe name
 /// `\\.\pipe\bmux-<user SID>-<integrity RID>-v2`.
 pub fn mx_default_pipe_name() -> str needs { pipe.Sys } fails { pipe.Error } {
     pipe.default_name_for("bmux", MX_PROTOCOL_VERSION)?
@@ -231,7 +231,6 @@ priv fn mx_store_error_message(err: MxStoreError) -> str {
         .NotFound => "not found",
         .InvalidSize => "invalid terminal size",
         .InvalidRequest => "invalid request",
-        .Conflict => "session revision conflict",
         .LimitReached => "limit reached",
         .NameInUse => "session name already in use",
         .NoPromptMarks => "pane has no prompt marks; use --wait-idle",
@@ -1068,7 +1067,7 @@ priv fn mx_handle_new_tab(
     now_ns: u64,
 ) needs { pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process } {
     let cid: u64 = host.clients[client_idx].pipe.id
-    if mx_validate_new_tab(host.store, req.session_id, req.expected_rev, req.size) is .Err(err) {
+    if mx_validate_new_tab(host.store, req.session_id, req.size) is .Err(err) {
         mx_reply_store_error(mut host, cid, req.request_id, err)
         return
     }
@@ -1093,7 +1092,6 @@ priv fn mx_handle_new_tab(
     let created: MxPaneCreatedResult = match mx_new_tab(
         mut host.store,
         req.session_id,
-        req.expected_rev,
         req.title,
         req.folder,
         req.size,
@@ -1120,7 +1118,6 @@ priv fn mx_handle_split_pane(
     if mx_validate_split_pane(
         host.store,
         req.session_id,
-        req.expected_rev,
         req.target_pane_id,
         req.ratio,
         req.size,
@@ -1149,7 +1146,6 @@ priv fn mx_handle_split_pane(
     let created: MxPaneCreatedResult = match mx_split_pane(
         mut host.store,
         req.session_id,
-        req.expected_rev,
         req.target_pane_id,
         req.dir,
         req.ratio,
@@ -1353,8 +1349,8 @@ priv fn mx_dispatch_client_msg(
         .SplitPane(req) => {
             mx_handle_split_pane(mut host, client_idx, req, now_ns)
         },
-        .LayoutOp { request_id, session_id, expected_rev, op } => {
-            match mx_apply_layout_op(mut host.store, session_id, expected_rev, op, now_ns) {
+        .LayoutOp { request_id, session_id, op } => {
+            match mx_apply_layout_op(mut host.store, session_id, op, now_ns) {
                 .Err(err) => {
                     mx_reply_store_error(mut host, cid, request_id, err)
                 },
@@ -1802,7 +1798,7 @@ priv fn mx_cleanup_host(move server: pipe.Server, move host: MxHost) needs { pip
     }
 }
 
-/// Runs the v2 session host event loop on `pipe_name` until idle exit or `stop` becomes non-zero.
+/// Runs the session host event loop on `pipe_name` until idle exit or `stop` becomes non-zero.
 /// Returns `SH_EXIT_OK` (0), `SH_EXIT_ALREADY_RUNNING` (3), or `SH_EXIT_ERROR` (1).
 priv fn mx_run_host_stoppable(
     pipe_name: str,
@@ -1898,7 +1894,7 @@ priv fn mx_run_host_stoppable(
     SH_EXIT_OK
 }
 
-/// Entry point for `--session-host [--session-pipe <name>]` (v2 bmux/Bloodterm host).
+/// Entry point for `--session-host [--session-pipe <name>]` (bmux/Bloodterm host).
 /// Uses `\\.\pipe\bmux-<sid>-<rid>-v2` when `pipe_name_opt` is `.None`, moves CWD away from the
 /// launch directory, and runs headless until idle exit.
 pub fn mx_run_cli(
@@ -1929,4 +1925,868 @@ pub fn mx_run_cli(
         env.default_shell = windows_powershell_path()
     }
     mx_run_host_stoppable(pipe_name, is_default, ShConfig { chdir_safe: true }, env, .None)
+}
+
+
+// ---------------------------------------------------------------------------
+// Host configuration, pipe connection queue, PTY runtime, and pure helpers
+// ---------------------------------------------------------------------------
+
+priv const SH_EXIT_OK: u8 = 0u8
+priv const SH_EXIT_ERROR: u8 = 1u8
+priv const SH_EXIT_ALREADY_RUNNING: u8 = 3u8
+
+priv const SH_DEFAULT_IDLE_TIMEOUT_NS: u64 = 10_000_000_000u64
+priv const SH_DEFAULT_HELLO_TIMEOUT_NS: u64 = 3_000_000_000u64
+priv const SH_DEFAULT_STALL_TIMEOUT_NS: u64 = 5_000_000_000u64
+priv const SH_CLOSE_FLUSH_TIMEOUT_NS: u64 = 500_000_000u64
+priv const SH_DEFAULT_NO_MARKS_QUIET_NS: u64 = 2_000_000_000u64
+priv const SH_DEFAULT_MARKS_STARTUP_NS: u64 = 10_000_000_000u64
+
+/// Leaves room in Windows' 64-handle `WaitForMultipleObjects` limit for 1 accept event,
+/// up to 2 overlapped events per client, and 1 high-resolution waitable timer (`1 + 60 + 1 = 62`).
+priv const SH_MAX_CLIENTS: u64 = 30u64
+priv const SH_SNAPSHOT_PIECE: u64 = 262_144u64
+priv const SH_OUTPUT_PIECE: u64 = 65_536u64
+priv const SH_HELD_OUTPUT_CAP: u64 = 524_288u64
+priv const SH_CLIENT_WRITE_HIGH_WATER: u64 = 131_072u64
+priv const SH_MAX_PENDING_CONTROL: u64 = 64u64
+priv const SH_MAX_CLIENT_READ_PER_TICK: u64 = 262_144u64
+priv const SH_MAX_SHELL_READ_PER_TICK: u64 = 262_144u64
+priv const SH_MAX_SHELL_READS_PER_TICK: u64 = 8u64
+
+priv const SH_FAST_WINDOW_NS: u64 = 100_000_000u64
+priv const SH_FAST_POLL_NS: u64 = 500_000u64
+priv const SH_IDLE_POLL_NS: u64 = 20_000_000u64
+priv const SH_DRAIN_POLL_NS: u64 = 5_000_000u64
+priv const SH_LISTEN_RETRY_NS: u64 = 100_000_000u64
+priv const SH_TX_BACKOFF_NS: u64 = 50_000_000u64
+priv const SH_LINE_MODE_CHECK_NS: u64 = 50_000_000u64
+priv const SH_MAX_WAIT_NS: u64 = 1_000_000_000u64
+
+/// Tunable host parameters (defaults match production; tests override timeouts and caps).
+@derive(Copy)
+priv struct ShConfig {
+    scrollback_lines: u64 = SS_DEFAULT_SCROLLBACK_LINES,
+    idle_timeout_ns: u64 = SH_DEFAULT_IDLE_TIMEOUT_NS,
+    hello_timeout_ns: u64 = SH_DEFAULT_HELLO_TIMEOUT_NS,
+    stall_timeout_ns: u64 = SH_DEFAULT_STALL_TIMEOUT_NS,
+    client_write_cap: u64 = pipe.DEFAULT_WRITE_CAP,
+    held_output_cap: u64 = SH_HELD_OUTPUT_CAP,
+    fast_poll_ns: u64 = SH_FAST_POLL_NS,
+    idle_poll_ns: u64 = SH_IDLE_POLL_NS,
+    no_marks_quiet_ns: u64 = SH_DEFAULT_NO_MARKS_QUIET_NS,
+    marks_startup_ns: u64 = SH_DEFAULT_MARKS_STARTUP_NS,
+    chdir_safe: bool = false,
+}
+
+/// Environment snapshot captured once at startup so the host loop never reads process-global
+/// environment variables while running.
+priv struct ShEnv {
+    default_shell: str,
+    integration_root: Option<str>,
+    safe_cwd: str,
+    local_host: str,
+}
+
+/// Captures default shell, shell-integration staging root, safe working directory, and local host.
+priv fn sh_capture_env() -> ShEnv needs { std.sys.Env, std.sys.Fs } {
+    let is_win: bool = std.os.target() is .Windows
+    let default_shell: str = resolve_local_shell("", "", is_win)
+    let integration_root: Option<str> = shell_integration_root()
+    let safe_cwd: str = if is_win {
+        match std.sys.Env.var_non_empty("SystemRoot") {
+            .Some(r) => r,
+            .None => "C:\\",
+        }
+    } else {
+        "/"
+    }
+    let local_host: str = local_hostname()
+    ShEnv { default_shell, integration_root, safe_cwd, local_host }
+}
+
+/// Converts a `pty.ExitStatus` to the wire `i32` exit code.
+priv fn sh_exit_status_to_i32(status: pty.ExitStatus) -> i32 {
+    match status {
+        .Exited(code) => code.to_i32(),
+        .Signaled(sig) => {
+            if sig >= 1u32 && sig <= 127u32 {
+                (128u32 + sig).to_i32()
+            } else {
+                1i32
+            }
+        },
+        .Unknown => 1i32,
+    }
+}
+
+/// Returns `true` when `now_ns` has reached or passed `since_ns + budget_ns`.
+priv fn sh_is_timed_out(since_ns: u64, now_ns: u64, budget_ns: u64) -> bool {
+    now_ns >= since_ns && (now_ns - since_ns) >= budget_ns
+}
+
+/// Clamps `cur_ns` down to the remaining time until `deadline_ns` (or `0` if already due).
+priv fn sh_clamp_wait_ns(cur_ns: u64, now_ns: u64, deadline_ns: u64) -> u64 {
+    if now_ns >= deadline_ns {
+        0u64
+    } else {
+        let rem: u64 = deadline_ns - now_ns
+        if rem < cur_ns { rem } else { cur_ns }
+    }
+}
+
+/// Computes the maximum Snapshot payload piece size that always fits inside `client_cap`
+/// (including the 14-byte Snapshot frame header).
+priv fn sh_snapshot_piece_for_cap(client_cap: u64) -> u64 {
+    let overhead: u64 = SP_HEADER_LEN + 9u64
+    let half: u64 = client_cap / 2u64
+    let max_fit: u64 = if client_cap > overhead { client_cap - overhead } else { 1u64 }
+    let capped: u64 = if half > 0u64 && half < max_fit { half } else { max_fit }
+    if capped > SH_SNAPSHOT_PIECE { SH_SNAPSHOT_PIECE } else if capped == 0u64 { 1u64 } else { capped }
+}
+
+/// Computes the maximum Output payload piece size that always fits inside `client_cap`
+/// (including the 13-byte Output frame header).
+priv fn sh_output_piece_for_cap(client_cap: u64) -> u64 {
+    let overhead: u64 = SP_HEADER_LEN + 8u64
+    let half: u64 = client_cap / 2u64
+    let max_fit: u64 = if client_cap > overhead { client_cap - overhead } else { 1u64 }
+    let capped: u64 = if half > 0u64 && half < max_fit { half } else { max_fit }
+    if capped > SH_OUTPUT_PIECE { SH_OUTPUT_PIECE } else if capped == 0u64 { 1u64 } else { capped }
+}
+
+/// Computes `(take_len, more)` for the next piece of a snapshot of `total_len` bytes at `off`.
+priv fn sh_next_snapshot_slice(total_len: u64, off: u64, max_piece: u64) -> (u64, bool) {
+    if off >= total_len {
+        return (0u64, false)
+    }
+    let rem: u64 = total_len - off
+    let cap: u64 = if max_piece == 0u64 { 1u64 } else { max_piece }
+    let take: u64 = if rem > cap { cap } else { rem }
+    let more: bool = off + take < total_len
+    (take, more)
+}
+
+/// Reports whether the host may read more bytes from a shell without breaching memory caps.
+/// Unattached shells are always read; attached shells pause once `held_out` hits `held_cap`
+/// (during snapshot replay or backpressure) or when the attached client's pipe queue is near full.
+priv fn sh_can_read_shell(
+    attached: bool,
+    snap_pending: bool,
+    held_len: u64,
+    held_cap: u64,
+    client_pending: u64,
+    client_cap: u64,
+) -> bool {
+    if !attached {
+        return true
+    }
+    if snap_pending {
+        return held_len < held_cap
+    }
+    if held_len > 0u64 {
+        return held_len < held_cap
+    }
+    let margin: u64 = if client_cap > SH_CLIENT_WRITE_HIGH_WATER {
+        SH_CLIENT_WRITE_HIGH_WATER
+    } else {
+        client_cap / 2u64
+    }
+    client_pending <= client_cap - margin
+}
+
+/// Updates a client's stall-detection timestamp based on whether outbound bytes remain pending
+/// and whether any bytes drained to the kernel pipe on this tick.
+priv fn sh_update_stall_clock(
+    stalled_since: Option<u64>,
+    has_outbound: bool,
+    made_progress: bool,
+    now_ns: u64,
+) -> Option<u64> {
+    if !has_outbound {
+        .None
+    } else if made_progress {
+        .Some(now_ns)
+    } else {
+        match stalled_since {
+            .Some(t) => .Some(t),
+            .None => .Some(now_ns),
+        }
+    }
+}
+
+/// Returns `true` when a `Spawn` request should stage shell integration hooks (empty program or
+/// known interactive shell started with no explicit arguments).
+priv fn sh_should_use_shell_integration(program: str, args_len: u64) -> bool {
+    program.is_empty() || (args_len == 0u64 && (detect_shell_kind(program) is .Some(_)))
+}
+
+/// Client pipe, control-frame queue, and stall/closing state.
+priv struct ShConnPipe {
+    id: u64,
+    conn: pipe.Conn,
+    connected_at_ns: u64,
+    authed: bool,
+    closing: bool,
+    dead: bool,
+    write_failed: bool,
+    close_deadline_ns: u64,
+    stalled_since_ns: Option<u64>,
+    made_progress: bool,
+    pending_control: Vec<Vec<u8>>,
+    pending_control_head: u64,
+}
+
+/// PTY process and ordered snapshot/output delivery state of one pane.
+priv struct ShPtyRuntime {
+    id: u64,
+    pty: Option<PtyShell>,
+    draining: bool,
+    exited: bool,
+    exit_code: i32,
+    last_pw_check_ns: u64,
+    tx_backoff_until_ns: u64,
+    snap_buf: Vec<u8>,
+    snap_off: u64,
+    snap_pending: bool,
+    snap_password_pending: Option<bool>,
+    held_out: std.bytes.Bytes,
+    held_off: u64,
+    exit_notify_pending: bool,
+}
+
+priv fn sh_conn_pipe_new(id: u64, move conn: pipe.Conn, now_ns: u64) -> ShConnPipe {
+    ShConnPipe {
+        id,
+        conn: move conn,
+        connected_at_ns: now_ns,
+        authed: false,
+        closing: false,
+        dead: false,
+        write_failed: false,
+        close_deadline_ns: 0u64,
+        stalled_since_ns: .None,
+        made_progress: false,
+        pending_control: Vec.new<Vec<u8>>(),
+        pending_control_head: 0u64,
+    }
+}
+
+priv fn sh_conn_pipe_close(move p: ShConnPipe) needs { pipe.Sys } {
+    let ShConnPipe { conn, .. } = move p
+    pipe.Conn.close(move conn)
+}
+
+priv fn sh_conn_pipe_control_len(p: ShConnPipe) -> u64 {
+    if p.pending_control_head >= p.pending_control.len() {
+        0u64
+    } else {
+        p.pending_control.len() - p.pending_control_head
+    }
+}
+
+priv fn sh_conn_pipe_push_control(mut p: ShConnPipe, move frame: Vec<u8>) {
+    if sh_conn_pipe_control_len(p) >= SH_MAX_PENDING_CONTROL {
+        p.dead = true
+        return
+    }
+    p.pending_control.push(move frame)
+}
+
+/// Queues `data`, returning `false` when the queue is full. A failed write only sets `write_failed`:
+/// requests the client sent before leaving are still read before it is dropped.
+priv fn sh_conn_pipe_write_raw(mut p: ShConnPipe, data: [u8]) -> Result<bool, ()> needs { pipe.Sys } {
+    if p.dead || p.write_failed {
+        return .Err(())
+    }
+    let before: u64 = p.conn.pending_len()
+    let wr: Result<pipe.WriteStatus, pipe.Error> = try {
+        .Ok(p.conn.write(data)?)
+    } catch {
+        err => .Err(err),
+    }
+    match wr {
+        .Ok(.Accepted) => {
+            let after: u64 = p.conn.pending_len()
+            if after < before + data.len() {
+                p.made_progress = true
+            }
+            .Ok(true)
+        },
+        .Ok(.QueueFull) => {
+            let after: u64 = p.conn.pending_len()
+            if after < before {
+                p.made_progress = true
+            }
+            .Ok(false)
+        },
+        .Err(_) => {
+            p.write_failed = true
+            .Err(())
+        },
+    }
+}
+
+priv fn sh_conn_pipe_flush_conn(mut p: ShConnPipe) needs { pipe.Sys } {
+    if p.dead || p.write_failed {
+        return
+    }
+    let before: u64 = p.conn.pending_len()
+    let ok: bool = try {
+        p.conn.flush()?
+        true
+    } catch {
+        _ => false,
+    }
+    if !ok {
+        p.write_failed = true
+        return
+    }
+    if p.conn.pending_len() < before {
+        p.made_progress = true
+    }
+}
+
+priv fn sh_conn_pipe_flush_control(mut p: ShConnPipe) needs { pipe.Sys } {
+    while !p.dead && p.pending_control_head < p.pending_control.len() {
+        let idx: u64 = p.pending_control_head
+        match sh_conn_pipe_write_raw(mut p, p.pending_control[idx].view_of()) {
+            .Ok(true) => {
+                p.pending_control[idx] = Vec.new<u8>()
+                p.pending_control_head += 1u64
+            },
+            .Ok(false) => { break },
+            .Err(_) => { break },
+        }
+    }
+    if p.pending_control_head >= p.pending_control.len() {
+        p.pending_control.clear()
+        p.pending_control_head = 0u64
+    } else if p.pending_control_head >= 16u64 && p.pending_control_head * 2u64 >= p.pending_control.len() {
+        p.pending_control.drop_front(p.pending_control_head)
+        p.pending_control_head = 0u64
+    }
+}
+
+/// Writes an already-encoded control frame directly when the queue is clear, otherwise copies it
+/// into `pending_control` so replies and notifications are never dropped.
+priv fn sh_conn_pipe_send_frame(mut p: ShConnPipe, frame: [u8]) needs { pipe.Sys } {
+    if p.dead || p.write_failed {
+        return
+    }
+    sh_conn_pipe_flush_control(mut p)
+    if p.dead || p.write_failed {
+        return
+    }
+    if sh_conn_pipe_control_len(p) == 0u64 {
+        match sh_conn_pipe_write_raw(mut p, frame) {
+            .Ok(true) => { return },
+            .Err(_) => { return },
+            .Ok(false) => {},
+        }
+    }
+    let copy: std.bytes.Bytes = std.bytes.Bytes.with_capacity(frame.len())
+    copy.push_bytes(frame)
+    sh_conn_pipe_push_control(mut p, copy.into_vec())
+}
+
+priv fn sh_conn_pipe_should_drop(p: ShConnPipe, now_ns: u64) -> bool {
+    p.dead
+        || (p.closing
+            && (p.write_failed
+                || (p.conn.pending_len() == 0u64 && sh_conn_pipe_control_len(p) == 0u64)
+                || now_ns >= p.close_deadline_ns))
+}
+
+priv fn sh_conn_pipe_update_stall(mut p: ShConnPipe, has_outbound: bool, now_ns: u64, stall_timeout_ns: u64) {
+    if p.dead || p.closing {
+        return
+    }
+    let next_stall: Option<u64> = sh_update_stall_clock(p.stalled_since_ns, has_outbound, p.made_progress, now_ns)
+    p.stalled_since_ns = next_stall
+    if next_stall is .Some(since) && sh_is_timed_out(since, now_ns, stall_timeout_ns) {
+        p.dead = true
+    }
+}
+
+priv fn sh_conn_pipe_clamp_wait(
+    p: ShConnPipe,
+    wait_ns: u64,
+    now_ns: u64,
+    hello_timeout_ns: u64,
+    stall_timeout_ns: u64,
+) -> u64 {
+    if p.dead {
+        return 0u64
+    }
+    let w: u64 = wait_ns
+    if p.closing {
+        w = sh_clamp_wait_ns(w, now_ns, p.close_deadline_ns)
+    } else if !p.authed {
+        w = sh_clamp_wait_ns(w, now_ns, p.connected_at_ns.saturating_add(hello_timeout_ns))
+    }
+    if p.stalled_since_ns is .Some(since) {
+        w = sh_clamp_wait_ns(w, now_ns, since.saturating_add(stall_timeout_ns))
+    }
+    w
+}
+
+priv fn sh_rt_new(id: u64, move local: PtyShell) -> ShPtyRuntime {
+    ShPtyRuntime {
+        id,
+        pty: .Some(move local),
+        draining: false,
+        exited: false,
+        exit_code: 0i32,
+        last_pw_check_ns: 0u64,
+        tx_backoff_until_ns: 0u64,
+        snap_buf: Vec.new<u8>(),
+        snap_off: 0u64,
+        snap_pending: false,
+        snap_password_pending: .None,
+        held_out: std.bytes.Bytes.new(),
+        held_off: 0u64,
+        exit_notify_pending: false,
+    }
+}
+
+priv fn sh_rt_close(move rt: ShPtyRuntime, kill: bool) needs { pty.PtySys, std.os.Libc } {
+    let ShPtyRuntime { pty, .. } = move rt
+    if move pty is .Some(local) {
+        if kill {
+            let _ = PtyShell.kill_and_close(move local)
+        } else {
+            let _ = PtyShell.close(move local)
+        }
+    }
+}
+
+priv fn sh_find_rt_idx(rts: Vec<ShPtyRuntime>, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < rts.len() {
+        if rts[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn sh_rt_held_len(s: ShPtyRuntime) -> u64 {
+    let n: u64 = s.held_out.len()
+    if s.held_off >= n { 0u64 } else { n - s.held_off }
+}
+
+priv fn sh_rt_held_clear(mut s: ShPtyRuntime) {
+    if s.held_out.len() > 65_536u64 {
+        s.held_out = std.bytes.Bytes.new()
+    } else {
+        s.held_out.clear()
+    }
+    s.held_off = 0u64
+}
+
+priv fn sh_rt_held_push(mut s: ShPtyRuntime, data: [u8]) {
+    if data.len() == 0u64 {
+        return
+    }
+    if s.held_off >= s.held_out.len() {
+        s.held_out.clear()
+        s.held_off = 0u64
+    }
+    s.held_out.push_bytes(data)
+}
+
+priv fn sh_rt_held_consume(mut s: ShPtyRuntime, n: u64) {
+    s.held_off += n
+    let total: u64 = s.held_out.len()
+    if s.held_off >= total {
+        sh_rt_held_clear(mut s)
+        return
+    }
+    let rem: u64 = total - s.held_off
+    if s.held_off >= rem && s.held_off >= 16_384u64 {
+        s.held_out.copy_within(0u64, s.held_off, rem)
+        s.held_out.truncate(rem)
+        s.held_off = 0u64
+    }
+}
+
+priv fn sh_rt_clear_delivery(mut s: ShPtyRuntime) {
+    s.snap_buf = Vec.new<u8>()
+    s.snap_off = 0u64
+    s.snap_pending = false
+    s.snap_password_pending = .None
+    sh_rt_held_clear(mut s)
+    s.exit_notify_pending = false
+}
+
+priv fn sh_put_pty(mut slot: Option<PtyShell>, move local: PtyShell) needs { pty.PtySys, std.os.Libc } {
+    let prev: Option<PtyShell> = std.mem.replace(mut slot, .Some(move local))
+    if move prev is .Some(old) {
+        let _ = PtyShell.kill_and_close(move old)
+    }
+}
+
+priv fn sh_rt_try_flush_pty_tx(mut s: ShPtyRuntime, now_ns: u64) needs { pty.PtySys, std.os.Libc } {
+    let pty_opt: Option<PtyShell> = std.mem.replace(mut s.pty, .None)
+    let .Some(local) = move pty_opt else { return }
+    if local.has_pending_tx() {
+        let wrote: u64 = try {
+            local.flush_tx()?
+        } catch {
+            err => {
+                if !(err.kind is std.sys.IoKind.WouldBlock) {
+                    local.clear_tx()
+                }
+                0u64
+            },
+        }
+        if wrote > 0u64 {
+            s.tx_backoff_until_ns = 0u64
+        } else if local.has_pending_tx() {
+            s.tx_backoff_until_ns = now_ns.saturating_add(SH_TX_BACKOFF_NS)
+        }
+    }
+    sh_put_pty(mut s.pty, move local)
+}
+
+/// Queues input for a shell atomically. Returns `false` if the shell is not running or `data`
+/// does not fit inside the 4 MiB per-shell TX queue cap.
+priv fn sh_rt_enqueue_pty_input(mut s: ShPtyRuntime, data: [u8], now_ns: u64) -> bool needs { pty.PtySys, std.os.Libc } {
+    if s.draining || s.exited {
+        return false
+    }
+    if data.len() == 0u64 {
+        return true
+    }
+    let pty_opt: Option<PtyShell> = std.mem.replace(mut s.pty, .None)
+    let .Some(local) = move pty_opt else { return false }
+    let accepted: bool = try {
+        local.enqueue_write(data)?
+        true
+    } catch {
+        _ => false,
+    }
+    sh_put_pty(mut s.pty, move local)
+    if accepted && now_ns >= s.tx_backoff_until_ns {
+        sh_rt_try_flush_pty_tx(mut s, now_ns)
+    }
+    accepted
+}
+
+priv fn sh_rt_resize_pty(mut s: ShPtyRuntime, size: SpTermSize) needs { pty.PtySys, std.os.Libc } {
+    let pty_opt: Option<PtyShell> = std.mem.replace(mut s.pty, .None)
+    if move pty_opt is .Some(local) {
+        if !s.draining {
+            let grid: vt.GridSize = vt.GridSize.new(size.rows.to_u64(), size.cols.to_u64())
+            let _ = try {
+                local.resize(grid, sh_pixel_size(size))?
+                true
+            } catch {
+                _ => false,
+            }
+        }
+        sh_put_pty(mut s.pty, move local)
+    }
+}
+
+/// Polls bounded output bytes from `s.pty` into `out_buf` and periodically samples POSIX line mode.
+/// Returns `(read_bytes, hit_eof, password_mode_sample)`.
+priv fn sh_rt_poll_pty_read(
+    mut s: ShPtyRuntime,
+    attached: bool,
+    now_ns: u64,
+    mut out_buf: std.bytes.Bytes,
+) -> (u64, bool, Option<bool>) needs { pty.PtySys, std.os.Libc } {
+    let pty_opt: Option<PtyShell> = std.mem.replace(mut s.pty, .None)
+    let .Some(local) = move pty_opt else { return (0u64, false, .None) }
+
+    let reads: u64 = 0u64
+    let read_bytes: u64 = 0u64
+    let hit_eof: bool = false
+    out_buf.clear()
+    while reads < SH_MAX_SHELL_READS_PER_TICK && out_buf.len() < SH_MAX_SHELL_READ_PER_TICK {
+        let status: PollRead = try {
+            local.poll_read(mut out_buf)?
+        } catch {
+            _ => PollRead.Eof,
+        }
+        match status {
+            .Ready(n) => {
+                reads += 1u64
+                read_bytes += n
+                if attached && out_buf.len() >= SH_OUTPUT_PIECE {
+                    break
+                }
+            },
+            .Pending => { break },
+            .Eof => {
+                hit_eof = true
+                local.clear_tx()
+                break
+            },
+        }
+    }
+
+    let pw_sample: Option<bool> = .None
+    if !hit_eof && std.os.target_os() < 2u8 {
+        let last_pw_ns: u64 = s.last_pw_check_ns
+        if last_pw_ns == 0u64 || now_ns < last_pw_ns || (now_ns - last_pw_ns) >= SH_LINE_MODE_CHECK_NS {
+            s.last_pw_check_ns = now_ns
+            pw_sample = .Some(local.line_mode().is_password_prompt())
+        }
+    }
+
+    sh_put_pty(mut s.pty, move local)
+    if hit_eof {
+        s.draining = true
+    }
+    (read_bytes, hit_eof, pw_sample)
+}
+
+/// Reaps a draining shell process if it has exited, returning its wire `i32` exit code.
+priv fn sh_rt_try_reap_exit(mut s: ShPtyRuntime) -> Option<i32> needs { pty.PtySys, std.os.Libc } {
+    if !s.draining {
+        return .None
+    }
+    let pty_opt: Option<PtyShell> = std.mem.replace(mut s.pty, .None)
+    let .Some(local) = move pty_opt else { return .None }
+    match local.try_wait() {
+        .Some(exit_status) => {
+            let _ = PtyShell.close(move local)
+            let code: i32 = sh_exit_status_to_i32(exit_status)
+            s.draining = false
+            s.exited = true
+            s.exit_code = code
+            .Some(code)
+        },
+        .None => {
+            sh_put_pty(mut s.pty, move local)
+            .None
+        },
+    }
+}
+
+priv fn sh_pixel_size(size: SpTermSize) -> Option<vt.PixelSize> {
+    if size.pixel_width > 0u32 && size.pixel_height > 0u32 {
+        .Some(vt.PixelSize.new(size.pixel_width, size.pixel_height))
+    } else {
+        .None
+    }
+}
+
+priv fn sh_stage_shell_env(
+    shell: str,
+    integration_root: Option<str>,
+    is_win: bool,
+    force_term_program: Option<str>,
+) -> (Vec<(str, str)>, ShellHook) needs { std.sys.Fs, std.sys.Process } {
+    let env: Vec<(str, str)> = Vec.new<(str, str)>()
+    if force_term_program is .Some(tp) {
+        env.push(("TERM_PROGRAM", tp.clone()))
+        env.push(("TERM_PROGRAM_VERSION", VERSION_TRIPLE))
+    }
+    if !is_win {
+        return (move env, .None)
+    }
+    let .Some(kind) = detect_shell_kind(shell) else { return (move env, .None) }
+    if !(kind is .PowerShell) {
+        return (move env, .None)
+    }
+    let .Some(root) = integration_root else { return (move env, .None) }
+    if stage_powershell_hook(root) is .Some(hook_path) {
+        env.push(("BLOODTERM_PS_HOOK", hook_path))
+        return (move env, .PowerShellHook)
+    }
+    (move env, .None)
+}
+
+/// Builds the final spawn environment list for a shell: applies `req_env` (optionally stripping
+/// `BMUX_*` and `BLOODTERM_PS_HOOK`), then `staged_env`, then `extra_host_env`.
+priv fn sh_compose_spawn_env(
+    req_env: [SpEnvVar],
+    staged_env: [(str, str)],
+    extra_host_env: [(str, str)],
+    filter_bmux_env: bool,
+) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity<(str, str)>(req_env.len() + staged_env.len() + extra_host_env.len())
+    let ei: u64 = 0u64
+    while ei < req_env.len() {
+        let k: str = req_env[ei].key
+        let drop: bool = filter_bmux_env
+            && (sh_is_bmux_env_key(k) || std.text.eq_ignore_ascii_case(k, "BLOODTERM_PS_HOOK"))
+        if !drop {
+            out.push((k.clone(), req_env[ei].value.clone()))
+        }
+        ei += 1u64
+    }
+    let si: u64 = 0u64
+    while si < staged_env.len() {
+        out.push((staged_env[si].0.clone(), staged_env[si].1.clone()))
+        si += 1u64
+    }
+    let hi: u64 = 0u64
+    while hi < extra_host_env.len() {
+        out.push((extra_host_env[hi].0.clone(), extra_host_env[hi].1.clone()))
+        hi += 1u64
+    }
+    out
+}
+
+/// Spawns a local `PtyShell` using shared shell-integration, `cmd.exe /d /s /c`, and environment
+/// staging rules.
+priv fn sh_spawn_pty_shell(
+    program: str,
+    req_args: [str],
+    folder: str,
+    req_env: [SpEnvVar],
+    size: SpTermSize,
+    env: ShEnv,
+    force_term_program: Option<str>,
+    filter_bmux_env: bool,
+    extra_host_env: [(str, str)],
+) -> Result<PtyShell, std.sys.IoError> needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let is_win: bool = std.os.target() is .Windows
+    let prog: str = ""
+    let args: Vec<str> = Vec.new<str>()
+    let staged_env: Vec<(str, str)> = Vec.new<(str, str)>()
+    let raw_win_args: Option<str> = .None
+
+    if sh_should_use_shell_integration(program, req_args.len()) {
+        let shell: str = if program.is_empty() {
+            env.default_shell.clone()
+        } else {
+            program.clone()
+        }
+        let shell_cmd: std.sys.Command = local_shell_command(shell, "", is_win)
+        let (s_env, hook) = sh_stage_shell_env(shell, env.integration_root, is_win, force_term_program)
+        apply_shell_integration_args(mut shell_cmd, shell, "", is_win, false, hook)
+        prog = shell_cmd.program.clone()
+        args = move shell_cmd.args
+        raw_win_args = shell_cmd.raw_win_args.clone()
+        staged_env = move s_env
+    } else {
+        prog = program.clone()
+        let base: str = shell_basename(prog)
+        let is_win_cmd_exec: bool = is_win
+            && (std.text.eq_ignore_ascii_case(base, "cmd")
+                || std.text.eq_ignore_ascii_case(base, "cmd.exe"))
+            && req_args.len() == 4u64
+            && std.text.eq_ignore_ascii_case(req_args[0u64], "/d")
+            && std.text.eq_ignore_ascii_case(req_args[1u64], "/s")
+            && std.text.eq_ignore_ascii_case(req_args[2u64], "/c")
+        if is_win_cmd_exec {
+            let cmd_obj: std.sys.Command = std.sys.Command.win_shell(prog, req_args[3u64])
+            args = move cmd_obj.args
+            raw_win_args = cmd_obj.raw_win_args.clone()
+        } else {
+            let ai: u64 = 0u64
+            while ai < req_args.len() {
+                args.push(req_args[ai].clone())
+                ai += 1u64
+            }
+        }
+        if force_term_program is .Some(tp) {
+            staged_env = [
+                ("TERM_PROGRAM", tp.clone()),
+                ("TERM_PROGRAM_VERSION", VERSION_TRIPLE),
+            ]
+        }
+    }
+
+    let final_env: Vec<(str, str)> = sh_compose_spawn_env(
+        req_env,
+        staged_env.view_of(),
+        extra_host_env,
+        filter_bmux_env,
+    )
+    let grid_sz: vt.GridSize = vt.GridSize.new(size.rows.to_u64(), size.cols.to_u64())
+    try {
+        .Ok(PtyShell.spawn_with_env(
+            prog,
+            args.view_of(),
+            folder,
+            grid_sz,
+            final_env.view_of(),
+            raw_win_args,
+        )?)
+    } catch {
+        err => .Err(err),
+    }
+}
+
+/// Normalizes a pane's reported folder: decodes `OSC 7` `file://host/path` URIs and converts `/`
+/// to `\` on Windows.
+priv fn sh_normalize_session_folder(raw: str, is_win: bool, local_host: str) -> str {
+    if !raw.starts_with("file://") {
+        return raw.clone()
+    }
+    let .Some(decoded) = decode_osc7_cwd(raw, is_win, local_host) else {
+        return raw.clone()
+    }
+    if is_win {
+        decoded.replace("/", "\\")
+    } else {
+        decoded
+    }
+}
+
+/// Clamps `wait_ns` for adaptive ConPTY shell polling cadence (fast after activity, slow when idle,
+/// draining poll when a shell hit EOF, and TX backoff deadlines).
+priv fn sh_clamp_shell_cadence_wait_ns(
+    rts: Vec<ShPtyRuntime>,
+    fast_until_ns: u64,
+    cfg: ShConfig,
+    now_ns: u64,
+    wait_ns: u64,
+) -> u64 {
+    let w: u64 = wait_ns
+    let has_live_shell: bool = false
+    let has_draining_shell: bool = false
+    let si: u64 = 0u64
+    while si < rts.len() {
+        if rts[si].pty is .Some(_) {
+            has_live_shell = true
+            if rts[si].draining {
+                has_draining_shell = true
+            } else if rts[si].tx_backoff_until_ns > 0u64 {
+                w = sh_clamp_wait_ns(w, now_ns, rts[si].tx_backoff_until_ns)
+            }
+        }
+        si += 1u64
+    }
+    if has_draining_shell {
+        if SH_DRAIN_POLL_NS < w { w = SH_DRAIN_POLL_NS }
+    } else if has_live_shell {
+        let cadence: u64 = if now_ns < fast_until_ns { cfg.fast_poll_ns } else { cfg.idle_poll_ns }
+        if cadence < w { w = cadence }
+    }
+    w
+}
+
+priv fn sh_stop_requested(stop: Option<std.sync.Shared<std.sync.Atomic<u32>>>) -> bool {
+    match stop {
+        .Some(flag) => flag.with(|a: std.sync.Atomic<u32>| -> u32 { a.load(std.sync.Ordering.Acquire) }) != 0u32,
+        .None => false,
+    }
+}
+
+priv fn sh_release_stop(move stop: Option<std.sync.Shared<std.sync.Atomic<u32>>>) {
+    if move stop is .Some(flag) {
+        std.sync.Shared.release_atomic<u32>(move flag)
+    }
+}
+
+/// Moves the host's working directory to a stable system folder (`safe_cwd` or `C:\`) so it
+/// never holds a directory lock on the folder it was launched from.
+priv fn sh_move_to_safe_cwd(safe_cwd: str) needs { pipe.Sys } {
+    if !(std.os.target() is .Windows) {
+        return
+    }
+    if safe_cwd.len() > 0u64 && pipe.set_current_dir(safe_cwd) {
+        return
+    }
+    let _ = pipe.set_current_dir("C:\\")
 }

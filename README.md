@@ -29,7 +29,7 @@ bmux --help       # everything else, including commands for scripts and agents
 
 `Ctrl+B` starts every shortcut: `s` picks a project, `c` opens a tab, `"` and `%` split, `d` leaves, `?` lists the rest. [More about bmux](docs/bmux.md).
 
-Opening bmux sessions in Bloodterm's own tabs and splits is still to come.
+Bloodterm and bmux share their sessions. Start one in Bloodterm, close the window, and `bmux` brings it back in any terminal with its tabs and splits. In Bloodterm, `bmux attach` and `Ctrl+Shift+P` open sessions in its own tabs and splits.
 
 ## Planned
 

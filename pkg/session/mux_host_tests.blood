@@ -1,7 +1,211 @@
-/// Tests for `mux_host.blood` with real shells on private pipes.
+/// Tests for `mux_host.blood`: pure host helpers and real shells on private pipes.
 namespace session
 
 priv const MXT_WAIT_NS: u64 = 10_000_000_000u64
+
+priv fn sht_is_windows() -> bool { std.os.target_os() == 2u8 }
+
+priv fn sht_unique_pipe(tag: str) -> str needs { std.sys.Process } {
+    let pid: u64 = std.sys.Process.pid().to_u64()
+    let seq: u64 = std.sync.next_unique_id()
+    let t: u64 = std.perf.now_ns() & 0xFFFF_FFFFu64
+    "\\\\.\\pipe\\bt-sh-test-${tag}-${pid}-${seq}-${t}"
+}
+
+priv fn sht_set_stop(stop: std.sync.Shared<std.sync.Atomic<u32>>) {
+    stop.with(|a: std.sync.Atomic<u32>| { a.store(1u32, std.sync.Ordering.Release) })
+}
+
+priv fn sht_make_term(rows: u64, cols: u64, scrollback_lines: u64) -> vt.Terminal {
+    let sb: vt.Scrollback = if scrollback_lines == 0u64 { .Disabled } else { .Lines(scrollback_lines) }
+    vt.Terminal.with_config(vt.Config {
+        size: vt.GridSize.new(rows, cols),
+        scrollback: sb,
+        color_scheme: .Dark,
+    })
+}
+
+priv fn sht_term_all_text(term: vt.Terminal) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sb: u64 = term.scrollback_len()
+    let i: u64 = 0u64
+    while i < sb {
+        out.push_str(term.scrollback_row_text(i))
+        out.push_byte('\n')
+        i += 1u64
+    }
+    let r: u64 = 0u64
+    while r < term.rows() {
+        out.push_str(term.row_text(r))
+        out.push_byte('\n')
+        r += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn sht_count_occurrences(haystack: str, needle: str) -> u64 {
+    if needle.is_empty() { return 0u64 }
+    let count: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos + needle.len() <= haystack.len() {
+        let found: Option<u64> = try { .Some(haystack.find_from(needle, pos)?) } catch { NotFound { .. } => .None }
+        match found {
+            .Some(idx) => { count += 1u64; pos = idx + needle.len() },
+            .None => { break },
+        }
+    }
+    count
+}
+
+priv struct MxRawConn {
+    conn: pipe.Conn,
+    rx_buf: std.bytes.Bytes,
+    closed: bool,
+}
+
+priv fn mxt_connect_raw(pipe_name: str, timeout_ms: u64) -> MxRawConn needs { pipe.Sys } fails { pipe.Error } {
+    let conn: pipe.Conn = pipe.connect(pipe_name, std.time.millis(timeout_ms.to_i64()))?
+    MxRawConn {
+        conn: move conn,
+        rx_buf: std.bytes.Bytes.with_capacity(4096u64),
+        closed: false,
+    }
+}
+
+priv fn mxt_close_raw(move c: MxRawConn) needs { pipe.Sys } {
+    let MxRawConn { conn, .. } = move c
+    pipe.Conn.close(move conn)
+}
+
+priv fn mxt_send_raw(mut c: MxRawConn, bytes: [u8], timeout_ms: u64) -> bool needs { pipe.Sys } {
+    let deadline: u64 = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    let sent: u64 = 0u64
+    let w: pipe.WaitSet = pipe.WaitSet.new()
+    loop {
+        while sent < bytes.len() {
+            let rem: u64 = bytes.len() - sent
+            let step: u64 = if rem > 65_536u64 { 65_536u64 } else { rem }
+            let wr: Result<pipe.WriteStatus, pipe.Error> = try {
+                .Ok(c.conn.write(bytes[sent..(sent + step)])?)
+            } catch {
+                err => .Err(err),
+            }
+            match wr {
+                .Ok(.Accepted) => { sent += step },
+                .Ok(.QueueFull) => { break },
+                .Err(_) => { c.closed = true; return false },
+            }
+        }
+        let flush_ok: bool = try { c.conn.flush()?; true } catch { _ => false }
+        if !flush_ok {
+            c.closed = true
+            return false
+        }
+        if sent >= bytes.len() && c.conn.pending_len() == 0u64 {
+            return true
+        }
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline {
+            return false
+        }
+        w.clear()
+        w.add_conn(c.conn)
+        let _ = try { let _ = w.wait(std.time.nanos(deadline - now))?; true } catch { _ => false }
+    }
+}
+
+priv fn mxt_wait_raw_closed(mut c: MxRawConn, timeout_ms: u64) -> bool needs { pipe.Sys } {
+    let deadline: u64 = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    let w: pipe.WaitSet = pipe.WaitSet.new()
+    loop {
+        if c.closed {
+            return true
+        }
+        c.rx_buf.clear()
+        let r: Result<pipe.ReadStatus, pipe.Error> = try {
+            .Ok(c.conn.read(mut c.rx_buf)?)
+        } catch {
+            err => .Err(err),
+        }
+        match r {
+            .Ok(.Closed) | .Err(_) => {
+                c.closed = true
+                return true
+            },
+            .Ok(.Data(_)) => { continue },
+            .Ok(.Empty) => {},
+        }
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline {
+            return false
+        }
+        w.clear()
+        w.add_conn(c.conn)
+        let _ = try { let _ = w.wait(std.time.nanos(deadline - now))?; true } catch { _ => false }
+    }
+}
+
+test "sh pure helpers: exit code mapping, snapshot slicing, backpressure, stall clock, and timeouts" {
+    assert sh_exit_status_to_i32(.Exited(0u32)) == 0i32
+    assert sh_exit_status_to_i32(.Exited(42u32)) == 42i32
+    assert sh_exit_status_to_i32(.Signaled(9u32)) == 137i32
+    assert sh_exit_status_to_i32(.Signaled(15u32)) == 143i32
+    assert sh_exit_status_to_i32(.Unknown) == 1i32
+
+    assert sh_is_timed_out(100u64, 150u64, 50u64)
+    assert !sh_is_timed_out(100u64, 149u64, 50u64)
+    assert !sh_is_timed_out(100u64, 90u64, 50u64)
+
+    assert sh_clamp_wait_ns(1000u64, 100u64, 150u64) == 50u64
+    assert sh_clamp_wait_ns(20u64, 100u64, 150u64) == 20u64
+    assert sh_clamp_wait_ns(1000u64, 200u64, 150u64) == 0u64
+
+    assert sh_snapshot_piece_for_cap(pipe.DEFAULT_WRITE_CAP) == SH_SNAPSHOT_PIECE
+    assert sh_snapshot_piece_for_cap(262_144u64) == 131_072u64
+    assert sh_output_piece_for_cap(pipe.DEFAULT_WRITE_CAP) == SH_OUTPUT_PIECE
+    assert sh_output_piece_for_cap(65_536u64) == 32_768u64
+    assert sh_next_snapshot_slice(0u64, 0u64, 262_144u64) == (0u64, false)
+    assert sh_next_snapshot_slice(100u64, 0u64, 262_144u64) == (100u64, false)
+    assert sh_next_snapshot_slice(262_144u64, 0u64, 262_144u64) == (262_144u64, false)
+    assert sh_next_snapshot_slice(262_145u64, 0u64, 262_144u64) == (262_144u64, true)
+    assert sh_next_snapshot_slice(262_145u64, 262_144u64, 262_144u64) == (1u64, false)
+
+    assert sh_can_read_shell(false, true, 999_999u64, 524_288u64, 2_097_152u64, 2_097_152u64)
+    assert sh_can_read_shell(true, true, 0u64, 524_288u64, 2_097_152u64, 2_097_152u64)
+    assert !sh_can_read_shell(true, true, 524_288u64, 524_288u64, 0u64, 2_097_152u64)
+    assert sh_can_read_shell(true, false, 0u64, 524_288u64, 0u64, 2_097_152u64)
+    assert !sh_can_read_shell(true, false, 0u64, 524_288u64, 2_050_000u64, 2_097_152u64)
+    assert !sh_can_read_shell(true, false, 524_288u64, 524_288u64, 0u64, 2_097_152u64)
+
+    assert sh_update_stall_clock(.Some(10u64), false, false, 50u64) is .None
+    assert sh_update_stall_clock(.None, true, false, 50u64) == .Some(50u64)
+    assert sh_update_stall_clock(.Some(50u64), true, false, 90u64) == .Some(50u64)
+    assert sh_update_stall_clock(.Some(50u64), true, true, 90u64) == .Some(90u64)
+
+    assert sh_should_use_shell_integration("", 0u64)
+    assert sh_should_use_shell_integration("powershell.exe", 0u64)
+    assert sh_should_use_shell_integration("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", 0u64)
+    assert !sh_should_use_shell_integration("powershell.exe", 2u64)
+    assert !sh_should_use_shell_integration("whoami.exe", 0u64)
+
+    assert sh_normalize_session_folder("file://localhost/C:/Users/me/proj", true, "HOST") == "C:\\Users\\me\\proj"
+    assert sh_normalize_session_folder("C:\\Users\\me\\proj", true, "HOST") == "C:\\Users\\me\\proj"
+
+    // Spawn env composition drops stale BMUX_* and BLOODTERM_PS_HOOK when filtering.
+    let req_env: Vec<SpEnvVar> = [
+        SpEnvVar { key: "KEEP", value: "1" },
+        SpEnvVar { key: "BMUX_PANE", value: "old" },
+        SpEnvVar { key: "bmux_session", value: "old" },
+        SpEnvVar { key: "BLOODTERM_PS_HOOK", value: "old" },
+    ]
+    let composed: Vec<(str, str)> = sh_compose_spawn_env(
+        req_env.view_of(),
+        [("BLOODTERM_PS_HOOK", "fresh")],
+        [("BMUX_PANE", "9")],
+        true,
+    )
+    assert composed == [("KEEP", "1"), ("BLOODTERM_PS_HOOK", "fresh"), ("BMUX_PANE", "9")]
+}
 
 priv fn mxt_connect(pipe_name: str, kind: MxClientKind) -> MxRpcClient needs { pipe.Sys, std.sys.Clock } fails { MxRpcError } {
     MxRpcClient.connect(MxConnectConfig { pipe_name: pipe_name.clone(), client_kind: kind, connect_budget_ns: MXT_WAIT_NS })?
@@ -35,7 +239,6 @@ priv fn mxt_create(
 priv fn mxt_split(
     mut c: MxRpcClient,
     session_id: u64,
-    expected_rev: u64,
     target: u64,
     program: str,
     args: Vec<str>,
@@ -44,7 +247,6 @@ priv fn mxt_split(
     let reply: MxHostMsg = c.request(.SplitPane(MxSplitPaneReq {
         request_id: id,
         session_id,
-        expected_rev,
         target_pane_id: target,
         dir: .Horizontal,
         ratio: 0.5f32,
@@ -195,15 +397,13 @@ test "mx host: sessions, tabs, splits, attach, takeover, switch and kill" {
             assert mxt_wait_text(mut gui, pane, mut term, "[${sid}:${pane}:${pipe_name}]")?
 
             // A split and a tab from the command line show up in the window without being asked for.
-            let rev: u64 = mxt_state(mut cli, sid)?.revision
-            let split: u64 = mxt_split(mut cli, sid, rev, pane, "cmd.exe", [])?
+            let _split: u64 = mxt_split(mut cli, sid, pane, "cmd.exe", [])?
             let pushed: MxHostMsg = mxt_wait_msg(mut gui, { m => m is .SessionState(st) && st.request_id == 0u64 && st.panes.len() == 2u64 })?
-            assert pushed is .SessionState(st) && st.revision == rev + 1u64
+            assert pushed is .SessionState(st) && st.panes.len() == 2u64
             let tab_req: u64 = cli.alloc_req_id()
             let _ = cli.request(.NewTab(MxNewTabReq {
                 request_id: tab_req,
                 session_id: sid,
-                expected_rev: 0u64,
                 title: .Some("logs"),
                 folder: "",
                 program: "cmd.exe",
@@ -213,11 +413,6 @@ test "mx host: sessions, tabs, splits, attach, takeover, switch and kill" {
             }), tab_req, MXT_WAIT_NS)?
             let state: MxSessionState = mxt_state(mut cli, sid)?
             assert state.tabs.len() == 2u64 && state.panes.len() == 3u64
-
-            // An edit based on an old revision changes nothing.
-            let stale: u64 = cli.alloc_req_id()
-            assert mxt_fail_code(mut cli, .LayoutOp { request_id: stale, session_id: sid, expected_rev: rev, op: .ClosePane { pane_id: split } }, stale) == .Some(.Conflict)
-            assert mxt_state(mut cli, sid)?.panes.len() == 3u64
 
             // Another terminal takes the session over, gets its screen, then what is printed after.
             let tui: MxRpcClient = mxt_connect(pipe_name, .Tui)?
@@ -302,14 +497,14 @@ test "mx host: reads wait for commands, exits and quiet" {
             assert second.cmd_exit_code == .Some(0i32)
 
             // cmd.exe has no marks: --wait-command says so instead of hanging, --wait-idle works.
-            let plain: u64 = mxt_split(mut cli, sid, 0u64, ps, "cmd.exe", [])?
+            let plain: u64 = mxt_split(mut cli, sid, ps, "cmd.exe", [])?
             assert mxt_read_fail_code(mut cli, plain, .Command, 0u32) == .Some(.InvalidRequest)
             mxt_type(mut cli, plain, "echo quiet-result\r")?
             let quiet: MxPaneTextReply = mxt_read(mut cli, plain, .Idle { ms: 400u32 }, 0u32)?
             assert std.text.from_utf8(quiet.data)?.contains("\nquiet-result")
 
             // A program that ends: the waiting read gets its last line and exit code, a busy one times out.
-            let job: u64 = mxt_split(mut cli, sid, 0u64, plain, "cmd.exe", ["/c", "ping -n 2 127.0.0.1 >nul & echo job-done & exit 7"])?
+            let job: u64 = mxt_split(mut cli, sid, plain, "cmd.exe", ["/c", "ping -n 2 127.0.0.1 >nul & echo job-done & exit 7"])?
             assert mxt_read_fail_code(mut cli, job, .Exit, 50u32) == .Some(.TimedOut)
             let done: MxPaneTextReply = mxt_read(mut cli, job, .Exit, 0u32)?
             assert std.text.from_utf8(done.data)?.contains("job-done") && done.state == .Exited(7i32)
@@ -335,7 +530,7 @@ test "mx host: reads wait for commands, exits and quiet" {
             }), MXT_WAIT_NS)?
             assert mxt_session_count(mut waiting)? == 1u64
             let close: u64 = cli.alloc_req_id()
-            let _ = cli.request(.LayoutOp { request_id: close, session_id: sid, expected_rev: 0u64, op: .ClosePane { pane_id: plain } }, close, MXT_WAIT_NS)?
+            let _ = cli.request(.LayoutOp { request_id: close, session_id: sid, op: .ClosePane { pane_id: plain } }, close, MXT_WAIT_NS)?
             assert waiting.recv(MXT_WAIT_NS)? is .Failed { request_id: 50u64, code: .NotFound, .. }
             assert mxt_read_fail_code(mut cli, 999u64, .None, 0u32) == .Some(.NotFound)
         }
@@ -346,14 +541,13 @@ priv fn mxt_bad_clients(pipe_name: str) needs { pipe.Sys, std.sys.Clock } fails 
     let good: MxRpcClient = mxt_connect(pipe_name, .Cli)?
     defer MxRpcClient.close(move good)
 
-    // Raw clients reuse the v1 test client, whose frames the v2 host must refuse.
-    let garbage: ShTestClient = try { sht_connect_raw(pipe_name, 3000u64)? } catch { err => { fail .Pipe(err) } }
-    defer sht_close(move garbage)
-    let _ = sht_send_raw(mut garbage, [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x99u8, 1u8], 2000u64)
-    assert sht_wait_closed(mut garbage, 3000u64)
-    let silent: ShTestClient = try { sht_connect_raw(pipe_name, 3000u64)? } catch { err => { fail .Pipe(err) } }
-    defer sht_close(move silent)
-    assert sht_wait_closed(mut silent, 3000u64)
+    let garbage: MxRawConn = try { mxt_connect_raw(pipe_name, 3000u64)? } catch { err => { fail .Pipe(err) } }
+    defer mxt_close_raw(move garbage)
+    let _ = mxt_send_raw(mut garbage, [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x99u8, 1u8], 2000u64)
+    assert mxt_wait_raw_closed(mut garbage, 3000u64)
+    let silent: MxRawConn = try { mxt_connect_raw(pipe_name, 3000u64)? } catch { err => { fail .Pipe(err) } }
+    defer mxt_close_raw(move silent)
+    assert mxt_wait_raw_closed(mut silent, 3000u64)
 
     // This window stops reading while its shell prints far more than the queues hold.
     let stalled: MxRpcClient = mxt_connect(pipe_name, .Gui)?

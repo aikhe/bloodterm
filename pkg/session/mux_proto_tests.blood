@@ -1,4 +1,4 @@
-/// Focused tests for `mux_proto.blood`: round trip of every v2 client and host message,
+/// Focused tests for `mux_proto.blood`: round trip of every client and host message,
 /// byte-boundary streaming decode, multi-frame chunking of Output/Snapshot/PaneText/Input,
 /// and rejection of truncated, trailing, oversized, non-finite, deep-tree, and corrupt frames.
 namespace session
@@ -105,7 +105,6 @@ test "mx round trip all client messages in bulk and split at every byte boundary
     msgs.push(.NewTab(MxNewTabReq {
         request_id: 10u64,
         session_id: 7u64,
-        expected_rev: 3u64,
         title: .Some("logs"),
         folder: "C:\\logs",
         program: "bash",
@@ -116,7 +115,6 @@ test "mx round trip all client messages in bulk and split at every byte boundary
     msgs.push(.SplitPane(MxSplitPaneReq {
         request_id: 11u64,
         session_id: 7u64,
-        expected_rev: 0u64,
         target_pane_id: 12u64,
         dir: .Vertical,
         ratio: 0.35f32,
@@ -126,16 +124,16 @@ test "mx round trip all client messages in bulk and split at every byte boundary
         env: Vec.new<SpEnvVar>(),
         size: sz,
     }))
-    msgs.push(.LayoutOp { request_id: 12u64, session_id: 7u64, expected_rev: 4u64, op: .SelectTab { tab_id: 2u64 } })
-    msgs.push(.LayoutOp { request_id: 13u64, session_id: 7u64, expected_rev: 4u64, op: .MoveTab { tab_id: 2u64, to_index: 0u32 } })
-    msgs.push(.LayoutOp { request_id: 14u64, session_id: 7u64, expected_rev: 4u64, op: .RenameTab { tab_id: 2u64, title: .Some("build") } })
-    msgs.push(.LayoutOp { request_id: 15u64, session_id: 7u64, expected_rev: 4u64, op: .RenameTab { tab_id: 2u64, title: .None } })
-    msgs.push(.LayoutOp { request_id: 16u64, session_id: 7u64, expected_rev: 4u64, op: .FocusPane { pane_id: 12u64 } })
-    msgs.push(.LayoutOp { request_id: 17u64, session_id: 7u64, expected_rev: 4u64, op: .ResizeSplit { split_id: 9u64, ratio: 0.625f32 } })
-    msgs.push(.LayoutOp { request_id: 18u64, session_id: 7u64, expected_rev: 4u64, op: .Equalize { tab_id: 2u64 } })
-    msgs.push(.LayoutOp { request_id: 19u64, session_id: 7u64, expected_rev: 4u64, op: .ToggleZoom { tab_id: 2u64 } })
-    msgs.push(.LayoutOp { request_id: 20u64, session_id: 7u64, expected_rev: 4u64, op: .CloseTab { tab_id: 2u64 } })
-    msgs.push(.LayoutOp { request_id: 21u64, session_id: 7u64, expected_rev: 4u64, op: .ClosePane { pane_id: 12u64 } })
+    msgs.push(.LayoutOp { request_id: 12u64, session_id: 7u64, op: .SelectTab { tab_id: 2u64 } })
+    msgs.push(.LayoutOp { request_id: 13u64, session_id: 7u64, op: .MoveTab { tab_id: 2u64, to_index: 0u32 } })
+    msgs.push(.LayoutOp { request_id: 14u64, session_id: 7u64, op: .RenameTab { tab_id: 2u64, title: .Some("build") } })
+    msgs.push(.LayoutOp { request_id: 15u64, session_id: 7u64, op: .RenameTab { tab_id: 2u64, title: .None } })
+    msgs.push(.LayoutOp { request_id: 16u64, session_id: 7u64, op: .FocusPane { pane_id: 12u64 } })
+    msgs.push(.LayoutOp { request_id: 17u64, session_id: 7u64, op: .ResizeSplit { split_id: 9u64, ratio: 0.625f32 } })
+    msgs.push(.LayoutOp { request_id: 18u64, session_id: 7u64, op: .Equalize { tab_id: 2u64 } })
+    msgs.push(.LayoutOp { request_id: 19u64, session_id: 7u64, op: .ToggleZoom { tab_id: 2u64 } })
+    msgs.push(.LayoutOp { request_id: 20u64, session_id: 7u64, op: .CloseTab { tab_id: 2u64 } })
+    msgs.push(.LayoutOp { request_id: 21u64, session_id: 7u64, op: .ClosePane { pane_id: 12u64 } })
     msgs.push(.Input { pane_id: 12u64, data: mpt_bytes([0x00u8, 0x1Bu8, 0x5Bu8, 0x41u8, 0xFFu8]) })
     msgs.push(.Input { pane_id: 12u64, data: Vec.new<u8>() })
     msgs.push(.SendInput { request_id: 22u64, pane_id: 12u64, data: mpt_bytes([0x65u8, 0x63u8, 0x68u8, 0x6Fu8, 0x0Du8]) })
@@ -272,7 +270,7 @@ test "mx round trip all host messages including split trees in bulk and byte-by-
     let msgs: Vec<MxHostMsg> = Vec.new<MxHostMsg>()
     msgs.push(.Welcome { version: MX_PROTOCOL_VERSION, flags: 0u32 })
     msgs.push(.Ok { request_id: 1u64 })
-    msgs.push(.Failed { request_id: 2u64, code: .Conflict, message: "revision mismatch" })
+    msgs.push(.Failed { request_id: 2u64, code: .NotFound, message: "missing" })
     msgs.push(.Failed { request_id: 3u64, code: .TimedOut, message: "wait timed out" })
     msgs.push(.SessionList { request_id: 4u64, sessions: summaries })
     msgs.push(.SessionCreated { request_id: 5u64, session_id: 1u64, tab_id: 5u64, pane_id: 10u64 })
@@ -280,7 +278,6 @@ test "mx round trip all host messages including split trees in bulk and byte-by-
     msgs.push(.SessionState(MxSessionState {
         request_id: 0u64,
         session_id: 1u64,
-        revision: 9u64,
         name: "bloodterm",
         folder: "C:\\work\\bloodterm",
         active_tab: 5u64,
@@ -327,6 +324,35 @@ test "mx round trip all host messages including split trees in bulk and byte-by-
 }
 
 test "mx splits PaneText and Snapshot into <= 1 MiB frames with more flag" {
+    // Frame header encodes payload length only (excluding 4B length + 1B tag).
+    let hello_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert mx_encode_client(.Hello { version: MX_PROTOCOL_VERSION, client_kind: .Gui }, mut hello_buf) is .Ok(_)
+    assert hello_buf.len() == SP_HEADER_LEN + 5u64
+    assert std.bytes.load_u32_le(hello_buf.view_of(), 0u64) == 5u32
+    assert hello_buf.view_of()[4u64] == MX_TAG_HELLO
+
+    // 4 MiB Input travels in one atomic frame; larger Input splits across frames.
+    let atomic_in: Vec<u8> = Vec.filled<u8>(SP_MAX_INPUT_CHUNK, 0x61u8)
+    let in_wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert mx_encode_client(.Input { pane_id: 7u64, data: move atomic_in }, mut in_wire) is .Ok(_)
+    assert in_wire.len() == SP_MAX_FRAME_LEN
+    assert std.bytes.load_u32_le(in_wire.view_of(), 0u64).to_u64() == SP_MAX_PAYLOAD_LEN
+    let in_dec: MxDecoder = mx_decoder_new()
+    mx_decoder_push(mut in_dec, in_wire.view_of())
+    let .Ok(.Some(.Input { pane_id: ipid, data: idata })) = mx_decoder_next_client(mut in_dec) else { assert false; return }
+    assert ipid == 7u64 && idata.len() == SP_MAX_INPUT_CHUNK
+    assert mx_decoder_next_client(mut in_dec) is .Ok(.None)
+
+    let split_in: Vec<u8> = Vec.filled<u8>(SP_MAX_INPUT_CHUNK + 37u64, 0x62u8)
+    let split_wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert mx_encode_client(.Input { pane_id: 8u64, data: move split_in }, mut split_wire) is .Ok(_)
+    let sdec: MxDecoder = mx_decoder_new()
+    mx_decoder_push(mut sdec, split_wire.view_of())
+    let .Ok(.Some(.Input { pane_id: p0, data: d_in0 })) = mx_decoder_next_client(mut sdec) else { assert false; return }
+    let .Ok(.Some(.Input { pane_id: p1, data: d_in1 })) = mx_decoder_next_client(mut sdec) else { assert false; return }
+    assert p0 == 8u64 && p1 == 8u64 && d_in0.len() == SP_MAX_INPUT_CHUNK && d_in1.len() == 37u64
+    assert mx_decoder_next_client(mut sdec) is .Ok(.None)
+
     let big: Vec<u8> = Vec.filled<u8>(MX_MAX_PANE_TEXT_CHUNK + 500u64, 0x41u8)
     let wire: std.bytes.Bytes = std.bytes.Bytes.new()
     assert mx_encode_host(.PaneText {
@@ -404,7 +430,6 @@ test "mx rejects truncated, trailing, oversized, unknown tag, bad enum, non-fini
     assert mx_encode_client(.LayoutOp {
         request_id: 1u64,
         session_id: 1u64,
-        expected_rev: 0u64,
         op: .ResizeSplit { split_id: 1u64, ratio: nan_f32 },
     }, mut enc_buf) is .Err(.InvalidRatio)
     assert enc_buf.len() == 0u64
@@ -412,7 +437,6 @@ test "mx rejects truncated, trailing, oversized, unknown tag, bad enum, non-fini
     let bad_ratio: std.bytes.Bytes = std.bytes.Bytes.new()
     bad_ratio.push_u64_le(1u64)
     bad_ratio.push_u64_le(1u64)
-    bad_ratio.push_u64_le(0u64)
     bad_ratio.push_byte(5u8)
     bad_ratio.push_u64_le(1u64)
     bad_ratio.push_u32_le(inf_f32.to_bits())
@@ -431,7 +455,6 @@ test "mx rejects truncated, trailing, oversized, unknown tag, bad enum, non-fini
     // 8. Tree deeper than MX_MAX_SPLIT_DEPTH rejected without stack blowup.
     let deep: std.bytes.Bytes = std.bytes.Bytes.new()
     deep.push_u64_le(0u64)
-    deep.push_u64_le(1u64)
     deep.push_u64_le(1u64)
     deep.push_u32_le(1u32)
     deep.push_str("s")
@@ -474,7 +497,7 @@ test "mx rejects truncated, trailing, oversized, unknown tag, bad enum, non-fini
     mx_decoder_push(mut d9, mpt_raw_frame(MX_TAG_SESSION_LIST, bad_sum.view_of()).view_of())
     assert mx_decoder_next_host(mut d9) is .Err(.InvalidTag { raw: 1u8 })
 
-    // 10. Input frame header matches v1 13-byte layout (4B len + 1B tag + 8B pane_id).
+    // 10. Input frame header is 13 bytes (4B len + 1B tag + 8B pane_id).
     let in_wire: std.bytes.Bytes = std.bytes.Bytes.new()
     assert mx_encode_client(.Input { pane_id: 42u64, data: mpt_bytes([0x61u8, 0x62u8]) }, mut in_wire) is .Ok(_)
     let iw: [u8] = in_wire.view_of()
@@ -519,7 +542,6 @@ test "mx rejects truncated, trailing, oversized, unknown tag, bad enum, non-fini
     // 14. Duplicate pane_id in SessionState split tree rejected as InvalidTree.
     let dup_tree: std.bytes.Bytes = std.bytes.Bytes.new()
     dup_tree.push_u64_le(0u64)
-    dup_tree.push_u64_le(1u64)
     dup_tree.push_u64_le(1u64)
     dup_tree.push_u32_le(1u32)
     dup_tree.push_str("s")
