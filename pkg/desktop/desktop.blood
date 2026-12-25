@@ -91,6 +91,8 @@ pub struct Notification {
 pub struct WindowFrame {
     title_bar: bool = true,
     see_through: bool = false,
+    /// The app uses a light theme. Windows then paints white behind its buttons instead of black.
+    light: bool = false,
     bar_h: f32 = 0.0,
     drag_left: f32 = 0.0,
     drag_right: f32 = 0.0,

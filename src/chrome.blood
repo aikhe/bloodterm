@@ -35,9 +35,10 @@ priv const CH_TAB_PAD_PT: f32 = 11.0
 priv const CH_TAB_SLOT_PT: f32 = 16.0
 priv const CH_ICON_BTN_PT: f32 = 24.0
 priv const CH_BAR_PAD_PT: f32 = 7.0
-// The size of the native Windows title bar and its three buttons.
+// The size of the native Windows title bar and its three buttons. A width that divides by 4 ends on a
+// whole pixel at every display scale, so no seam shows beside them.
 priv const CH_TITLE_BAR_H_PT: f32 = 32.0
-priv const CH_NATIVE_BUTTONS_W_PT: f32 = 146.0
+priv const CH_NATIVE_BUTTONS_W_PT: f32 = 148.0
 // Room beside the tabs that always stays free for moving the window.
 priv const CH_DRAG_MIN_W_PT: f32 = 60.0
 priv const CH_TAB_LABEL_CHARS: u64 = 64u64
@@ -87,7 +88,6 @@ priv enum BtMsg {
     SelectTab(u64),
     CloseTab(u64),
     NewTab,
-    OpenSettings,
     OpenPalette,
     CloseOverlay,
     CloseSettings,
@@ -525,10 +525,9 @@ priv fn ch_symbol(
         }, v.style(ui.Style { color: .Some(ink), hover_color: hover, inherit_hover: true }))
     } else {
         // Keep icon-only actions legible on hosts without a symbols atlas.
-        let windows_symbol = symbol == "gearshape" && std.os.target() is .Windows
         let glyph: str = match symbol {
             "plus" | "plus.rectangle.on.rectangle" => "+",
-            "gearshape" => if windows_symbol { "\u{E713}" } else { "⚙" },
+            "gearshape" => "⚙",
             "xmark" | "xmark.rectangle" => "×",
             "magnifyingglass" => "⌕",
             "arrow.clockwise" => "↻",
@@ -556,7 +555,7 @@ priv fn ch_symbol(
             _ => "◇",
         }
         v.text_box("ic", glyph, .Fixed { pt: box_pt }, .Fixed { pt: box_pt }, v.style(ui.Style {
-            font: ui.Font.aligned(pt_size, if windows_symbol { CH_FACE_WINDOWS_SYMBOLS } else { ui.FACE_MEDIUM }, .Center),
+            font: ui.Font.aligned(pt_size, ui.FACE_MEDIUM, .Center),
             color: .Some(ink), hover_color: hover, inherit_hover: true, text_trim: .Cap,
         }))
     }
@@ -646,10 +645,9 @@ priv fn bt_draw_tab_bar(m: BtWinModel, pal: ChPalette, bar_h: f32, mut v: ui.Vie
                 h: .Fill, align: .Center, pad: ui.Insets { left: left_pad, top: m.overhang, right: 0.0, bottom: border_h },
                 style: v.style(ui.Style { bg, clip_children: true }),
             }) { mut v =>
-                bt_draw_tabs(m, pal, m.win_w - left_pad - right_w - 2.0 * CH_ICON_BTN_PT - CH_DRAG_MIN_W_PT, mut v)
+                bt_draw_tabs(m, pal, m.win_w - left_pad - right_w - CH_ICON_BTN_PT - CH_DRAG_MIN_W_PT, mut v)
                 ch_bar_button(mut v, "new_tab", pal, "plus", "New Tab", .NewTab, CH_ICON_BTN_PT, 14.0)
                 v.spacer("drag", .Fill, .Fill)
-                ch_bar_button(mut v, "settings", pal, "gearshape", "Settings", .OpenSettings, CH_ICON_BTN_PT, 14.0)
             }
         }
         if own_buttons {

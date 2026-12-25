@@ -105,7 +105,7 @@ test "chrome title bar keeps free space for moving the window however many tabs 
     let shell = ui.Window.headless(.Dark)
     let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
     let .Some(free) = scene.rect_of(bt_drag_area_id()) else { assert false; return }
-    assert free.x + free.w == m.win_w - CH_NATIVE_BUTTONS_W_PT - CH_ICON_BTN_PT
+    assert free.x + free.w == m.win_w - CH_NATIVE_BUTTONS_W_PT
     assert free.w >= CH_DRAG_MIN_W_PT
 }
 

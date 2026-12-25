@@ -1376,6 +1376,7 @@ typedef struct {
     WNDPROC inner;
     bool title_bar;
     bool see_through;
+    bool light;
     bool pointer_left;
     float bar_h, drag_left, drag_right;
     desktop_click_t clicks[DESKTOP_MAX_CLICKS];
@@ -1412,8 +1413,13 @@ static bool desktop_has_native_buttons(const desktop_frame_t *f) {
     return !f->title_bar && !f->see_through;
 }
 
-// Lets Windows draw its buttons behind the app's bar.
+// Lets Windows draw its buttons behind the app's bar. Windows 10 paints black or white behind them, and
+// Windows 11 a gray, with its backdrop below, unless told otherwise. Windows 10 ignores both settings.
 static void desktop_extend_frame(HWND hwnd, const desktop_frame_t *f) {
+    COLORREF behind = f->title_bar ? DWMWA_COLOR_DEFAULT : f->light ? RGB(255, 255, 255) : RGB(0, 0, 0);
+    (void)DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &behind, sizeof(behind));
+    int backdrop = desktop_has_native_buttons(f) ? DWMSBT_NONE : DWMSBT_MAINWINDOW;
+    (void)DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
     MARGINS over = { 0, 0, !desktop_has_native_buttons(f) ? 0 : (int)(f->bar_h * (float)desktop_window_dpi(hwnd) / 96.0f), 0 };
     (void)DwmExtendFrameIntoClientArea(hwnd, &over);
 }
@@ -1529,7 +1535,7 @@ uint64_t blood_ui_desktop_adopt_window(void) {
     return (uint64_t)(uintptr_t)hwnd;
 }
 
-void blood_ui_desktop_window_frame(uint64_t window, uint32_t title_bar, uint32_t see_through, float bar_h, float drag_left, float drag_right) {
+void blood_ui_desktop_window_frame(uint64_t window, uint32_t title_bar, uint32_t see_through, uint32_t light, float bar_h, float drag_left, float drag_right) {
     HWND hwnd = (HWND)(uintptr_t)window;
     desktop_frame_t *f = hwnd ? (desktop_frame_t *)GetPropW(hwnd, DESKTOP_FRAME_PROP) : NULL;
     if (!f) return;
@@ -1539,7 +1545,14 @@ void blood_ui_desktop_window_frame(uint64_t window, uint32_t title_bar, uint32_t
     bool show = title_bar != 0u, was_shown = f->title_bar;
     f->title_bar = show;
     f->see_through = see_through != 0u;
+    bool repaint = f->light != (light != 0u) && !show;
+    f->light = light != 0u;
     desktop_extend_frame(hwnd, f);
+    if (repaint) {
+        // Windows 10 keeps the old color behind its buttons until the window's active state changes.
+        (void)DefWindowProcW(hwnd, WM_NCACTIVATE, FALSE, 0);
+        (void)DefWindowProcW(hwnd, WM_NCACTIVATE, TRUE, 0);
+    }
     if (was_shown == show) return;
     UINT flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
     RECT frame = { 0 }, outer = { 0 };

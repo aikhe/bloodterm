@@ -3069,6 +3069,7 @@ priv fn bt_sync_window_frame(mut win: BtWin) needs { desktop.Host } {
         .Some(area) => desktop.WindowFrame {
             title_bar: win.model.cfg.title_bar,
             see_through: bt_draws_window_buttons(win.model),
+            light: !win.model.is_dark,
             bar_h: bt_chrome_bar_height(win.model),
             drag_left: area.x,
             drag_right: win.model.win_w - area.x - area.w,
@@ -5336,7 +5337,6 @@ priv fn bt_handle_msg(
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { bt_leave_settings(mut app.wins[wi]) }
             bt_exec_action(mut app, win_id, BtAction.NewTab, mux, now_ns)
         }
-        .OpenSettings => bt_exec_action(mut app, win_id, BtAction.OpenSettings, mux, now_ns),
         .OpenPalette => bt_exec_action(mut app, win_id, BtAction.OpenPalette, mux, now_ns),
         .CloseOverlay => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
