@@ -2,6 +2,22 @@
 
 Interleaved A/B (and A/A) benchmark gate comparing two terminal executables on Windows 10/11 x64 using PowerShell 5.1 and Win32/DXGI via `Add-Type`.
 
+## Results
+
+December 26, 2026, on an Intel i5-3470 with an AMD Radeon R7 200, Windows 10 (19045) and a 60 Hz screen. Middle value of 6 runs, 12 for Bloodterm. Lower is better.
+
+| | Bloodterm (`8748a80`) | bterm (Blood 0.0.21) | WezTerm (20260729) |
+| --- | --- | --- | --- |
+| Startup, until the prompt shows | 165 ms | 238 ms (within noise) | 513 ms |
+| Typing, middle key | 20 ms | 32 ms | 43 ms |
+| Typing beside a busy pane, middle key | 33 ms | 56 ms | 49 ms |
+| 20 MB of output | 1.6 s | 16.4 s | 1.9 s |
+| Private memory, idle | 74 MB | 74 MB | 172 MB |
+| Private memory after the output | 83 MB | 83 MB | 225 MB |
+
+- The output gap to bterm comes from the console, not the terminal. bterm uses the one built into Windows 10. Bloodterm and WezTerm ship Microsoft's newer one, and Bloodterm without it is as slow as bterm.
+- WezTerm runs with its default renderer and font, and the same window size, shell and scrollback.
+
 ## Usage
 
 ```powershell
@@ -10,6 +26,9 @@ Interleaved A/B (and A/A) benchmark gate comparing two terminal executables on W
 
 # Subset of metrics or fewer runs
 .\bench\run.ps1 -Baseline C:\path\to\bterm.exe -Candidate .\build\bloodterm.exe -Runs 5 -Only startup,typing
+
+# WezTerm works too: pass wezterm-gui.exe, not wezterm.exe
+.\bench\run.ps1 -Baseline "C:\Program Files\WezTerm\wezterm-gui.exe" -Candidate .\build\bloodterm.exe
 
 # A/A noise calibration (same executable for both)
 .\bench\run.ps1 -Baseline C:\path\to\bterm.exe -Candidate C:\path\to\bterm.exe -Runs 5

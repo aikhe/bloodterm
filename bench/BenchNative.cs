@@ -826,6 +826,19 @@ namespace BloodtermBench {
             Win32.EnsureDpiAware();
         }
 
+        /// <summary>
+        /// Builds the command line for one 100x30 window. WezTerm takes its own options and reads the
+        /// .lua file that run.ps1 writes beside the TOML config. A null cmd opens cmd.exe.
+        /// </summary>
+        private static string LaunchArgs(string exePath, string configPath, string workDir, string cmd) {
+            if (Path.GetFileNameWithoutExtension(exePath).Equals("wezterm-gui", StringComparison.OrdinalIgnoreCase)) {
+                return string.Format("--config-file \"{0}\" start --always-new-process --cwd \"{1}\" -- {2}",
+                    Path.ChangeExtension(configPath, ".lua"), workDir, cmd ?? @"C:\Windows\System32\cmd.exe");
+            }
+            string args = string.Format("--config \"{0}\" --cols 100 --rows 30 --dir \"{1}\"", configPath, workDir);
+            return cmd == null ? args : args + string.Format(" --cmd \"{0}\"", cmd);
+        }
+
         private static double QpcToMs(long deltaQpc) {
             return deltaQpc * 1000.0 / Stopwatch.Frequency;
         }
@@ -1039,7 +1052,7 @@ namespace BloodtermBench {
                 { "SHELL", @"C:\Windows\System32\cmd.exe" },
                 { "PROMPT", "BENCH_PROMPT_READY_0123456789$G " }
             };
-            string args = string.Format("--config \"{0}\" --cols 100 --rows 30 --dir \"{1}\"", configPath, workDir);
+            string args = LaunchArgs(exePath, configPath, workDir, null);
 
             Win32.timeBeginPeriod(1);
             try {
@@ -1077,7 +1090,7 @@ namespace BloodtermBench {
                 { "SHELL", @"C:\Windows\System32\cmd.exe" },
                 { "PROMPT", "BENCH_PROMPT_READY_0123456789$G " }
             };
-            string args = string.Format("--config \"{0}\" --cols 100 --rows 30 --dir \"{1}\"", configPath, workDir);
+            string args = LaunchArgs(exePath, configPath, workDir, null);
 
             using (var cap = new ScreenCapturer(100, 100))
             using (var term = ManagedTerminal.Launch(exePath, args, workDir, env)) {
@@ -1142,7 +1155,7 @@ namespace BloodtermBench {
                 { "SHELL", @"C:\Windows\System32\cmd.exe" }
             };
             string cmd = string.Format("{0} throughput {1} {2} {3} {4}", helperExe, corpusPath, nonce, timingPath, doneEvName);
-            string args = string.Format("--config \"{0}\" --cols 100 --rows 30 --dir \"{1}\" --cmd \"{2}\"", configPath, workDir, cmd);
+            string args = LaunchArgs(exePath, configPath, workDir, cmd);
 
             Win32.timeBeginPeriod(1);
             try {
@@ -1391,7 +1404,7 @@ namespace BloodtermBench {
             };
 
             // Part A: Idle typing latency in single pane
-            string idleArgs = string.Format("--config \"{0}\" --cols 100 --rows 30 --dir \"{1}\"", configPath, workDir);
+            string idleArgs = LaunchArgs(exePath, configPath, workDir, null);
             using (var cap = new ScreenCapturer(100, 100)) {
                 res.CaptureBackend = cap.BackendName;
                 using (var term = ManagedTerminal.Launch(exePath, idleArgs, workDir, env)) {
@@ -1454,7 +1467,7 @@ namespace BloodtermBench {
             // Part B: Loaded typing latency while a second split pane floods output
             string stopEvName = "Local\\bloodterm_bench_flood_" + Guid.NewGuid().ToString("N").Substring(0, 10);
             string floodCmd = string.Format("{0} flood {1}", helperExe, stopEvName);
-            string floodArgs = string.Format("--config \"{0}\" --cols 100 --rows 30 --dir \"{1}\" --cmd \"{2}\"", configPath, workDir, floodCmd);
+            string floodArgs = LaunchArgs(exePath, configPath, workDir, floodCmd);
 
             using (var stopEv = new EventWaitHandle(false, EventResetMode.ManualReset, stopEvName))
             using (var cap = new ScreenCapturer(100, 100))

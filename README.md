@@ -13,7 +13,7 @@ Early development, tested on Windows 10 so far. The app started from Blood's own
 - Search in the output (`Ctrl+Shift+F`) and settings in a tab (`Ctrl+,`).
 - One theme in the colors of [blood-lang.org](https://blood-lang.org), with your own colors, fonts and keys on top, and a [config file](docs/config.md) that reloads as you save it.
 
-On the test PC, typed characters appear about 35% sooner than in bterm, and 43% sooner while another pane prints a lot of output. [How it is measured](bench/README.md).
+On the test PC, typed characters appear about 37% sooner than in bterm, and 41% sooner while another pane prints a lot of output. [All results, with WezTerm, and how they are measured](bench/README.md).
 
 ## Planned
 

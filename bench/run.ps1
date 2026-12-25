@@ -180,6 +180,25 @@ scrollback_lines = 10000
 "@
 Set-Content -LiteralPath $tmpConfig -Value $cfgContent -Encoding ASCII
 
+# The same settings for WezTerm. Its tab bar is hidden because the prompt check reads the top rows.
+$wezContent = @'
+local wezterm = require 'wezterm'
+return {
+  check_for_updates = false,
+  initial_cols = 100,
+  initial_rows = 30,
+  scrollback_lines = 10000,
+  cursor_blink_rate = 0,
+  hide_tab_bar_if_only_one_tab = true,
+  window_close_confirmation = 'NeverPrompt',
+  default_prog = { 'C:\\Windows\\System32\\cmd.exe' },
+  keys = {
+    { key = 'O', mods = 'CTRL|SHIFT', action = wezterm.action.SplitHorizontal { domain = 'CurrentPaneDomain' } },
+  },
+}
+'@
+Set-Content -LiteralPath ([System.IO.Path]::ChangeExtension($tmpConfig, ".lua")) -Value $wezContent -Encoding ASCII
+
 $helperExe = Join-Path $tmpDir "BenchHelper.exe"
 $corpusPath = Join-Path $tmpDir "corpus.bin"
 $corpusInfo = $null
