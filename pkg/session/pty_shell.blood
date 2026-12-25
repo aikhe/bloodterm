@@ -139,7 +139,13 @@ pub fn PtyShell.spawn_with_env(
         size: pty_win_size(size, .None),
         raw_win_args: raw_win_args.clone(),
     }
-    let handle: pty.Pty = pty.Pty.spawn(program, args, options)?
+    let handle: pty.Pty = try {
+        pty.Pty.spawn(program, args, options)?
+    } catch {
+        // The error names the program, but it is the folder that is missing.
+        std.sys.IoError { kind: .NotDir, .. } => fail std.sys.IoError { kind: .NotDir, path: cwd.clone() }
+        err => fail err
+    }
     if std.os.target_os() < 2u8 {
         if handle.wait_handle().as_raw_fd() is .Some(fd) {
             if fd >= 0i32 {

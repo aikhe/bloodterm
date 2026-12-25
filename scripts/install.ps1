@@ -1,6 +1,6 @@
-# Installs bloodterm for the current user: the app, a Start menu shortcut and the `bloodterm` command.
+# Installs bloodterm for the current user: the app, a Start menu shortcut and the `bloodterm` and `bmux` commands.
 #   scripts\install.ps1                                  builds first
-#   scripts\install.ps1 -Exe build\install\Bloodterm.exe installs an existing build
+#   scripts\install.ps1 -Exe build\install\Bloodterm.exe installs an existing build, with the bmux.exe beside it if any
 # Task Manager shows the name the file was built with, so build it as Bloodterm.exe.
 param(
     [string]$Exe,
@@ -18,6 +18,7 @@ if (-not $Exe) {
     try {
         blood pkg fetch
         if ($LASTEXITCODE -eq 0) { blood build --release bloodterm.main -o $Exe }
+        if ($LASTEXITCODE -eq 0) { blood build --release bmux.main -o (Join-Path (Split-Path $Exe) "bmux.exe") }
     } finally { Pop-Location }
     if ($LASTEXITCODE -ne 0) { throw "The build failed." }
 }
@@ -59,12 +60,20 @@ for ($i = 0; $i -lt $count; $i++) {
 $ok = $ok -and [Bloodterm.Resources]::UpdateResource($update, $groupType, 1, $language, $group.ToArray(), $group.Count)
 if (-not ($ok -and [Bloodterm.Resources]::EndUpdateResource($update, $false))) { throw "Could not add the icon." }
 
-# A running bloodterm keeps its file open. Windows allows renaming it, so open shells survive an update.
+# A running program keeps its file open. Windows allows renaming it, so open shells survive an update.
 Get-ChildItem $InstallDir -Filter "*.old-*" | Remove-Item -Force -ErrorAction SilentlyContinue
-if (Test-Path -LiteralPath $target) {
-    Rename-Item -LiteralPath $target "bloodterm.old-$([guid]::NewGuid().ToString('N')).exe"
+function Move-Aside($path) {
+    if (Test-Path -LiteralPath $path) {
+        Rename-Item -LiteralPath $path "$([IO.Path]::GetFileNameWithoutExtension($path)).old-$([guid]::NewGuid().ToString('N')).exe"
+    }
 }
+Move-Aside $target
 Rename-Item -LiteralPath $new "bloodterm.exe"
+$bmux = Join-Path (Split-Path (Resolve-Path -LiteralPath $Exe).ProviderPath) "bmux.exe"
+if (Test-Path -LiteralPath $bmux) {
+    Move-Aside (Join-Path $InstallDir "bmux.exe")
+    Copy-Item -LiteralPath $bmux $InstallDir
+}
 
 # Adds Microsoft's newer console, which runs the shells. Without it bloodterm uses the one built into Windows.
 $consoleVersion = "1.25.261218001"
@@ -148,4 +157,4 @@ if (-not $SkipPath) {
 }
 
 "Installed $target"
-"Open Bloodterm from the Start menu, or run bloodterm in a new terminal."
+"Open Bloodterm from the Start menu, or run bloodterm or bmux in a new terminal."

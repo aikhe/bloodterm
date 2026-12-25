@@ -835,6 +835,10 @@ namespace BloodtermBench {
                 return string.Format("--config-file \"{0}\" start --always-new-process --cwd \"{1}\" -- {2}",
                     Path.ChangeExtension(configPath, ".lua"), workDir, cmd ?? @"C:\Windows\System32\cmd.exe");
             }
+            if (Path.GetFileNameWithoutExtension(exePath).Equals("noctty", StringComparison.OrdinalIgnoreCase)) {
+                string dir = string.Format("\"--working-directory={0}\"", workDir);
+                return cmd == null ? dir : dir + " -e " + cmd;
+            }
             string args = string.Format("--config \"{0}\" --cols 100 --rows 30 --dir \"{1}\"", configPath, workDir);
             return cmd == null ? args : args + string.Format(" --cmd \"{0}\"", cmd);
         }
@@ -1400,7 +1404,7 @@ namespace BloodtermBench {
             var res = new TypingResult();
             var env = new Dictionary<string, string> {
                 { "SHELL", @"C:\Windows\System32\cmd.exe" },
-                { "PROMPT", "BENCH$G " }
+                { "PROMPT", "BENCH_TYPING$G " }
             };
 
             // Part A: Idle typing latency in single pane
@@ -1493,7 +1497,7 @@ namespace BloodtermBench {
                         res.Error = "Could not verify foreground focus on launched terminal (loaded); aborted";
                         return res;
                     }
-                    Thread.Sleep(350);
+                    Thread.Sleep(1500);
 
                     // Split right (Ctrl+Shift+O on Windows default keymap) to open a focused interactive shell
                     // in the right pane while the left pane keeps flooding output.

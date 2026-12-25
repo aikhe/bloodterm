@@ -17,6 +17,20 @@ Early development, tested on Windows 10 so far. The app started from Blood's own
 
 On the test PC, typed characters appear about 37% sooner than in bterm, and 41% sooner while another pane prints a lot of output. [All results, with WezTerm, and how they are measured](bench/README.md).
 
+## bmux
+
+A tmux for Windows, in the same repo. It runs in any terminal and keeps your shells going after you close it.
+
+```powershell
+bmux              # open your last session, or start one here
+bmux pick         # pick a session or a Git project
+bmux --help       # everything else, including commands for scripts and agents
+```
+
+`Ctrl+B` starts every shortcut: `s` picks a project, `c` opens a tab, `"` and `%` split, `d` leaves, `?` lists the rest. [More about bmux](docs/bmux.md).
+
+Opening bmux sessions in Bloodterm's own tabs and splits is still to come.
+
 ## Planned
 
 - Branches and saved sessions in the project switcher.
@@ -31,7 +45,7 @@ Needs Blood 0.0.23, Clang 16 or newer, and the Visual Studio C++ build tools.
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 ```
 
-This builds bloodterm (about 5 minutes the first time), adds it to the Start menu, and adds a `bloodterm` command to new terminals. Run it again to update.
+This builds bloodterm (about 5 minutes the first time), adds it to the Start menu, and adds the `bloodterm` and `bmux` commands to new terminals. Run it again to update.
 
 It also downloads Microsoft's newer console (about 2 MB), so shells behave the same on every Windows version. Without it, bloodterm uses the console built into Windows.
 
