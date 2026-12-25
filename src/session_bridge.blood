@@ -853,21 +853,6 @@ priv fn bt_mx_state_has_pane(st: session.MxSessionState, pane_id: u64) -> bool {
     false
 }
 
-priv fn bt_mx_state_has_split(st: session.MxSessionState, split_id: u64) -> bool {
-    let ti: u64 = 0u64
-    while ti < st.tabs.len() {
-        let ni: u64 = 0u64
-        while ni < st.tabs[ti].nodes.len() {
-            if st.tabs[ti].nodes[ni] is .Split { id, .. } && id.raw == split_id {
-                return true
-            }
-            ni += 1u64
-        }
-        ti += 1u64
-    }
-    false
-}
-
 priv fn bt_mx_tab_first_leaf(nodes: [session.LyNode], root: u64) -> Option<session.PaneId> {
     if nodes.len() == 0u64 || root >= nodes.len() {
         return .None
@@ -913,7 +898,6 @@ priv fn bt_mx_tab_leaf_count(nodes: [session.LyNode]) -> u64 {
 /// workspace and pane IDs. Surviving panes keep their `PaneState`, scrollback, selection, and search.
 priv struct BtMxReconcilePlan {
     ws: session.LyWorkspace,
-    kept_pane_ids: Vec<u64>,
     added_panes: Vec<session.MxPaneInfo>,
     updated_panes: Vec<session.MxPaneInfo>,
     removed_pane_ids: Vec<u64>,
@@ -921,7 +905,7 @@ priv struct BtMxReconcilePlan {
 
 /// Reconciles `state` into a `LyWorkspace` keyed by the host's exact `tab_id`, `split_id`, and
 /// `pane_id` values, preserving `unread`/`mru_seq` on surviving tabs and partitioning panes into
-/// kept, added, updated, and removed lists.
+/// added, updated, and removed lists.
 priv fn bt_mx_reconcile_session_state(
     cur_ws: session.LyWorkspace,
     existing_pane_ids: [u64],
@@ -1036,7 +1020,6 @@ priv fn bt_mx_reconcile_session_state(
         tabs[eff_active].unread = false
     }
 
-    let kept_pane_ids: Vec<u64> = Vec.new<u64>()
     let added_panes: Vec<session.MxPaneInfo> = Vec.new<session.MxPaneInfo>()
     let updated_panes: Vec<session.MxPaneInfo> = Vec.new<session.MxPaneInfo>()
     let removed_pane_ids: Vec<u64> = Vec.new<u64>()
@@ -1056,9 +1039,7 @@ priv fn bt_mx_reconcile_session_state(
         let ei: u64 = 0u64
         while ei < existing_pane_ids.len() {
             let pid: u64 = existing_pane_ids[ei]
-            if bt_mx_state_has_pane(state, pid) {
-                kept_pane_ids.push(pid)
-            } else {
+            if !bt_mx_state_has_pane(state, pid) {
                 removed_pane_ids.push(pid)
             }
             ei += 1u64
@@ -1084,19 +1065,18 @@ priv fn bt_mx_reconcile_session_state(
             next_split: max_split,
             next_seq,
         },
-        kept_pane_ids,
         added_panes,
         updated_panes,
         removed_pane_ids,
     }
 }
 
-/// Kind of in-flight v2 session mutation tracked per window for `Conflict` / `SpawnFailed` recovery.
+/// Edit sent to the host and not answered yet. Edits name stable ids, so quick ones never conflict.
 @derive(Eq, Show)
 priv enum BtMxPendingOpKind {
     NewTab { folder: str, allow_cwd_fallback: bool },
     SplitPane { target_pane_id: u64, dir: session.SplitDir, ratio: f32, folder: str, allow_cwd_fallback: bool },
-    LayoutOp(session.MxLayoutOp),
+    Layout,
 }
 
 /// In-flight v2 request owned by one Bloodterm window.
@@ -1104,98 +1084,30 @@ priv enum BtMxPendingOpKind {
 priv struct BtMxPendingOp {
     request_id: u64,
     kind: BtMxPendingOpKind,
-    retried: bool,
 }
 
-/// Action taken when the host answers a v2 request with `Failed { code: .Conflict }`.
-@derive(Eq, Show)
-priv enum BtMxConflictAction {
-    Drop,
-    ResyncAndDrop,
-    RetryWithRev { expected_rev: u64, kind: BtMxPendingOpKind },
-}
-
-priv fn bt_mx_clone_pending_kind(kind: BtMxPendingOpKind) -> BtMxPendingOpKind {
-    match kind {
-        .NewTab { folder, allow_cwd_fallback } => .NewTab { folder: folder.clone(), allow_cwd_fallback },
-        .SplitPane { target_pane_id, dir, ratio, folder, allow_cwd_fallback } => .SplitPane {
-            target_pane_id,
-            dir,
-            ratio,
-            folder: folder.clone(),
-            allow_cwd_fallback,
-        },
-        .LayoutOp(op) => .LayoutOp(op.clone()),
-    }
-}
-
-/// Decides how to handle a `Conflict` failure given the latest pushed `SessionState`.
-/// Never leaves a ghost pane; retries non-ambiguous structural/resize edits once if their target
-/// still exists in the latest state, otherwise resyncs the window to the host's pushed state.
-priv fn bt_mx_resolve_conflict(
-    op: BtMxPendingOp,
-    latest_state: Option<session.MxSessionState>,
-) -> BtMxConflictAction {
-    let .Some(st) = latest_state else {
-        return .Drop
-    }
-    if op.retried {
-        return .ResyncAndDrop
-    }
-    match op.kind {
-        .NewTab { .. } => .RetryWithRev {
-            expected_rev: st.revision,
-            kind: bt_mx_clone_pending_kind(op.kind),
-        },
-        .SplitPane { target_pane_id, .. } => {
-            if bt_mx_state_has_pane(st, target_pane_id) {
-                .RetryWithRev {
-                    expected_rev: st.revision,
-                    kind: bt_mx_clone_pending_kind(op.kind),
-                }
-            } else {
-                .ResyncAndDrop
-            }
-        },
-        .LayoutOp(.ResizeSplit { split_id, .. }) => {
-            if bt_mx_state_has_split(st, split_id) {
-                .RetryWithRev {
-                    expected_rev: st.revision,
-                    kind: bt_mx_clone_pending_kind(op.kind),
-                }
-            } else {
-                .ResyncAndDrop
-            }
-        },
-        .LayoutOp(_) => .ResyncAndDrop,
-    }
-}
-
-/// Action taken when `SessionDetached { session_id, reason }` arrives from the v2 host.
-@derive(Copy, Eq, Show)
-priv enum BtMxDetachAction {
-    Ignore,
-    CloseWindow { win_id: u64 },
-}
-
-/// Resolves which window (if any) must close without killing host shells on `SessionDetached`.
-priv fn bt_mx_plan_detach(
-    win_sessions: [(u64, u64)],
-    detached_session_id: u64,
-    reason: session.SpDetachReason,
-) -> BtMxDetachAction {
-    let _ = reason
-    if detached_session_id == 0u64 {
-        return .Ignore
-    }
-    let i: u64 = 0u64
-    while i < win_sessions.len() {
-        if win_sessions[i].1 == detached_session_id {
-            return .CloseWindow { win_id: win_sessions[i].0 }
+/// Whether `state` only trails edits this window has already applied: some are still unanswered and
+/// it holds the same panes. Showing it would undo them until the next state arrives.
+priv fn bt_mx_is_behind(
+    pending: [BtMxPendingOp],
+    existing_pane_ids: [u64],
+    state: session.MxSessionState,
+) -> bool {
+    let editing: bool = false
+    for op in pending {
+        if op.kind is .Layout {
+            editing = true
         }
-        i += 1u64
     }
-    .Ignore
+    if !editing || existing_pane_ids.len() != state.panes.len() {
+        return false
+    }
+    for pid in existing_pane_ids {
+        if !bt_mx_state_has_pane(state, pid) {
+            return false
+        }
+    }
+    true
 }
 
 /// Action taken when switching a window to a session (via Ctrl+Shift+P or `SwitchRequested`).

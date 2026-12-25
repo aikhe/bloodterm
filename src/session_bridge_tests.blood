@@ -530,7 +530,6 @@ test "bt_mx_reconcile_session_state preserves existing pane on outside split and
     }
 
     let plan: BtMxReconcilePlan = bt_mx_reconcile_session_state(cur_ws, [10u64], pushed, false)
-    assert plan.kept_pane_ids == [10u64]
     assert plan.removed_pane_ids.len() == 0u64
     assert plan.updated_panes.len() == 1u64 && plan.updated_panes[0u64].pane_id == 10u64
     assert plan.added_panes.len() == 1u64 && plan.added_panes[0u64].pane_id == 11u64
@@ -614,7 +613,6 @@ test "bt_mx_reconcile_session_state handles outside kill of focused pane and pre
 
     let plan: BtMxReconcilePlan = bt_mx_reconcile_session_state(cur_ws, [10u64, 11u64, 12u64], pushed, false)
     assert plan.removed_pane_ids == [10u64]
-    assert plan.kept_pane_ids == [11u64, 12u64]
     assert plan.added_panes.len() == 0u64
     assert plan.ws.active == 0u64
     assert plan.ws.tabs[0u64].focused == session.PaneId { raw: 11u64 }
@@ -624,7 +622,7 @@ test "bt_mx_reconcile_session_state handles outside kill of focused pane and pre
     assert !plan.ws.tabs[0u64].unread
 }
 
-test "bt_mx_resolve_conflict retries safe edits once and drops stale targets without ghost panes" {
+test "bt_mx_is_behind holds back older layouts only while layout edits are unanswered" {
     let pushed: session.MxSessionState = session.MxSessionState {
         request_id: 0u64,
         session_id: 1u64,
@@ -632,80 +630,28 @@ test "bt_mx_resolve_conflict retries safe edits once and drops stale targets wit
         name: "default",
         folder: "",
         active_tab: 100u64,
-        tabs: [
-            session.MxTabState {
-                tab_id: 100u64,
-                title: .None,
-                focused_pane: 11u64,
-                zoomed_pane: .None,
-                root: 0u64,
-                nodes: [
-                    .Split { id: session.SplitId { raw: 50u64 }, dir: .Vertical, ratio: 0.5f32, first: 1u64, second: 2u64 },
-                    .Leaf { pane: session.PaneId { raw: 11u64 } },
-                    .Leaf { pane: session.PaneId { raw: 12u64 } },
-                ],
-            },
-        ],
+        tabs: [],
         panes: [
             sbt_mx_pane(11u64, "", "", .Running),
             sbt_mx_pane(12u64, "", "", .Running),
         ],
     }
-
-    // NewTab retries once with updated revision 9; already-retried drops.
-    let nt_op: BtMxPendingOp = BtMxPendingOp {
-        request_id: 1u64,
-        kind: .NewTab { folder: "C:\\a", allow_cwd_fallback: true },
-        retried: false,
-    }
-    assert bt_mx_resolve_conflict(nt_op, .Some(bt_mx_clone_session_state(pushed))) is .RetryWithRev { expected_rev: 9u64, .. }
-    let nt_retried: BtMxPendingOp = BtMxPendingOp { retried: true, ..nt_op }
-    assert bt_mx_resolve_conflict(nt_retried, .Some(bt_mx_clone_session_state(pushed))) == .ResyncAndDrop
-
-    // SplitPane retries when target pane still exists, drops when target pane was killed.
-    let sp_live: BtMxPendingOp = BtMxPendingOp {
+    let edit: Vec<BtMxPendingOp> = [BtMxPendingOp { request_id: 1u64, kind: .Layout }]
+    let new_tab: Vec<BtMxPendingOp> = [BtMxPendingOp {
         request_id: 2u64,
-        kind: .SplitPane { target_pane_id: 11u64, dir: .Horizontal, ratio: 0.5f32, folder: "", allow_cwd_fallback: true },
-        retried: false,
-    }
-    assert bt_mx_resolve_conflict(sp_live, .Some(bt_mx_clone_session_state(pushed))) is .RetryWithRev { expected_rev: 9u64, .. }
-    let sp_dead: BtMxPendingOp = BtMxPendingOp {
-        request_id: 3u64,
-        kind: .SplitPane { target_pane_id: 99u64, dir: .Horizontal, ratio: 0.5f32, folder: "", allow_cwd_fallback: true },
-        retried: false,
-    }
-    assert bt_mx_resolve_conflict(sp_dead, .Some(bt_mx_clone_session_state(pushed))) == .ResyncAndDrop
+        kind: .NewTab { folder: "", allow_cwd_fallback: true },
+    }]
+    let none: Vec<BtMxPendingOp> = []
+    let same: Vec<u64> = [12u64, 11u64]
+    let fewer: Vec<u64> = [11u64]
+    let other: Vec<u64> = [11u64, 13u64]
 
-    // ResizeSplit retries when split_id still exists, drops when split collapsed.
-    let rs_live: BtMxPendingOp = BtMxPendingOp {
-        request_id: 4u64,
-        kind: .LayoutOp(.ResizeSplit { split_id: 50u64, ratio: 0.65f32 }),
-        retried: false,
-    }
-    assert bt_mx_resolve_conflict(rs_live, .Some(bt_mx_clone_session_state(pushed))) is .RetryWithRev { expected_rev: 9u64, .. }
-    let rs_gone: BtMxPendingOp = BtMxPendingOp {
-        request_id: 5u64,
-        kind: .LayoutOp(.ResizeSplit { split_id: 77u64, ratio: 0.65f32 }),
-        retried: false,
-    }
-    assert bt_mx_resolve_conflict(rs_gone, .Some(bt_mx_clone_session_state(pushed))) == .ResyncAndDrop
-
-    // Optimistic focus/zoom conflicts resync to host state and drop.
-    let foc_op: BtMxPendingOp = BtMxPendingOp {
-        request_id: 6u64,
-        kind: .LayoutOp(.FocusPane { pane_id: 12u64 }),
-        retried: false,
-    }
-    assert bt_mx_resolve_conflict(foc_op, .Some(bt_mx_clone_session_state(pushed))) == .ResyncAndDrop
-}
-
-test "bt_mx_plan_detach closes only the window owning the taken-over or closed session" {
-    let wins: Vec<(u64, u64)> = [(1u64, 7u64), (2u64, 9u64)]
-    assert bt_mx_plan_detach(wins.view_of(), 7u64, .TakenOver) == .CloseWindow { win_id: 1u64 }
-    assert bt_mx_plan_detach(wins.view_of(), 9u64, .Closed) == .CloseWindow { win_id: 2u64 }
-    // Stale detach after switching away is ignored.
-    assert bt_mx_plan_detach(wins.view_of(), 42u64, .TakenOver) == .Ignore
-    assert bt_mx_plan_detach(wins.view_of(), 0u64, .Closed) == .Ignore
+    assert bt_mx_is_behind(edit.view_of(), same.view_of(), pushed)
+    assert !bt_mx_is_behind(none.view_of(), same.view_of(), pushed)
+    assert !bt_mx_is_behind(new_tab.view_of(), same.view_of(), pushed)
+    // A pane that came or went is always shown at once.
+    assert !bt_mx_is_behind(edit.view_of(), fewer.view_of(), pushed)
+    assert !bt_mx_is_behind(edit.view_of(), other.view_of(), pushed)
 }
 
 test "bt_mx_plan_switch opens palette on 0, focuses existing window, or switches in place" {
