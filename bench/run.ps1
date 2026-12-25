@@ -199,6 +199,37 @@ return {
 '@
 Set-Content -LiteralPath ([System.IO.Path]::ChangeExtension($tmpConfig, ".lua")) -Value $wezContent -Encoding ASCII
 
+# The same settings for Windows Terminal. Only a portable copy keeps them away from the real ones.
+$wtContent = @'
+{
+  "defaultProfile": "{b3c1f0de-0000-4000-8000-000000000001}",
+  "initialCols": 100,
+  "initialRows": 30,
+  "alwaysShowTabs": false,
+  "showTabsInTitlebar": false,
+  "compatibility.reloadEnvironmentVariables": false,
+  "disabledProfileSources": ["Windows.Terminal.Wsl", "Windows.Terminal.Azure", "Windows.Terminal.PowershellCore", "Windows.Terminal.SSH", "Windows.Terminal.VisualStudio"],
+  "profiles": {
+    "defaults": { "historySize": 10000 },
+    "list": [
+      { "guid": "{b3c1f0de-0000-4000-8000-000000000001}", "name": "bench", "commandline": "C:\\Windows\\System32\\cmd.exe" }
+    ]
+  },
+  "actions": [
+    { "command": { "action": "splitPane", "split": "right" }, "keys": "ctrl+shift+o" }
+  ]
+}
+'@
+foreach ($exe in @($Baseline, $Candidate)) {
+    if ([System.IO.Path]::GetFileName($exe) -ne "WindowsTerminal.exe") { continue }
+    $wtDir = Split-Path -Parent $exe
+    if (-not (Test-Path -LiteralPath (Join-Path $wtDir ".portable"))) {
+        throw "Use the portable Windows Terminal: unpack its .zip release and add an empty file named .portable beside WindowsTerminal.exe."
+    }
+    New-Item -ItemType Directory -Path (Join-Path $wtDir "settings") -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $wtDir "settings\settings.json") -Value $wtContent -Encoding ASCII
+}
+
 $helperExe = Join-Path $tmpDir "BenchHelper.exe"
 $corpusPath = Join-Path $tmpDir "corpus.bin"
 $corpusInfo = $null

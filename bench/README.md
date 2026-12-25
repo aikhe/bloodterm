@@ -4,21 +4,22 @@ Interleaved A/B (and A/A) benchmark gate comparing two terminal executables on W
 
 ## Results
 
-December 26, 2026, on an Intel i5-3470 with an AMD Radeon R7 200, Windows 10 (19045) and a 60 Hz screen. Middle value of 6 runs, 18 for Bloodterm. Lower is better. All are optimized builds.
+December 26, 2026, on an Intel i5-3470 with an AMD Radeon R7 200, Windows 10 (19045) and a 60 Hz screen. Middle value of 6 runs, 24 for Bloodterm. Lower is better. All are optimized builds.
 
-| | Bloodterm (`9820eff`) | bterm (Blood 0.0.23) | Noctty (1.4.102) | WezTerm (20260729) |
-| --- | --- | --- | --- | --- |
-| Startup, until the prompt shows | 164 ms | 365 ms | 308 ms | 521 ms |
-| Typing, middle key | 19 ms | 31 ms | 26 ms | 44 ms |
-| Typing beside a busy pane, middle key | 33 ms | 58 ms | 29 ms | 44 ms |
-| 20 MB of output | 0.56 s | 16.4 s | 0.46 s | 1.94 s |
-| Private memory, idle | 74 MB | 78 MB | 91 MB | 172 MB |
-| Private memory after the output | 84 MB | 87 MB | 107 MB | 227 MB |
+| | Bloodterm (`9820eff`, `e3e6788`) | Windows Terminal (1.25.3551) | Noctty (1.4.102) | WezTerm (20260729) | bterm (Blood 0.0.23) |
+| --- | --- | --- | --- | --- | --- |
+| Startup, until the prompt shows | 166 ms | 265 ms | 308 ms | 521 ms | 365 ms |
+| Typing, middle key | 19 ms | 13 ms | 26 ms | 44 ms | 31 ms |
+| Typing beside a busy pane, middle key | 33 ms | 13 ms | 29 ms | 44 ms | 58 ms |
+| 20 MB of output | 0.56 s | 0.41 s | 0.46 s | 1.94 s | 16.40 s |
+| Private memory, idle | 74 MB | 23 MB | 91 MB | 172 MB | 78 MB |
+| Private memory after the output | 84 MB | 31 MB | 107 MB | 227 MB | 87 MB |
 
+- Windows Terminal shows typed characters soonest, most of all beside a busy pane, and uses the least memory. Bloodterm starts faster.
 - Noctty is a Windows terminal built on Ghostty's engine. It is faster than Bloodterm at printing output and at typing beside a busy pane.
 - The output gap to bterm comes from the console, not the terminal. bterm uses the one built into Windows 10. The others ship a newer one, and Bloodterm without it is as slow as bterm.
 - Startup is the least steady number. bterm ranged from 225 to 409 ms after a slow first start.
-- WezTerm and Noctty run with their default renderer and font, and the same window size, shell and scrollback.
+- The others run with their default renderer and font, and the same window size, shell and scrollback. Windows Terminal is the portable build with a steady cursor.
 
 ## Usage
 
@@ -31,6 +32,9 @@ December 26, 2026, on an Intel i5-3470 with an AMD Radeon R7 200, Windows 10 (19
 
 # WezTerm works too: pass wezterm-gui.exe, not wezterm.exe
 .\bench\run.ps1 -Baseline "C:\Program Files\WezTerm\wezterm-gui.exe" -Candidate .\build\bloodterm.exe
+
+# Windows Terminal: the .zip release, unpacked, with an empty file named .portable beside the exe
+.\bench\run.ps1 -Baseline C:\path\to\terminal-1.25\WindowsTerminal.exe -Candidate .\build\bloodterm.exe
 
 # A/A noise calibration (same executable for both)
 .\bench\run.ps1 -Baseline C:\path\to\bterm.exe -Candidate C:\path\to\bterm.exe -Runs 5

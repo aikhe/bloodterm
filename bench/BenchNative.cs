@@ -839,8 +839,20 @@ namespace BloodtermBench {
                 string dir = string.Format("\"--working-directory={0}\"", workDir);
                 return cmd == null ? dir : dir + " -e " + cmd;
             }
+            if (Path.GetFileNameWithoutExtension(exePath).Equals("WindowsTerminal", StringComparison.OrdinalIgnoreCase)) {
+                return string.Format("--size 100,30 -d \"{0}\" {1}", workDir, cmd ?? @"C:\Windows\System32\cmd.exe");
+            }
             string args = string.Format("--config \"{0}\" --cols 100 --rows 30 --dir \"{1}\"", configPath, workDir);
             return cmd == null ? args : args + string.Format(" --cmd \"{0}\"", cmd);
+        }
+
+        /// <summary>
+        /// Windows Terminal has no setting for a steady cursor, and a blink would count as a typed
+        /// character. Its prompt asks for a steady block instead.
+        /// </summary>
+        private static string PromptFor(string exePath, string prompt) {
+            bool blinks = Path.GetFileNameWithoutExtension(exePath).Equals("WindowsTerminal", StringComparison.OrdinalIgnoreCase);
+            return blinks ? "$E[2 q" + prompt : prompt;
         }
 
         private static double QpcToMs(long deltaQpc) {
@@ -1054,7 +1066,7 @@ namespace BloodtermBench {
             var res = new StartupResult();
             var env = new Dictionary<string, string> {
                 { "SHELL", @"C:\Windows\System32\cmd.exe" },
-                { "PROMPT", "BENCH_PROMPT_READY_0123456789$G " }
+                { "PROMPT", PromptFor(exePath, "BENCH_PROMPT_READY_0123456789$G ") }
             };
             string args = LaunchArgs(exePath, configPath, workDir, null);
 
@@ -1092,7 +1104,7 @@ namespace BloodtermBench {
             var res = new MemoryResult();
             var env = new Dictionary<string, string> {
                 { "SHELL", @"C:\Windows\System32\cmd.exe" },
-                { "PROMPT", "BENCH_PROMPT_READY_0123456789$G " }
+                { "PROMPT", PromptFor(exePath, "BENCH_PROMPT_READY_0123456789$G ") }
             };
             string args = LaunchArgs(exePath, configPath, workDir, null);
 
@@ -1404,7 +1416,7 @@ namespace BloodtermBench {
             var res = new TypingResult();
             var env = new Dictionary<string, string> {
                 { "SHELL", @"C:\Windows\System32\cmd.exe" },
-                { "PROMPT", "BENCH_TYPING$G " }
+                { "PROMPT", PromptFor(exePath, "BENCH_TYPING$G ") }
             };
 
             // Part A: Idle typing latency in single pane
