@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 
 namespace BloodtermBench {
@@ -401,6 +402,22 @@ namespace BloodtermBench {
             return mem;
         }
 
+        /// <summary>
+        /// Bloodterm keeps shells in a background host that cannot leave this job, so the host is
+        /// started first, inside the job.
+        /// </summary>
+        private static void StartSessionHost(IntPtr job, string exePath, string pipeName, string workDir) {
+            var host = Process.Start(new ProcessStartInfo(exePath, "--session-host --session-pipe " + pipeName) {
+                UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = workDir
+            });
+            if (!Win32.AssignProcessToJobObject(job, host.Handle)) throw new InvalidOperationException("The session host could not join the job.");
+            var ready = Stopwatch.StartNew();
+            while (!File.Exists(pipeName)) {
+                if (host.HasExited || ready.ElapsedMilliseconds > 5000) throw new InvalidOperationException("The session host did not start.");
+                Thread.Sleep(5);
+            }
+        }
+
         public static ManagedTerminal Launch(string exePath, string arguments, string workDir, Dictionary<string, string> envOverrides) {
             IntPtr job = Win32.CreateJobObjectW(IntPtr.Zero, null);
             if (job == IntPtr.Zero) throw new InvalidOperationException("CreateJobObjectW failed: " + Marshal.GetLastWin32Error());
@@ -412,6 +429,8 @@ namespace BloodtermBench {
                 throw new InvalidOperationException("SetInformationJobObject failed: " + Marshal.GetLastWin32Error());
             }
 
+            Match pipe = Regex.Match(arguments, @"--session-pipe (\S+)");
+            if (pipe.Success) StartSessionHost(job, exePath, pipe.Groups[1].Value, workDir);
             var si = new Win32.STARTUPINFO();
             si.cb = (uint)Marshal.SizeOf(si);
             var cmdLine = new StringBuilder("\"" + exePath + "\" " + arguments);
@@ -843,6 +862,9 @@ namespace BloodtermBench {
                 return string.Format("--size 100,30 -d \"{0}\" {1}", workDir, cmd ?? @"C:\Windows\System32\cmd.exe");
             }
             string args = string.Format("--config \"{0}\" --cols 100 --rows 30 --dir \"{1}\"", configPath, workDir);
+            if (Path.GetFileNameWithoutExtension(exePath).Equals("bloodterm", StringComparison.OrdinalIgnoreCase)) {
+                args += @" --session-pipe \\.\pipe\bt-bench-" + Guid.NewGuid().ToString("N");
+            }
             return cmd == null ? args : args + string.Format(" --cmd \"{0}\"", cmd);
         }
 
