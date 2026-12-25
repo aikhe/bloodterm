@@ -848,13 +848,14 @@ priv fn sc_outbound_queue_flush_before_close(
     }
 }
 
-/// Spawns a detached `--session-host` executable (optionally with `--session-pipe <pipe_name>`).
-priv fn sc_try_spawn_host_pipe(exe_path: str, pipe_name: str, pass_pipe_arg: bool) -> bool needs { pipe.Sys } {
-    if exe_path.is_empty() {
+/// Spawns a detached host executable with `host_flag` (e.g. `--session-host` or `--mux-host`)
+/// and optionally `--session-pipe <pipe_name>`.
+priv fn sc_try_spawn_host_flag(exe_path: str, host_flag: str, pipe_name: str, pass_pipe_arg: bool) -> bool needs { pipe.Sys } {
+    if exe_path.is_empty() || host_flag.is_empty() {
         return false
     }
     let args: Vec<str> = Vec.with_capacity<str>(3u64)
-    args.push("--session-host")
+    args.push(host_flag.clone())
     if pass_pipe_arg {
         args.push("--session-pipe")
         args.push(pipe_name.clone())
@@ -865,6 +866,11 @@ priv fn sc_try_spawn_host_pipe(exe_path: str, pipe_name: str, pass_pipe_arg: boo
     } catch {
         _ => false,
     }
+}
+
+/// Spawns a detached `--session-host` executable (optionally with `--session-pipe <pipe_name>`).
+priv fn sc_try_spawn_host_pipe(exe_path: str, pipe_name: str, pass_pipe_arg: bool) -> bool needs { pipe.Sys } {
+    sc_try_spawn_host_flag(exe_path, "--session-host", pipe_name, pass_pipe_arg)
 }
 
 priv struct ScWorkerState {

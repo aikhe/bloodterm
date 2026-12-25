@@ -179,6 +179,7 @@ priv fn cfg_clone(cfg: BtConfig) -> BtConfig {
         shell_integration: cfg.shell_integration,
         confirm_close: cfg.confirm_close,
         persist_sessions: cfg.persist_sessions,
+        bmux_sessions: cfg.bmux_sessions,
         window_columns: cfg.window_columns,
         window_rows: cfg.window_rows,
         window_maximized: cfg.window_maximized,

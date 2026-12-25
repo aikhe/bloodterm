@@ -446,3 +446,406 @@ test "sc e2e side effects suppressed during Snapshot and fire normally on first 
         assert txt.contains("SNAP_OK") && txt.contains("LIVE_OK")
     }
 }
+
+priv fn sbt_mx_pane(id: u64, title: str, cwd: str, state: session.SpSessionState) -> session.MxPaneInfo {
+    session.MxPaneInfo {
+        pane_id: id,
+        cwd: cwd.clone(),
+        title: title.clone(),
+        size: session.SpTermSize { rows: 30u16, cols: 100u16 },
+        state,
+        exit_acked: false,
+        password_hidden: false,
+        last_output_ns: 0u64,
+        cmd_seq: 0u64,
+    }
+}
+
+priv fn sbt_mx_summary(
+    sid: u64,
+    name: str,
+    attached: bool,
+    in_window: bool,
+    last_active_ns: u64,
+) -> session.MxSessionSummary {
+    session.MxSessionSummary {
+        session_id: sid,
+        name: name.clone(),
+        folder: "",
+        tab_count: 1u32,
+        pane_count: 1u32,
+        attached,
+        attached_kind: if attached { .Some(.Gui) } else { .None },
+        in_window,
+        last_active_ns,
+    }
+}
+
+test "bt_mx_reconcile_session_state preserves existing pane on outside split and fits split rects" {
+    let tab0: session.LyTab = session.LyTab {
+        id: session.TabId { raw: 100u64 },
+        root: 0u64,
+        nodes: [.Leaf { pane: session.PaneId { raw: 10u64 } }],
+        focused: session.PaneId { raw: 10u64 },
+        zoomed: .None,
+        title: .None,
+        unread: false,
+        mru_seq: 5u64,
+    }
+    let cur_ws: session.LyWorkspace = session.LyWorkspace {
+        tabs: [tab0],
+        active: 0u64,
+        next_pane: 11u64,
+        next_tab: 101u64,
+        next_split: 1u64,
+        next_seq: 6u64,
+    }
+
+    // Outside `bmux split` splits pane 10 vertically into 10 and 11 with split_id 50.
+    let pushed: session.MxSessionState = session.MxSessionState {
+        request_id: 0u64,
+        session_id: 1u64,
+        revision: 2u64,
+        name: "default",
+        folder: "C:\\work",
+        active_tab: 100u64,
+        tabs: [
+            session.MxTabState {
+                tab_id: 100u64,
+                title: .Some("main"),
+                focused_pane: 11u64,
+                zoomed_pane: .None,
+                root: 0u64,
+                nodes: [
+                    .Split { id: session.SplitId { raw: 50u64 }, dir: .Vertical, ratio: 0.5f32, first: 1u64, second: 2u64 },
+                    .Leaf { pane: session.PaneId { raw: 10u64 } },
+                    .Leaf { pane: session.PaneId { raw: 11u64 } },
+                ],
+            },
+        ],
+        panes: [
+            sbt_mx_pane(10u64, "shell-1", "C:\\work", .Running),
+            sbt_mx_pane(11u64, "shell-2", "C:\\work", .Running),
+        ],
+    }
+
+    let plan: BtMxReconcilePlan = bt_mx_reconcile_session_state(cur_ws, [10u64], pushed, false)
+    assert plan.kept_pane_ids == [10u64]
+    assert plan.removed_pane_ids.len() == 0u64
+    assert plan.updated_panes.len() == 1u64 && plan.updated_panes[0u64].pane_id == 10u64
+    assert plan.added_panes.len() == 1u64 && plan.added_panes[0u64].pane_id == 11u64
+    assert plan.ws.tabs.len() == 1u64
+    assert session.ly_tab_raw(plan.ws.tabs[0u64].id) == 100u64
+    assert plan.ws.tabs[0u64].title == .Some("main")
+    assert plan.ws.tabs[0u64].focused == session.PaneId { raw: 11u64 }
+    let bounds: session.LyRect = session.LyRect { x: 0.0f32, y: 0.0f32, w: 800.0f32, h: 600.0f32 }
+    let geom: session.LyLayoutResult = session.ly_compute_rects(plan.ws, bounds, 2.0f32)
+    assert geom.panes.len() == 2u64
+    assert geom.dividers.len() == 1u64
+    assert geom.dividers[0u64].split == session.SplitId { raw: 50u64 }
+    assert geom.panes[0u64].rect.h < 305.0f32 && geom.panes[1u64].rect.h < 305.0f32
+}
+
+test "bt_mx_reconcile_session_state handles outside kill of focused pane and preserves survivor" {
+    let tab0: session.LyTab = session.LyTab {
+        id: session.TabId { raw: 100u64 },
+        root: 0u64,
+        nodes: [
+            .Split { id: session.SplitId { raw: 50u64 }, dir: .Horizontal, ratio: 0.4f32, first: 1u64, second: 2u64 },
+            .Leaf { pane: session.PaneId { raw: 10u64 } },
+            .Leaf { pane: session.PaneId { raw: 11u64 } },
+        ],
+        focused: session.PaneId { raw: 10u64 },
+        zoomed: .Some(session.PaneId { raw: 10u64 }),
+        title: .None,
+        unread: false,
+        mru_seq: 5u64,
+    }
+    let tab1: session.LyTab = session.LyTab {
+        id: session.TabId { raw: 101u64 },
+        root: 0u64,
+        nodes: [.Leaf { pane: session.PaneId { raw: 12u64 } }],
+        focused: session.PaneId { raw: 12u64 },
+        zoomed: .None,
+        title: .Some("bg"),
+        unread: true,
+        mru_seq: 2u64,
+    }
+    let cur_ws: session.LyWorkspace = session.LyWorkspace {
+        tabs: [tab0, tab1],
+        active: 0u64,
+        next_pane: 13u64,
+        next_tab: 102u64,
+        next_split: 51u64,
+        next_seq: 6u64,
+    }
+
+    // Outside `bmux kill -t 10` removes the focused (and zoomed) pane 10; tab 100 collapses to 11.
+    let pushed: session.MxSessionState = session.MxSessionState {
+        request_id: 0u64,
+        session_id: 1u64,
+        revision: 3u64,
+        name: "default",
+        folder: "",
+        active_tab: 100u64,
+        tabs: [
+            session.MxTabState {
+                tab_id: 100u64,
+                title: .None,
+                focused_pane: 11u64,
+                zoomed_pane: .None,
+                root: 0u64,
+                nodes: [.Leaf { pane: session.PaneId { raw: 11u64 } }],
+            },
+            session.MxTabState {
+                tab_id: 101u64,
+                title: .Some("bg"),
+                focused_pane: 12u64,
+                zoomed_pane: .None,
+                root: 0u64,
+                nodes: [.Leaf { pane: session.PaneId { raw: 12u64 } }],
+            },
+        ],
+        panes: [
+            sbt_mx_pane(11u64, "survivor", "C:\\b", .Running),
+            sbt_mx_pane(12u64, "bg-shell", "C:\\c", .Running),
+        ],
+    }
+
+    let plan: BtMxReconcilePlan = bt_mx_reconcile_session_state(cur_ws, [10u64, 11u64, 12u64], pushed, false)
+    assert plan.removed_pane_ids == [10u64]
+    assert plan.kept_pane_ids == [11u64, 12u64]
+    assert plan.added_panes.len() == 0u64
+    assert plan.ws.active == 0u64
+    assert plan.ws.tabs[0u64].focused == session.PaneId { raw: 11u64 }
+    assert plan.ws.tabs[0u64].zoomed is .None
+    // Background tab keeps its unread indicator across reconciliation.
+    assert plan.ws.tabs[1u64].unread
+    assert !plan.ws.tabs[0u64].unread
+}
+
+test "bt_mx_resolve_conflict retries safe edits once and drops stale targets without ghost panes" {
+    let pushed: session.MxSessionState = session.MxSessionState {
+        request_id: 0u64,
+        session_id: 1u64,
+        revision: 9u64,
+        name: "default",
+        folder: "",
+        active_tab: 100u64,
+        tabs: [
+            session.MxTabState {
+                tab_id: 100u64,
+                title: .None,
+                focused_pane: 11u64,
+                zoomed_pane: .None,
+                root: 0u64,
+                nodes: [
+                    .Split { id: session.SplitId { raw: 50u64 }, dir: .Vertical, ratio: 0.5f32, first: 1u64, second: 2u64 },
+                    .Leaf { pane: session.PaneId { raw: 11u64 } },
+                    .Leaf { pane: session.PaneId { raw: 12u64 } },
+                ],
+            },
+        ],
+        panes: [
+            sbt_mx_pane(11u64, "", "", .Running),
+            sbt_mx_pane(12u64, "", "", .Running),
+        ],
+    }
+
+    // NewTab retries once with updated revision 9; already-retried drops.
+    let nt_op: BtMxPendingOp = BtMxPendingOp {
+        request_id: 1u64,
+        kind: .NewTab { folder: "C:\\a", allow_cwd_fallback: true },
+        retried: false,
+    }
+    assert bt_mx_resolve_conflict(nt_op, .Some(bt_mx_clone_session_state(pushed))) is .RetryWithRev { expected_rev: 9u64, .. }
+    let nt_retried: BtMxPendingOp = BtMxPendingOp { retried: true, ..nt_op }
+    assert bt_mx_resolve_conflict(nt_retried, .Some(bt_mx_clone_session_state(pushed))) == .ResyncAndDrop
+
+    // SplitPane retries when target pane still exists, drops when target pane was killed.
+    let sp_live: BtMxPendingOp = BtMxPendingOp {
+        request_id: 2u64,
+        kind: .SplitPane { target_pane_id: 11u64, dir: .Horizontal, ratio: 0.5f32, folder: "", allow_cwd_fallback: true },
+        retried: false,
+    }
+    assert bt_mx_resolve_conflict(sp_live, .Some(bt_mx_clone_session_state(pushed))) is .RetryWithRev { expected_rev: 9u64, .. }
+    let sp_dead: BtMxPendingOp = BtMxPendingOp {
+        request_id: 3u64,
+        kind: .SplitPane { target_pane_id: 99u64, dir: .Horizontal, ratio: 0.5f32, folder: "", allow_cwd_fallback: true },
+        retried: false,
+    }
+    assert bt_mx_resolve_conflict(sp_dead, .Some(bt_mx_clone_session_state(pushed))) == .ResyncAndDrop
+
+    // ResizeSplit retries when split_id still exists, drops when split collapsed.
+    let rs_live: BtMxPendingOp = BtMxPendingOp {
+        request_id: 4u64,
+        kind: .LayoutOp(.ResizeSplit { split_id: 50u64, ratio: 0.65f32 }),
+        retried: false,
+    }
+    assert bt_mx_resolve_conflict(rs_live, .Some(bt_mx_clone_session_state(pushed))) is .RetryWithRev { expected_rev: 9u64, .. }
+    let rs_gone: BtMxPendingOp = BtMxPendingOp {
+        request_id: 5u64,
+        kind: .LayoutOp(.ResizeSplit { split_id: 77u64, ratio: 0.65f32 }),
+        retried: false,
+    }
+    assert bt_mx_resolve_conflict(rs_gone, .Some(bt_mx_clone_session_state(pushed))) == .ResyncAndDrop
+
+    // Optimistic focus/zoom conflicts resync to host state and drop.
+    let foc_op: BtMxPendingOp = BtMxPendingOp {
+        request_id: 6u64,
+        kind: .LayoutOp(.FocusPane { pane_id: 12u64 }),
+        retried: false,
+    }
+    assert bt_mx_resolve_conflict(foc_op, .Some(bt_mx_clone_session_state(pushed))) == .ResyncAndDrop
+}
+
+test "bt_mx_plan_detach closes only the window owning the taken-over or closed session" {
+    let wins: Vec<(u64, u64)> = [(1u64, 7u64), (2u64, 9u64)]
+    assert bt_mx_plan_detach(wins.view_of(), 7u64, .TakenOver) == .CloseWindow { win_id: 1u64 }
+    assert bt_mx_plan_detach(wins.view_of(), 9u64, .Closed) == .CloseWindow { win_id: 2u64 }
+    // Stale detach after switching away is ignored.
+    assert bt_mx_plan_detach(wins.view_of(), 42u64, .TakenOver) == .Ignore
+    assert bt_mx_plan_detach(wins.view_of(), 0u64, .Closed) == .Ignore
+}
+
+test "bt_mx_plan_switch opens palette on 0, focuses existing window, or switches in place" {
+    let wins: Vec<(u64, u64)> = [(1u64, 7u64), (2u64, 9u64)]
+    assert bt_mx_plan_switch(wins.view_of(), 1u64, 0u64) == .OpenPalette { win_id: 1u64 }
+    assert bt_mx_plan_switch(wins.view_of(), 1u64, 7u64) == .AlreadyShown
+    assert bt_mx_plan_switch(wins.view_of(), 1u64, 9u64) == .FocusWindow { win_id: 2u64 }
+    assert bt_mx_plan_switch(wins.view_of(), 1u64, 15u64) == .SwitchWindow {
+        win_id: 1u64,
+        detach_session_id: 7u64,
+        attach_session_id: 15u64,
+    }
+}
+
+test "bt_mx_plan_startup_restore selects unattached in_window sessions and focuses most recent" {
+    let sessions: Vec<session.MxSessionSummary> = [
+        sbt_mx_summary(1u64, "attached", true, true, 900u64),
+        sbt_mx_summary(2u64, "hidden", false, false, 800u64),
+        sbt_mx_summary(3u64, "win-older", false, true, 100u64),
+        sbt_mx_summary(4u64, "win-newest", false, true, 500u64),
+        sbt_mx_summary(5u64, "win-mid", false, true, 300u64),
+    ]
+    let plan: BtMxStartupPlan = bt_mx_plan_startup_restore(sessions.view_of())
+    assert plan.restore_session_ids == [3u64, 4u64, 5u64]
+    assert plan.active_idx == 1u64
+}
+
+test "bmux_sessions config key is hidden by default and round-trips when enabled" {
+    let def: BtConfig = cfg_default()
+    assert !def.bmux_sessions
+    assert cfg_field_scope("bmux_sessions") == .NextLaunch
+    assert !cfg_render_toml(def).contains("bmux_sessions")
+
+    let .Ok(load) = cfg_parse_toml("bmux_sessions = true\n") else { assert false; return }
+    assert load.warnings.len() == 0u64
+    assert load.config.bmux_sessions
+    let rendered: str = cfg_render_toml(load.config)
+    assert rendered.contains("bmux_sessions = true\n")
+    let .Ok(again) = cfg_parse_toml(rendered) else { assert false; return }
+    assert again.warnings.len() == 0u64 && again.config.bmux_sessions
+
+    let parsed_args: DmArgs = dm_parse_args(["--mux-host", "--session-pipe", "\\\\.\\pipe\\test"])
+    assert parsed_args.error is .None
+    assert parsed_args.mux_host
+    assert !parsed_args.session_host
+    assert parsed_args.session_pipe == .Some("\\\\.\\pipe\\test")
+}
+
+test "bt_mx_search_entries_from_items orders tabs, other sessions, projects, and commands" {
+    let (ws, _) = session.ly_workspace_new()
+    let _ = session.ly_new_tab(mut ws)
+    let _ = session.ly_rename_tab(mut ws, 0u64, .Some("first-tab"))
+    let _ = session.ly_rename_tab(mut ws, 1u64, .Some("second-tab"))
+    let km: BtKeymap = km_default(.Other)
+    let cfg: BtConfig = cfg_default()
+    let m: BtWinModel = BtWinModel {
+        win_id: 1u64,
+        is_quick: false,
+        is_focused: true,
+        win_w: 800.0f32,
+        win_h: 600.0f32,
+        top_inset: 0.0f32,
+        ws,
+        panes: Vec.new<BtPaneEntry>(),
+        cfg: cfg_clone(cfg),
+        theme: bt_blood_theme(),
+        is_dark: true,
+        home: "C:\\Users\\test",
+        platform: .Other,
+        overlay: .None,
+        palette_entries: Vec.new<BtPaletteEntry>(),
+        palette_filtered: Vec.new<u64>(),
+        config_error: "",
+        config_warn_count: 0u64,
+        config_path: "",
+        has_ghostty: false,
+        toast: "",
+        bell_flash: false,
+        native_title: "Bloodterm",
+        dirty: false,
+        pending_msgs: Vec.new<BtMsg>(),
+    }
+    let items: Vec<session.SessionizerItem> = [
+        session.SessionizerItem {
+            kind: .Session,
+            session_id: 10u64,
+            name: "current-sess",
+            folder: "C:\\cur",
+            branch: "",
+            tab_count: 2u32,
+            pane_count: 2u32,
+            attached: true,
+            attached_kind: .Some(.Gui),
+            in_window: true,
+            last_active_ns: 200u64,
+        },
+        session.SessionizerItem {
+            kind: .Session,
+            session_id: 20u64,
+            name: "other-sess",
+            folder: "C:\\other",
+            branch: "",
+            tab_count: 1u32,
+            pane_count: 3u32,
+            attached: false,
+            attached_kind: .None,
+            in_window: false,
+            last_active_ns: 100u64,
+        },
+        session.SessionizerItem {
+            kind: .Project,
+            session_id: 0u64,
+            name: "myrepo",
+            folder: "C:\\code\\myrepo",
+            branch: "main",
+            tab_count: 0u32,
+            pane_count: 0u32,
+            attached: false,
+            attached_kind: .None,
+            in_window: false,
+            last_active_ns: 0u64,
+        },
+    ]
+    let entries: Vec<BtPaletteEntry> = bt_mx_search_entries_from_items(m, 10u64, items.view_of(), km)
+    assert entries.len() >= 4u64
+    // 0: other tab in current window (tab 0 since tab 1 is active)
+    assert entries[0u64].place is .Tab(_)
+    assert entries[0u64].title == "first-tab"
+    // 1: other open session (current session 10 omitted)
+    assert entries[1u64].place == .Session(20u64)
+    assert entries[1u64].title == "other-sess"
+    // 2: unopen Git project -> BtPlace.Project when persist_sessions = true
+    assert entries[2u64].place == .Project { name: "myrepo", folder: "C:\\code\\myrepo" }
+    assert entries[2u64].title == "myrepo"
+    assert entries[2u64].category == "main"
+    // 3+: commands
+    assert entries[3u64].place == .None
+
+    // With persist_sessions = false, picking a project falls back to BtPlace.Folder.
+    m.cfg.persist_sessions = false
+    let entries_np: Vec<BtPaletteEntry> = bt_mx_search_entries_from_items(m, 10u64, items.view_of(), km)
+    assert entries_np[2u64].place == .Folder("C:\\code\\myrepo")
+}

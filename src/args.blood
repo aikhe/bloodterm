@@ -40,6 +40,7 @@ priv struct DmArgs {
     screenshot: Option<str>,
     headless_mode: DmHeadlessMode = .Terminal,
     session_host: bool = false,
+    mux_host: bool = false,
     session_pipe: Option<str> = .None,
     show_help: bool,
     show_version: bool = false,
@@ -109,6 +110,7 @@ priv fn dm_parse_args(words: Vec<str>) -> DmArgs {
     let screenshot: Option<str> = .None
     let headless_mode: DmHeadlessMode = .Terminal
     let session_host: bool = false
+    let mux_host: bool = false
     let session_pipe: Option<str> = .None
     let show_help: bool = false
     let show_version: bool = false
@@ -218,6 +220,9 @@ priv fn dm_parse_args(words: Vec<str>) -> DmArgs {
         } else if arg == "--session-host" {
             session_host = true
             i += 1u64
+        } else if arg == "--mux-host" {
+            mux_host = true
+            i += 1u64
         } else if arg == "--session-pipe" {
             if i + 1u64 >= n {
                 error = .Some("missing value for --session-pipe")
@@ -261,6 +266,7 @@ priv fn dm_parse_args(words: Vec<str>) -> DmArgs {
         screenshot,
         headless_mode,
         session_host,
+        mux_host,
         session_pipe,
         show_help,
         show_version,

@@ -31,8 +31,10 @@ pub enum MxRpcError {
 pub struct MxConnectConfig {
     pub pipe_name: str,
     pub client_kind: MxClientKind,
-    /// Program started with `--session-host` when no host is running. Empty never starts one.
+    /// Program started with `host_flag` when no host is running. Empty never starts one.
     pub exe_path: str = "",
+    /// CLI flag passed to `exe_path` to launch the v2 host (defaults to `--session-host`).
+    pub host_flag: str = "--session-host",
     /// With `0` a missing host fails at once instead of being waited for.
     pub connect_budget_ns: u64 = SC_DEFAULT_CONNECT_BUDGET_NS,
     pub hello_timeout_ns: u64 = SC_DEFAULT_HELLO_TIMEOUT_NS,
@@ -215,7 +217,7 @@ priv fn mx_open(
                 last_error = .Pipe(.NotFound)
                 if !spawned && !cfg.exe_path.is_empty() {
                     spawned = true
-                    if !sc_try_spawn_host_pipe(cfg.exe_path, cfg.pipe_name, true) {
+                    if !sc_try_spawn_host_flag(cfg.exe_path, cfg.host_flag, cfg.pipe_name, true) {
                         fail .Pipe(.NotFound)
                     }
                 }

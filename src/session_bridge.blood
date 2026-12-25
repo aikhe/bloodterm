@@ -746,3 +746,580 @@ priv fn sc_tab_pane_rects(tab: session.LyTab, bounds: session.LyRect, divider_px
     }
     panes
 }
+
+// ---------------------------------------------------------------------------
+// Shared v2 session bridge (reconcile, startup restore, conflict, detach, switch)
+// ---------------------------------------------------------------------------
+
+/// Startup restore plan computed from v2 `MxSessionSummary` entries.
+@derive(Eq, Show)
+priv struct BtMxStartupPlan {
+    restore_session_ids: Vec<u64>,
+    active_idx: u64,
+}
+
+/// Selects every unattached v2 session with `in_window` set, choosing the most recently active
+/// restored window as the initially focused one.
+priv fn bt_mx_plan_startup_restore(sessions: [session.MxSessionSummary]) -> BtMxStartupPlan {
+    let ids: Vec<u64> = Vec.new<u64>()
+    let active_idx: u64 = 0u64
+    let best_ns: u64 = 0u64
+    let i: u64 = 0u64
+    while i < sessions.len() {
+        let s: session.MxSessionSummary = sessions[i]
+        if !s.attached && s.in_window && s.session_id != 0u64 {
+            if ids.len() == 0u64 || s.last_active_ns > best_ns {
+                best_ns = s.last_active_ns
+                active_idx = ids.len()
+            }
+            ids.push(s.session_id)
+        }
+        i += 1u64
+    }
+    BtMxStartupPlan {
+        restore_session_ids: ids,
+        active_idx,
+    }
+}
+
+priv fn bt_mx_clone_pane_info(p: session.MxPaneInfo) -> session.MxPaneInfo {
+    session.MxPaneInfo {
+        pane_id: p.pane_id,
+        cwd: p.cwd.clone(),
+        title: p.title.clone(),
+        size: p.size,
+        state: p.state,
+        exit_acked: p.exit_acked,
+        password_hidden: p.password_hidden,
+        last_output_ns: p.last_output_ns,
+        cmd_seq: p.cmd_seq,
+    }
+}
+
+priv fn bt_mx_clone_tab_state(t: session.MxTabState) -> session.MxTabState {
+    let nodes: Vec<session.LyNode> = Vec.with_capacity<session.LyNode>(t.nodes.len())
+    let i: u64 = 0u64
+    while i < t.nodes.len() {
+        nodes.push(t.nodes[i])
+        i += 1u64
+    }
+    let title: Option<str> = match t.title {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    session.MxTabState {
+        tab_id: t.tab_id,
+        title,
+        focused_pane: t.focused_pane,
+        zoomed_pane: t.zoomed_pane,
+        root: t.root,
+        nodes,
+    }
+}
+
+priv fn bt_mx_clone_session_state(st: session.MxSessionState) -> session.MxSessionState {
+    let tabs: Vec<session.MxTabState> = Vec.with_capacity<session.MxTabState>(st.tabs.len())
+    let ti: u64 = 0u64
+    while ti < st.tabs.len() {
+        tabs.push(bt_mx_clone_tab_state(st.tabs[ti]))
+        ti += 1u64
+    }
+    let panes: Vec<session.MxPaneInfo> = Vec.with_capacity<session.MxPaneInfo>(st.panes.len())
+    let pi: u64 = 0u64
+    while pi < st.panes.len() {
+        panes.push(bt_mx_clone_pane_info(st.panes[pi]))
+        pi += 1u64
+    }
+    session.MxSessionState {
+        request_id: st.request_id,
+        session_id: st.session_id,
+        revision: st.revision,
+        name: st.name.clone(),
+        folder: st.folder.clone(),
+        active_tab: st.active_tab,
+        tabs,
+        panes,
+    }
+}
+
+priv fn bt_mx_state_has_pane(st: session.MxSessionState, pane_id: u64) -> bool {
+    let i: u64 = 0u64
+    while i < st.panes.len() {
+        if st.panes[i].pane_id == pane_id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn bt_mx_state_has_split(st: session.MxSessionState, split_id: u64) -> bool {
+    let ti: u64 = 0u64
+    while ti < st.tabs.len() {
+        let ni: u64 = 0u64
+        while ni < st.tabs[ti].nodes.len() {
+            if st.tabs[ti].nodes[ni] is .Split { id, .. } && id.raw == split_id {
+                return true
+            }
+            ni += 1u64
+        }
+        ti += 1u64
+    }
+    false
+}
+
+priv fn bt_mx_tab_first_leaf(nodes: [session.LyNode], root: u64) -> Option<session.PaneId> {
+    if nodes.len() == 0u64 || root >= nodes.len() {
+        return .None
+    }
+    let cur: u64 = root
+    let steps: u64 = 0u64
+    while cur < nodes.len() && steps <= nodes.len() {
+        match nodes[cur] {
+            .Leaf { pane } => return .Some(pane),
+            .Split { first, .. } => {
+                cur = first
+                steps += 1u64
+            },
+        }
+    }
+    .None
+}
+
+priv fn bt_mx_tab_has_leaf(nodes: [session.LyNode], target: session.PaneId) -> bool {
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        if nodes[i] is .Leaf { pane } && pane == target {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn bt_mx_tab_leaf_count(nodes: [session.LyNode]) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        if nodes[i] is .Leaf { .. } {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Pure result of reconciling a host `MxSessionState` against a Bloodterm window's existing
+/// workspace and pane IDs. Surviving panes keep their `PaneState`, scrollback, selection, and search.
+priv struct BtMxReconcilePlan {
+    ws: session.LyWorkspace,
+    kept_pane_ids: Vec<u64>,
+    added_panes: Vec<session.MxPaneInfo>,
+    updated_panes: Vec<session.MxPaneInfo>,
+    removed_pane_ids: Vec<u64>,
+}
+
+/// Reconciles `state` into a `LyWorkspace` keyed by the host's exact `tab_id`, `split_id`, and
+/// `pane_id` values, preserving `unread`/`mru_seq` on surviving tabs and partitioning panes into
+/// kept, added, updated, and removed lists.
+priv fn bt_mx_reconcile_session_state(
+    cur_ws: session.LyWorkspace,
+    existing_pane_ids: [u64],
+    state: session.MxSessionState,
+    replace_all: bool,
+) -> BtMxReconcilePlan {
+    let max_pane: u64 = cur_ws.next_pane
+    let max_tab: u64 = cur_ws.next_tab
+    let max_split: u64 = cur_ws.next_split
+    let next_seq: u64 = cur_ws.next_seq
+
+    let tabs: Vec<session.LyTab> = Vec.with_capacity<session.LyTab>(state.tabs.len())
+    let active_idx: u64 = 0u64
+    let found_active: bool = false
+
+    let ti: u64 = 0u64
+    while ti < state.tabs.len() {
+        let src: session.MxTabState = state.tabs[ti]
+        let nodes: Vec<session.LyNode> = Vec.with_capacity<session.LyNode>(src.nodes.len())
+        let ni: u64 = 0u64
+        while ni < src.nodes.len() {
+            let n: session.LyNode = src.nodes[ni]
+            match n {
+                .Leaf { pane } => {
+                    if pane.raw >= max_pane {
+                        max_pane = pane.raw + 1u64
+                    }
+                },
+                .Split { id, .. } => {
+                    if id.raw >= max_split {
+                        max_split = id.raw + 1u64
+                    }
+                },
+            }
+            nodes.push(n)
+            ni += 1u64
+        }
+        if src.tab_id >= max_tab {
+            max_tab = src.tab_id + 1u64
+        }
+        let fallback_leaf: session.PaneId = bt_mx_tab_first_leaf(nodes.view_of(), src.root)
+            ?? session.PaneId { raw: src.focused_pane }
+        let want_focus: session.PaneId = session.PaneId { raw: src.focused_pane }
+        let focused: session.PaneId = if bt_mx_tab_has_leaf(nodes.view_of(), want_focus) {
+            want_focus
+        } else {
+            fallback_leaf
+        }
+        let leaf_count: u64 = bt_mx_tab_leaf_count(nodes.view_of())
+        let zoomed: Option<session.PaneId> = match src.zoomed_pane {
+            .Some(zraw) => {
+                let zp: session.PaneId = session.PaneId { raw: zraw }
+                if leaf_count > 1u64 && bt_mx_tab_has_leaf(nodes.view_of(), zp) {
+                    .Some(zp)
+                } else {
+                    .None
+                }
+            },
+            .None => .None,
+        }
+        let prev_unread: bool = false
+        let prev_seq: u64 = next_seq
+        let had_prev: bool = false
+        if !replace_all {
+            let oi: u64 = 0u64
+            while oi < cur_ws.tabs.len() {
+                if session.ly_tab_raw(cur_ws.tabs[oi].id) == src.tab_id {
+                    prev_unread = cur_ws.tabs[oi].unread
+                    prev_seq = cur_ws.tabs[oi].mru_seq
+                    had_prev = true
+                    break
+                }
+                oi += 1u64
+            }
+        }
+        if !had_prev {
+            next_seq += 1u64
+        }
+        let is_active: bool = src.tab_id == state.active_tab
+        if is_active {
+            active_idx = tabs.len()
+            found_active = true
+            prev_unread = false
+            next_seq += 1u64
+            prev_seq = next_seq
+        }
+        let title: Option<str> = match src.title {
+            .Some(t) => .Some(t.clone()),
+            .None => .None,
+        }
+        tabs.push(session.LyTab {
+            id: session.TabId { raw: src.tab_id },
+            root: src.root,
+            nodes,
+            focused,
+            zoomed,
+            title,
+            unread: prev_unread,
+            mru_seq: prev_seq,
+        })
+        ti += 1u64
+    }
+
+    let eff_active: u64 = if tabs.len() == 0u64 {
+        0u64
+    } else if found_active {
+        active_idx
+    } else {
+        0u64
+    }
+    if tabs.len() > 0u64 {
+        tabs[eff_active].unread = false
+    }
+
+    let kept_pane_ids: Vec<u64> = Vec.new<u64>()
+    let added_panes: Vec<session.MxPaneInfo> = Vec.new<session.MxPaneInfo>()
+    let updated_panes: Vec<session.MxPaneInfo> = Vec.new<session.MxPaneInfo>()
+    let removed_pane_ids: Vec<u64> = Vec.new<u64>()
+
+    if replace_all {
+        let ei: u64 = 0u64
+        while ei < existing_pane_ids.len() {
+            removed_pane_ids.push(existing_pane_ids[ei])
+            ei += 1u64
+        }
+        let pi: u64 = 0u64
+        while pi < state.panes.len() {
+            added_panes.push(bt_mx_clone_pane_info(state.panes[pi]))
+            pi += 1u64
+        }
+    } else {
+        let ei: u64 = 0u64
+        while ei < existing_pane_ids.len() {
+            let pid: u64 = existing_pane_ids[ei]
+            if bt_mx_state_has_pane(state, pid) {
+                kept_pane_ids.push(pid)
+            } else {
+                removed_pane_ids.push(pid)
+            }
+            ei += 1u64
+        }
+        let pi: u64 = 0u64
+        while pi < state.panes.len() {
+            let info: session.MxPaneInfo = state.panes[pi]
+            if sc_u64_contains(existing_pane_ids, info.pane_id) {
+                updated_panes.push(bt_mx_clone_pane_info(info))
+            } else {
+                added_panes.push(bt_mx_clone_pane_info(info))
+            }
+            pi += 1u64
+        }
+    }
+
+    BtMxReconcilePlan {
+        ws: session.LyWorkspace {
+            tabs,
+            active: eff_active,
+            next_pane: max_pane,
+            next_tab: max_tab,
+            next_split: max_split,
+            next_seq,
+        },
+        kept_pane_ids,
+        added_panes,
+        updated_panes,
+        removed_pane_ids,
+    }
+}
+
+/// Kind of in-flight v2 session mutation tracked per window for `Conflict` / `SpawnFailed` recovery.
+@derive(Eq, Show)
+priv enum BtMxPendingOpKind {
+    NewTab { folder: str, allow_cwd_fallback: bool },
+    SplitPane { target_pane_id: u64, dir: session.SplitDir, ratio: f32, folder: str, allow_cwd_fallback: bool },
+    LayoutOp(session.MxLayoutOp),
+}
+
+/// In-flight v2 request owned by one Bloodterm window.
+@derive(Eq, Show)
+priv struct BtMxPendingOp {
+    request_id: u64,
+    kind: BtMxPendingOpKind,
+    retried: bool,
+}
+
+/// Action taken when the host answers a v2 request with `Failed { code: .Conflict }`.
+@derive(Eq, Show)
+priv enum BtMxConflictAction {
+    Drop,
+    ResyncAndDrop,
+    RetryWithRev { expected_rev: u64, kind: BtMxPendingOpKind },
+}
+
+priv fn bt_mx_clone_pending_kind(kind: BtMxPendingOpKind) -> BtMxPendingOpKind {
+    match kind {
+        .NewTab { folder, allow_cwd_fallback } => .NewTab { folder: folder.clone(), allow_cwd_fallback },
+        .SplitPane { target_pane_id, dir, ratio, folder, allow_cwd_fallback } => .SplitPane {
+            target_pane_id,
+            dir,
+            ratio,
+            folder: folder.clone(),
+            allow_cwd_fallback,
+        },
+        .LayoutOp(op) => .LayoutOp(op.clone()),
+    }
+}
+
+/// Decides how to handle a `Conflict` failure given the latest pushed `SessionState`.
+/// Never leaves a ghost pane; retries non-ambiguous structural/resize edits once if their target
+/// still exists in the latest state, otherwise resyncs the window to the host's pushed state.
+priv fn bt_mx_resolve_conflict(
+    op: BtMxPendingOp,
+    latest_state: Option<session.MxSessionState>,
+) -> BtMxConflictAction {
+    let .Some(st) = latest_state else {
+        return .Drop
+    }
+    if op.retried {
+        return .ResyncAndDrop
+    }
+    match op.kind {
+        .NewTab { .. } => .RetryWithRev {
+            expected_rev: st.revision,
+            kind: bt_mx_clone_pending_kind(op.kind),
+        },
+        .SplitPane { target_pane_id, .. } => {
+            if bt_mx_state_has_pane(st, target_pane_id) {
+                .RetryWithRev {
+                    expected_rev: st.revision,
+                    kind: bt_mx_clone_pending_kind(op.kind),
+                }
+            } else {
+                .ResyncAndDrop
+            }
+        },
+        .LayoutOp(.ResizeSplit { split_id, .. }) => {
+            if bt_mx_state_has_split(st, split_id) {
+                .RetryWithRev {
+                    expected_rev: st.revision,
+                    kind: bt_mx_clone_pending_kind(op.kind),
+                }
+            } else {
+                .ResyncAndDrop
+            }
+        },
+        .LayoutOp(_) => .ResyncAndDrop,
+    }
+}
+
+/// Action taken when `SessionDetached { session_id, reason }` arrives from the v2 host.
+@derive(Copy, Eq, Show)
+priv enum BtMxDetachAction {
+    Ignore,
+    CloseWindow { win_id: u64 },
+}
+
+/// Resolves which window (if any) must close without killing host shells on `SessionDetached`.
+priv fn bt_mx_plan_detach(
+    win_sessions: [(u64, u64)],
+    detached_session_id: u64,
+    reason: session.SpDetachReason,
+) -> BtMxDetachAction {
+    let _ = reason
+    if detached_session_id == 0u64 {
+        return .Ignore
+    }
+    let i: u64 = 0u64
+    while i < win_sessions.len() {
+        if win_sessions[i].1 == detached_session_id {
+            return .CloseWindow { win_id: win_sessions[i].0 }
+        }
+        i += 1u64
+    }
+    .Ignore
+}
+
+/// Action taken when switching a window to a session (via Ctrl+Shift+P or `SwitchRequested`).
+@derive(Copy, Eq, Show)
+priv enum BtMxSwitchAction {
+    OpenPalette { win_id: u64 },
+    AlreadyShown,
+    FocusWindow { win_id: u64 },
+    SwitchWindow { win_id: u64, detach_session_id: u64, attach_session_id: u64 },
+}
+
+/// Resolves a session switch request across all open `(win_id, session_id)` windows.
+/// `target_session_id == 0` opens Ctrl+Shift+P; a session already shown in another window focuses
+/// that window instead of displacing it.
+priv fn bt_mx_plan_switch(
+    win_sessions: [(u64, u64)],
+    from_win_id: u64,
+    target_session_id: u64,
+) -> BtMxSwitchAction {
+    if target_session_id == 0u64 {
+        return .OpenPalette { win_id: from_win_id }
+    }
+    let from_sid: u64 = 0u64
+    let i: u64 = 0u64
+    while i < win_sessions.len() {
+        let (wid, sid): (u64, u64) = win_sessions[i]
+        if wid == from_win_id {
+            from_sid = sid
+        }
+        if sid == target_session_id {
+            return if wid == from_win_id {
+                .AlreadyShown
+            } else {
+                .FocusWindow { win_id: wid }
+            }
+        }
+        i += 1u64
+    }
+    .SwitchWindow {
+        win_id: from_win_id,
+        detach_session_id: from_sid,
+        attach_session_id: target_session_id,
+    }
+}
+
+/// Formats `Ctrl+Shift+P` entries in v2 mode: (1) other tabs in the current window, (2) other
+/// open sessions, (3) unopen Git projects, (4) commands.
+priv fn bt_mx_search_entries_from_items(
+    m: BtWinModel,
+    current_session_id: u64,
+    items: [session.SessionizerItem],
+    km: BtKeymap,
+) -> Vec<BtPaletteEntry> {
+    let out: Vec<BtPaletteEntry> = Vec.new<BtPaletteEntry>()
+    for i in 0u64..m.ws.tabs.len() {
+        if i != m.ws.active || bt_shows_settings(m) {
+            let cwd: str = match bt_find_pane_idx(m.panes.view_of(), m.ws.tabs[i].focused) {
+                .Some(pi) => m.panes[pi].cwd.clone(),
+                .None => "",
+            }
+            let title: str = bt_tab_label(m, m.ws.tabs[i], i)
+            let folder: str = session.short_cwd(cwd, m.home)
+            out.push(BtPaletteEntry {
+                category: if m.ws.tabs[i].unread { "New output" } else if folder == title { "Open" } else { folder },
+                title,
+                shortcut: "",
+                action: .Unbound,
+                place: .Tab(session.ly_tab_raw(m.ws.tabs[i].id)),
+            })
+        }
+    }
+    let si: u64 = 0u64
+    while si < items.len() {
+        let item: session.SessionizerItem = items[si]
+        match item.kind {
+            .Session => {
+                if item.session_id != 0u64 && item.session_id != current_session_id {
+                    let short_dir: str = session.short_cwd(item.folder, m.home)
+                    let counts: str = if item.tab_count == 1u32 && item.pane_count == 1u32 {
+                        "1 pane"
+                    } else if item.tab_count == 1u32 {
+                        "${item.pane_count} panes"
+                    } else {
+                        "${item.tab_count} tabs, ${item.pane_count} panes"
+                    }
+                    let cat: str = if !short_dir.is_empty() && short_dir != item.name {
+                        "${short_dir} · ${counts}"
+                    } else {
+                        counts
+                    }
+                    out.push(BtPaletteEntry {
+                        title: item.name.clone(),
+                        category: cat,
+                        shortcut: "",
+                        action: .Unbound,
+                        place: .Session(item.session_id),
+                    })
+                }
+            },
+            .Project => {
+                let short_dir: str = session.short_cwd(item.folder, m.home)
+                let cat: str = if !item.branch.is_empty() {
+                    item.branch.clone()
+                } else {
+                    short_dir
+                }
+                let place: BtPlace = if m.cfg.persist_sessions {
+                    .Project { name: item.name.clone(), folder: item.folder.clone() }
+                } else {
+                    .Folder(item.folder.clone())
+                }
+                out.push(BtPaletteEntry {
+                    title: item.name.clone(),
+                    category: cat,
+                    shortcut: "",
+                    action: .Unbound,
+                    place,
+                })
+            },
+        }
+        si += 1u64
+    }
+    for entry in km_palette_entries_for(m.platform, km) {
+        out.push(entry.clone())
+    }
+    out
+}

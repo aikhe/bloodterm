@@ -194,7 +194,7 @@ Every step keeps `bloodterm` building and passing `blood check` and `blood test`
 | 3 (done) | Host-owned sessions, tabs and splits in `mux_store.blood`, `layout.blood`; reading text; `build_sessionizer_items` | 2 | Tree edits, conflicts, plain read |
 | 4 (done) | v2 host and client beside v1 (`mux_host.blood`, `mux_client.blood`), on their own pipe | - | Real shells, no window; reconnect; send, read, results, waits |
 | 5 (done) | `bmux` commands, tabs, splits, picker, and config file in `apps/bmux/` | 6 | `blood test apps/bmux/`; ConPTY end-to-end & latency checks; a full day of use in WezTerm |
-| 6 | Bloodterm on v2 (`src/session_bridge.blood`, `src/main.blood`) behind a hidden setting, off by default | 5 | All tests with the setting on and off; typing latency check |
+| 6 (done) | Bloodterm on v2 (`src/session_bridge.blood`, `src/main.blood`) behind hidden `bmux_sessions = true` in `config.toml` (default `false`) | 5 | All tests with the setting on and off; `scripts/check-shared-sessions.py` |
 | 7 | v2 on by default, v1 files removed | - | Session started in WezTerm opens in Bloodterm with its splits, and back |
 | 8 | Run SSH checklist (§9) on Windows | — | Document verified results in `docs/bmux.md` |
 

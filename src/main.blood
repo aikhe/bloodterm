@@ -385,6 +385,7 @@ priv fn bt_follow_notif_clicks(mut app: BtApp, mux: view BtMux, now_ns: u64) nee
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     if session.ly_focus_pane(mut app.wins[wi].model.ws, session.PaneId { raw }) {
         app.layout_dirty = true
+        bt_mx_send_focus_pane(mut app, win_id)
         bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
     }
     desktop.Host.activate_window(app.wins[wi].model.frame)
@@ -1872,6 +1873,26 @@ priv struct BtInlineLocal {
     last_pw_check_ns: u64 = 0u64,
 }
 
+priv struct BtWinMux {
+    session_id: u64 = 0u64,
+    revision: u64 = 0u64,
+    session_name: str = "",
+    session_folder: str = "",
+    pending_create_req: u64 = 0u64,
+    pending_create_cwd: str = "",
+    pending_create_cmd: str = "",
+    pending_create_allow_cwd_fallback: bool = false,
+    pending_create_auto_restore: bool = true,
+    pending_create_name: Option<str> = .None,
+    pending_attach_req: u64 = 0u64,
+    switching_from_session_id: u64 = 0u64,
+    replacing_session: bool = false,
+    expecting_reattach_snapshots: bool = false,
+    has_state: bool = false,
+    last_host_state: Option<session.MxSessionState> = .None,
+    pending_ops: Vec<BtMxPendingOp> = [],
+}
+
 priv struct BtWin {
     sh: ui.Window,
     scene: ui.Scene<BtMsg>,
@@ -1920,6 +1941,7 @@ priv struct BtWin {
     last_present_ns: u64 = 0u64,
     echo_wait: BtEchoWait = BtEchoWait {},
     applied_frame: desktop.WindowFrame = desktop.WindowFrame {},
+    mx: BtWinMux = BtWinMux {},
 }
 
 priv struct BtApp {
@@ -1964,6 +1986,9 @@ priv struct BtApp {
     preserved_layout_windows: Vec<ScLayoutWindow> = [],
     session_env: Vec<session.SpEnvVar> = [],
     session_dir: str = "",
+    mx_session: Option<session.MxClientHandle> = .None,
+    mx_ready: bool = false,
+    mx_sessions: Vec<session.MxSessionSummary> = [],
 }
 
 /// Records the first natural exit code of the initial `--cmd` pane (ignoring interactive shells
@@ -2573,7 +2598,9 @@ priv fn bt_send_pty_bytes(
             return
         }
         app.pty_tx_seq += 1u64
-        if app.session is .Some(sc) {
+        if app.mx_session is .Some(mx) {
+            session.mx_push_cmd(mx, .Input { pane_id: sid, data: bytes.into_vec() })
+        } else if app.session is .Some(sc) {
             session.sc_push_cmd(sc, .Input { session_id: sid, data: bytes.into_vec() })
         }
         return
@@ -2600,7 +2627,9 @@ priv fn bt_resize_pty(
     }
     if bt_find_hosted_pane_by_mux(app.wins.view_of(), mux_id) is .Some((_, _, sid)) {
         if sid != 0u64 {
-            if app.session is .Some(sc) {
+            if app.mx_session is .Some(mx) {
+                session.mx_push_cmd(mx, .Resize { pane_id: sid, size: session.sc_term_size_from_grid(size, pixels) })
+            } else if app.session is .Some(sc) {
                 session.sc_push_cmd(sc, .Resize { session_id: sid, size: session.sc_term_size_from_grid(size, pixels) })
             }
         }
@@ -2742,11 +2771,13 @@ priv fn bt_refresh_palette_entries_win(
     mut win: BtWin,
     platform: ui.terminal.HostPlatform,
     km: BtKeymap,
+    mx_active: bool,
+    mx_sessions: [session.MxSessionSummary],
 ) needs { std.sys.Fs } {
     win.model.key_rows = sk_rows(km, platform)
     if win.model.overlay is BtOverlay.Palette { query, selected } {
         let q: str = query.clone()
-        win.model.palette_entries = bt_search_entries(win.model, km)
+        win.model.palette_entries = bt_search_entries_for_win(win, mx_active, mx_sessions, km)
         win.model.palette_filtered = km_filter_palette(win.model.palette_entries.view_of(), q)
         let shown: u64 = std.num.min(win.model.palette_filtered.len(), CH_PALETTE_MAX_ROWS)
         let next_sel: u64 = if shown == 0u64 { 0u64 } else if selected >= shown { shown - 1u64 } else { selected }
@@ -2758,9 +2789,10 @@ priv fn bt_refresh_palette_entries_win(
 }
 
 priv fn bt_refresh_palette_entries_all(mut app: BtApp) needs { std.sys.Fs } {
+    let mx_active: bool = app.mx_session is .Some(_)
     let i: u64 = 0u64
     while i < app.wins.len() {
-        bt_refresh_palette_entries_win(mut app.wins[i], app.platform, app.keymap)
+        bt_refresh_palette_entries_win(mut app.wins[i], app.platform, app.keymap, mx_active, app.mx_sessions.view_of())
         i += 1u64
     }
 }
@@ -3118,13 +3150,15 @@ priv fn bt_sync_window_layout(
                 app.wins[wi].model.panes[pi].state.dim_alpha = want_dim
                 app.wins[wi].model.panes[pi].state.dirty = true
             }
-            app.wins[wi].model.panes[pi].state.handle_input(
-                ui.terminal.PaneInput.Resize { width_pt: pr.rect.w, height_pt: pr.rect.h },
-                now_ns,
-                mut actions,
-            )
-            if immediate {
-                app.wins[wi].model.panes[pi].state.tick(now_ns.saturating_add(bt_RESIZE_FLUSH_NS), mut actions)
+            if !app.wins[wi].model.panes[pi].in_snapshot && !app.wins[wi].model.panes[pi].needs_resize_after_snapshot {
+                app.wins[wi].model.panes[pi].state.handle_input(
+                    ui.terminal.PaneInput.Resize { width_pt: pr.rect.w, height_pt: pr.rect.h },
+                    now_ns,
+                    mut actions,
+                )
+                if immediate {
+                    app.wins[wi].model.panes[pi].state.tick(now_ns.saturating_add(bt_RESIZE_FLUSH_NS), mut actions)
+                }
             }
             has_actions = actions.len() > 0u64
         }
@@ -3346,18 +3380,24 @@ priv fn bt_any_win_dragging(wins: [BtWin]) -> bool {
 }
 
 priv fn bt_sync_session_hosts(app: BtApp, exclude_win_id: u64) {
-    if app.session is .Some(sc) {
-        let handles: Vec<u64> = Vec.with_capacity<u64>(app.wins.len())
-        let i: u64 = 0u64
-        while i < app.wins.len() {
-            if app.wins[i].model.win_id != exclude_win_id {
-                let h: u64 = app.wins[i].sh.host_handle()
-                if h != 0u64 {
-                    handles.push(h)
-                }
+    if (app.session is .None) && (app.mx_session is .None) {
+        return
+    }
+    let handles: Vec<u64> = Vec.with_capacity<u64>(app.wins.len())
+    let i: u64 = 0u64
+    while i < app.wins.len() {
+        if app.wins[i].model.win_id != exclude_win_id {
+            let h: u64 = app.wins[i].sh.host_handle()
+            if h != 0u64 {
+                handles.push(h)
             }
-            i += 1u64
         }
+        i += 1u64
+    }
+    if app.mx_session is .Some(mx) {
+        session.mx_set_hosts(mx, handles.view_of())
+    }
+    if app.session is .Some(sc) {
         session.sc_set_hosts(sc, handles.view_of())
     }
 }
@@ -3625,6 +3665,27 @@ priv fn bt_spawn_pane(
         app.platform,
         app.is_headless,
     )
+    if app.cfg.persist_sessions && (app.mx_session is .Some(_)) && !app.is_demo {
+        let mux_id: u64 = app.next_mux_id
+        app.next_mux_id += 1u64
+        let auto_restore: bool = !app.wins[wi].model.is_quick && cmd.is_empty()
+        let req_name: Option<str> = if cwd.is_empty() { .Some("default") } else { .None }
+        app.wins[wi].model.panes.push(BtPaneEntry {
+            id: pane_id,
+            mux_id,
+            state: move state,
+            title: dm_DEFAULT_TITLE.clone(),
+            cwd: cwd.clone(),
+            running: true,
+            exited_banner: false,
+            exit_status: "",
+            is_remote: false,
+            notif_buf: Vec.new<DmNotifPending>(),
+            a11y_tracker: DmA11yTracker {},
+            is_hosted: true,
+        })
+        return bt_mx_enqueue_create_session(mut app, win_id, req_name, size, cwd, cmd, allow_cwd_fallback, auto_restore, now_ns)
+    }
     if app.cfg.persist_sessions && (app.session is .Some(_)) && !app.is_demo {
         let mux_id: u64 = app.next_mux_id
         app.next_mux_id += 1u64
@@ -3962,6 +4023,8 @@ priv fn bt_close_window_force(
     }
     bt_sync_mux_hosts(app, mux, win_id)
     bt_sync_session_hosts(app, win_id)
+    let mx_sid: u64 = app.wins[wi].mx.session_id
+    let mx_ack_pids: Vec<u64> = Vec.new<u64>()
     let removed_mux: Vec<u64> = Vec.new<u64>()
     let detach_sids: Vec<u64> = Vec.new<u64>()
     let close_sids: Vec<u64> = Vec.new<u64>()
@@ -3973,7 +4036,11 @@ priv fn bt_close_window_force(
             let i: u64 = 0u64
             while i < model.panes.len() {
                 if model.panes[i].is_hosted {
-                    if model.panes[i].pending_spawn_req != 0u64 {
+                    if mx_sid != 0u64 {
+                        if model.panes[i].session_id != 0u64 && model.panes[i].pending_ack_exit && !model.panes[i].exit_acked {
+                            mx_ack_pids.push(model.panes[i].session_id)
+                        }
+                    } else if model.panes[i].pending_spawn_req != 0u64 {
                         cancel_reqs.push(model.panes[i].pending_spawn_req)
                     } else if model.panes[i].session_id != 0u64 && !model.panes[i].exit_acked {
                         if model.panes[i].pending_ack_exit {
@@ -3994,6 +4061,20 @@ priv fn bt_close_window_force(
             sh.close()
         }
         .None => {}
+    }
+    if app.mx_session is .Some(mx) {
+        if mx_sid != 0u64 {
+            if close_hosted {
+                let req_id: u64 = session.sc_alloc_req_id()
+                session.mx_push_cmd(mx, .KillSession { request_id: req_id, session_id: mx_sid })
+            } else {
+                for pid in mx_ack_pids {
+                    session.mx_push_cmd(mx, .AckExit { pane_id: pid })
+                }
+                let req_id: u64 = session.sc_alloc_req_id()
+                session.mx_push_cmd(mx, .DetachSession { request_id: req_id, session_id: mx_sid, switching: false })
+            }
+        }
     }
     if app.session is .Some(sc) {
         for rid in cancel_reqs {
@@ -4030,6 +4111,22 @@ priv fn bt_close_pane_force(
     now_ns: u64,
 ) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if (app.mx_session is .Some(mx)) && app.wins[wi].mx.session_id != 0u64 {
+        if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane_id) is .Some(pi) {
+            let host_pid: u64 = app.wins[wi].model.panes[pi].session_id
+            if app.wins[wi].model.panes[pi].is_hosted && host_pid != 0u64 {
+                bt_clear_win_pointer_state(mut app.wins[wi])
+                if app.wins[wi].model.panes[pi].pending_ack_exit && !app.wins[wi].model.panes[pi].exit_acked {
+                    app.wins[wi].model.panes[pi].pending_ack_exit = false
+                    app.wins[wi].model.panes[pi].exit_acked = true
+                    session.mx_push_cmd(mx, .AckExit { pane_id: host_pid })
+                } else {
+                    bt_mx_send_layout_op(mut app, win_id, .ClosePane { pane_id: host_pid }, false)
+                }
+                return
+            }
+        }
+    }
     bt_clear_win_pointer_state(mut app.wins[wi])
     let removed: Option<BtPaneEntry> = if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane_id) is .Some(pi) {
         app.wins[wi].model.panes.try_remove(pi)
@@ -4086,6 +4183,12 @@ priv fn bt_close_tab_force(
     now_ns: u64,
 ) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if (app.mx_session is .Some(_)) && app.wins[wi].mx.session_id != 0u64 && tab_idx < app.wins[wi].model.ws.tabs.len() {
+        bt_clear_win_pointer_state(mut app.wins[wi])
+        let tab_id: u64 = session.ly_tab_raw(app.wins[wi].model.ws.tabs[tab_idx].id)
+        bt_mx_send_layout_op(mut app, win_id, .CloseTab { tab_id }, false)
+        return
+    }
     bt_clear_win_pointer_state(mut app.wins[wi])
     let pane_ids: Vec<session.PaneId> = session.ly_close_tab(mut app.wins[wi].model.ws, tab_idx)
     let mux_ids: Vec<u64> = Vec.new<u64>()
@@ -4148,6 +4251,10 @@ priv fn bt_close_all(mut app: BtApp, mux: view BtMux) needs { ui.WindowHost, pip
     if !session.sc_should_close_hosted_on_window_close(app.cfg.persist_sessions) && app.wins.len() > 0u64 {
         bt_flush_saved_layout(mut app, true)
         app.session_persist_layout = false
+    }
+    if app.mx_session is .Some(mx) {
+        let empty: Vec<u64> = Vec.new<u64>()
+        session.mx_set_hosts(mx, empty.view_of())
     }
     if app.session is .Some(sc) {
         let empty: Vec<u64> = Vec.new<u64>()
@@ -4609,30 +4716,53 @@ priv fn bt_find_parent_split(nodes: [session.LyNode], child_idx: u64) -> Option<
     .None
 }
 
-priv fn bt_nudge_split(mut ws: session.LyWorkspace, want_dir: session.SplitDir, delta: f32) -> bool {
+priv fn bt_nudge_split_info(mut ws: session.LyWorkspace, want_dir: session.SplitDir, delta: f32) -> Option<(session.SplitId, f32)> {
     if ws.tabs.len() == 0u64 || ws.active >= ws.tabs.len() {
-        return false
+        return .None
     }
     let active: u64 = ws.active
     let focused: session.PaneId = ws.tabs[active].focused
     let .Some(loc) = session.ly_find_pane_in_tab(ws.tabs[active], focused) else {
-        return false
+        return .None
     }
     let cur: u64 = loc.node_idx
     let steps: u64 = 0u64
     while steps < 64u64 {
         let .Some(parent_idx) = bt_find_parent_split(ws.tabs[active].nodes.view_of(), cur) else {
-            return false
+            return .None
         }
         if ws.tabs[active].nodes[parent_idx] is session.LyNode.Split { id, dir, ratio, .. } {
             if dir == want_dir {
-                return session.ly_resize_split(mut ws, id, ratio + delta)
+                let next_ratio: f32 = session.ly_clamp_ratio(ratio + delta)
+                if session.ly_resize_split(mut ws, id, next_ratio) {
+                    return .Some((id, next_ratio))
+                }
+                return .None
             }
         }
         cur = parent_idx
         steps += 1u64
     }
-    false
+    .None
+}
+
+priv fn bt_nudge_split(mut ws: session.LyWorkspace, want_dir: session.SplitDir, delta: f32) -> bool {
+    bt_nudge_split_info(mut ws, want_dir, delta) is .Some(_)
+}
+
+priv fn bt_find_split_ratio(ws: session.LyWorkspace, target: session.SplitId) -> Option<f32> {
+    if ws.tabs.len() == 0u64 || ws.active >= ws.tabs.len() {
+        return .None
+    }
+    let nodes: [session.LyNode] = ws.tabs[ws.active].nodes.view_of()
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        if nodes[i] is session.LyNode.Split { id, ratio, .. } && id == target {
+            return .Some(ratio)
+        }
+        i += 1u64
+    }
+    .None
 }
 
 priv fn bt_persist_field(
@@ -4849,16 +4979,47 @@ priv fn bt_search_entries(m: BtWinModel, km: BtKeymap) -> Vec<BtPaletteEntry> ne
     out
 }
 
-priv fn bt_open_palette(mut win: BtWin, km: BtKeymap) needs { ui.WindowHost, std.sys.Fs } {
-    if win.model.overlay is BtOverlay.Palette { .. } {
-        win.model.overlay = BtOverlay.None
-    } else {
-        bt_clear_win_pointer_state(mut win)
-        win.model.palette_entries = bt_search_entries(win.model, km)
-        win.model.palette_filtered = km_filter_palette(win.model.palette_entries.view_of(), "")
-        win.model.overlay = BtOverlay.Palette { query: "", selected: 0u64 }
+priv fn bt_search_entries_for_win(
+    win: BtWin,
+    mx_active: bool,
+    mx_sessions: [session.MxSessionSummary],
+    km: BtKeymap,
+) -> Vec<BtPaletteEntry> needs { std.sys.Fs } {
+    if !mx_active {
+        return bt_search_entries(win.model, km)
     }
+    let proj_dirs: Vec<str> = Vec.new<str>()
+    if !win.model.cfg.projects.trim().is_empty() {
+        proj_dirs.push(win.model.cfg.projects.clone())
+    }
+    let items: Vec<session.SessionizerItem> = session.build_sessionizer_items(mx_sessions, proj_dirs.view_of(), win.model.home)
+    bt_mx_search_entries_from_items(win.model, win.mx.session_id, items.view_of(), km)
+}
+
+priv fn bt_open_palette_for(
+    mut win: BtWin,
+    km: BtKeymap,
+    mx_active: bool,
+    mx_sessions: [session.MxSessionSummary],
+    toggle: bool,
+) needs { ui.WindowHost, std.sys.Fs } {
+    if win.model.overlay is BtOverlay.Palette { .. } {
+        if toggle {
+            win.model.overlay = BtOverlay.None
+            win.model.dirty = true
+        }
+        return
+    }
+    bt_clear_win_pointer_state(mut win)
+    win.model.palette_entries = bt_search_entries_for_win(win, mx_active, mx_sessions, km)
+    win.model.palette_filtered = km_filter_palette(win.model.palette_entries.view_of(), "")
+    win.model.overlay = BtOverlay.Palette { query: "", selected: 0u64 }
     win.model.dirty = true
+}
+
+priv fn bt_open_palette(mut win: BtWin, km: BtKeymap) needs { ui.WindowHost, std.sys.Fs } {
+    let empty: Vec<session.MxSessionSummary> = Vec.new<session.MxSessionSummary>()
+    bt_open_palette_for(mut win, km, false, empty.view_of(), true)
 }
 
 priv fn bt_open_settings(mut win: BtWin) needs { ui.WindowHost } {
@@ -4995,6 +5156,10 @@ priv fn bt_exec_new_tab(
     now_ns: u64,
 ) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if (app.mx_session is .Some(_)) && app.wins[wi].mx.session_id != 0u64 {
+        bt_mx_enqueue_new_tab(mut app, win_id, cwd, true, false, now_ns)
+        return
+    }
     let .Some(new_pane) = session.ly_new_tab(mut app.wins[wi].model.ws) else { return }
     let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
     let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless)
@@ -5018,6 +5183,12 @@ priv fn bt_exec_split(
 ) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     let cwd: str = bt_focused_cwd(app, win_id)
+    if (app.mx_session is .Some(_)) && app.wins[wi].mx.session_id != 0u64 {
+        if session.ly_active_pane(app.wins[wi].model.ws) is .Some(target_pid) {
+            bt_mx_enqueue_split(mut app, win_id, target_pid.raw, dir, 0.5f32, cwd, true, false, now_ns)
+        }
+        return
+    }
     let .Some(new_pane) = session.ly_split(mut app.wins[wi].model.ws, dir) else { return }
     let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
     let res: session.LyLayoutResult = session.ly_compute_rects(app.wins[wi].model.ws, bounds, app.cfg.split_width)
@@ -5107,6 +5278,7 @@ priv fn bt_exec_action(
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 if session.ly_cycle_tab(mut app.wins[wi].model.ws, 1i64) {
                     app.layout_dirty = true
+                    bt_mx_send_select_tab(mut app, win_id)
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                 }
             }
@@ -5115,6 +5287,7 @@ priv fn bt_exec_action(
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 if session.ly_cycle_tab(mut app.wins[wi].model.ws, -1i64) {
                     app.layout_dirty = true
+                    bt_mx_send_select_tab(mut app, win_id)
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                 }
             }
@@ -5131,6 +5304,7 @@ priv fn bt_exec_action(
                 }
                 if target < n && session.ly_select_tab(mut app.wins[wi].model.ws, target) {
                     app.layout_dirty = true
+                    bt_mx_send_select_tab(mut app, win_id)
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                 }
             }
@@ -5141,6 +5315,7 @@ priv fn bt_exec_action(
                 if cur > 0u64 && session.ly_move_tab(mut app.wins[wi].model.ws, cur, cur - 1u64) {
                     app.layout_dirty = true
                     app.wins[wi].model.dirty = true
+                    bt_mx_send_move_tab(mut app, win_id, cur - 1u64)
                 }
             }
         }
@@ -5150,6 +5325,7 @@ priv fn bt_exec_action(
                 if cur + 1u64 < app.wins[wi].model.ws.tabs.len() && session.ly_move_tab(mut app.wins[wi].model.ws, cur, cur + 1u64) {
                     app.layout_dirty = true
                     app.wins[wi].model.dirty = true
+                    bt_mx_send_move_tab(mut app, win_id, cur + 1u64)
                 }
             }
         }
@@ -5160,6 +5336,7 @@ priv fn bt_exec_action(
                 let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
                 if session.ly_focus_dir(mut app.wins[wi].model.ws, session.NavDir.Left, bounds) {
                     app.layout_dirty = true
+                    bt_mx_send_focus_pane(mut app, win_id)
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                 }
             }
@@ -5169,6 +5346,7 @@ priv fn bt_exec_action(
                 let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
                 if session.ly_focus_dir(mut app.wins[wi].model.ws, session.NavDir.Right, bounds) {
                     app.layout_dirty = true
+                    bt_mx_send_focus_pane(mut app, win_id)
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                 }
             }
@@ -5178,6 +5356,7 @@ priv fn bt_exec_action(
                 let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
                 if session.ly_focus_dir(mut app.wins[wi].model.ws, session.NavDir.Up, bounds) {
                     app.layout_dirty = true
+                    bt_mx_send_focus_pane(mut app, win_id)
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                 }
             }
@@ -5187,6 +5366,7 @@ priv fn bt_exec_action(
                 let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
                 if session.ly_focus_dir(mut app.wins[wi].model.ws, session.NavDir.Down, bounds) {
                     app.layout_dirty = true
+                    bt_mx_send_focus_pane(mut app, win_id)
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                 }
             }
@@ -5195,6 +5375,7 @@ priv fn bt_exec_action(
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 if session.ly_equalize(mut app.wins[wi].model.ws) {
                     app.layout_dirty = true
+                    bt_mx_send_equalize(mut app, win_id)
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                 }
             }
@@ -5203,38 +5384,43 @@ priv fn bt_exec_action(
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 if session.ly_toggle_zoom(mut app.wins[wi].model.ws) {
                     app.layout_dirty = true
+                    bt_mx_send_toggle_zoom(mut app, win_id)
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                 }
             }
         }
         .ResizeLeft => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                if bt_nudge_split(mut app.wins[wi].model.ws, session.SplitDir.Horizontal, -0.05) {
+                if bt_nudge_split_info(mut app.wins[wi].model.ws, session.SplitDir.Horizontal, -0.05) is .Some((sid, ratio)) {
                     app.layout_dirty = true
+                    bt_mx_send_resize_split(mut app, win_id, sid, ratio)
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                 }
             }
         }
         .ResizeRight => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                if bt_nudge_split(mut app.wins[wi].model.ws, session.SplitDir.Horizontal, 0.05) {
+                if bt_nudge_split_info(mut app.wins[wi].model.ws, session.SplitDir.Horizontal, 0.05) is .Some((sid, ratio)) {
                     app.layout_dirty = true
+                    bt_mx_send_resize_split(mut app, win_id, sid, ratio)
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                 }
             }
         }
         .ResizeUp => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                if bt_nudge_split(mut app.wins[wi].model.ws, session.SplitDir.Vertical, -0.05) {
+                if bt_nudge_split_info(mut app.wins[wi].model.ws, session.SplitDir.Vertical, -0.05) is .Some((sid, ratio)) {
                     app.layout_dirty = true
+                    bt_mx_send_resize_split(mut app, win_id, sid, ratio)
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                 }
             }
         }
         .ResizeDown => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                if bt_nudge_split(mut app.wins[wi].model.ws, session.SplitDir.Vertical, 0.05) {
+                if bt_nudge_split_info(mut app.wins[wi].model.ws, session.SplitDir.Vertical, 0.05) is .Some((sid, ratio)) {
                     app.layout_dirty = true
+                    bt_mx_send_resize_split(mut app, win_id, sid, ratio)
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                 }
             }
@@ -5261,7 +5447,11 @@ priv fn bt_exec_action(
         .OpenPalette => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 bt_clear_pending_clipboard_if_overlay(mut app, wi)
-                bt_open_palette(mut app.wins[wi], app.keymap)
+                let mx_active: bool = app.mx_session is .Some(_)
+                bt_open_palette_for(mut app.wins[wi], app.keymap, mx_active, app.mx_sessions.view_of(), true)
+                if mx_active && (app.wins[wi].model.overlay is BtOverlay.Palette { .. }) {
+                    bt_mx_request_session_list(app)
+                }
             }
         }
         .OpenFind => {
@@ -5632,9 +5822,12 @@ priv fn bt_handle_msg(
                             && session.ly_select_tab(mut app.wins[wi].model.ws, ti)
                         {
                             app.layout_dirty = true
+                            bt_mx_send_select_tab(mut app, win_id)
                             bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                         }
                     }
+                    .Session(target_sid) => bt_mx_switch_window_to_session(mut app, win_id, target_sid, mux, now_ns),
+                    .Project { name, folder } => bt_mx_switch_window_to_project(mut app, win_id, name, folder, mux, now_ns),
                     .None => bt_exec_action(mut app, win_id, action, mux, now_ns),
                 }
             }
@@ -6279,12 +6472,18 @@ priv fn bt_handle_host_event(
     }
     if ev.kind == ui.engine.EV_BLUR {
         let was_dragging: bool = app.wins[wi].dragging
+        let prev_drag_split: Option<session.SplitId> = app.wins[wi].drag_split
         app.wins[wi].model.is_focused = false
         app.wins[wi].ime_has_state = false
         app.wins[wi].tracker = ui.terminal.InputTracker.new()
         bt_clear_win_pointer_state(mut app.wins[wi])
         if was_dragging {
             app.layout_dirty = true
+            if prev_drag_split is .Some(sid) {
+                if bt_find_split_ratio(app.wins[wi].model.ws, sid) is .Some(ratio) {
+                    bt_mx_send_resize_split(mut app, win_id, sid, ratio)
+                }
+            }
         }
         let _ = bt_scene_input(mut app.wins[wi], ev, 0.0, 0.0)
         bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
@@ -6318,10 +6517,16 @@ priv fn bt_handle_host_event(
             return vis_only
         }
         if ev.kind == ui.engine.EV_UP {
+            let ended_split: Option<session.SplitId> = app.wins[wi].drag_split
             app.wins[wi].dragging = false
             app.wins[wi].drag_split = .None
             app.wins[wi].model.dirty = true
             app.layout_dirty = true
+            if ended_split is .Some(sid) {
+                if bt_find_split_ratio(app.wins[wi].model.ws, sid) is .Some(ratio) {
+                    bt_mx_send_resize_split(mut app, win_id, sid, ratio)
+                }
+            }
             return vis_only
         }
     }
@@ -6456,6 +6661,7 @@ priv fn bt_handle_host_event(
             if cur_active != .Some(pr.pane) {
                 if session.ly_focus_pane(mut app.wins[wi].model.ws, pr.pane) {
                     app.layout_dirty = true
+                    bt_mx_send_focus_pane(mut app, win_id)
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                     focus_changed = true
                 }
@@ -6508,6 +6714,7 @@ priv fn bt_handle_host_event(
                             && session.ly_active_pane(app.wins[wi2].model.ws) != .Some(pr.pane) && session.ly_focus_pane(mut app.wins[wi2].model.ws, pr.pane)
                         {
                             app.layout_dirty = true
+                            bt_mx_send_focus_pane(mut app, win_id)
                             bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                             bar_dirty = true
                         }
@@ -7894,6 +8101,1254 @@ priv fn bt_apply_session_events(
     rx_bytes
 }
 
+// ---------------------------------------------------------------------------
+// Shared v2 session runtime (`bmux_sessions = true`)
+// ---------------------------------------------------------------------------
+
+priv fn bt_mx_win_sessions(wins: [BtWin]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.with_capacity< (u64, u64) >(wins.len())
+    let i: u64 = 0u64
+    while i < wins.len() {
+        out.push((wins[i].model.win_id, wins[i].mx.session_id))
+        i += 1u64
+    }
+    out
+}
+
+priv fn bt_mx_find_win_by_session(wins: [BtWin], session_id: u64) -> Option<u64> {
+    if session_id == 0u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < wins.len() {
+        if wins[i].mx.session_id == session_id {
+            return .Some(wins[i].model.win_id)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn bt_mx_find_win_by_create_req(wins: [BtWin], req_id: u64) -> Option<u64> {
+    if req_id == 0u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < wins.len() {
+        if wins[i].mx.pending_create_req == req_id {
+            return .Some(wins[i].model.win_id)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn bt_mx_find_win_by_attach_req(wins: [BtWin], req_id: u64) -> Option<u64> {
+    if req_id == 0u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < wins.len() {
+        if wins[i].mx.pending_attach_req == req_id {
+            return .Some(wins[i].model.win_id)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn bt_mx_take_pending_op(mut wins: Vec<BtWin>, req_id: u64) -> Option<(u64, BtMxPendingOp)> {
+    if req_id == 0u64 {
+        return .None
+    }
+    let wi: u64 = 0u64
+    while wi < wins.len() {
+        let oi: u64 = 0u64
+        while oi < wins[wi].mx.pending_ops.len() {
+            if wins[wi].mx.pending_ops[oi].request_id == req_id {
+                let wid: u64 = wins[wi].model.win_id
+                if wins[wi].mx.pending_ops.try_remove(oi) is .Some(op) {
+                    return .Some((wid, move op))
+                }
+            }
+            oi += 1u64
+        }
+        wi += 1u64
+    }
+    .None
+}
+
+priv fn bt_mx_request_session_list(app: BtApp) needs { pipe.Sys } {
+    if app.mx_session is .Some(mx) {
+        let req_id: u64 = session.sc_alloc_req_id()
+        session.mx_push_cmd(mx, .ListSessions { request_id: req_id })
+    }
+}
+
+priv fn bt_mx_build_spawn_params(
+    mut app: BtApp,
+    win_id: u64,
+    cwd: str,
+    cmd: str,
+    now_ns: u64,
+) -> (str, Vec<str>, str) needs { std.sys.Env, std.sys.Fs } {
+    let is_win: bool = std.os.target() is .Windows
+    let shell: str = session.resolve_local_shell(app.cfg.shell, cmd, is_win)
+    if cmd.is_empty() { bt_tell_missing_shell(mut app, win_id, now_ns) }
+    let (program, args): (str, Vec<str>) = session.sc_build_spawn_cmd(shell, cmd, app.cfg.shell_integration, is_win)
+    let folder: str = session.sc_spawn_folder(
+        app.session_dir,
+        if cwd.is_empty() { bt_start_folder(mut app, win_id, now_ns) } else { cwd.clone() },
+    )
+    (program, args, folder)
+}
+
+priv fn bt_mx_enqueue_create_session(
+    mut app: BtApp,
+    win_id: u64,
+    name: Option<str>,
+    size: vt.GridSize,
+    cwd: str,
+    cmd: str,
+    allow_cwd_fallback: bool,
+    auto_restore: bool,
+    now_ns: u64,
+) -> bool needs { pipe.Sys, std.sys.Env, std.sys.Fs } {
+    if app.mx_session is .None {
+        return false
+    }
+    let (program, args, folder): (str, Vec<str>, str) = bt_mx_build_spawn_params(mut app, win_id, cwd, cmd, now_ns)
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
+    let req_id: u64 = session.sc_alloc_req_id()
+    let spawn_sz: session.SpTermSize = session.sc_term_size_from_grid(size, .None)
+    app.wins[wi].mx.pending_create_req = req_id
+    app.wins[wi].mx.pending_create_cwd = cwd.clone()
+    app.wins[wi].mx.pending_create_cmd = cmd.clone()
+    app.wins[wi].mx.pending_create_allow_cwd_fallback = allow_cwd_fallback
+    app.wins[wi].mx.pending_create_auto_restore = auto_restore
+    app.wins[wi].mx.pending_create_name = match name {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    if app.wins[wi].model.panes.len() == 1u64 && app.wins[wi].model.panes[0u64].session_id == 0u64 {
+        app.wins[wi].model.panes[0u64].spawn_cwd = cwd.clone()
+        app.wins[wi].model.panes[0u64].spawn_cmd = cmd.clone()
+        app.wins[wi].model.panes[0u64].spawn_allow_cwd_fallback = allow_cwd_fallback
+        app.wins[wi].model.panes[0u64].spawned_rows = spawn_sz.rows
+        app.wins[wi].model.panes[0u64].spawned_cols = spawn_sz.cols
+        app.wins[wi].model.panes[0u64].spawned_px_w = spawn_sz.pixel_width
+        app.wins[wi].model.panes[0u64].spawned_px_h = spawn_sz.pixel_height
+    }
+    let req: session.MxCreateSessionReq = session.MxCreateSessionReq {
+        request_id: req_id,
+        name: match name {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        },
+        folder,
+        program,
+        args,
+        env: bt_shell_env(app),
+        size: spawn_sz,
+        attach: true,
+        auto_restore,
+    }
+    if app.mx_session is .Some(mx) {
+        session.mx_push_cmd(mx, .CreateSession(move req))
+        true
+    } else {
+        false
+    }
+}
+
+priv fn bt_mx_enqueue_new_tab(
+    mut app: BtApp,
+    win_id: u64,
+    cwd: str,
+    allow_cwd_fallback: bool,
+    retried: bool,
+    now_ns: u64,
+) needs { ui.WindowHost, pipe.Sys, std.sys.Env, std.sys.Fs } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let sid: u64 = app.wins[wi].mx.session_id
+    let rev: u64 = app.wins[wi].mx.revision
+    if sid == 0u64 || (app.mx_session is .None) {
+        return
+    }
+    let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
+    let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless)
+    let size: vt.GridSize = metrics.grid_for(bounds.w, bounds.h)
+    let (program, args, folder): (str, Vec<str>, str) = bt_mx_build_spawn_params(mut app, win_id, cwd, "", now_ns)
+    let .Some(wi2) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let req_id: u64 = session.sc_alloc_req_id()
+    app.wins[wi2].mx.pending_ops.push(BtMxPendingOp {
+        request_id: req_id,
+        kind: .NewTab { folder: cwd.clone(), allow_cwd_fallback },
+        retried,
+    })
+    let req: session.MxNewTabReq = session.MxNewTabReq {
+        request_id: req_id,
+        session_id: sid,
+        expected_rev: rev,
+        title: .None,
+        folder,
+        program,
+        args,
+        env: bt_shell_env(app),
+        size: session.sc_term_size_from_grid(size, .None),
+    }
+    if app.mx_session is .Some(mx) {
+        session.mx_push_cmd(mx, .NewTab(move req))
+    }
+}
+
+priv fn bt_mx_enqueue_split(
+    mut app: BtApp,
+    win_id: u64,
+    target_pane_id: u64,
+    dir: session.SplitDir,
+    ratio: f32,
+    cwd: str,
+    allow_cwd_fallback: bool,
+    retried: bool,
+    now_ns: u64,
+) needs { ui.WindowHost, pipe.Sys, std.sys.Env, std.sys.Fs } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let sid: u64 = app.wins[wi].mx.session_id
+    let rev: u64 = app.wins[wi].mx.revision
+    if sid == 0u64 || target_pane_id == 0u64 || (app.mx_session is .None) {
+        return
+    }
+    let parent_rect: session.LyRect = bt_pane_rect_for(app.wins[wi].model, session.PaneId { raw: target_pane_id })
+    let child_w: f32 = match dir {
+        .Horizontal => session.ly_split_span(parent_rect.w, ratio, app.cfg.split_width).second_len,
+        .Vertical => parent_rect.w,
+    }
+    let child_h: f32 = match dir {
+        .Horizontal => parent_rect.h,
+        .Vertical => session.ly_split_span(parent_rect.h, ratio, app.cfg.split_width).second_len,
+    }
+    let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless)
+    let size: vt.GridSize = metrics.grid_for(child_w, child_h)
+    let (program, args, folder): (str, Vec<str>, str) = bt_mx_build_spawn_params(mut app, win_id, cwd, "", now_ns)
+    let .Some(wi2) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let req_id: u64 = session.sc_alloc_req_id()
+    app.wins[wi2].mx.pending_ops.push(BtMxPendingOp {
+        request_id: req_id,
+        kind: .SplitPane { target_pane_id, dir, ratio, folder: cwd.clone(), allow_cwd_fallback },
+        retried,
+    })
+    let req: session.MxSplitPaneReq = session.MxSplitPaneReq {
+        request_id: req_id,
+        session_id: sid,
+        expected_rev: rev,
+        target_pane_id,
+        dir,
+        ratio,
+        folder,
+        program,
+        args,
+        env: bt_shell_env(app),
+        size: session.sc_term_size_from_grid(size, .None),
+    }
+    if app.mx_session is .Some(mx) {
+        session.mx_push_cmd(mx, .SplitPane(move req))
+    }
+}
+
+priv fn bt_mx_send_layout_op(
+    mut app: BtApp,
+    win_id: u64,
+    move op: session.MxLayoutOp,
+    retried: bool,
+) needs { pipe.Sys } {
+    if app.mx_session is .None {
+        return
+    }
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let sid: u64 = app.wins[wi].mx.session_id
+    if sid == 0u64 {
+        return
+    }
+    let rev: u64 = app.wins[wi].mx.revision
+    let req_id: u64 = session.sc_alloc_req_id()
+    app.wins[wi].mx.pending_ops.push(BtMxPendingOp {
+        request_id: req_id,
+        kind: .LayoutOp(op.clone()),
+        retried,
+    })
+    if app.mx_session is .Some(mx) {
+        session.mx_push_cmd(mx, .LayoutOp {
+            request_id: req_id,
+            session_id: sid,
+            expected_rev: rev,
+            op: move op,
+        })
+    }
+}
+
+priv fn bt_mx_send_select_tab(mut app: BtApp, win_id: u64) needs { pipe.Sys } {
+    if app.mx_session is .None {
+        return
+    }
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let active: u64 = app.wins[wi].model.ws.active
+    if active < app.wins[wi].model.ws.tabs.len() {
+        let tab_id: u64 = session.ly_tab_raw(app.wins[wi].model.ws.tabs[active].id)
+        bt_mx_send_layout_op(mut app, win_id, .SelectTab { tab_id }, false)
+    }
+}
+
+priv fn bt_mx_send_focus_pane(mut app: BtApp, win_id: u64) needs { pipe.Sys } {
+    if app.mx_session is .None {
+        return
+    }
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if session.ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
+        bt_mx_send_layout_op(mut app, win_id, .FocusPane { pane_id: pid.raw }, false)
+    }
+}
+
+priv fn bt_mx_send_toggle_zoom(mut app: BtApp, win_id: u64) needs { pipe.Sys } {
+    if app.mx_session is .None {
+        return
+    }
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let active: u64 = app.wins[wi].model.ws.active
+    if active < app.wins[wi].model.ws.tabs.len() {
+        let tab_id: u64 = session.ly_tab_raw(app.wins[wi].model.ws.tabs[active].id)
+        bt_mx_send_layout_op(mut app, win_id, .ToggleZoom { tab_id }, false)
+    }
+}
+
+priv fn bt_mx_send_equalize(mut app: BtApp, win_id: u64) needs { pipe.Sys } {
+    if app.mx_session is .None {
+        return
+    }
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let active: u64 = app.wins[wi].model.ws.active
+    if active < app.wins[wi].model.ws.tabs.len() {
+        let tab_id: u64 = session.ly_tab_raw(app.wins[wi].model.ws.tabs[active].id)
+        bt_mx_send_layout_op(mut app, win_id, .Equalize { tab_id }, false)
+    }
+}
+
+priv fn bt_mx_send_move_tab(mut app: BtApp, win_id: u64, to_index: u64) needs { pipe.Sys } {
+    if app.mx_session is .None {
+        return
+    }
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let active: u64 = app.wins[wi].model.ws.active
+    if active < app.wins[wi].model.ws.tabs.len() {
+        let tab_id: u64 = session.ly_tab_raw(app.wins[wi].model.ws.tabs[active].id)
+        bt_mx_send_layout_op(mut app, win_id, .MoveTab { tab_id, to_index: to_index.to_u32() }, false)
+    }
+}
+
+priv fn bt_mx_send_resize_split(mut app: BtApp, win_id: u64, split_id: session.SplitId, ratio: f32) needs { pipe.Sys } {
+    if app.mx_session is .None {
+        return
+    }
+    bt_mx_send_layout_op(mut app, win_id, .ResizeSplit { split_id: split_id.raw, ratio }, false)
+}
+
+priv fn bt_mx_rename_tab(mut app: BtApp, win_id: u64, tab_id: u64, title: Option<str>) needs { pipe.Sys } {
+    if app.mx_session is .None {
+        return
+    }
+    let title_copy: Option<str> = match title {
+        .Some(t) => .Some(t.clone()),
+        .None => .None,
+    }
+    bt_mx_send_layout_op(mut app, win_id, .RenameTab { tab_id, title: title_copy }, false)
+}
+
+priv fn bt_mx_focus_existing_window(mut app: BtApp, win_id: u64) needs { ui.WindowHost, desktop.Host } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if !app.wins[wi].visible {
+        app.wins[wi].pending_show = false
+        app.wins[wi].sh.set_visible(true)
+        app.wins[wi].visible = true
+    }
+    app.focused_win_id = win_id
+    app.wins[wi].model.dirty = true
+    desktop.Host.activate_window(app.wins[wi].model.frame)
+}
+
+priv fn bt_mx_switch_window_to_session(
+    mut app: BtApp,
+    win_id: u64,
+    target_session_id: u64,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { ui.WindowHost, desktop.Host, pipe.Sys, std.sys.Fs } {
+    let _ = mux
+    let _ = now_ns
+    let win_sessions: Vec<(u64, u64)> = bt_mx_win_sessions(app.wins.view_of())
+    match bt_mx_plan_switch(win_sessions.view_of(), win_id, target_session_id) {
+        .OpenPalette { win_id: target_wid } => {
+            if bt_find_win_idx(app.wins.view_of(), target_wid) is .Some(wi) {
+                bt_clear_pending_clipboard_if_overlay(mut app, wi)
+                let mx_active: bool = app.mx_session is .Some(_)
+                bt_open_palette_for(mut app.wins[wi], app.keymap, mx_active, app.mx_sessions.view_of(), false)
+                if mx_active {
+                    bt_mx_request_session_list(app)
+                }
+            }
+        },
+        .AlreadyShown => {},
+        .FocusWindow { win_id: other_wid } => {
+            bt_mx_focus_existing_window(mut app, other_wid)
+        },
+        .SwitchWindow { win_id: target_wid, detach_session_id, attach_session_id } => {
+            let .Some(wi) = bt_find_win_idx(app.wins.view_of(), target_wid) else { return }
+            bt_clear_win_pointer_state(mut app.wins[wi])
+            app.wins[wi].model.overlay = BtOverlay.None
+            app.wins[wi].mx.switching_from_session_id = detach_session_id
+            app.wins[wi].mx.session_id = attach_session_id
+            app.wins[wi].mx.revision = 0u64
+            app.wins[wi].mx.pending_create_req = 0u64
+            app.wins[wi].mx.replacing_session = true
+            app.wins[wi].mx.expecting_reattach_snapshots = false
+            app.wins[wi].mx.has_state = false
+            app.wins[wi].mx.last_host_state = .None
+            app.wins[wi].mx.pending_ops.clear()
+            let att_req: u64 = session.sc_alloc_req_id()
+            app.wins[wi].mx.pending_attach_req = att_req
+            if app.mx_session is .Some(mx) {
+                if detach_session_id != 0u64 {
+                    let det_req: u64 = session.sc_alloc_req_id()
+                    session.mx_push_cmd(mx, .DetachSession {
+                        request_id: det_req,
+                        session_id: detach_session_id,
+                        switching: true,
+                    })
+                }
+                session.mx_push_cmd(mx, .AttachSession {
+                    request_id: att_req,
+                    session_id: attach_session_id,
+                })
+            }
+        },
+    }
+}
+
+priv fn bt_mx_switch_window_to_project(
+    mut app: BtApp,
+    win_id: u64,
+    name: str,
+    folder: str,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { ui.WindowHost, desktop.Host, pipe.Sys, std.sys.Env, std.sys.Fs } {
+    let _ = mux
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    bt_clear_win_pointer_state(mut app.wins[wi])
+    app.wins[wi].model.overlay = BtOverlay.None
+    let old_sid: u64 = app.wins[wi].mx.session_id
+    let is_quick: bool = app.wins[wi].model.is_quick
+    let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
+    let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless)
+    let size: vt.GridSize = metrics.grid_for(bounds.w, bounds.h)
+    app.wins[wi].mx.switching_from_session_id = old_sid
+    app.wins[wi].mx.session_id = 0u64
+    app.wins[wi].mx.revision = 0u64
+    app.wins[wi].mx.pending_attach_req = 0u64
+    app.wins[wi].mx.replacing_session = true
+    app.wins[wi].mx.expecting_reattach_snapshots = false
+    app.wins[wi].mx.has_state = false
+    app.wins[wi].mx.last_host_state = .None
+    app.wins[wi].mx.pending_ops.clear()
+    if app.mx_session is .Some(mx) && old_sid != 0u64 {
+        let det_req: u64 = session.sc_alloc_req_id()
+        session.mx_push_cmd(mx, .DetachSession {
+            request_id: det_req,
+            session_id: old_sid,
+            switching: true,
+        })
+    }
+    let _ = bt_mx_enqueue_create_session(
+        mut app,
+        win_id,
+        .Some(name.clone()),
+        size,
+        folder,
+        "",
+        false,
+        !is_quick,
+        now_ns,
+    )
+}
+
+priv fn bt_mx_make_pane_entry(
+    win: BtWin,
+    cfg: BtConfig,
+    platform: ui.terminal.HostPlatform,
+    is_headless: bool,
+    mut next_mux_id: u64,
+    info: session.MxPaneInfo,
+    expect_snapshot: bool,
+) -> BtPaneEntry needs { ui.WindowHost } {
+    let init_sz: vt.GridSize = vt.GridSize.new(info.size.rows.to_u64(), info.size.cols.to_u64())
+    let state: ui.terminal.PaneState = bt_make_pane_state(win, cfg, init_sz, platform, is_headless)
+    let eff_title: str = if !info.title.is_empty() {
+        dm_sanitize_title(info.title)
+    } else {
+        dm_DEFAULT_TITLE.clone()
+    }
+    let eff_cwd: str = info.cwd.clone()
+    state.restore_metadata(eff_title, eff_cwd)
+    state.set_password_input(info.password_hidden)
+    let mux_id: u64 = next_mux_id
+    next_mux_id += 1u64
+    let was_exited: bool = info.state is .Exited(_)
+    BtPaneEntry {
+        id: session.PaneId { raw: info.pane_id },
+        mux_id,
+        state: move state,
+        title: eff_title,
+        cwd: eff_cwd,
+        running: !was_exited,
+        exited_banner: false,
+        exit_status: "",
+        is_remote: false,
+        notif_buf: Vec.new<DmNotifPending>(),
+        a11y_tracker: DmA11yTracker {},
+        is_hosted: true,
+        session_id: info.pane_id,
+        in_snapshot: expect_snapshot,
+        was_exited_before_attach: expect_snapshot && was_exited,
+        needs_resize_after_snapshot: expect_snapshot,
+    }
+}
+
+priv fn bt_mx_apply_state_to_win(
+    mut app: BtApp,
+    win_id: u64,
+    state: session.MxSessionState,
+    is_attach_or_replace: bool,
+    is_reattach_reset: bool,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+
+    // Preserve any early keystrokes typed into an initial placeholder before the session attached.
+    let early_from_placeholder: Vec<u8> = Vec.new<u8>()
+    if is_attach_or_replace
+        && !app.wins[wi].mx.has_state
+        && app.wins[wi].model.panes.len() == 1u64
+        && app.wins[wi].model.panes[0u64].session_id == 0u64
+        && app.wins[wi].model.panes[0u64].pending_input.len() > 0u64
+    {
+        early_from_placeholder = std.mem.replace(mut app.wins[wi].model.panes[0u64].pending_input, Vec.new<u8>())
+    }
+
+    // Preserve active split drag ratio locally if the user is mid-drag when an update arrives.
+    let drag_preserve: Option<(session.SplitId, f32)> = if app.wins[wi].dragging {
+        match app.wins[wi].drag_split {
+            .Some(dsid) => match bt_find_split_ratio(app.wins[wi].model.ws, dsid) {
+                .Some(r) => .Some((dsid, r)),
+                .None => .None,
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+
+    let existing_ids: Vec<u64> = Vec.with_capacity<u64>(app.wins[wi].model.panes.len())
+    let ei: u64 = 0u64
+    while ei < app.wins[wi].model.panes.len() {
+        existing_ids.push(app.wins[wi].model.panes[ei].session_id)
+        ei += 1u64
+    }
+    let plan: BtMxReconcilePlan = bt_mx_reconcile_session_state(
+        app.wins[wi].model.ws,
+        existing_ids.view_of(),
+        state,
+        is_attach_or_replace,
+    )
+
+    // Remove panes no longer in the session (or all old panes when replacing/attaching).
+    if is_attach_or_replace {
+        let old_panes: Vec<BtPaneEntry> = std.mem.replace(mut app.wins[wi].model.panes, Vec.new<BtPaneEntry>())
+        for old in move old_panes {
+            let BtPaneEntry { state: old_st, .. } = move old
+            old_st.release_gpu_media(mut app.wins[wi].sh)
+        }
+    } else {
+        for rpid in plan.removed_pane_ids {
+            let pid_key: session.PaneId = session.PaneId { raw: rpid }
+            if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid_key) is .Some(pi) {
+                if app.wins[wi].model.panes.try_remove(pi) is .Some(removed) {
+                    let BtPaneEntry { state: old_st, .. } = move removed
+                    old_st.release_gpu_media(mut app.wins[wi].sh)
+                }
+            }
+        }
+    }
+
+    // Update surviving panes in place without recreating their terminal state, scrollback,
+    // selection, or search (unless reattaching after a pipe drop where fresh snapshots follow).
+    for upd in plan.updated_panes {
+        let pid_key: session.PaneId = session.PaneId { raw: upd.pane_id }
+        if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid_key) is .Some(pi) {
+            if is_reattach_reset {
+                let fresh_sz: vt.GridSize = vt.GridSize.new(upd.size.rows.to_u64(), upd.size.cols.to_u64())
+                let fresh_st: ui.terminal.PaneState = bt_make_pane_state(
+                    app.wins[wi],
+                    app.cfg,
+                    fresh_sz,
+                    app.platform,
+                    app.is_headless,
+                )
+                let prev_st: ui.terminal.PaneState = std.mem.replace(mut app.wins[wi].model.panes[pi].state, move fresh_st)
+                prev_st.release_gpu_media(mut app.wins[wi].sh)
+                app.wins[wi].model.panes[pi].notif_buf.clear()
+                app.wins[wi].model.panes[pi].in_snapshot = true
+                app.wins[wi].model.panes[pi].needs_resize_after_snapshot = true
+                app.wins[wi].model.panes[pi].was_exited_before_attach = upd.state is .Exited(_)
+            }
+            if !upd.title.is_empty() {
+                let clean: str = dm_sanitize_title(upd.title)
+                if clean != app.wins[wi].model.panes[pi].title {
+                    app.wins[wi].model.panes[pi].title = clean
+                }
+            }
+            if !upd.cwd.is_empty() && upd.cwd != app.wins[wi].model.panes[pi].cwd {
+                app.wins[wi].model.panes[pi].cwd = upd.cwd.clone()
+            }
+            app.wins[wi].model.panes[pi].state.set_password_input(upd.password_hidden)
+        }
+    }
+
+    // Add newly created panes (live outside splits/tabs do not receive snapshots; attach panes do).
+    let expect_snap: bool = is_attach_or_replace || is_reattach_reset
+    for add in plan.added_panes {
+        let entry: BtPaneEntry = bt_mx_make_pane_entry(
+            app.wins[wi],
+            app.cfg,
+            app.platform,
+            app.is_headless,
+            mut app.next_mux_id,
+            add,
+            expect_snap,
+        )
+        app.wins[wi].model.panes.push(move entry)
+    }
+
+    app.wins[wi].model.ws = move plan.ws
+    if drag_preserve is .Some((dsid, dratio)) {
+        let _ = session.ly_resize_split(mut app.wins[wi].model.ws, dsid, dratio)
+    }
+    app.wins[wi].mx.session_id = state.session_id
+    app.wins[wi].mx.revision = state.revision
+    app.wins[wi].mx.session_name = state.name.clone()
+    app.wins[wi].mx.session_folder = state.folder.clone()
+    app.wins[wi].mx.has_state = true
+    app.wins[wi].mx.replacing_session = false
+    app.wins[wi].mx.expecting_reattach_snapshots = false
+    app.wins[wi].mx.last_host_state = .Some(bt_mx_clone_session_state(state))
+
+    if early_from_placeholder.len() > 0u64 {
+        if session.ly_active_pane(app.wins[wi].model.ws) is .Some(act_pid) {
+            if app.mx_session is .Some(mx) {
+                session.mx_push_cmd(mx, .Input { pane_id: act_pid.raw, data: move early_from_placeholder })
+            }
+        }
+    }
+
+    if expect_snap {
+        let active_pane: Option<session.PaneId> = session.ly_active_pane(app.wins[wi].model.ws)
+        let split: bool = app.wins[wi].model.ws.tabs.len() > 0u64
+            && session.ly_pane_count(app.wins[wi].model.ws.tabs[app.wins[wi].model.ws.active]) > 1u64
+        let veil: f32 = if split { bt_split_veil(app.cfg) } else { 0.0 }
+        let pi: u64 = 0u64
+        while pi < app.wins[wi].model.panes.len() {
+            let is_act: bool = active_pane == .Some(app.wins[wi].model.panes[pi].id)
+            app.wins[wi].model.panes[pi].state.focused = app.wins[wi].model.is_focused && is_act
+            app.wins[wi].model.panes[pi].state.dim_alpha = if is_act { 0.0 } else { veil }
+            pi += 1u64
+        }
+        app.wins[wi].model.dirty = true
+        bt_sync_native_title(mut app.wins[wi])
+    } else {
+        bt_sync_window_layout(mut app, win_id, mux, now_ns, true)
+        // Also ensure panes in background tabs (e.g. from an outside `bmux split` on another tab)
+        // are resized to fit this window's bounds.
+        let bg_pids: Vec<session.PaneId> = Vec.new<session.PaneId>()
+        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
+            let pi: u64 = 0u64
+            while pi < app.wins[wi2].model.panes.len() {
+                let p_id: session.PaneId = app.wins[wi2].model.panes[pi].id
+                if !app.wins[wi2].model.panes[pi].in_snapshot
+                    && !app.wins[wi2].model.panes[pi].needs_resize_after_snapshot
+                    && !bt_pane_in_active_tab(app.wins[wi2].model.ws, p_id)
+                {
+                    bg_pids.push(p_id)
+                }
+                pi += 1u64
+            }
+        }
+        for bpid in bg_pids {
+            bt_resize_pane_to_rect(mut app, win_id, bpid, mux, now_ns)
+        }
+    }
+}
+
+priv fn bt_mx_fallback_to_local(
+    mut app: BtApp,
+    notice: str,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let prev_mx: Option<session.MxClientHandle> = std.mem.replace(mut app.mx_session, .None)
+    if move prev_mx is .Some(mx) {
+        session.mx_release_handle(move mx)
+    }
+    app.mx_ready = false
+    app.mx_sessions.clear()
+    let fallback_targets: Vec<(u64, session.PaneId, str, str, bool)> = Vec.new<(u64, session.PaneId, str, str, bool)>()
+    let wi: u64 = 0u64
+    while wi < app.wins.len() {
+        let wid: u64 = app.wins[wi].model.win_id
+        app.wins[wi].mx.session_id = 0u64
+        app.wins[wi].mx.pending_create_req = 0u64
+        app.wins[wi].mx.pending_attach_req = 0u64
+        app.wins[wi].mx.pending_ops.clear()
+        let pi: u64 = 0u64
+        while pi < app.wins[wi].model.panes.len() {
+            if app.wins[wi].model.panes[pi].is_hosted
+                && app.wins[wi].model.panes[pi].session_id == 0u64
+                && !app.wins[wi].model.panes[pi].exited_banner
+            {
+                let p_cwd: str = if app.wins[wi].model.panes[pi].spawn_cwd.len() > 0u64 {
+                    app.wins[wi].model.panes[pi].spawn_cwd.clone()
+                } else {
+                    app.initial_cwd.clone()
+                }
+                let p_cmd: str = if app.wins[wi].model.panes[pi].spawn_cmd.len() > 0u64 {
+                    app.wins[wi].model.panes[pi].spawn_cmd.clone()
+                } else {
+                    app.initial_cmd.clone()
+                }
+                let p_fb: bool = app.wins[wi].model.panes[pi].spawn_allow_cwd_fallback || (p_cmd.is_empty() && p_cwd.is_empty())
+                fallback_targets.push((wid, app.wins[wi].model.panes[pi].id, p_cwd, p_cmd, p_fb))
+            }
+            pi += 1u64
+        }
+        wi += 1u64
+    }
+    for item in move fallback_targets {
+        let (wid, pid, cwd, cmd, allow_fb) = move item
+        if bt_find_win_idx(app.wins.view_of(), wid) is .Some(widx) {
+            let rect: session.LyRect = bt_pane_rect_for(app.wins[widx].model, pid)
+            let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[widx].sh, app.cfg, app.wins[widx].reg_face, app.is_headless)
+            let sz: vt.GridSize = metrics.grid_for(rect.w, rect.h)
+            let early_input: Vec<u8> = Vec.new<u8>()
+            if bt_find_pane_idx(app.wins[widx].model.panes.view_of(), pid) is .Some(pidx) {
+                if app.wins[widx].model.panes.try_remove(pidx) is .Some(old) {
+                    let BtPaneEntry { state, pending_input, .. } = move old
+                    early_input = move pending_input
+                    state.release_gpu_media(mut app.wins[widx].sh)
+                }
+            }
+            let new_mux_id: u64 = app.next_mux_id
+            if bt_spawn_pane(mut app, wid, pid, sz, cwd, cmd, allow_fb, mux, now_ns) {
+                bt_send_pty_bytes(mut app, new_mux_id, std.bytes.Bytes.from_vec(move early_input), mux)
+            }
+            bt_sync_window_layout(mut app, wid, mux, now_ns, false)
+        }
+    }
+    if app.wins.len() > 0u64 {
+        bt_set_toast(mut app, app.focused_win_id, notice, now_ns)
+    }
+}
+
+priv fn bt_apply_mx_events(
+    mut app: BtApp,
+    move events: Vec<session.MxClientEvent>,
+    mux: view BtMux,
+    now_ns: u64,
+) -> u64 needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, ui.terminal.KittyTransferSys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if events.len() == 0u64 {
+        return 0u64
+    }
+    let rx_bytes: u64 = 0u64
+    let mux_batch: Vec<BtMuxEvent> = Vec.new<BtMuxEvent>()
+    let close_hint: str = if app.platform is ui.terminal.HostPlatform.MacOs {
+        "\r\n[press Enter, Space, or Cmd+W to close]\r\n"
+    } else {
+        "\r\n[press Enter, Space, or Ctrl+Shift+W to close]\r\n"
+    }
+
+    for ev in move events {
+        let is_stream: bool = (ev is .Output { .. }) || (ev is .HostMsg(.Password { .. }))
+        if !is_stream && mux_batch.len() > 0u64 {
+            let drained: Vec<BtMuxEvent> = std.mem.replace(mut mux_batch, Vec.new<BtMuxEvent>())
+            bt_apply_mux_events(mut app, move drained, mux, now_ns)
+        }
+        match move ev {
+            .Ready { sessions, .. } => {
+                app.mx_ready = true
+                let explicit: bool = !app.initial_cmd.is_empty() || !app.initial_cwd.is_empty()
+                let plan: BtMxStartupPlan = bt_mx_plan_startup_restore(sessions.view_of())
+                app.mx_sessions = move sessions
+                if explicit {
+                    if app.wins.len() > 0u64 {
+                        let wid: u64 = app.wins[0u64].model.win_id
+                        let bounds: session.LyRect = bt_ws_bounds(app.wins[0u64].model)
+                        let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[0u64].sh, app.cfg, app.wins[0u64].reg_face, app.is_headless)
+                        let sz: vt.GridSize = metrics.grid_for(bounds.w, bounds.h)
+                        let cmd: str = app.initial_cmd.clone()
+                        let cwd: str = app.initial_cwd.clone()
+                        let req_name: Option<str> = if cwd.is_empty() { .Some("default") } else { .None }
+                        let _ = bt_mx_enqueue_create_session(mut app, wid, req_name, sz, cwd, cmd, false, false, now_ns)
+                    }
+                } else if plan.restore_session_ids.len() == 0u64 {
+                    if app.wins.len() > 0u64 {
+                        let wid: u64 = app.wins[0u64].model.win_id
+                        let bounds: session.LyRect = bt_ws_bounds(app.wins[0u64].model)
+                        let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[0u64].sh, app.cfg, app.wins[0u64].reg_face, app.is_headless)
+                        let sz: vt.GridSize = metrics.grid_for(bounds.w, bounds.h)
+                        let _ = bt_mx_enqueue_create_session(mut app, wid, .Some("default"), sz, "", "", true, true, now_ns)
+                    }
+                } else {
+                    let attach_pairs: Vec<(u64, u64)> = Vec.with_capacity< (u64, u64) >(plan.restore_session_ids.len())
+                    let rwi: u64 = 0u64
+                    while rwi < plan.restore_session_ids.len() {
+                        let sid: u64 = plan.restore_session_ids[rwi]
+                        let target_wid_opt: Option<u64> = if rwi == 0u64 && app.wins.len() > 0u64 {
+                            .Some(app.wins[0u64].model.win_id)
+                        } else {
+                            bt_open_window_opt(mut app, mux, false, app.default_cols, app.default_rows, "", "", true, true, now_ns)
+                        }
+                        if target_wid_opt is .Some(twid) {
+                            if bt_find_win_idx(app.wins.view_of(), twid) is .Some(twi) {
+                                let att_req: u64 = session.sc_alloc_req_id()
+                                app.wins[twi].mx.session_id = sid
+                                app.wins[twi].mx.pending_attach_req = att_req
+                                app.wins[twi].mx.replacing_session = true
+                                app.wins[twi].mx.has_state = false
+                                attach_pairs.push((att_req, sid))
+                            }
+                        }
+                        rwi += 1u64
+                    }
+                    if plan.active_idx < app.wins.len() {
+                        app.focused_win_id = app.wins[plan.active_idx].model.win_id
+                    }
+                    bt_sync_session_hosts(app, 0u64)
+                    if app.mx_session is .Some(mx) {
+                        for pair in attach_pairs {
+                            let (att_req, sid): (u64, u64) = pair
+                            session.mx_push_cmd(mx, .AttachSession { request_id: att_req, session_id: sid })
+                        }
+                    }
+                }
+            },
+            .Fallback { notice } => {
+                bt_mx_fallback_to_local(mut app, notice, mux, now_ns)
+            },
+            .Reattached { session_id } => {
+                if bt_mx_find_win_by_session(app.wins.view_of(), session_id) is .Some(wid) {
+                    if bt_find_win_idx(app.wins.view_of(), wid) is .Some(wi) {
+                        app.wins[wi].mx.expecting_reattach_snapshots = true
+                        app.wins[wi].mx.pending_ops.clear()
+                    }
+                }
+            },
+            .SessionGone { session_id } => {
+                if bt_mx_find_win_by_session(app.wins.view_of(), session_id) is .Some(wid) {
+                    if bt_find_win_idx(app.wins.view_of(), wid) is .Some(wi) {
+                        app.wins[wi].mx.session_id = 0u64
+                    }
+                    bt_close_window_force(mut app, wid, mux)
+                }
+            },
+            .HostDied => {
+                app.mx_ready = false
+                app.mx_sessions.clear()
+                let wi: u64 = 0u64
+                while wi < app.wins.len() {
+                    app.wins[wi].mx.session_id = 0u64
+                    app.wins[wi].mx.pending_create_req = 0u64
+                    app.wins[wi].mx.pending_attach_req = 0u64
+                    app.wins[wi].mx.pending_ops.clear()
+                    let pi: u64 = 0u64
+                    while pi < app.wins[wi].model.panes.len() {
+                        if app.wins[wi].model.panes[pi].is_hosted {
+                            bt_end_hosted_pane_at(mut app, wi, pi, "\r\n[session host exited unexpectedly]", close_hint, now_ns)
+                        }
+                        pi += 1u64
+                    }
+                    wi += 1u64
+                }
+            },
+            .HostRestarted { sessions, .. } => {
+                app.mx_ready = true
+                app.mx_sessions = move sessions
+            },
+            .Snapshot { pane_id, is_first, more, data } => {
+                if bt_find_pane_by_session(app.wins.view_of(), pane_id) is .Some((win_id, ly_pid)) {
+                    let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+                    let do_resize: bool = false
+                    if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                        if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), ly_pid) is .Some(pi) {
+                            if is_first {
+                                app.wins[wi].model.panes[pi].in_snapshot = true
+                                app.wins[wi].model.panes[pi].notif_buf.clear()
+                            }
+                            if data.len() > 0u64 {
+                                app.wins[wi].model.panes[pi].state.feed_deferred(data.view_of(), now_ns, mut actions)
+                                sc_filter_snapshot_actions(mut actions)
+                            }
+                            if !more {
+                                app.wins[wi].model.panes[pi].in_snapshot = false
+                                if bt_has_plain_cursor(app.wins[wi].model.panes[pi].state) {
+                                    bt_reset_cursor(mut app.wins[wi].model.panes[pi].state, app.cfg, now_ns)
+                                }
+                                app.wins[wi].model.panes[pi].state.dirty = true
+                                app.wins[wi].model.dirty = true
+                                if app.wins[wi].model.panes[pi].needs_resize_after_snapshot {
+                                    app.wins[wi].model.panes[pi].needs_resize_after_snapshot = false
+                                    do_resize = true
+                                }
+                            }
+                        }
+                    }
+                    if actions.len() > 0u64 {
+                        bt_dispatch_pane_actions(mut app, win_id, ly_pid, mut actions, mux, now_ns, false, false)
+                    }
+                    if do_resize {
+                        bt_resize_pane_to_rect(mut app, win_id, ly_pid, mux, now_ns)
+                    }
+                }
+            },
+            .Output { pane_id, data } => {
+                if bt_find_pane_by_session(app.wins.view_of(), pane_id) is .Some((win_id, ly_pid)) {
+                    if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                        if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), ly_pid) is .Some(pi) {
+                            let mux_id: u64 = app.wins[wi].model.panes[pi].mux_id
+                            rx_bytes = rx_bytes.saturating_add(data.len())
+                            let chunk: std.bytes.Bytes = std.bytes.Bytes.from_vec(move data)
+                            bt_mux_push_event(mut mux_batch, .Output { mux_id, bytes: move chunk })
+                        }
+                    }
+                }
+            },
+            .HostMsg(msg) => match move msg {
+                .Ok { request_id } => {
+                    let _ = bt_mx_take_pending_op(mut app.wins, request_id)
+                },
+                .PaneCreated { request_id, .. } => {
+                    let _ = bt_mx_take_pending_op(mut app.wins, request_id)
+                },
+                .SessionList { sessions, .. } => {
+                    app.mx_sessions = move sessions
+                    bt_refresh_palette_entries_all(mut app)
+                    let wi: u64 = 0u64
+                    while wi < app.wins.len() {
+                        if app.wins[wi].model.overlay is BtOverlay.Palette { .. } {
+                            app.wins[wi].model.dirty = true
+                        }
+                        wi += 1u64
+                    }
+                },
+                .SessionCreated { request_id, session_id, tab_id, pane_id } => {
+                    if bt_mx_find_win_by_create_req(app.wins.view_of(), request_id) is .Some(win_id) {
+                        let early_input: Vec<u8> = Vec.new<u8>()
+                        let post_resize: Option<session.SpTermSize> = .None
+                        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                            app.wins[wi].mx.pending_create_req = 0u64
+                            app.wins[wi].mx.switching_from_session_id = 0u64
+                            app.wins[wi].mx.session_id = session_id
+                            if !app.wins[wi].mx.replacing_session
+                                && app.wins[wi].model.panes.len() == 1u64
+                                && app.wins[wi].model.panes[0u64].session_id == 0u64
+                            {
+                                let host_pid: session.PaneId = session.PaneId { raw: pane_id }
+                                app.wins[wi].model.panes[0u64].id = host_pid
+                                app.wins[wi].model.panes[0u64].session_id = pane_id
+                                app.wins[wi].model.panes[0u64].running = true
+                                if app.wins[wi].model.ws.tabs.len() > 0u64 {
+                                    app.wins[wi].model.ws.tabs[0u64].id = session.TabId { raw: tab_id }
+                                    app.wins[wi].model.ws.tabs[0u64].focused = host_pid
+                                    app.wins[wi].model.ws.tabs[0u64].nodes = [session.LyNode.Leaf { pane: host_pid }]
+                                    app.wins[wi].model.ws.tabs[0u64].root = 0u64
+                                }
+                                let spawned_sz: session.SpTermSize = session.SpTermSize {
+                                    rows: app.wins[wi].model.panes[0u64].spawned_rows,
+                                    cols: app.wins[wi].model.panes[0u64].spawned_cols,
+                                    pixel_width: app.wins[wi].model.panes[0u64].spawned_px_w,
+                                    pixel_height: app.wins[wi].model.panes[0u64].spawned_px_h,
+                                }
+                                let cur_sz: session.SpTermSize = session.sc_term_size_from_grid(app.wins[wi].model.panes[0u64].state.term.size(), .None)
+                                if session.sc_needs_post_spawn_resize(spawned_sz, cur_sz) {
+                                    post_resize = .Some(cur_sz)
+                                }
+                                if app.wins[wi].model.panes[0u64].pending_input.len() > 0u64 {
+                                    early_input = std.mem.replace(mut app.wins[wi].model.panes[0u64].pending_input, Vec.new<u8>())
+                                }
+                                if app.initial_cmd.len() > 0u64 && app.initial_cmd_mux_id == 0u64 {
+                                    app.initial_cmd_mux_id = app.wins[wi].model.panes[0u64].mux_id
+                                }
+                            }
+                        }
+                        if app.mx_session is .Some(mx) {
+                            if post_resize is .Some(sz) {
+                                session.mx_push_cmd(mx, .Resize { pane_id, size: sz })
+                            }
+                            if early_input.len() > 0u64 {
+                                session.mx_push_cmd(mx, .Input { pane_id, data: move early_input })
+                            }
+                        }
+                    } else if app.mx_session is .Some(mx) {
+                        // Window closed while the session was being created.
+                        session.mx_push_cmd(mx, .KillSession { request_id: session.sc_alloc_req_id(), session_id })
+                    }
+                },
+                .SessionState(state) => {
+                    let target_wid_opt: Option<u64> = if state.request_id != 0u64 {
+                        match bt_mx_find_win_by_attach_req(app.wins.view_of(), state.request_id) {
+                            .Some(wid) => .Some(wid),
+                            .None => bt_mx_find_win_by_session(app.wins.view_of(), state.session_id),
+                        }
+                    } else {
+                        bt_mx_find_win_by_session(app.wins.view_of(), state.session_id)
+                    }
+                    if target_wid_opt is .Some(win_id) {
+                        let is_replace: bool = false
+                        let is_reattach: bool = false
+                        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                            if state.request_id != 0u64 && app.wins[wi].mx.pending_attach_req == state.request_id {
+                                app.wins[wi].mx.pending_attach_req = 0u64
+                                app.wins[wi].mx.switching_from_session_id = 0u64
+                                is_replace = true
+                            } else if app.wins[wi].mx.replacing_session {
+                                is_replace = true
+                            } else if app.wins[wi].mx.expecting_reattach_snapshots {
+                                is_reattach = true
+                            }
+                        }
+                        bt_mx_apply_state_to_win(mut app, win_id, state, is_replace, is_reattach, mux, now_ns)
+                    }
+                },
+                .PaneMeta { pane_id, title, folder } => {
+                    if bt_find_pane_by_session(app.wins.view_of(), pane_id) is .Some((win_id, ly_pid)) {
+                        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                            if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), ly_pid) is .Some(pi) {
+                                let changed: bool = false
+                                if !title.is_empty() {
+                                    let clean: str = dm_sanitize_title(title)
+                                    if clean != app.wins[wi].model.panes[pi].title {
+                                        app.wins[wi].model.panes[pi].title = clean
+                                        changed = true
+                                    }
+                                }
+                                if !folder.is_empty() && folder != app.wins[wi].model.panes[pi].cwd {
+                                    app.wins[wi].model.panes[pi].cwd = folder.clone()
+                                    changed = true
+                                }
+                                if changed {
+                                    app.wins[wi].model.dirty = true
+                                    bt_sync_native_title(mut app.wins[wi])
+                                }
+                            }
+                        }
+                    }
+                },
+                .Password { pane_id, hidden } => {
+                    if bt_find_pane_by_session(app.wins.view_of(), pane_id) is .Some((win_id, ly_pid)) {
+                        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                            if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), ly_pid) is .Some(pi) {
+                                let mux_id: u64 = app.wins[wi].model.panes[pi].mux_id
+                                mux_batch.push(.Password { mux_id, enabled: hidden })
+                            }
+                        }
+                    }
+                },
+                .Exited { pane_id, exit_code } => {
+                    if bt_find_pane_by_session(app.wins.view_of(), pane_id) is .Some((win_id, ly_pid)) {
+                        let exit_status: pty.ExitStatus = pty.ExitStatus.Exited(exit_code.to_u32())
+                        let status_str: str = dm_format_exit_status(exit_status)
+                        let ack_now: bool = false
+                        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                            if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), ly_pid) is .Some(pi) {
+                                dm_record_initial_cmd_exit(
+                                    app.initial_cmd_mux_id,
+                                    app.wins[wi].model.panes[pi].mux_id,
+                                    exit_status,
+                                    mut app.initial_cmd_exit_code,
+                                )
+                                app.wins[wi].model.panes[pi].running = false
+                                app.wins[wi].model.panes[pi].state.set_password_input(false)
+                                app.wins[wi].model.panes[pi].exit_status = status_str.clone()
+                                if bt_closes_on_exit(app.cfg, exit_code == 0i32) && !app.wins[wi].model.panes[pi].was_exited_before_attach {
+                                    app.wins[wi].model.panes[pi].exit_acked = true
+                                    ack_now = true
+                                } else if !app.wins[wi].model.panes[pi].exited_banner {
+                                    app.wins[wi].model.panes[pi].exited_banner = true
+                                    app.wins[wi].model.panes[pi].pending_ack_exit = true
+                                    let banner: str = std.text.concat(status_str, close_hint)
+                                    let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+                                    dm_feed_text(mut app.wins[wi].model.panes[pi].state, banner, now_ns, mut actions)
+                                    app.wins[wi].model.dirty = true
+                                    if actions.len() > 0u64 {
+                                        bt_dispatch_pane_actions(mut app, win_id, ly_pid, mut actions, mux, now_ns, false, false)
+                                    }
+                                }
+                            }
+                        }
+                        if ack_now {
+                            if app.mx_session is .Some(mx) {
+                                session.mx_push_cmd(mx, .AckExit { pane_id })
+                            }
+                        }
+                    }
+                },
+                .SessionDetached { session_id, reason } => {
+                    let win_sessions: Vec<(u64, u64)> = bt_mx_win_sessions(app.wins.view_of())
+                    if bt_mx_plan_detach(win_sessions.view_of(), session_id, reason) is .CloseWindow { win_id } {
+                        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                            // Clear session_id first so closing the window never kills or detaches
+                            // a session now owned by another client.
+                            app.wins[wi].mx.session_id = 0u64
+                        }
+                        bt_close_window_force(mut app, win_id, mux)
+                    }
+                },
+                .SwitchRequested { from_session_id, target_session_id } => {
+                    if bt_mx_find_win_by_session(app.wins.view_of(), from_session_id) is .Some(win_id) {
+                        bt_mx_switch_window_to_session(mut app, win_id, target_session_id, mux, now_ns)
+                    }
+                },
+                .Failed { request_id, code, message } => {
+                    // 1. In-flight NewTab / SplitPane / LayoutOp failure (including Conflict).
+                    if bt_mx_take_pending_op(mut app.wins, request_id) is .Some((win_id, op)) {
+                        if code is .Conflict {
+                            let latest_opt: Option<session.MxSessionState> = match bt_find_win_idx(app.wins.view_of(), win_id) {
+                                .Some(wi) => match app.wins[wi].mx.last_host_state {
+                                    .Some(st) => .Some(bt_mx_clone_session_state(st)),
+                                    .None => .None,
+                                },
+                                .None => .None,
+                            }
+                            match bt_mx_resolve_conflict(op, latest_opt) {
+                                .Drop => {},
+                                .ResyncAndDrop => {
+                                    if latest_opt is .Some(st) {
+                                        bt_mx_apply_state_to_win(mut app, win_id, st, false, false, mux, now_ns)
+                                    }
+                                },
+                                .RetryWithRev { kind, .. } => {
+                                    if latest_opt is .Some(st) {
+                                        bt_mx_apply_state_to_win(mut app, win_id, st, false, false, mux, now_ns)
+                                    }
+                                    match move kind {
+                                        .NewTab { folder, allow_cwd_fallback } => {
+                                            bt_mx_enqueue_new_tab(mut app, win_id, folder, allow_cwd_fallback, true, now_ns)
+                                        },
+                                        .SplitPane { target_pane_id, dir, ratio, folder, allow_cwd_fallback } => {
+                                            bt_mx_enqueue_split(mut app, win_id, target_pane_id, dir, ratio, folder, allow_cwd_fallback, true, now_ns)
+                                        },
+                                        .LayoutOp(lop) => {
+                                            bt_mx_send_layout_op(mut app, win_id, move lop, true)
+                                        },
+                                    }
+                                },
+                            }
+                        } else if code is .SpawnFailed {
+                            match op.kind {
+                                .NewTab { folder, allow_cwd_fallback } if allow_cwd_fallback && !folder.is_empty() => {
+                                    bt_mx_enqueue_new_tab(mut app, win_id, "", false, true, now_ns)
+                                },
+                                .SplitPane { target_pane_id, dir, ratio, folder, allow_cwd_fallback } if allow_cwd_fallback && !folder.is_empty() => {
+                                    bt_mx_enqueue_split(mut app, win_id, target_pane_id, dir, ratio, "", false, true, now_ns)
+                                },
+                                _ => {
+                                    bt_set_toast(mut app, win_id, "Failed to start shell", now_ns)
+                                },
+                            }
+                        } else if !message.is_empty() {
+                            bt_set_toast(mut app, win_id, message, now_ns)
+                        }
+                    } else if bt_mx_find_win_by_create_req(app.wins.view_of(), request_id) is .Some(win_id) {
+                        // 2. Failed CreateSession (startup, NewWindow, or Ctrl+Shift+P project switch).
+                        let retry_empty_cwd: bool = false
+                        let prev_sid: u64 = 0u64
+                        let auto_restore: bool = true
+                        let req_name: Option<str> = .None
+                        let sz: vt.GridSize = vt.GridSize.new(app.default_rows, app.default_cols)
+                        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                            app.wins[wi].mx.pending_create_req = 0u64
+                            prev_sid = app.wins[wi].mx.switching_from_session_id
+                            app.wins[wi].mx.switching_from_session_id = 0u64
+                            auto_restore = app.wins[wi].mx.pending_create_auto_restore
+                            req_name = match app.wins[wi].mx.pending_create_name {
+                                .Some(s) => .Some(s.clone()),
+                                .None => .None,
+                            }
+                            if (code is .SpawnFailed)
+                                && app.wins[wi].mx.pending_create_allow_cwd_fallback
+                                && !app.wins[wi].mx.pending_create_cwd.is_empty()
+                                && app.wins[wi].mx.pending_create_cmd.is_empty()
+                            {
+                                retry_empty_cwd = true
+                                let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
+                                let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless)
+                                sz = metrics.grid_for(bounds.w, bounds.h)
+                            }
+                        }
+                        if retry_empty_cwd {
+                            let _ = bt_mx_enqueue_create_session(mut app, win_id, req_name, sz, "", "", false, auto_restore, now_ns)
+                        } else if prev_sid != 0u64 {
+                            bt_set_toast(mut app, win_id, if message.is_empty() { "Failed to start session" } else { message }, now_ns)
+                            bt_mx_switch_window_to_session(mut app, win_id, prev_sid, mux, now_ns)
+                        } else {
+                            bt_close_window_force(mut app, win_id, mux)
+                            if app.wins.len() > 0u64 {
+                                bt_set_toast(mut app, app.focused_win_id, "Failed to start shell", now_ns)
+                            }
+                        }
+                    } else if bt_mx_find_win_by_attach_req(app.wins.view_of(), request_id) is .Some(win_id) {
+                        // 3. Failed AttachSession (startup restore or Ctrl+Shift+P switch).
+                        let prev_sid: u64 = 0u64
+                        let is_only_uninitialized: bool = false
+                        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                            app.wins[wi].mx.pending_attach_req = 0u64
+                            app.wins[wi].mx.session_id = 0u64
+                            app.wins[wi].mx.replacing_session = false
+                            prev_sid = app.wins[wi].mx.switching_from_session_id
+                            app.wins[wi].mx.switching_from_session_id = 0u64
+                            is_only_uninitialized = !app.wins[wi].mx.has_state && app.wins.len() == 1u64
+                        }
+                        if prev_sid != 0u64 {
+                            bt_set_toast(mut app, win_id, if message.is_empty() { "Session unavailable" } else { message }, now_ns)
+                            bt_mx_switch_window_to_session(mut app, win_id, prev_sid, mux, now_ns)
+                        } else if is_only_uninitialized {
+                            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
+                                let bounds: session.LyRect = bt_ws_bounds(app.wins[wi2].model)
+                                let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[wi2].sh, app.cfg, app.wins[wi2].reg_face, app.is_headless)
+                                let sz: vt.GridSize = metrics.grid_for(bounds.w, bounds.h)
+                                let _ = bt_mx_enqueue_create_session(mut app, win_id, .Some("default"), sz, "", "", true, true, now_ns)
+                            }
+                        } else {
+                            bt_close_window_force(mut app, win_id, mux)
+                        }
+                    }
+                },
+                .Welcome { .. } | .PaneText { .. } | .Snapshot { .. } | .Output { .. } => {},
+            },
+        }
+    }
+    if mux_batch.len() > 0u64 {
+        bt_apply_mux_events(mut app, move mux_batch, mux, now_ns)
+    }
+    rx_bytes
+}
+
 priv fn bt_run_app_inner(
     mut app: BtApp,
     parsed: DmArgs,
@@ -7908,7 +9363,7 @@ priv fn bt_run_app_inner(
     }
     let init_cmd: str = app.initial_cmd.clone()
     let init_cwd: str = app.initial_cwd.clone()
-    let defer_init_spawn: bool = app.session is .Some(_)
+    let defer_init_spawn: bool = (app.session is .Some(_)) || (app.mx_session is .Some(_))
     let .Some(first_id) = bt_open_window_opt(mut app, mux, false, app.default_cols, app.default_rows, init_cwd, init_cmd, false, defer_init_spawn, now0) else {
         dm_write_stderr("bloodterm: failed to open window\n")
         return 1u8
@@ -7944,6 +9399,12 @@ priv fn bt_run_app_inner(
             }
             bt_apply_mux_events(mut app, move mux_events, mux, now_ns)
         }
+        if app.mx_session is .Some(mx) {
+            let mx_evs: Vec<session.MxClientEvent> = session.mx_drain_events(mx, session.SC_MAX_QUEUED_OUTPUT_BYTES)
+            if mx_evs.len() > 0u64 {
+                pty_rx_bytes = pty_rx_bytes.saturating_add(bt_apply_mx_events(mut app, move mx_evs, mux, now_ns))
+            }
+        }
         if app.session is .Some(sc) {
             let sc_evs: Vec<session.ScEvent> = session.sc_drain_events(sc, session.SC_MAX_QUEUED_OUTPUT_BYTES)
             if sc_evs.len() > 0u64 {
@@ -7958,7 +9419,7 @@ priv fn bt_run_app_inner(
         let poll0_ns: u64 = std.sys.Clock.now()
         let wait_ms: u64 = bt_compute_wait_ms(app, poll0_ns)
         let has_inline: bool = app.inline_locals.len() > 0u64
-        let has_hosted: bool = app.session is .Some(_)
+        let has_hosted: bool = (app.session is .Some(_)) || (app.mx_session is .Some(_))
         let any_echo_wait: bool = false
         let any_pane_waiting: bool = false
         if (std.os.target() is .Windows) && (has_inline || has_hosted) && wait_ms > 0u64 {
@@ -8063,6 +9524,12 @@ priv fn bt_run_app_inner(
         if mux_events2.len() > 0u64 {
             bt_apply_mux_events(mut app, move mux_events2, mux, post_ns)
         }
+        if app.mx_session is .Some(mx) {
+            let mx_evs2: Vec<session.MxClientEvent> = session.mx_drain_events(mx, session.SC_MAX_QUEUED_OUTPUT_BYTES)
+            if mx_evs2.len() > 0u64 {
+                let _ = bt_apply_mx_events(mut app, move mx_evs2, mux, post_ns)
+            }
+        }
         if app.session is .Some(sc) {
             let sc_evs2: Vec<session.ScEvent> = session.sc_drain_events(sc, session.SC_MAX_QUEUED_OUTPUT_BYTES)
             if sc_evs2.len() > 0u64 {
@@ -8092,7 +9559,9 @@ priv fn bt_run_app_inner(
             if bt_find_win_idx(app.wins.view_of(), wid) is .Some(idx) {
                 bt_step_present_window(mut app.wins[idx], post_ns, false, false)
                 bt_sync_window_frame(mut app.wins[idx])
-                bt_ack_visible_exits(mut app, wid)
+                if app.session is .Some(_) {
+                    bt_ack_visible_exits(mut app, wid)
+                }
             }
             bt_drain_win_msgs(mut app, wid, mux, post_ns)
         }
@@ -8104,7 +9573,10 @@ priv fn bt_run_app_inner(
 }
 
 priv fn bt_consume_app(move app: BtApp) needs { ui.WindowHost, pty.PtySys, std.os.Libc } {
-    let BtApp { wins, inline_locals, hotkey_win_id, session: sess, .. } = move app
+    let BtApp { wins, inline_locals, hotkey_win_id, session: sess, mx_session: mx_sess, .. } = move app
+    if move mx_sess is .Some(mx) {
+        session.mx_release_handle(move mx)
+    }
     if move sess is .Some(sc) {
         session.sc_release_handle(move sc)
     }
@@ -8204,7 +9676,69 @@ priv fn bt_run_app(parsed: DmArgs) -> u8
         ),
         rx_buf: std.bytes.Bytes.with_capacity(dm_LOCAL_RX_CAP),
     }
-    if app.cfg.persist_sessions && !is_demo && !is_headless && (std.os.target() is .Windows) && std.tasks.Tasks.width() > 1u64 {
+    if app.cfg.persist_sessions && app.cfg.bmux_sessions && !is_demo && !is_headless && (std.os.target() is .Windows) && std.tasks.Tasks.width() > 1u64 {
+        let pipe_opt: Option<str> = match parsed.session_pipe {
+            .Some(name) => .Some(name.clone()),
+            .None => try { .Some(session.mx_default_pipe_name()?) } catch { _ => .None },
+        }
+        if move pipe_opt is .Some(pipe_name) {
+            let wake_opt: Option<pipe.WakeEvent> = try { .Some(pipe.WakeEvent.new()?) } catch { _ => .None }
+            if move wake_opt is .Some(wake_ev) {
+                let exe_path: str = try { std.sys.Process.self_path()? } catch { _ => "" }
+                app.session_env = session.mx_capture_client_env(.Some("Bloodterm"))
+                app.session_dir = try { provide { std.sys.FsSys } { std.sys.cwd()? } } catch { _ => "" }
+                let wake_handle: u64 = wake_ev.raw_handle()
+                let mx_shared: std.sync.Shared<std.sync.Mutex<Vec<session.MxClientShared>>> = session.mx_new_shared()
+                let mx_cfg: session.MxClientConfig = session.MxClientConfig {
+                    connect: session.MxConnectConfig {
+                        pipe_name,
+                        client_kind: .Gui,
+                        exe_path,
+                        host_flag: "--mux-host",
+                    },
+                }
+                let parent_tid: u64 = std.perf.thread_id()
+                let ran_inline: bool = false
+                let rc: u8 = 0u8
+                let none_mux: BtMux = BtMux.None
+                scope {
+                    let mx_worker = fork {
+                        provide { BtSessionWake } {
+                            session.mx_worker_main(parent_tid, mx_cfg, wake_handle, mx_shared.share())
+                        }
+                    }
+                    ran_inline = session.mx_is_inline_fallback(mx_shared)
+                    if !ran_inline {
+                        let prev_mx: Option<session.MxClientHandle> = std.mem.replace(
+                            mut app.mx_session,
+                            .Some(session.MxClientHandle {
+                                shared: mx_shared.share(),
+                                wake_handle,
+                            }),
+                        )
+                        if move prev_mx is .Some(pm) {
+                            session.mx_release_handle(move pm)
+                        }
+                        rc = bt_run_app_inner(mut app, parsed, none_mux)
+                        let old_mx: Option<session.MxClientHandle> = std.mem.replace(mut app.mx_session, .None)
+                        if move old_mx is .Some(mx) {
+                            session.mx_release_handle(move mx)
+                        }
+                        session.mx_signal_shutdown(mx_shared, wake_handle)
+                    }
+                    std.tasks.Task.join_ok(move mx_worker)
+                }
+                bt_mux_release(move none_mux)
+                session.mx_release_shared(move mx_shared)
+                pipe.WakeEvent.close(move wake_ev)
+                if !ran_inline {
+                    bt_consume_app(move app)
+                    return rc
+                }
+            }
+        }
+    }
+    if app.cfg.persist_sessions && !app.cfg.bmux_sessions && !is_demo && !is_headless && (std.os.target() is .Windows) && std.tasks.Tasks.width() > 1u64 {
         let pipe_opt: Option<(str, bool)> = match parsed.session_pipe {
             .Some(name) => .Some((name.clone(), true)),
             .None => try { .Some((pipe.default_name(session.SP_PROTOCOL_VERSION)?, false)) } catch { _ => .None },
@@ -8352,7 +9886,9 @@ pub fn main() -> u8 {
     } {
         let words: Vec<str> = std.os.args()
         let parsed: DmArgs = dm_parse_args(words)
-        if (parsed.error is .None) && !parsed.show_help && !parsed.show_version && parsed.session_host {
+        if (parsed.error is .None) && !parsed.show_help && !parsed.show_version && parsed.mux_host {
+            .Some(session.mx_run_cli(parsed.session_pipe))
+        } else if (parsed.error is .None) && !parsed.show_help && !parsed.show_version && parsed.session_host {
             .Some(session.sh_run_cli(parsed.session_pipe))
         } else {
             .None
