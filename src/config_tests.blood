@@ -13,7 +13,6 @@ test "font_weight takes a name, a WezTerm name or a number" {
 
 test "cfg_default sets expected field defaults and field scopes" {
     let cfg: BtConfig = cfg_default()
-    assert cfg.theme == "Blood Dark"
     assert cfg.font_family == ""
     assert cfg.font_size == 13.0
     assert cfg.line_height == 1.0
@@ -42,17 +41,15 @@ test "cfg_default sets expected field defaults and field scopes" {
     assert cfg_field_scope("scrollback_lines") == BtConfigScope.NewPane
     assert cfg_field_scope("shell_integration") == BtConfigScope.NewPane
     assert cfg_field_scope("persist_sessions") == BtConfigScope.NextLaunch
-    assert cfg_field_scope("theme") == BtConfigScope.Live
     assert cfg_field_scope("font_size") == BtConfigScope.Live
     assert cfg_field_scope("keys") == BtConfigScope.Live
 }
 
 test "cfg_parse_toml parses valid config including int-for-float, enums, features, and keys" {
-    let src: str = "theme = \"Gruvbox\"\ntitle_bar = true\nfont_family = \"JetBrains Mono\"\nfont_size = 14\nline_height = 1.25\ncell_width = 0.95\nfont_features = [\"-calt\", \"ss01\"]\npadding_x = 8\npadding_y = 6.5\nbackground_opacity = 0.1\nglass = true\nunfocused_split_opacity = 1\noption_as_alt = \"Left\"\nscrollback_lines = 50000\nshell = \"cmd.exe\"\nprojects = \"~/code\"\nshell_integration = false\nconfirm_close = false\npersist_sessions = false\ncopy_on_select = true\nclipboard_write = \"Ask\"\nbell_visual = false\nbell_haptic = false\ncursor_blink = false\nquick_terminal_hotkey = \"ctrl+grave\"\n\n[keys]\n\"shift+enter\" = \"text:\\\\x1b\\\\r\"\nf1 = \"toggle_fullscreen\"\n"
+    let src: str = "title_bar = true\nfont_family = \"JetBrains Mono\"\nfont_size = 14\nline_height = 1.25\ncell_width = 0.95\nfont_features = [\"-calt\", \"ss01\"]\npadding_x = 8\npadding_y = 6.5\nbackground_opacity = 0.1\nglass = true\nunfocused_split_opacity = 1\noption_as_alt = \"Left\"\nscrollback_lines = 50000\nshell = \"cmd.exe\"\nprojects = \"~/code\"\nshell_integration = false\nconfirm_close = false\npersist_sessions = false\ncopy_on_select = true\nclipboard_write = \"Ask\"\nbell_visual = false\nbell_haptic = false\ncursor_blink = false\nquick_terminal_hotkey = \"ctrl+grave\"\n\n[keys]\n\"shift+enter\" = \"text:\\\\x1b\\\\r\"\nf1 = \"toggle_fullscreen\"\n"
     match cfg_parse_toml(src) {
         .Ok(load) => {
             assert load.warnings.len() == 0u64
-            assert load.config.theme == "Gruvbox"
             assert load.config.font_family == "JetBrains Mono"
             assert load.config.font_size == 14.0
             assert load.config.line_height == 1.25
@@ -161,13 +158,13 @@ test "cfg_parse_toml clamps out-of-range numbers and warns on non-finite or over
 }
 
 test "cfg_apply_edit updates values while preserving comments and untouched unknown keys" {
-    let src: str = "# Top comment\ntheme = \"Blood Dark\" # inline comment\nfont_size = 13.0\nunknown_key = \"keep\"\n"
+    let src: str = "# Top comment\nshell = \"cmd.exe\" # inline comment\nfont_size = 13.0\nunknown_key = \"keep\"\n"
     match cfg_apply_edit(src, "font_size", "15.5", false) {
         .Ok(step1) => {
-            assert step1 == "# Top comment\ntheme = \"Blood Dark\" # inline comment\nfont_size = 15.5\nunknown_key = \"keep\"\n"
-            match cfg_apply_edit(step1, "theme", "Nord", true) {
+            assert step1 == "# Top comment\nshell = \"cmd.exe\" # inline comment\nfont_size = 15.5\nunknown_key = \"keep\"\n"
+            match cfg_apply_edit(step1, "shell", "pwsh.exe", true) {
                 .Ok(step2) => {
-                    assert step2 == "# Top comment\ntheme = \"Nord\" # inline comment\nfont_size = 15.5\nunknown_key = \"keep\"\n"
+                    assert step2 == "# Top comment\nshell = \"pwsh.exe\" # inline comment\nfont_size = 15.5\nunknown_key = \"keep\"\n"
                 },
                 .Err(_) => assert false,
             }
@@ -179,10 +176,9 @@ test "cfg_apply_edit updates values while preserving comments and untouched unkn
 }
 
 test "cfg_import_ghostty imports core snippet and round-trips through cfg_render_toml" {
-    let ghostty: str = "# Ghostty config\ntheme = \"Catppuccin Mocha\"\nfont-family = \"Commit Mono\"\nfont-size = 14\nmacos-option-as-alt = true\nunfocused-split-opacity = 1\nkeybind = shift+enter=text:\\x1b\\r\n"
+    let ghostty: str = "# Ghostty config\nfont-family = \"Commit Mono\"\nfont-size = 14\nmacos-option-as-alt = true\nunfocused-split-opacity = 1\nkeybind = shift+enter=text:\\x1b\\r\n"
     let imported: BtConfigLoad = cfg_import_ghostty(ghostty)
     assert imported.warnings.len() == 0u64
-    assert imported.config.theme == "Catppuccin Mocha"
     assert imported.config.font_family == "Commit Mono"
     assert imported.config.font_size == 14.0
     assert imported.config.line_height == 1.0
@@ -223,11 +219,11 @@ test "cfg_import_ghostty imports core snippet and round-trips through cfg_render
 }
 
 test "cfg_import_ghostty maps remaining options, upserts keybinds, caps features, and warns on unknown keys" {
-    let ghostty: str = "background-opacity = 0.85\r\nwindow-padding-x = 10\r\nwindow-padding-y = 4.5\r\nscrollback-limit = 800000\r\nshell-integration = none\r\nconfirm-close-surface = false\r\ncopy-on-select = clipboard\r\ncursor-style-blink = false\r\nfont-feature = -calt\r\nfont-feature = ss02\r\nkeybind = ctrl+a=first\r\nkeybind = \"ctrl+b=text: \"\r\nkeybind = ctrl+a=second\r\ntheme = \"A \\\"B\\\" \\\\ C\"\r\nsome-unknown-key = 123\r\n"
+    let ghostty: str = "background-opacity = 0.85\r\nwindow-padding-x = 10\r\nwindow-padding-y = 4.5\r\nscrollback-limit = 800000\r\nshell-integration = none\r\nconfirm-close-surface = false\r\ncopy-on-select = clipboard\r\ncursor-style-blink = false\r\nfont-feature = -calt\r\nfont-feature = ss02\r\nkeybind = ctrl+a=first\r\nkeybind = \"ctrl+b=text: \"\r\nkeybind = ctrl+a=second\r\nfont-family = \"A \\\"B\\\" \\\\ C\"\r\nsome-unknown-key = 123\r\n"
     let imported: BtConfigLoad = cfg_import_ghostty(ghostty)
     assert imported.warnings.len() == 1u64
     assert imported.warnings[0u64] == "ignored Ghostty option: some-unknown-key"
-    assert imported.config.theme == "A \"B\" \\ C"
+    assert imported.config.font_family == "A \"B\" \\ C"
     assert imported.config.background_opacity == 0.85
     assert imported.config.padding_x == 10.0
     assert imported.config.padding_y == 4.5
@@ -312,8 +308,8 @@ test "cfg_unescape_keybind_text decodes supported escapes and keeps invalid or n
 }
 
 test "cfg_import_ghostty resets every known option on empty value" {
-    let set_all: str = "theme = Nord\nfont-family = Mono\nfont-size = 18\nmacos-option-as-alt = both\nunfocused-split-opacity = 0.5\nbackground-opacity = 0.7\nwindow-padding-x = 12\nwindow-padding-y = 10\nscrollback-limit = 160000\nshell-integration = none\nconfirm-close-surface = false\ncopy-on-select = true\ncursor-style-blink = false\nfont-feature = ss01\nkeybind = ctrl+a=copy\n"
-    let reset_all: str = "theme = \"\"\nfont-family =\nfont-size =\nmacos-option-as-alt =\nunfocused-split-opacity =\nbackground-opacity =\nwindow-padding-x =\nwindow-padding-y =\nscrollback-limit =\nshell-integration =\nconfirm-close-surface =\ncopy-on-select =\ncursor-style-blink =\nfont-feature =\nkeybind =\n"
+    let set_all: str = "font-family = Mono\nfont-size = 18\nmacos-option-as-alt = both\nunfocused-split-opacity = 0.5\nbackground-opacity = 0.7\nwindow-padding-x = 12\nwindow-padding-y = 10\nscrollback-limit = 160000\nshell-integration = none\nconfirm-close-surface = false\ncopy-on-select = true\ncursor-style-blink = false\nfont-feature = ss01\nkeybind = ctrl+a=copy\n"
+    let reset_all: str = "font-family =\nfont-size =\nmacos-option-as-alt =\nunfocused-split-opacity =\nbackground-opacity =\nwindow-padding-x =\nwindow-padding-y =\nscrollback-limit =\nshell-integration =\nconfirm-close-surface =\ncopy-on-select =\ncursor-style-blink =\nfont-feature =\nkeybind =\n"
     let res: BtConfigLoad = cfg_import_ghostty(std.text.concat(set_all, reset_all))
     assert res.warnings.len() == 0u64
     assert res.config == cfg_default()
@@ -384,10 +380,16 @@ EDITOR = "nvim"
     let .Ok(again) = cfg_parse_toml(cfg_render_toml(cfg)) else { assert false; return }
     assert again.warnings.is_empty() && again.config == cfg && cfg_clone(cfg) == cfg
 
-    let theme = bt_with_colors(bt_resolve_theme("Nord", ui.terminal.ThemeKind.Dark), cfg.colors)
-    let nord = bt_resolve_theme("Nord", ui.terminal.ThemeKind.Dark)
-    assert theme.bg == bt_hex(0x101010) && theme.fg == nord.fg
-    assert theme.ansi[0] == bt_hex(0x000001) && theme.ansi[1] == nord.ansi[1] && theme.ansi[2] == bt_hex(0x000003)
+    let theme = bt_with_colors(bt_blood_theme(), cfg.colors)
+    assert theme.ansi[0] == bt_hex(0x000001) && theme.ansi[1] == bt_blood_theme().ansi[1] && theme.ansi[2] == bt_hex(0x000003)
+}
+
+test "a config file from before the single theme still loads" {
+    let .Ok(blood) = cfg_parse_toml("theme = \"Blood Dark\"\nfont_size = 12.0\n") else { assert false; return }
+    assert blood.warnings.is_empty() && blood.config.font_size == 12.0
+    let .Ok(other) = cfg_parse_toml("theme = \"Nord\"\nfont_size = 12.0\n") else { assert false; return }
+    assert other.warnings == ["theme: Blood is the only theme now, change its colors under [colors]"]
+    assert other.config == blood.config
 }
 
 test "bad values for the new settings are named and leave the default" {
@@ -402,10 +404,10 @@ test "bad values for the new settings are named and leave the default" {
 }
 
 test "cfg_parse_toml and cfg_apply_edits accept a leading UTF-8 BOM" {
-    let bom_src: str = "\u{FEFF}theme = \"Nord\"\r\nfont_size = 16\r\n"
+    let bom_src: str = "\u{FEFF}shell = \"pwsh.exe\"\r\nfont_size = 16\r\n"
     let .Ok(load) = cfg_parse_toml(bom_src) else { assert false; return }
-    assert load.warnings.is_empty() && load.config.theme == "Nord" && load.config.font_size == 16.0
+    assert load.warnings.is_empty() && load.config.shell == "pwsh.exe" && load.config.font_size == 16.0
     let .Ok(edited) = cfg_apply_edit(bom_src, "font_size", "18", false) else { assert false; return }
     let .Ok(after) = cfg_parse_toml(edited) else { assert false; return }
-    assert after.config.theme == "Nord" && after.config.font_size == 18.0
+    assert after.config.shell == "pwsh.exe" && after.config.font_size == 18.0
 }

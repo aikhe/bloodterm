@@ -51,8 +51,8 @@ test "shortcuts that type text move with their text, and can be removed" {
 }
 
 test "shortcuts can be added to a config file without a keys table" {
-    let made = skt_change("theme = \"Nord\"\n", .MoveTabLeft, "ctrl+alt+;")
-    assert made.starts_with("theme = \"Nord\"\n")
+    let made = skt_change("shell = \"pwsh.exe\"\n", .MoveTabLeft, "ctrl+alt+;")
+    assert made.starts_with("shell = \"pwsh.exe\"\n")
     assert skt_action(made, "ctrl+alt+semicolon") == .Some(BtAction.MoveTabLeft)
     let rows = sk_rows(km_build(.Other, skt_keys(made).view_of()), .Other)
     assert (for row in rows { if row.action == BtAction.MoveTabLeft { break row.keys == "Ctrl+Alt+;" } } else { false })

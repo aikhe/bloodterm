@@ -1,0 +1,86 @@
+/// Bloodterm's one built-in theme and the `[colors]` that change it (`namespace bloodterm`).
+namespace bloodterm
+
+/// White text on Blood red, as on https://blood-lang.org.
+priv const BT_BLOOD_SELECTION_TEXT: u32 = 0xFFFFFF
+
+/// The colors of Blood's website. It has no blue, cyan or bright green, so those are toned to match.
+priv fn bt_blood_theme() -> ui.terminal.Theme {
+    let ansi: [u32; 16] = [
+        0x1C1C1C, 0xDC1F3A, 0x9CCB7E, 0xD1BC8C, 0x8A9BB4, 0xC08A9B, 0x8FB5AE, 0xC8C5BE,
+        0x686868, 0xFF4258, 0xB7DD9C, 0xFFE6A3, 0xA9BAD3, 0xFF9AB5, 0xAED0C9, 0xFFFFFF,
+    ]
+    let palette: [ui.terminal.Srgb; 16] = [bt_hex(0); 16]
+    for i in 0u64..16u64 { palette[i] = bt_hex(ansi[i]) }
+    ui.terminal.Theme {
+        fg: bt_hex(0xE3E1DD),
+        bg: bt_hex(0x0A0A0A),
+        cursor: bt_hex(0xDC1F3A),
+        cursor_text: bt_hex(0x0A0A0A),
+        selection_bg: bt_hex(0xDC1F3A),
+        selection_alpha: 1.0,
+        match_bg: bt_hex(0x4B1A26),
+        active_match_bg: bt_hex(0xDC1F3A),
+        link_color: bt_hex(0xFF4258),
+        ansi: palette,
+    }
+}
+
+/// Puts the colors from `[colors]` over a theme.
+priv fn bt_with_colors(theme: ui.terminal.Theme, c: BtColors) -> ui.terminal.Theme {
+    let ansi: [ui.terminal.Srgb; 16] = theme.ansi
+    for i in 0u64..16u64 { ansi[i] = c.palette[i] ?? ansi[i] }
+    ui.terminal.Theme {
+        fg: c.foreground ?? theme.fg,
+        bg: c.background ?? theme.bg,
+        cursor: c.cursor ?? theme.cursor,
+        cursor_text: c.cursor_text ?? c.background ?? theme.cursor_text,
+        selection_bg: c.selection ?? theme.selection_bg,
+        selection_alpha: if c.selection is .Some(_) { 1.0 } else { theme.selection_alpha },
+        match_bg: c.search ?? theme.match_bg,
+        active_match_bg: c.search_active ?? theme.active_match_bg,
+        link_color: c.link ?? theme.link_color,
+        ansi,
+    }
+}
+
+/// The text color inside a selection. A selection color of your own keeps each letter's color
+/// unless you also set `selection_text`.
+priv fn bt_selection_text(c: BtColors) -> Option<ui.terminal.Srgb> {
+    if c.selection_text is .Some(own) { return .Some(own) }
+    if c.selection is .Some(_) { .None } else { .Some(bt_hex(BT_BLOOD_SELECTION_TEXT)) }
+}
+
+/// Extracts 8-bit RGB channels from a packed `0xRRGGBB` value.
+priv fn bt_hex(v: u32) -> ui.terminal.Srgb {
+    ui.terminal.Srgb {
+        r: ((v >> 16u32) & 0xFFu32).to_u8(),
+        g: ((v >> 8u32) & 0xFFu32).to_u8(),
+        b: (v & 0xFFu32).to_u8(),
+    }
+}
+
+/// Parses an `#RRGGBB` or `RRGGBB` colour string after trimming surrounding ASCII whitespace.
+/// Returns `.None` unless exactly 6 ASCII hexadecimal digits remain after the optional `#`.
+priv fn bt_parse_hex_color(raw: str) -> Option<ui.terminal.Srgb> {
+    let trimmed: str = raw.trim()
+    let n: u64 = trimmed.len()
+    let off: u64 = if n > 0u64 && trimmed.byte(0u64) == '#' { 1u64 } else { 0u64 }
+    if n - off != 6u64 {
+        return .None
+    }
+    let d0: u8 = std.enc.HEX_VALUES[trimmed.byte(off).to_u64()]
+    let d1: u8 = std.enc.HEX_VALUES[trimmed.byte(off + 1u64).to_u64()]
+    let d2: u8 = std.enc.HEX_VALUES[trimmed.byte(off + 2u64).to_u64()]
+    let d3: u8 = std.enc.HEX_VALUES[trimmed.byte(off + 3u64).to_u64()]
+    let d4: u8 = std.enc.HEX_VALUES[trimmed.byte(off + 4u64).to_u64()]
+    let d5: u8 = std.enc.HEX_VALUES[trimmed.byte(off + 5u64).to_u64()]
+    if (d0 | d1 | d2 | d3 | d4 | d5) >= 16u8 {
+        return .None
+    }
+    .Some(ui.terminal.Srgb {
+        r: (d0 << 4u8) | d1,
+        g: (d2 << 4u8) | d3,
+        b: (d4 << 4u8) | d5,
+    })
+}

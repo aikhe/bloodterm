@@ -152,7 +152,6 @@ priv fn cfg_clone(cfg: BtConfig) -> BtConfig {
     let env = Vec.new<BtEnvVar>()
     for i in 0u64..cfg.env.len() { env.push(BtEnvVar { name: cfg.env[i].name.clone(), value: cfg.env[i].value.clone() }) }
     BtConfig {
-        theme: cfg.theme.clone(),
         title_bar: cfg.title_bar,
         font_family: cfg.font_family.clone(),
         font_family_bold: cfg.font_family_bold.clone(),

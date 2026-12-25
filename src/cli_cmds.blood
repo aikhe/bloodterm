@@ -1,4 +1,4 @@
-/// Pure Ghostty-style CLI info command parser and formatters (`+list-themes`, `+list-keybinds`,
+/// Pure Ghostty-style CLI info command parser and formatters (`+list-keybinds`,
 /// `+list-actions`, `+list-colors`, `+show-config`, `+version`) for `bloodterm` (`namespace bloodterm`).
 /// Kept free of I/O and `WindowHost` so `cli_cmds_tests.blood` runs without host service layers.
 namespace bloodterm
@@ -6,7 +6,6 @@ namespace bloodterm
 /// Supported Ghostty-style `+` informational CLI subcommands.
 @derive(Copy, Eq, Show)
 priv enum BtCliCmd {
-    ListThemes,
     ListKeybinds,
     ListActions,
     ListColors,
@@ -17,7 +16,6 @@ priv enum BtCliCmd {
 /// Parses an exact, case-sensitive Ghostty-style `+` CLI info subcommand.
 priv fn bt_parse_cli_cmd(arg: str) -> Option<BtCliCmd> {
     match arg {
-        "+list-themes" => .Some(BtCliCmd.ListThemes),
         "+list-keybinds" => .Some(BtCliCmd.ListKeybinds),
         "+list-actions" => .Some(BtCliCmd.ListActions),
         "+list-colors" => .Some(BtCliCmd.ListColors),
@@ -30,30 +28,6 @@ priv fn bt_parse_cli_cmd(arg: str) -> Option<BtCliCmd> {
 /// Returns the formatted single-line `+version` banner.
 priv fn bt_fmt_cli_version() -> str {
     "Bloodterm ${session.VERSION_TRIPLE}\n"
-}
-
-/// Formats built-in themes from `BT_THEME_NAMES` / `BT_THEME_IS_DARK`, optionally filtered by
-/// dark/light polarity. When `plain` is `false`, appends ` (dark)` or ` (light)` to each line.
-priv fn bt_fmt_cli_themes(plain: bool, only_dark: Option<bool>) -> str {
-    let n: u64 = BT_THEME_NAMES.len()
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 24u64)
-    let i: u64 = 0u64
-    while i < n {
-        let is_dark: bool = BT_THEME_IS_DARK[i]
-        let keep: bool = match only_dark {
-            .Some(want) => is_dark == want,
-            .None => true,
-        }
-        if keep {
-            out.push_str(BT_THEME_NAMES[i])
-            if !plain {
-                out.push_str(if is_dark { " (dark)" } else { " (light)" })
-            }
-            out.push_byte('\n')
-        }
-        i += 1u64
-    }
-    out.into_str_lossy()
 }
 
 priv fn cli_push_hex_byte(mut out: std.bytes.Bytes, b: u8) {
@@ -120,33 +94,26 @@ priv fn cli_push_srgb(mut out: std.bytes.Bytes, c: ui.terminal.Srgb) {
     cli_push_hex_byte(mut out, c.b)
 }
 
-/// The solid color `over` makes on `under`. Themes draw the selection see-through, the config file does not.
-priv fn cli_blend(over: ui.terminal.Srgb, under: ui.terminal.Srgb, alpha: f32) -> ui.terminal.Srgb {
-    ui.terminal.Srgb {
-        r: (under.r.to_f32() * (1.0 - alpha) + over.r.to_f32() * alpha + 0.5).to_u8(),
-        g: (under.g.to_f32() * (1.0 - alpha) + over.g.to_f32() * alpha + 0.5).to_u8(),
-        b: (under.b.to_f32() * (1.0 - alpha) + over.b.to_f32() * alpha + 0.5).to_u8(),
-    }
-}
-
-/// Lists the colors of `theme` as a `[colors]` table, ready to copy into the config file and change.
-priv fn bt_fmt_cli_colors(theme: ui.terminal.Theme, name: str) -> str {
+/// Lists the colors in use as a `[colors]` table, ready to copy into the config file and change.
+priv fn bt_fmt_cli_colors(own: BtColors) -> str {
+    let theme = bt_with_colors(bt_blood_theme(), own)
     let palette: [Option<ui.terminal.Srgb>; 16] = [.None; 16]
     for i in 0u64..16u64 { palette[i] = .Some(theme.ansi[i]) }
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(640u64)
-    cfg_push_kv_str(mut out, "theme", name)
     cfg_push_colors_table(mut out, BtColors {
         foreground: .Some(theme.fg),
         background: .Some(theme.bg),
         cursor: .Some(theme.cursor),
         cursor_text: .Some(theme.cursor_text),
-        selection: .Some(cli_blend(theme.selection_bg, theme.bg, theme.selection_alpha)),
+        selection: .Some(theme.selection_bg),
+        selection_text: bt_selection_text(own),
         link: .Some(theme.link_color),
         search: .Some(theme.match_bg),
         search_active: .Some(theme.active_match_bg),
+        split: own.split,
         palette,
     })
-    out.into_str_lossy()
+    out.into_str_lossy().trim_start()
 }
 
 /// Formats `chord` as a canonical `ctrl+alt+shift+super+<key>` Ghostty chord string, returning

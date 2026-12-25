@@ -320,7 +320,7 @@ test "chrome search box lists only what matches and says when nothing does" {
     let m = cht_model()
     for i in 0u64..5u64 {
         m.palette_entries.push(BtPaletteEntry {
-            title: "Command ${i}", category: "General", shortcut: "", action: .NewTab, theme_idx: .None,
+            title: "Command ${i}", category: "General", shortcut: "", action: .NewTab,
         })
     }
     m.palette_filtered.push(2u64)

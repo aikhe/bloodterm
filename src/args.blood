@@ -30,8 +30,6 @@ priv enum DmHeadlessMode {
 
 priv struct DmArgs {
     mode: DmMode,
-    theme: ui.terminal.ThemeKind,
-    theme_override: bool = false,
     cols: u64,
     rows: u64,
     /// Whether the size came from the command line, which wins over the config file.
@@ -50,7 +48,7 @@ priv struct DmArgs {
 }
 
 priv fn dm_help_text() -> str {
-    "usage: bloodterm [OPTIONS]\n\n  --demo                Show static ANSI/Unicode/vector showcase\n  --ws <url>            Attach to a remote /api/pty WebSocket URL\n  --auth-env <var>      Read the HTTP Authorization header value from env var <var> (for --ws)\n  --allow-insecure      Allow cleartext ws:// (and http:// resize) with --ws\n  --allow-private-ips   Allow loopback/private IP addresses with --ws\n  --cmd <command>       Run a shell command instead of the login shell\n  --dir <path>          Start the shell in the given working directory\n  --config <path>       Load and save TOML configuration at <path> (interactive and --demo;\n                        ignored by --ws and non-demo --screenshot)\n  --light               Override the configured theme with Blood Light\n  --dark                Override the configured theme with Blood Dark\n  --cols <n>            Target column count (default: window_columns in the config file)\n  --rows <n>            Target row count (default: window_rows in the config file)\n  --screenshot <path>   Render one headless 2x PNG and exit (immediate for --demo; polls up to\n                        500 ms (2 s on Windows) until visible output settles for 80 ms or exits)\n  --headless-mode <m>   Initial view for --demo --screenshot: terminal, settings, palette, or splits\n  +show-config          Print every setting with its current value\n  +list-themes          Print the built-in themes\n  +list-colors          Print the colors in use\n  +list-keybinds        Print the shortcuts in use\n  +list-actions         Print the action names for the [keys] table of the config file\n  -V, --version         Print version and exit\n  -h, --help            Print this help text\n"
+    "usage: bloodterm [OPTIONS]\n\n  --demo                Show static ANSI/Unicode/vector showcase\n  --ws <url>            Attach to a remote /api/pty WebSocket URL\n  --auth-env <var>      Read the HTTP Authorization header value from env var <var> (for --ws)\n  --allow-insecure      Allow cleartext ws:// (and http:// resize) with --ws\n  --allow-private-ips   Allow loopback/private IP addresses with --ws\n  --cmd <command>       Run a shell command instead of the login shell\n  --dir <path>          Start the shell in the given working directory\n  --config <path>       Load and save TOML configuration at <path> (interactive and --demo;\n                        ignored by --ws and non-demo --screenshot)\n  --cols <n>            Target column count (default: window_columns in the config file)\n  --rows <n>            Target row count (default: window_rows in the config file)\n  --screenshot <path>   Render one headless 2x PNG and exit (immediate for --demo; polls up to\n                        500 ms (2 s on Windows) until visible output settles for 80 ms or exits)\n  --headless-mode <m>   Initial view for --demo --screenshot: terminal, settings, palette, or splits\n  +show-config          Print every setting with its current value\n  +list-colors          Print the colors in use\n  +list-keybinds        Print the shortcuts in use\n  +list-actions         Print the action names for the [keys] table of the config file\n  -V, --version         Print version and exit\n  -h, --help            Print this help text\n"
 }
 
 priv fn dm_parse_headless_mode(raw: str) -> Option<DmHeadlessMode> {
@@ -104,8 +102,6 @@ priv fn dm_parse_args(words: Vec<str>) -> DmArgs {
     let allow_insecure: bool = false
     let allow_private_ips: bool = false
     let command: str = ""
-    let theme: ui.terminal.ThemeKind = ui.terminal.ThemeKind.Dark
-    let theme_override: bool = false
     let cols: u64 = dm_DEFAULT_COLS
     let rows: u64 = dm_DEFAULT_ROWS
     let config_path: Option<str> = .None
@@ -137,14 +133,6 @@ priv fn dm_parse_args(words: Vec<str>) -> DmArgs {
             i += 1u64
         } else if arg == "--demo" {
             is_demo = true
-            i += 1u64
-        } else if arg == "--light" {
-            theme = ui.terminal.ThemeKind.Light
-            theme_override = true
-            i += 1u64
-        } else if arg == "--dark" {
-            theme = ui.terminal.ThemeKind.Dark
-            theme_override = true
             i += 1u64
         } else if arg == "--allow-insecure" {
             allow_insecure = true
@@ -266,8 +254,6 @@ priv fn dm_parse_args(words: Vec<str>) -> DmArgs {
     }
     DmArgs {
         mode,
-        theme,
-        theme_override,
         cols,
         rows,
         config_path,

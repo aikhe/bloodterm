@@ -1135,7 +1135,7 @@ test "bt_apply_pane_options sets, changes, and clears colors.selection_text" {
     cfg.colors.selection_text = .None
     bt_apply_pane_options(mut pane, cfg, 3_000u64)
     pane.flush_snapshot()
-    assert pane.selection_fg_override is .None
+    assert pane.selection_fg_override == .Some(bt_hex(BT_BLOOD_SELECTION_TEXT))
 }
 
 test "bt_apply_pane_config restores cursor visibility when cursor_blink turns off while blinked off" {
@@ -1156,7 +1156,7 @@ test "bt_apply_pane_config restores cursor visibility when cursor_blink turns of
     let cfg: BtConfig = cfg_default()
     cfg.cursor_blink = false
     cfg.cursor_style = vt.CursorShape.Bar
-    let theme: ui.terminal.Theme = bt_blood_theme(.Dark)
+    let theme: ui.terminal.Theme = bt_blood_theme()
     bt_apply_pane_config(
         mut pane,
         cfg,

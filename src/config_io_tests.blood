@@ -102,7 +102,6 @@ priv layer CiotEnv(vars: Vec<(str, str)>): std.sys.Env {
 
 test "cfg_clone deep-copies all fields independently" {
     let orig: BtConfig = BtConfig {
-        theme: "Nord",
         title_bar: true,
         font_family: "Commit Mono",
         font_size: 15.5,
@@ -131,10 +130,10 @@ test "cfg_clone deep-copies all fields independently" {
     let cloned: BtConfig = cfg_clone(orig)
     assert cloned == orig
 
-    cloned.theme = "Gruvbox"
+    cloned.font_family = "Hack"
     cloned.font_features.push("liga")
     cloned.keys.push(BtKeybind { chord: "f2", action: "copy" })
-    assert orig.theme == "Nord"
+    assert orig.font_family == "Commit Mono"
     assert orig.font_features.len() == 2u64
     assert orig.keys.len() == 1u64
 }
@@ -245,7 +244,7 @@ test "cio_save_config creates nested dirs atomically with no leftover temp files
         let nested_dir: str = session.join_rel(dir, "nested/deep", '/')
         let cfg_path: str = session.join_rel(nested_dir, "config.toml", '/')
         let (cfg, store): (BtConfig, BtConfigStore) = cio_load(cfg_path)
-        cfg.theme = "Gruvbox"
+        cfg.shell = "nu.exe"
         cfg.font_size = 15.0
         cfg.glass = true
         cfg.font_features.push("-calt")
@@ -286,21 +285,21 @@ test "cio_save_field preserves comments on existing keys and refuses error confi
         defer { let _ = ciot_remove_tree(dir) }
 
         let cfg_path: str = session.join_rel(dir, "config.toml", '/')
-        let initial: str = "# Keep this user comment\ntheme = \"Blood Dark\" # inline note\nfont_size = 13.0\n"
+        let initial: str = "# Keep this user comment\nshell = \"cmd.exe\" # inline note\nfont_size = 13.0\n"
         std.sys.write_text(cfg_path, initial)?
 
         let (cfg, store): (BtConfig, BtConfigStore) = cio_load(cfg_path)
         assert store.status == BtConfigStatus.Loaded
 
-        cfg.theme = "Nord"
-        match cio_save_field(mut store, cfg, "theme", "Nord", true) {
+        cfg.shell = "pwsh.exe"
+        match cio_save_field(mut store, cfg, "shell", "pwsh.exe", true) {
             .Ok(()) => assert store.status == BtConfigStatus.Loaded,
             .Err(_) => assert false,
         }
         let after_existing: str = std.sys.Fs.read_text(cfg_path)?
         assert after_existing.contains("# Keep this user comment")
         assert after_existing.contains("# inline note")
-        assert after_existing.contains("theme = \"Nord\"")
+        assert after_existing.contains("shell = \"pwsh.exe\"")
         assert (cio_poll_reload(mut store) is .None)
 
         cfg.cursor_blink = false
@@ -311,7 +310,7 @@ test "cio_save_field preserves comments on existing keys and refuses error confi
         let after_missing: str = std.sys.Fs.read_text(cfg_path)?
         match cfg_parse_toml(after_missing) {
             .Ok(load) => {
-                assert load.config.theme == "Nord"
+                assert load.config.shell == "pwsh.exe"
                 assert load.config.font_size == 13.0
                 assert !load.config.cursor_blink
             },
@@ -334,8 +333,8 @@ test "cio_save_field preserves comments on existing keys and refuses error confi
         std.sys.write_text(bad_path, bad_src)?
         let (bad_cfg, bad_store): (BtConfig, BtConfigStore) = cio_load(bad_path)
         assert (bad_store.status is BtConfigStatus.Error(_))
-        bad_cfg.theme = "Dracula"
-        assert (cio_save_field(mut bad_store, bad_cfg, "theme", "Dracula", true) is .Err(_))
+        bad_cfg.shell = "bash.exe"
+        assert (cio_save_field(mut bad_store, bad_cfg, "shell", "bash.exe", true) is .Err(_))
         assert (bad_store.status is BtConfigStatus.Error(_))
         assert std.sys.Fs.read_text(bad_path)? == bad_src
     }
@@ -347,17 +346,17 @@ test "cio_save_field rejects external edits and preserves the disk file" {
         defer { let _ = ciot_remove_tree(dir) }
 
         let cfg_path: str = session.join_rel(dir, "config.toml", '/')
-        std.sys.write_text(cfg_path, "theme = \"Blood Dark\"\nfont_size = 13.0\n")?
+        std.sys.write_text(cfg_path, "shell = \"cmd.exe\"\nfont_size = 13.0\n")?
         let (cfg, store): (BtConfig, BtConfigStore) = cio_load(cfg_path)
         assert store.status == BtConfigStatus.Loaded
 
         let prev_ns: i64 = store.stamp.mtime_ns
-        let external: str = "# edited externally\ntheme = \"Gruvbox\"\nfont_size = 17.0\n"
+        let external: str = "# edited externally\nshell = \"nu.exe\"\nfont_size = 17.0\n"
         std.sys.write_text(cfg_path, external)?
         std.sys.Fs.set_times(cfg_path, .Omit, .At { value: std.time.Timestamp { ns: prev_ns + 2_000_000_000i64 } })?
 
-        cfg.theme = "Nord"
-        assert (cio_save_field(mut store, cfg, "theme", "Nord", true) is .Err(_))
+        cfg.shell = "pwsh.exe"
+        assert (cio_save_field(mut store, cfg, "shell", "pwsh.exe", true) is .Err(_))
         assert std.sys.Fs.read_text(cfg_path)? == external
     }
 }
@@ -368,18 +367,18 @@ test "cio_poll_reload reloads external edits, retains last config on error, and 
         defer { let _ = ciot_remove_tree(dir) }
 
         let cfg_path: str = session.join_rel(dir, "config.toml", '/')
-        std.sys.write_text(cfg_path, "theme = \"Blood Dark\"\nfont_size = 13.0\n")?
+        std.sys.write_text(cfg_path, "shell = \"cmd.exe\"\nfont_size = 13.0\n")?
         let (active_cfg, store): (BtConfig, BtConfigStore) = cio_load(cfg_path)
-        assert active_cfg.theme == "Blood Dark"
+        assert active_cfg.shell == "cmd.exe"
         assert (cio_poll_reload(mut store) is .None)
 
         let prev_ns: i64 = store.stamp.mtime_ns
-        std.sys.write_text(cfg_path, "theme = \"Nord\"\nfont_size = 16.0\ncursor_blink = false\n")?
+        std.sys.write_text(cfg_path, "shell = \"pwsh.exe\"\nfont_size = 16.0\ncursor_blink = false\n")?
         std.sys.Fs.set_times(cfg_path, .Omit, .At { value: std.time.Timestamp { ns: prev_ns + 2_000_000_000i64 } })?
 
         match cio_poll_reload(mut store) {
             .Some(updated) => {
-                assert updated.theme == "Nord"
+                assert updated.shell == "pwsh.exe"
                 assert updated.font_size == 16.0
                 assert !updated.cursor_blink
                 active_cfg = cfg_clone(updated)
@@ -396,7 +395,7 @@ test "cio_poll_reload reloads external edits, retains last config on error, and 
         let bad_reload: Option<BtConfig> = cio_poll_reload(mut store)
         assert (bad_reload is .None)
         assert (store.status is BtConfigStatus.Error(_))
-        assert active_cfg.theme == "Nord"
+        assert active_cfg.shell == "pwsh.exe"
         assert active_cfg.font_size == 16.0
         assert (cio_poll_reload(mut store) is .None)
 
@@ -422,7 +421,7 @@ test "cio_import_ghostty reads Ghostty config and persists valid TOML" {
         let ghostty_dir: str = session.join_rel(dir, "ghostty", '/')
         std.sys.Fs.make_dir_all(ghostty_dir)?
         let ghostty_path: str = session.join_rel(ghostty_dir, "config", '/')
-        let ghostty_src: str = "# Ghostty sample\ntheme = \"Catppuccin Mocha\"\nfont-family = \"JetBrains Mono\"\nfont-size = 14\nmacos-option-as-alt = true\nkeybind = shift+enter=text:\\x1b\\r\nunknown-ghostty-opt = yes\n"
+        let ghostty_src: str = "# Ghostty sample\nfont-family = \"JetBrains Mono\"\nfont-size = 14\nmacos-option-as-alt = true\nkeybind = shift+enter=text:\\x1b\\r\nunknown-ghostty-opt = yes\n"
         std.sys.write_text(ghostty_path, ghostty_src)?
 
         let cfg_path: str = session.join_rel(dir, "out/config.toml", '/')
@@ -433,7 +432,6 @@ test "cio_import_ghostty reads Ghostty config and persists valid TOML" {
         store.ghostty_path = .Some(ghostty_path)
         match cio_import_ghostty(mut store, false) {
             .Ok(imported) => {
-                assert imported.theme == "Catppuccin Mocha"
                 assert imported.font_family == "JetBrains Mono"
                 assert imported.font_size == 14.0
                 assert imported.option_as_alt == vt.OptionAsAlt.Both
@@ -466,12 +464,12 @@ test "cio_import_ghostty requires allow_overwrite for existing config and writes
         let ghostty_dir: str = session.join_rel(dir, "ghostty", '/')
         std.sys.Fs.make_dir_all(ghostty_dir)?
         let ghostty_path: str = session.join_rel(ghostty_dir, "config", '/')
-        std.sys.write_text(ghostty_path, "theme = \"Nord\"\nfont-size = 16\n")?
+        std.sys.write_text(ghostty_path, "font-family = \"Hack\"\nfont-size = 16\n")?
 
         let cfg_dir: str = session.join_rel(dir, "out", '/')
         std.sys.Fs.make_dir_all(cfg_dir)?
         let cfg_path: str = session.join_rel(cfg_dir, "config.toml", '/')
-        let original: str = "# original user config\ntheme = \"Dracula\"\nfont_size = 12.0\n"
+        let original: str = "# original user config\nshell = \"bash.exe\"\nfont_size = 12.0\n"
         std.sys.write_text(cfg_path, original)?
 
         let (_, store): (BtConfig, BtConfigStore) = cio_load(cfg_path)
@@ -487,7 +485,7 @@ test "cio_import_ghostty requires allow_overwrite for existing config and writes
 
         match cio_import_ghostty(mut store, true) {
             .Ok(imported) => {
-                assert imported.theme == "Nord"
+                assert imported.font_family == "Hack"
                 assert imported.font_size == 16.0
                 assert store.status == BtConfigStatus.Loaded
                 assert (cio_poll_reload(mut store) is .None)
@@ -498,7 +496,7 @@ test "cio_import_ghostty requires allow_overwrite for existing config and writes
         let after: str = std.sys.Fs.read_text(cfg_path)?
         match cfg_parse_toml(after) {
             .Ok(reparsed) => {
-                assert reparsed.config.theme == "Nord"
+                assert reparsed.config.font_family == "Hack"
                 assert reparsed.config.font_size == 16.0
             },
             .Err(_) => assert false,
@@ -650,14 +648,14 @@ test "config_io follows symlinks for load, reload, conflict detection, save, and
 
         let real_cfg: str = session.join_rel(real_dir, "config.toml", '/')
         let link_cfg: str = session.join_rel(link_dir, "config.toml", '/')
-        std.sys.write_text(real_cfg, "# dotfile comment\ntheme = \"Blood Dark\"\nfont_size = 13.0\n")?
+        std.sys.write_text(real_cfg, "# dotfile comment\nshell = \"cmd.exe\"\nfont_size = 13.0\n")?
         std.sys.Fs.symlink(real_cfg, link_cfg)?
         let (cfg, store): (BtConfig, BtConfigStore) = cio_load(link_cfg)
         assert cfg.font_size == 13.0
         assert store.status == BtConfigStatus.Loaded
 
         let prev_ns: i64 = store.stamp.mtime_ns
-        std.sys.write_text(real_cfg, "# dotfile comment\ntheme = \"Nord\"\nfont_size = 16.0\n")?
+        std.sys.write_text(real_cfg, "# dotfile comment\nshell = \"pwsh.exe\"\nfont_size = 16.0\n")?
         std.sys.Fs.set_times(real_cfg, .Omit, .At { value: std.time.Timestamp { ns: prev_ns + 2_000_000_000i64 } })?
         cfg.font_size = 14.5
         assert (cio_save_field(mut store, cfg, "font_size", "14.5", false) is .Err(_))
@@ -670,7 +668,7 @@ test "config_io follows symlinks for load, reload, conflict detection, save, and
                 cfg_default()
             },
         }
-        assert reloaded.theme == "Nord"
+        assert reloaded.shell == "pwsh.exe"
         match cio_save_field(mut store, reloaded, "font_size", "17.5", false) {
             .Ok(()) => {},
             .Err(_) => assert false,
@@ -1008,25 +1006,25 @@ test "cio_poll_reload avoids default flash on brief delete-recreate and empty tr
         defer { let _ = ciot_remove_tree(dir) }
 
         let cfg_path: str = session.join_rel(dir, "config.toml", '/')
-        std.sys.write_text(cfg_path, "theme = \"Nord\"\nfont_size = 15.0\n")?
+        std.sys.write_text(cfg_path, "shell = \"pwsh.exe\"\nfont_size = 15.0\n")?
         let (cfg, store): (BtConfig, BtConfigStore) = cio_load(cfg_path)
-        assert cfg.theme == "Nord" && cfg.font_size == 15.0
+        assert cfg.shell == "pwsh.exe" && cfg.font_size == 15.0
 
         // Delete-and-recreate: first missing poll keeps last config; recreated file reloads cleanly.
         std.sys.Fs.remove(cfg_path)?
         assert (cio_poll_reload(mut store) is .None)
         assert store.status == BtConfigStatus.Loaded
 
-        std.sys.write_text(cfg_path, "theme = \"Gruvbox\"\nfont_size = 17.0\n")?
+        std.sys.write_text(cfg_path, "shell = \"nu.exe\"\nfont_size = 17.0\n")?
         match cio_poll_reload(mut store) {
-            .Some(updated) => assert updated.theme == "Gruvbox" && updated.font_size == 17.0,
+            .Some(updated) => assert updated.shell == "nu.exe" && updated.font_size == 17.0,
             .None => assert false,
         }
 
         // Brief delete then recreate with identical contents stays quiet without reloading defaults.
         std.sys.Fs.remove(cfg_path)?
         assert (cio_poll_reload(mut store) is .None)
-        std.sys.write_text(cfg_path, "theme = \"Gruvbox\"\nfont_size = 17.0\n")?
+        std.sys.write_text(cfg_path, "shell = \"nu.exe\"\nfont_size = 17.0\n")?
         assert (cio_poll_reload(mut store) is .None)
         assert store.status == BtConfigStatus.Loaded
 
@@ -1043,10 +1041,10 @@ test "cio_poll_reload avoids default flash on brief delete-recreate and empty tr
         assert store.status == BtConfigStatus.Loaded
 
         // If the write finishes before the next poll, the new config loads with no default flash.
-        std.sys.write_text(cfg_path, "theme = \"Dracula\"\nfont_size = 18.0\n")?
+        std.sys.write_text(cfg_path, "shell = \"bash.exe\"\nfont_size = 18.0\n")?
         std.sys.Fs.set_times(cfg_path, .Omit, .At { value: std.time.Timestamp { ns: prev_ns + 4_000_000_000i64 } })?
         match cio_poll_reload(mut store) {
-            .Some(updated) => assert updated.theme == "Dracula" && updated.font_size == 18.0,
+            .Some(updated) => assert updated.shell == "bash.exe" && updated.font_size == 18.0,
             .None => assert false,
         }
 

@@ -53,18 +53,16 @@ priv layer DmtMockEnv: std.sys.Env {
     fn hostname() -> str fails { std.sys.IoError } { "test-host" }
 }
 
-test "dm_parse_args defaults, demo mode, theme, sizing, screenshot, and help" {
+test "dm_parse_args defaults, demo mode, sizing, screenshot, and help" {
     let def: DmArgs = dm_parse_args(Vec.new<str>())
     assert def.mode == DmMode.Local { command: "" }
-    assert def.theme == ui.terminal.ThemeKind.Dark
     assert def.cols == 100u64 && def.rows == 30u64
     assert def.screenshot is .None
     assert !def.show_help
     assert def.error is .None
 
-    let demo: DmArgs = dm_parse_args(["--demo", "--light", "--cols", "120", "--rows", "40", "--screenshot", "out.png"])
+    let demo: DmArgs = dm_parse_args(["--demo", "--cols", "120", "--rows", "40", "--screenshot", "out.png"])
     assert demo.mode == DmMode.Demo
-    assert demo.theme == ui.terminal.ThemeKind.Light
     assert demo.cols == 120u64 && demo.rows == 40u64
     assert demo.screenshot == .Some("out.png")
     assert !demo.show_help
@@ -532,20 +530,13 @@ test "dm_local_shell_command selects cmd raw_win_args, PowerShell, and POSIX swi
     assert gb_c.args == ["-c", "echo hi"] && gb_c.raw_win_args is .None
 }
 
-test "dm_parse_args handles version, dark/light override, config, dir, headless-mode, and -psn_" {
+test "dm_parse_args handles version, config, dir, headless-mode, and -psn_" {
     let v: DmArgs = dm_parse_args(["--version"])
     assert v.show_version && !v.show_help && (v.error is .None)
     let vs: DmArgs = dm_parse_args(["-V"])
     assert vs.show_version && (vs.error is .None)
     let verr: DmArgs = dm_parse_args(["--version", "--bogus"])
     assert !verr.show_version && (verr.error is .Some(_))
-
-    let def: DmArgs = dm_parse_args([])
-    assert !def.theme_override && (def.theme is ui.terminal.ThemeKind.Dark)
-    let dk: DmArgs = dm_parse_args(["--dark"])
-    assert dk.theme_override && (dk.theme is ui.terminal.ThemeKind.Dark)
-    let lt: DmArgs = dm_parse_args(["--light"])
-    assert lt.theme_override && (lt.theme is ui.terminal.ThemeKind.Light)
 
     let opts: DmArgs = dm_parse_args(["-psn_0_12345", "--config", "/tmp/c.toml", "--dir", "/tmp", "--headless-mode", "settings"])
     assert opts.error is .None

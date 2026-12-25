@@ -1,7 +1,7 @@
 /// Standalone interactive terminal application (`bloodterm.main`, `namespace bloodterm`).
 /// Supports multi-window/tab/split local sessions, `--demo`, `--ws <url>` (`--auth-env <var>`,
 /// `--allow-insecure`, `--allow-private-ips`), `--cmd <command>`, `--dir <path>`,
-/// `--config <path>`, `--dark`, `--light`, `--cols <n>`, `--rows <n>`, `--screenshot <path>`,
+/// `--config <path>`, `--cols <n>`, `--rows <n>`, `--screenshot <path>`,
 /// `--headless-mode <m>`, `-V`/`--version`, and `-h`/`--help`.
 namespace bloodterm
 
@@ -1221,10 +1221,6 @@ priv fn dm_run_single(parsed: DmArgs) -> u8
     let defaults: ui.terminal.CellMetrics = ui.terminal.CellMetrics.default_mono()
     let win_w: f32 = parsed.cols.to_f32() * defaults.cell_w + defaults.pad_x * 2.0
     let win_h: f32 = parsed.rows.to_f32() * defaults.cell_h + defaults.pad_y * 2.0 + top_inset
-    let ui_theme: ui.tokens.Theme = match parsed.theme {
-        .Dark => ui.tokens.Theme.Dark,
-        .Light => ui.tokens.Theme.Light,
-    }
     // Start hidden so the window measures fonts and sizes to the exact cell grid before appearing
     // (and on macOS, commits its first Metal frame synchronously via pre_show_sync before reveal).
     let surface_mode: ui.SurfaceMode = if is_headless {
@@ -1233,7 +1229,7 @@ priv fn dm_run_single(parsed: DmArgs) -> u8
         ui.SurfaceMode.Standard { start_hidden: true, min_w_pt: 240.0, min_h_pt: 140.0 + top_inset }
     }
 
-    let sh: ui.Window = ui.Window.open(win_w, win_h, dm_DEFAULT_TITLE, ui_theme, surface_mode)
+    let sh: ui.Window = ui.Window.open(win_w, win_h, dm_DEFAULT_TITLE, ui.tokens.Theme.Dark, surface_mode)
     if !sh.is_open() {
         dm_zeroize_auth(move auth_header)
         dm_write_stderr("bloodterm: failed to open window\n")
@@ -1253,7 +1249,7 @@ priv fn dm_run_single(parsed: DmArgs) -> u8
     }
     let pending_show: bool = !is_headless && (platform is ui.terminal.HostPlatform.MacOs)
     let initial_size: vt.GridSize = metrics.grid_for(win_w, dm_pane_height(win_h, top_inset))
-    let pane: ui.terminal.PaneState = ui.terminal.PaneState.new(initial_size.rows, initial_size.cols, parsed.theme)
+    let pane: ui.terminal.PaneState = ui.terminal.PaneState.new(initial_size.rows, initial_size.cols, .Dark)
     pane.set_metrics(metrics, dm_FONT_SIZE_PT)
     pane.bold_face = bold_face
     pane.italic_face = italic_face
@@ -1916,7 +1912,6 @@ priv struct BtApp {
     initial_cmd_mux_id: u64 = 0u64,
     initial_cmd_exit_code: Option<u8> = .None,
     initial_cwd: str,
-    theme_override: Option<ui.terminal.ThemeKind>,
     platform: ui.terminal.HostPlatform,
     home: str,
     local_host: str,
@@ -1989,29 +1984,11 @@ priv fn bt_srgb_is_dark(c: ui.terminal.Srgb) -> bool {
     luma < 128_000u32
 }
 
-priv fn bt_resolve_active_theme(
-    cfg: BtConfig,
-    theme_override: Option<ui.terminal.ThemeKind>,
-) -> (ui.terminal.Theme, ui.terminal.ThemeKind, bool) {
-    match theme_override {
-        .Some(kind) => {
-            let is_dark: bool = kind is ui.terminal.ThemeKind.Dark
-            (bt_blood_theme(kind), kind, is_dark)
-        }
-        .None => {
-            let resolved: ui.terminal.Theme = bt_with_colors(bt_resolve_theme(cfg.theme, ui.terminal.ThemeKind.Dark), cfg.colors)
-            let is_dark: bool = match bt_theme_is_dark(cfg.theme) {
-                .Some(d) if cfg.colors.background is .None => d,
-                _ => bt_srgb_is_dark(resolved.bg),
-            }
-            let kind: ui.terminal.ThemeKind = if is_dark {
-                ui.terminal.ThemeKind.Dark
-            } else {
-                ui.terminal.ThemeKind.Light
-            }
-            (move resolved, kind, is_dark)
-        }
-    }
+/// The Blood theme with the colors from the config. A light background gets the light window style.
+priv fn bt_active_theme(cfg: BtConfig) -> (ui.terminal.Theme, ui.terminal.ThemeKind, bool) {
+    let theme = bt_with_colors(bt_blood_theme(), cfg.colors)
+    let is_dark = bt_srgb_is_dark(theme.bg)
+    (theme, if is_dark { .Dark } else { .Light }, is_dark)
 }
 
 priv fn bt_ui_theme_for(is_dark: bool) -> ui.tokens.Theme {
@@ -2926,7 +2903,7 @@ priv fn bt_keep_cursor(mut state: ui.terminal.PaneState, cfg: BtConfig, output: 
 priv fn bt_apply_pane_options(mut state: ui.terminal.PaneState, cfg: BtConfig, now_ns: u64) {
     state.min_contrast = cfg.minimum_contrast
     let actions = Vec.new<ui.terminal.PaneAction>()
-    match cfg.colors.selection_text {
+    match bt_selection_text(cfg.colors) {
         .Some(c) => {
             let osc = std.bytes.Bytes.new()
             osc.push_str("\x1b]19;")
@@ -3035,7 +3012,7 @@ priv fn bt_apply_config_all(
     now_ns: u64,
     force_remeasure: bool,
 ) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
-    let (theme, theme_kind, is_dark) = bt_resolve_active_theme(app.cfg, app.theme_override)
+    let (theme, theme_kind, is_dark) = bt_active_theme(app.cfg)
     let i: u64 = 0u64
     while i < app.wins.len() {
         let wid: u64 = app.wins[i].model.win_id
@@ -3355,12 +3332,11 @@ priv fn bt_sync_session_hosts(app: BtApp, exclude_win_id: u64) {
 priv fn bt_make_pane_state(
     win: BtWin,
     cfg: BtConfig,
-    theme_override: Option<ui.terminal.ThemeKind>,
     size: vt.GridSize,
     platform: ui.terminal.HostPlatform,
     is_headless: bool,
 ) -> ui.terminal.PaneState needs { ui.WindowHost } {
-    let (theme, theme_kind, _) = bt_resolve_active_theme(cfg, theme_override)
+    let (theme, theme_kind, _) = bt_active_theme(cfg)
     let state: ui.terminal.PaneState = ui.terminal.PaneState.with_scrollback(
         size.rows,
         size.cols,
@@ -3612,7 +3588,6 @@ priv fn bt_spawn_pane(
     let state: ui.terminal.PaneState = bt_make_pane_state(
         app.wins[wi],
         app.cfg,
-        app.theme_override,
         size,
         app.platform,
         app.is_headless,
@@ -3745,7 +3720,7 @@ priv fn bt_open_window_opt(
     defer_spawn: bool,
     now_ns: u64,
 ) -> Option<u64> needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
-    let (theme, _, is_dark) = bt_resolve_active_theme(app.cfg, app.theme_override)
+    let (theme, _, is_dark) = bt_active_theme(app.cfg)
     let top_inset: f32 = if is_quick { 0.0 } else { dm_top_inset_pt(app.platform, app.is_headless) }
     let can_own_bar: bool = !is_quick && !app.is_headless && (std.os.target() is .Windows)
     let init_bar_h: f32 = if can_own_bar && !app.cfg.title_bar {
@@ -3861,7 +3836,6 @@ priv fn bt_open_window_opt(
             let ph_state: ui.terminal.PaneState = bt_make_pane_state(
                 app.wins[wi0],
                 app.cfg,
-                app.theme_override,
                 initial_size,
                 app.platform,
                 app.is_headless,
@@ -4730,7 +4704,6 @@ priv fn bt_apply_imported_config(
 ) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     app.cfg = move next_cfg
     bt_sync_window_defaults(mut app)
-    app.theme_override = .None
     app.keymap = km_build(app.platform, app.cfg.keys.view_of())
     bt_apply_config_all(mut app, mux, now_ns, true)
     bt_refresh_palette_entries_all(mut app)
@@ -4827,7 +4800,7 @@ priv fn bt_search_entries(m: BtWinModel, km: BtKeymap) -> Vec<BtPaletteEntry> ne
             let folder = session.short_cwd(cwd, m.home)
             out.push(BtPaletteEntry {
                 category: if m.ws.tabs[i].unread { "New output" } else if folder == title { "Open" } else { folder },
-                title, shortcut: "", action: .Unbound, theme_idx: .None, place: .Tab(ly_tab_raw(m.ws.tabs[i].id)),
+                title, shortcut: "", action: .Unbound, place: .Tab(ly_tab_raw(m.ws.tabs[i].id)),
             })
         }
         cwds.push(cwd)
@@ -4836,7 +4809,7 @@ priv fn bt_search_entries(m: BtWinModel, km: BtKeymap) -> Vec<BtPaletteEntry> ne
         if cwds.contains(project.path.clone()) { continue }
         out.push(BtPaletteEntry {
             title: session.short_cwd(project.path, ""), category: project.branch.clone(), shortcut: "", action: .Unbound,
-            theme_idx: .None, place: .Folder(project.path.clone()),
+            place: .Folder(project.path.clone()),
         })
     }
     for entry in km_palette_entries_for(m.platform, km) { out.push(entry.clone()) }
@@ -5371,15 +5344,6 @@ priv fn bt_handle_msg(
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { desktop.Host.maximize_window(app.wins[wi].model.frame) }
         }
         .CloseWindow => bt_exec_action(mut app, win_id, BtAction.CloseWindow, mux, now_ns),
-        .PickTheme(idx) => {
-            if idx < BT_THEME_NAMES.len() {
-                let name: str = BT_THEME_NAMES[idx].clone()
-                app.theme_override = .None
-                app.cfg.theme = name.clone()
-                bt_persist_field(mut app, win_id, "theme", name, true, now_ns)
-                bt_apply_config_all(mut app, mux, now_ns, false)
-            }
-        }
         .StepFontSize(dir) => {
             bt_set_font_size(mut app, win_id, app.cfg.font_size + dir.to_f32(), mux, now_ns)
         }
@@ -5599,13 +5563,12 @@ priv fn bt_handle_msg(
         }
         .ReloadConfig => bt_reload_config(mut app, win_id, mux, now_ns, true),
         .PalettePick(row_idx) => {
-            let picked: Option<(BtAction, Option<u64>, BtPlace)> = if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+            let picked: Option<(BtAction, BtPlace)> = if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 if row_idx < app.wins[wi].model.palette_filtered.len() {
                     let ei: u64 = app.wins[wi].model.palette_filtered[row_idx]
                     if ei < app.wins[wi].model.palette_entries.len() {
                         .Some((
                             app.wins[wi].model.palette_entries[ei].action,
-                            app.wins[wi].model.palette_entries[ei].theme_idx,
                             app.wins[wi].model.palette_entries[ei].place.clone(),
                         ))
                     } else {
@@ -5621,7 +5584,7 @@ priv fn bt_handle_msg(
                 app.wins[wi2].model.overlay = BtOverlay.None
                 app.wins[wi2].model.dirty = true
             }
-            if move picked is .Some((action, theme_idx_opt, place)) {
+            if move picked is .Some((action, place)) {
                 match move place {
                     .Folder(path) => bt_exec_new_tab(mut app, win_id, path, mux, now_ns),
                     .Tab(raw) => {
@@ -5633,10 +5596,7 @@ priv fn bt_handle_msg(
                             bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                         }
                     }
-                    .None => match theme_idx_opt {
-                        .Some(ti) => bt_handle_msg(mut app, win_id, BtMsg.PickTheme(ti), mux, now_ns),
-                        .None => bt_exec_action(mut app, win_id, action, mux, now_ns),
-                    },
+                    .None => bt_exec_action(mut app, win_id, action, mux, now_ns),
                 }
             }
         }
@@ -7256,7 +7216,6 @@ priv fn bt_build_restored_node(
     mut panes: Vec<BtPaneEntry>,
     win: BtWin,
     cfg: BtConfig,
-    theme_override: Option<ui.terminal.ThemeKind>,
     platform: ui.terminal.HostPlatform,
     is_headless: bool,
     mut next_mux_id: u64,
@@ -7272,7 +7231,7 @@ priv fn bt_build_restored_node(
             let info: session.SpSessionInfo = sessions[si]
             let pane_id: PaneId = ly_alloc_pane(mut ws)
             let init_sz: vt.GridSize = vt.GridSize.new(info.size.rows.to_u64(), info.size.cols.to_u64())
-            let state: ui.terminal.PaneState = bt_make_pane_state(win, cfg, theme_override, init_sz, platform, is_headless)
+            let state: ui.terminal.PaneState = bt_make_pane_state(win, cfg, init_sz, platform, is_headless)
             let eff_title: str = if !title.is_empty() {
                 dm_sanitize_title(title)
             } else if !info.title.is_empty() {
@@ -7318,11 +7277,11 @@ priv fn bt_build_restored_node(
             ly_nodes.push(LyNode.Split { id: split_id, dir, ratio: ly_clamp_ratio(ratio), first: 0u64, second: 0u64 })
             let f_opt: Option<u64> = bt_build_restored_node(
                 src_nodes, first, sessions, mut ws, mut ly_nodes, mut panes,
-                win, cfg, theme_override, platform, is_headless, mut next_mux_id, mut sid_to_pane, mut attach_sids,
+                win, cfg, platform, is_headless, mut next_mux_id, mut sid_to_pane, mut attach_sids,
             )
             let s_opt: Option<u64> = bt_build_restored_node(
                 src_nodes, second, sessions, mut ws, mut ly_nodes, mut panes,
-                win, cfg, theme_override, platform, is_headless, mut next_mux_id, mut sid_to_pane, mut attach_sids,
+                win, cfg, platform, is_headless, mut next_mux_id, mut sid_to_pane, mut attach_sids,
             )
             match (f_opt, s_opt) {
                 (.Some(fi), .Some(si)) => {
@@ -7381,7 +7340,6 @@ priv fn bt_apply_restore_window(
             mut new_panes,
             app.wins[wi],
             app.cfg,
-            app.theme_override,
             app.platform,
             app.is_headless,
             mut app.next_mux_id,
@@ -7737,7 +7695,6 @@ priv fn bt_apply_session_events(
                             let fresh_state: ui.terminal.PaneState = bt_make_pane_state(
                                 app.wins[wi],
                                 app.cfg,
-                                app.theme_override,
                                 fresh_sz,
                                 app.platform,
                                 app.is_headless,
@@ -8141,15 +8098,13 @@ priv fn bt_load_config(path: Option<str>) -> (BtConfig, BtConfigStore) needs { s
 priv fn bt_info_text(cmd: BtCliCmd, config_path: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } {
     match cmd {
         .ListActions => return bt_fmt_cli_actions(),
-        .ListThemes => return bt_fmt_cli_themes(false, .None),
         .Version => return bt_fmt_cli_version(),
         .ListKeybinds | .ListColors | .ShowConfig => {}
     }
     let (cfg, _) = bt_load_config(config_path)
     if cmd is .ListKeybinds { return bt_fmt_cli_keybinds(km_build(ui.terminal.HostPlatform.current(), cfg.keys.view_of())) }
     if cmd is .ShowConfig { return bt_fmt_cli_show_config(cfg, true, cfg_default()) }
-    let (theme, _, _) = bt_resolve_active_theme(cfg, .None)
-    bt_fmt_cli_colors(theme, cfg.theme)
+    bt_fmt_cli_colors(cfg.colors)
 }
 
 priv fn bt_run_app(parsed: DmArgs) -> u8
@@ -8171,11 +8126,6 @@ priv fn bt_run_app(parsed: DmArgs) -> u8
     } else {
         bt_load_config(parsed.config_path)
     }
-    let theme_override: Option<ui.terminal.ThemeKind> = if parsed.theme_override {
-        .Some(parsed.theme)
-    } else {
-        .None
-    }
     let keymap: BtKeymap = km_build(platform, cfg.keys.view_of())
     let default_cols: u64 = if parsed.cols_given { parsed.cols } else { cfg.window_columns }
     let default_rows: u64 = if parsed.rows_given { parsed.rows } else { cfg.window_rows }
@@ -8196,7 +8146,6 @@ priv fn bt_run_app(parsed: DmArgs) -> u8
         rows_given: parsed.rows_given,
         initial_cmd,
         initial_cwd,
-        theme_override,
         platform,
         home,
         local_host: session.local_hostname(),

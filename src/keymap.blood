@@ -94,14 +94,12 @@ priv enum BtPlace {
     Folder(str),
 }
 
-/// One entry of the search box: a command, a theme, an open tab or a project.
-/// Theme entries carry `theme_idx: .Some(i)` into `BT_THEME_NAMES` and `action: .Unbound`.
+/// One entry of the search box: a command, an open tab or a project.
 priv struct BtPaletteEntry {
     title: str,
     category: str,
     shortcut: str,
     action: BtAction,
-    theme_idx: Option<u64>,
     place: BtPlace = .None,
 }
 
@@ -873,7 +871,6 @@ priv fn km_push_palette_cmd(
         category: category.clone(),
         shortcut: km_find_action_shortcut(bindings, action, platform),
         action,
-        theme_idx: .None,
     })
 }
 
@@ -951,14 +948,13 @@ priv fn km_find_action_shortcut(
 }
 
 /// Returns the core command-palette items for `platform` — each command's `shortcut` derived from
-/// the first matching binding in `km` (or `""` when unbound) — followed by all built-in themes
-/// from `BT_THEME_NAMES`.
+/// the first matching binding in `km` (or `""` when unbound).
 priv fn km_palette_entries_for(
     platform: ui.terminal.HostPlatform,
     km: BtKeymap,
 ) -> Vec<BtPaletteEntry> {
     let bindings = km.bindings.view_of()
-    let out: Vec<BtPaletteEntry> = Vec.with_capacity(39 + BT_THEME_NAMES.len())
+    let out: Vec<BtPaletteEntry> = Vec.with_capacity(39)
 
     km_push_palette_cmd(mut out, bindings, platform, "New tab", "Tabs", .NewTab)
     km_push_palette_cmd(mut out, bindings, platform, "Close tab", "Tabs", .CloseTab)
@@ -1005,19 +1001,6 @@ priv fn km_palette_entries_for(
 
     km_push_palette_cmd(mut out, bindings, platform, "Settings", "Config", .OpenSettings)
     km_push_palette_cmd(mut out, bindings, platform, "Reload config", "Config", .ReloadConfig)
-
-    let i: u64 = 0
-    let theme_count = BT_THEME_NAMES.len()
-    while i < theme_count {
-        out.push(BtPaletteEntry {
-            title: std.text.concat("Theme: ", BT_THEME_NAMES[i]),
-            category: "Theme",
-            shortcut: "",
-            action: .Unbound,
-            theme_idx: .Some(i),
-        })
-        i += 1
-    }
     out
 }
 

@@ -96,7 +96,6 @@ priv enum BtMsg {
     CloseWindow,
     SettingsTab(BtSettingsTab),
     RecordKey(BtAction),
-    PickTheme(u64),
     StepFontSize(i32),
     StepFontWeight(i32),
     StepLineHeight(i32),
@@ -959,7 +958,7 @@ priv fn ch_find_row(mut v: ui.View<BtMsg>, pal: ChPalette, entry: BtPaletteEntry
     }
 }
 
-/// Draws the search box: open tabs and projects first, then commands and themes.
+/// Draws the search box: open tabs and projects first, then commands.
 priv fn bt_draw_palette(
     m: BtWinModel,
     pal: ChPalette,
@@ -1093,9 +1092,6 @@ priv fn ch_set_choice(mut v: ui.View<BtMsg>, pal: ChPalette, label: str, selecte
     v.describe(ch_selection(selected), label)
 }
 
-@derive(Copy)
-priv enum ChChoices { Theme, Font }
-
 /// The fonts to pick from. The first one, `""`, is the default font.
 priv fn ch_font_choices(m: BtWinModel) -> Vec<str> {
     let out: Vec<str> = [""]
@@ -1107,10 +1103,9 @@ priv fn ch_font_choices(m: BtWinModel) -> Vec<str> {
     out
 }
 
-priv fn ch_set_choices(m: BtWinModel, pal: ChPalette, kind: ChChoices, columns: u64, mut v: ui.View<BtMsg>) {
+priv fn ch_set_fonts(m: BtWinModel, pal: ChPalette, columns: u64, mut v: ui.View<BtMsg>) {
     let fonts = ch_font_choices(m)
-    let total = match kind { .Theme => BT_THEME_NAMES.len(), .Font => fonts.len() }
-    let rows = (total + columns - 1u64) / columns
+    let rows = (fonts.len() + columns - 1u64) / columns
     v.col("choices", ui.Box {}) { mut v =>
         for row in 0..rows {
             v.row_ix(row, ui.Box { h: .Fixed { pt: 28.0 } }) { mut v =>
@@ -1118,14 +1113,9 @@ priv fn ch_set_choices(m: BtWinModel, pal: ChPalette, kind: ChChoices, columns: 
                     // Fills down each column, so neighbours in the list stay together.
                     let i = col * rows + row
                     v.col_ix(col, ui.Box.fill()) { mut v =>
-                        if i < total {
-                            match kind {
-                                // Compares colors, so a light/dark pair or a command-line theme is marked too.
-                                .Theme => ch_set_choice(mut v, pal, BT_THEME_NAMES[i],
-                                    bt_theme_or_default(BT_THEME_NAMES[i], .Dark) == m.theme, .PickTheme(i)),
-                                .Font => ch_set_choice(mut v, pal, ch_font_label(fonts[i]),
-                                    m.cfg.font_family.trim().eq_ignore_ascii_case(fonts[i]), .PickFont(i)),
-                            }
+                        if i < fonts.len() {
+                            ch_set_choice(mut v, pal, ch_font_label(fonts[i]),
+                                m.cfg.font_family.trim().eq_ignore_ascii_case(fonts[i]), .PickFont(i))
                         }
                     }
                 }
@@ -1179,16 +1169,14 @@ priv fn bt_settings_general(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>
     if m.has_ghostty { ch_set_row(mut v, "ghostty", pal, "Import from Ghostty", "", .ImportGhostty) }
 }
 
-priv fn bt_settings_look(m: BtWinModel, pal: ChPalette, width: f32, mut v: ui.View<BtMsg>) {
+priv fn bt_settings_look(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
     ch_set_stepper(mut v, "opacity", pal, "Background opacity", ch_fmt_pct(m.cfg.background_opacity), .StepOpacity(-1), .StepOpacity(1))
     ch_set_stepper(mut v, "unfocused", pal, "Other splits opacity", ch_fmt_pct(m.cfg.unfocused_split_opacity),
         .StepUnfocusedOpacity(-1), .StepUnfocusedOpacity(1))
     if m.platform is ui.terminal.HostPlatform.MacOs { ch_set_toggle(mut v, "glass", pal, "Glass blur", m.cfg.glass, .ToggleGlass) }
     if m.frame != 0u64 { ch_set_toggle(mut v, "title_bar", pal, "Windows title bar", m.cfg.title_bar, .ToggleTitleBar) }
     ch_set_toggle(mut v, "blink", pal, "Blinking cursor", m.cfg.cursor_blink, .ToggleCursorBlink)
-    v.spacer("gap", .Fill, .Fixed { pt: 16.0 })
-    ch_set_heading(mut v, "theme", pal, "Theme")
-    ch_set_choices(m, pal, .Theme, if width >= 420.0 { 3u64 } else { 2u64 }, mut v)
+    ch_set_row(mut v, "colors", pal, "Colors", "Edit config file", .RevealConfig)
 }
 
 priv fn bt_settings_text(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
@@ -1202,7 +1190,7 @@ priv fn bt_settings_text(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
     ch_set_stepper(mut v, "pad_y", pal, "Top and bottom padding", ch_fmt_pt(m.cfg.padding_y), .StepPadY(-1), .StepPadY(1))
     v.spacer("gap", .Fill, .Fixed { pt: 16.0 })
     ch_set_heading(mut v, "font", pal, "Font")
-    ch_set_choices(m, pal, .Font, 2u64, mut v)
+    ch_set_fonts(m, pal, 2u64, mut v)
 }
 
 /// Lists every action with its shortcuts. Clicking one waits for the new shortcut.
@@ -1264,7 +1252,7 @@ priv fn bt_draw_settings(m: BtWinModel, pal: ChPalette, tab: BtSettingsTab, mut 
                 ch_settings_problem(m, pal, mut v)
                 match tab {
                     .General => bt_settings_general(m, pal, mut v),
-                    .Look => bt_settings_look(m, pal, list_w, mut v),
+                    .Look => bt_settings_look(m, pal, mut v),
                     .Text => bt_settings_text(m, pal, mut v),
                     .Keys => bt_settings_keys(m, pal, mut v),
                 }

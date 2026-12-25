@@ -9,9 +9,9 @@ Early development, tested on Windows 10 so far. The app started from Blood's own
 - Shells keep running when the window closes or crashes. Open bloodterm again to get back your tabs, splits and history.
 - Tabs, splits and multiple windows.
 - PowerShell, cmd, or any other shell. New splits open in the current folder in PowerShell.
-- One box to go anywhere (`Ctrl+Shift+P`): open tabs, Git projects, commands and themes.
+- One box to go anywhere (`Ctrl+Shift+P`): open tabs, Git projects and commands.
 - Search in the output (`Ctrl+Shift+F`) and settings in a tab (`Ctrl+,`).
-- 42 themes, your own colors, fonts and keys, and a [config file](docs/config.md) that reloads as you save it.
+- One theme in the colors of [blood-lang.org](https://blood-lang.org), with your own colors, fonts and keys on top, and a [config file](docs/config.md) that reloads as you save it.
 
 On the test PC, typed characters appear about 35% sooner than in bterm, and 43% sooner while another pane prints a lot of output. [How it is measured](bench/README.md).
 

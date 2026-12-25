@@ -1,0 +1,54 @@
+/// Unit tests for `theme.blood`: the Blood theme, `[colors]` over it, and hex color parsing.
+namespace bloodterm
+
+priv fn btt_rgb(r: u8, g: u8, b: u8) -> ui.terminal.Srgb {
+    ui.terminal.Srgb { r, g, b }
+}
+
+test "colors from the config replace only their own part of the Blood theme" {
+    let blood = bt_blood_theme()
+    assert bt_with_colors(blood, BtColors {}) == blood
+    let palette: [Option<ui.terminal.Srgb>; 16] = [.None; 16]
+    palette[4] = .Some(bt_hex(0x0000FF))
+    let own = bt_with_colors(blood, BtColors { background: .Some(bt_hex(0xFAFAFA)), palette })
+    assert own.bg == bt_hex(0xFAFAFA) && own.cursor_text == bt_hex(0xFAFAFA)
+    assert own.fg == blood.fg && own.cursor == blood.cursor
+    assert own.ansi[4] == bt_hex(0x0000FF) && own.ansi[1] == blood.ansi[1]
+}
+
+test "selected text is white on Blood red and follows a selection color of your own" {
+    assert bt_selection_text(BtColors {}) == .Some(bt_hex(0xFFFFFF))
+    assert bt_selection_text(BtColors { selection: .Some(bt_hex(0xEEEEEE)) }) is .None
+    assert bt_selection_text(BtColors { selection_text: .Some(bt_hex(0x112233)) }) == .Some(bt_hex(0x112233))
+}
+
+test "bt_parse_hex_color and bt_hex handle valid and invalid 6-digit RGB values" {
+    assert bt_hex(0x000000u32) == btt_rgb(0u8, 0u8, 0u8)
+    assert bt_hex(0x1a2b3cu32) == btt_rgb(0x1Au8, 0x2Bu8, 0x3Cu8)
+    assert bt_hex(0xffffffu32) == btt_rgb(255u8, 255u8, 255u8)
+
+    assert bt_parse_hex_color("#000000") == .Some(btt_rgb(0u8, 0u8, 0u8))
+    assert bt_parse_hex_color("#ffffff") == .Some(btt_rgb(255u8, 255u8, 255u8))
+    assert bt_parse_hex_color("#FFFFFF") == .Some(btt_rgb(255u8, 255u8, 255u8))
+    assert bt_parse_hex_color("#1a2B3c") == .Some(btt_rgb(0x1Au8, 0x2Bu8, 0x3Cu8))
+    assert bt_parse_hex_color("1a2B3c") == .Some(btt_rgb(0x1Au8, 0x2Bu8, 0x3Cu8))
+    assert bt_parse_hex_color("  \t#f38ba8\r\n ") == .Some(btt_rgb(0xF3u8, 0x8Bu8, 0xA8u8))
+
+    assert bt_parse_hex_color("") is .None
+    assert bt_parse_hex_color("   \t\n") is .None
+    assert bt_parse_hex_color("#") is .None
+    assert bt_parse_hex_color("##112233") is .None
+    assert bt_parse_hex_color("##1122") is .None
+    assert bt_parse_hex_color("# 112233") is .None
+    assert bt_parse_hex_color("#fff") is .None
+    assert bt_parse_hex_color("fff") is .None
+    assert bt_parse_hex_color("#12345") is .None
+    assert bt_parse_hex_color("#1234567") is .None
+    assert bt_parse_hex_color("#11223344") is .None
+    assert bt_parse_hex_color("11223344") is .None
+    assert bt_parse_hex_color("0x112233") is .None
+    assert bt_parse_hex_color("#11223g") is .None
+    assert bt_parse_hex_color("#zzzzzz") is .None
+    assert bt_parse_hex_color("#11-223") is .None
+    assert bt_parse_hex_color("\u{00A0}#112233") is .None
+}

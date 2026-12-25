@@ -45,11 +45,19 @@ EDITOR = "nvim"
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `theme` | `"Blood Dark"` | One of the built-in themes. `bloodterm +list-themes` prints them. |
 | `background_opacity` | `1.0` | 0.1 to 1. Lower values let the desktop show through. |
 | `unfocused_split_opacity` | `0.6` | 0.1 to 1. Fades the splits you are not in. |
 
-The `[colors]` table replaces single colors of the theme. `bloodterm +list-colors` prints the current ones as a table you can copy and change:
+Bloodterm has one theme, in the colors of [blood-lang.org](https://blood-lang.org). The `[colors]` table changes any part of it:
+
+```toml
+[colors]
+background = "#101010"
+cursor = "#ffffff"
+palette = ["", "#ff4258"]
+```
+
+A light background also turns the tabs and settings light. `bloodterm +list-colors` prints every color in use as a table you can copy:
 
 - `foreground`, `background`
 - `cursor`, `cursor_text`
@@ -57,7 +65,7 @@ The `[colors]` table replaces single colors of the theme. `bloodterm +list-color
 - `link`
 - `search`, `search_active`
 - `split`: the line between splits
-- `palette`: up to 16 colors in the usual terminal order. An empty `""` keeps the theme's color.
+- `palette`: up to 16 colors in the usual terminal order. An empty `""` keeps Blood's color.
 
 ## Cursor
 

@@ -277,27 +277,13 @@ test "km_to_macos_hotkey converts Carbon virtual key codes and requires a non-sh
     assert km_to_macos_hotkey("bogus+a") is .None
 }
 
-test "km_palette_entries_for includes all built-in themes and km_filter_palette matches multi-token queries" {
+test "km_palette_entries_for lists every command and km_filter_palette matches multi-token queries" {
     let mac_entries = km_palette_entries_for(.MacOs, km_default(.MacOs))
     let other_entries = km_palette_entries_for(.Other, km_default(.Other))
-    assert mac_entries.len() == 39 + BT_THEME_NAMES.len()
-    assert other_entries.len() == 39 + BT_THEME_NAMES.len()
+    assert mac_entries.len() == 39
+    assert other_entries.len() == 39
     assert mac_entries[0u64].shortcut == "⌘T"
     assert other_entries[0u64].shortcut == "Ctrl+Shift+T"
-
-    let theme_count: u64 = 0u64
-    let i: u64 = 0u64
-    while i < mac_entries.len() {
-        if mac_entries[i].theme_idx is .Some(t_idx) {
-            assert t_idx == theme_count
-            assert mac_entries[i].category == "Theme"
-            assert mac_entries[i].action == BtAction.Unbound
-            assert mac_entries[i].title == std.text.concat("Theme: ", BT_THEME_NAMES[t_idx])
-            theme_count += 1u64
-        }
-        i += 1u64
-    }
-    assert theme_count == BT_THEME_NAMES.len()
 
     let all_empty: Vec<u64> = km_filter_palette(mac_entries.view_of(), "")
     assert all_empty.len() == mac_entries.len()
@@ -308,10 +294,6 @@ test "km_palette_entries_for includes all built-in themes and km_filter_palette 
     }
     let all_ws: Vec<u64> = km_filter_palette(mac_entries.view_of(), "   \t  ")
     assert all_ws.len() == mac_entries.len()
-
-    let dracula: Vec<u64> = km_filter_palette(mac_entries.view_of(), "dracula")
-    assert dracula.len() == 1u64
-    assert mac_entries[dracula[0u64]].title == "Theme: Dracula"
 
     let split_right: Vec<u64> = km_filter_palette(mac_entries.view_of(), "SPLIT   right")
     assert split_right.len() == 1u64
@@ -340,18 +322,7 @@ test "km_palette_entries_for includes all built-in themes and km_filter_palette 
     assert panes_zoom.len() == 1u64
     assert mac_entries[panes_zoom[0u64]].action == BtAction.ToggleZoom
 
-    let expected_dark: u64 = 0u64
-    let di: u64 = 0u64
-    while di < BT_THEME_NAMES.len() {
-        if std.text.ascii_lower_str(BT_THEME_NAMES[di]).contains("dark") {
-            expected_dark += 1u64
-        }
-        di += 1u64
-    }
-    let theme_dark: Vec<u64> = km_filter_palette(mac_entries.view_of(), "theme dark")
-    assert theme_dark.len() == expected_dark
-
-    let none: Vec<u64> = km_filter_palette(mac_entries.view_of(), "dracula light")
+    let none: Vec<u64> = km_filter_palette(mac_entries.view_of(), "split sideways")
     assert none.len() == 0u64
 }
 

@@ -72,7 +72,6 @@ priv struct BtKeybind {
 
 @derive(Eq, Show)
 priv struct BtConfig {
-    theme: str = "Blood Dark",
     title_bar: bool = false,
     font_family: str = "",
     font_family_bold: str = "",
@@ -358,8 +357,9 @@ priv fn cfg_parse_weight(raw: str) -> Option<u32> {
 priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str, val: toml.Value) {
     match key {
         "theme" => match val {
-            .Str(v) => cfg.theme = v.clone(),
-            _ => warnings.push("invalid value for theme: expected string"),
+            // Older config files still name the theme.
+            .Str(v) if v.trim().eq_ignore_ascii_case("blood") || v.trim().eq_ignore_ascii_case("blood dark") => {}
+            _ => warnings.push("theme: Blood is the only theme now, change its colors under [colors]"),
         },
         "font_family" => match val {
             .Str(v) => cfg.font_family = v.clone(),
@@ -793,7 +793,6 @@ priv fn cfg_apply_ghostty_entry(
     if val.len() == 0u64 {
         let def: BtConfig = cfg_default()
         match key {
-            "theme" => cfg.theme = def.theme,
             "font-family" => cfg.font_family = def.font_family,
             "font-size" => cfg.font_size = def.font_size,
             "macos-option-as-alt" => cfg.option_as_alt = def.option_as_alt,
@@ -816,7 +815,6 @@ priv fn cfg_apply_ghostty_entry(
         return
     }
     match key {
-        "theme" => cfg.theme = val,
         "font-family" => if cfg.font_family.len() == 0u64 {
             cfg.font_family = val
         },
@@ -1129,7 +1127,6 @@ priv fn cfg_push_keys_table(mut out: std.bytes.Bytes, keys: [BtKeybind]) {
 /// to stay in sync.
 priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults: BtConfig) -> str {
     let BtConfig {
-        theme,
         title_bar,
         font_family,
         font_family_bold,
@@ -1177,7 +1174,6 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         keys,
     } = cfg
     let BtConfig {
-        theme: d_theme,
         title_bar: d_title_bar,
         font_family: d_font_family,
         font_family_bold: d_font_family_bold,
@@ -1225,9 +1221,6 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         keys: d_keys,
     } = defaults
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if include_defaults { 512u64 } else { 128u64 })
-    if include_defaults || theme != d_theme {
-        cfg_push_kv_str(mut out, "theme", theme)
-    }
     if include_defaults || title_bar != d_title_bar {
         cfg_push_kv_bool(mut out, "title_bar", title_bar)
     }
