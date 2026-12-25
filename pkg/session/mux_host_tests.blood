@@ -1,0 +1,416 @@
+/// Tests for `mux_host.blood` with real shells on private pipes.
+namespace session
+
+priv const MXT_WAIT_NS: u64 = 10_000_000_000u64
+
+priv fn mxt_connect(pipe_name: str, kind: MxClientKind) -> MxRpcClient needs { pipe.Sys, std.sys.Clock } fails { MxRpcError } {
+    MxRpcClient.connect(MxConnectConfig { pipe_name: pipe_name.clone(), client_kind: kind, connect_budget_ns: MXT_WAIT_NS })?
+}
+
+priv fn mxt_size() -> SpTermSize { SpTermSize { rows: 24u16, cols: 100u16 } }
+
+priv fn mxt_create(
+    mut c: MxRpcClient,
+    name: str,
+    program: str,
+    args: Vec<str>,
+    attach: bool,
+) -> (u64, u64) needs { pipe.Sys, std.sys.Clock } fails { MxRpcError } {
+    let id: u64 = c.alloc_req_id()
+    let reply: MxHostMsg = c.request(.CreateSession(MxCreateSessionReq {
+        request_id: id,
+        name: .Some(name.clone()),
+        folder: "",
+        program: program.clone(),
+        args: args.clone(),
+        env: Vec.new<SpEnvVar>(),
+        size: mxt_size(),
+        attach,
+        auto_restore: true,
+    }), id, MXT_WAIT_NS)?
+    let .SessionCreated { session_id, pane_id, .. } = reply else { fail .Closed }
+    (session_id, pane_id)
+}
+
+priv fn mxt_split(
+    mut c: MxRpcClient,
+    session_id: u64,
+    expected_rev: u64,
+    target: u64,
+    program: str,
+    args: Vec<str>,
+) -> u64 needs { pipe.Sys, std.sys.Clock } fails { MxRpcError } {
+    let id: u64 = c.alloc_req_id()
+    let reply: MxHostMsg = c.request(.SplitPane(MxSplitPaneReq {
+        request_id: id,
+        session_id,
+        expected_rev,
+        target_pane_id: target,
+        dir: .Horizontal,
+        ratio: 0.5f32,
+        folder: "",
+        program: program.clone(),
+        args: args.clone(),
+        env: Vec.new<SpEnvVar>(),
+        size: mxt_size(),
+    }), id, MXT_WAIT_NS)?
+    let .PaneCreated { pane_id, .. } = reply else { fail .Closed }
+    pane_id
+}
+
+priv fn mxt_read(
+    mut c: MxRpcClient,
+    pane_id: u64,
+    wait_mode: MxWaitMode,
+    timeout_ms: u32,
+) -> MxPaneTextReply needs { pipe.Sys, std.sys.Clock } fails { MxRpcError } {
+    let id: u64 = c.alloc_req_id()
+    c.read_pane(MxReadPaneReq {
+        request_id: id,
+        pane_id,
+        lines: 0u32,
+        scrollback: true,
+        raw_vt: false,
+        wait_mode,
+        timeout_ms,
+    }, MXT_WAIT_NS)?
+}
+
+priv fn mxt_type(mut c: MxRpcClient, pane_id: u64, text: str) needs { pipe.Sys, std.sys.Clock } fails { MxRpcError } {
+    let id: u64 = c.alloc_req_id()
+    let _ = c.request(.SendInput { request_id: id, pane_id, data: std.bytes.of_str(text) }, id, MXT_WAIT_NS)?
+}
+
+priv fn mxt_state(mut c: MxRpcClient, session_id: u64) -> MxSessionState needs { pipe.Sys, std.sys.Clock } fails { MxRpcError } {
+    let id: u64 = c.alloc_req_id()
+    let .SessionState(state) = c.request(.InspectSession { request_id: id, session_id }, id, MXT_WAIT_NS)? else { fail .Closed }
+    state
+}
+
+priv fn mxt_session_count(mut c: MxRpcClient) -> u64 needs { pipe.Sys, std.sys.Clock } fails { MxRpcError } {
+    let id: u64 = c.alloc_req_id()
+    let .SessionList { sessions, .. } = c.request(.ListSessions { request_id: id }, id, MXT_WAIT_NS)? else { fail .Closed }
+    sessions.len()
+}
+
+priv fn mxt_attach(mut c: MxRpcClient, session_id: u64) -> MxSessionState needs { pipe.Sys, std.sys.Clock } fails { MxRpcError } {
+    let id: u64 = c.alloc_req_id()
+    let .SessionState(state) = c.request(.AttachSession { request_id: id, session_id }, id, MXT_WAIT_NS)? else { fail .Closed }
+    state
+}
+
+/// The code of the `Failed` reply to `msg`, or `.None` when it succeeded.
+priv fn mxt_fail_code(mut c: MxRpcClient, msg: MxClientMsg, id: u64) -> Option<MxFailCode> needs { pipe.Sys, std.sys.Clock } {
+    try {
+        let _ = c.request(msg, id, MXT_WAIT_NS)?
+        .None
+    } catch {
+        err => if err is .HostFailed { code, .. } { .Some(code) } else { .None },
+    }
+}
+
+/// The code a `ReadPane` failed with, or `.None` when it was answered.
+priv fn mxt_read_fail_code(mut c: MxRpcClient, pane_id: u64, wait_mode: MxWaitMode, timeout_ms: u32) -> Option<MxFailCode> needs { pipe.Sys, std.sys.Clock } {
+    try {
+        let _ = mxt_read(mut c, pane_id, wait_mode, timeout_ms)?
+        .None
+    } catch {
+        err => if err is .HostFailed { code, .. } { .Some(code) } else { .None },
+    }
+}
+
+/// Feeds `pane_id`'s snapshot and output into `term`, answering terminal queries as a real client
+/// would, until `needle` is on it.
+priv fn mxt_wait_text(
+    mut c: MxRpcClient,
+    pane_id: u64,
+    mut term: vt.Terminal,
+    needle: str,
+) -> bool needs { pipe.Sys, std.sys.Clock } fails { MxRpcError } {
+    let deadline_ns: u64 = std.sys.Clock.now() + MXT_WAIT_NS
+    while !sht_term_all_text(term).contains(needle) {
+        if std.sys.Clock.now() >= deadline_ns {
+            return false
+        }
+        match c.recv(MXT_WAIT_NS)? {
+            .Snapshot { pane_id: p, data, .. } if p == pane_id => { term.feed(data.view_of()) },
+            .Output { pane_id: p, data } if p == pane_id => {
+                term.feed(data.view_of())
+                let events: Vec<vt.Event> = Vec.new<vt.Event>()
+                term.drain_events(mut events)
+                for ev in move events {
+                    if ev is .Reply(bytes) {
+                        c.send(.Input { pane_id, data: bytes.into_vec() }, MXT_WAIT_NS)?
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    true
+}
+
+/// Skips messages until one matches.
+priv fn mxt_wait_msg(mut c: MxRpcClient, wanted: MxHostMsg -> bool) -> MxHostMsg needs { pipe.Sys, std.sys.Clock } fails { MxRpcError } {
+    loop {
+        let msg: MxHostMsg = c.recv(MXT_WAIT_NS)?
+        if wanted(msg) {
+            return move msg
+        }
+    }
+}
+
+test "mx host: sessions, tabs, splits, attach, takeover, switch and kill" {
+    if !sht_is_windows() { return }
+    provide {
+        std.sys.SystemEnv,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.os.Libc,
+        pty.PtySys,
+        pipe.Sys,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let pipe_name: str = sht_unique_pipe("mx-main")
+        let stop: std.sync.Shared<std.sync.Atomic<u32>> = std.sync.Shared.new_atomic<u32>(0u32)
+        defer std.sync.Shared.release_atomic<u32>(move stop)
+        let env: ShEnv = sh_capture_env()
+        scope {
+            let host_task = fork { mx_run_host_stoppable(pipe_name, false, ShConfig {}, env, .Some(stop.share())) }
+            defer {
+                sht_set_stop(stop)
+                let _ = std.tasks.Task.join_ok(move host_task)
+            }
+            let gui: MxRpcClient = mxt_connect(pipe_name, .Gui)?
+            defer MxRpcClient.close(move gui)
+            let cli: MxRpcClient = mxt_connect(pipe_name, .Cli)?
+            defer MxRpcClient.close(move cli)
+
+            // The creating window sees its shell, and the shell knows where it runs.
+            let (sid, pane): (u64, u64) = mxt_create(mut gui, "work", "cmd.exe", [], true)?
+            let term: vt.Terminal = sht_make_term(24u64, 100u64, 1000u64)
+            mxt_type(mut cli, pane, "echo [%BMUX_SESSION%:%BMUX_PANE%:%BMUX_PIPE%]\r")?
+            assert mxt_wait_text(mut gui, pane, mut term, "[${sid}:${pane}:${pipe_name}]")?
+
+            // A split and a tab from the command line show up in the window without being asked for.
+            let rev: u64 = mxt_state(mut cli, sid)?.revision
+            let split: u64 = mxt_split(mut cli, sid, rev, pane, "cmd.exe", [])?
+            let pushed: MxHostMsg = mxt_wait_msg(mut gui, { m => m is .SessionState(st) && st.request_id == 0u64 && st.panes.len() == 2u64 })?
+            assert pushed is .SessionState(st) && st.revision == rev + 1u64
+            let tab_req: u64 = cli.alloc_req_id()
+            let _ = cli.request(.NewTab(MxNewTabReq {
+                request_id: tab_req,
+                session_id: sid,
+                expected_rev: 0u64,
+                title: .Some("logs"),
+                folder: "",
+                program: "cmd.exe",
+                args: Vec.new<str>(),
+                env: Vec.new<SpEnvVar>(),
+                size: mxt_size(),
+            }), tab_req, MXT_WAIT_NS)?
+            let state: MxSessionState = mxt_state(mut cli, sid)?
+            assert state.tabs.len() == 2u64 && state.panes.len() == 3u64
+
+            // An edit based on an old revision changes nothing.
+            let stale: u64 = cli.alloc_req_id()
+            assert mxt_fail_code(mut cli, .LayoutOp { request_id: stale, session_id: sid, expected_rev: rev, op: .ClosePane { pane_id: split } }, stale) == .Some(.Conflict)
+            assert mxt_state(mut cli, sid)?.panes.len() == 3u64
+
+            // Another terminal takes the session over, gets its screen, then what is printed after.
+            let tui: MxRpcClient = mxt_connect(pipe_name, .Tui)?
+            defer MxRpcClient.close(move tui)
+            assert mxt_attach(mut tui, sid)?.panes.len() == 3u64
+            let taken: MxHostMsg = mxt_wait_msg(mut gui, { m => m is .SessionDetached { .. } })?
+            assert taken == .SessionDetached { session_id: sid, reason: .TakenOver }
+            let term2: vt.Terminal = sht_make_term(24u64, 100u64, 1000u64)
+            assert mxt_wait_text(mut tui, pane, mut term2, "[${sid}:${pane}:${pipe_name}]")?
+            tui.send(.Input { pane_id: pane, data: std.bytes.of_str("echo live-%BMUX_PANE%\r") }, MXT_WAIT_NS)?
+            assert mxt_wait_text(mut tui, pane, mut term2, "live-${pane}")?
+
+            // Input from a client that no longer holds the session is ignored.
+            gui.send(.Input { pane_id: pane, data: std.bytes.of_str("echo ghost\r") }, MXT_WAIT_NS)?
+            assert mxt_session_count(mut gui)? == 1u64
+            mxt_type(mut cli, pane, "echo after\r")?
+            assert mxt_wait_text(mut tui, pane, mut term2, "after")?
+            assert !sht_term_all_text(term2).contains("ghost")
+
+            // A command inside a pane asks the terminal showing it to switch.
+            let (other, _other_pane): (u64, u64) = mxt_create(mut cli, "other", "cmd.exe", [], false)?
+            let sw: u64 = cli.alloc_req_id()
+            let _ = cli.request(.RequestSwitch { request_id: sw, from_pane_id: pane, target_session_id: other }, sw, MXT_WAIT_NS)?
+            let asked: MxHostMsg = mxt_wait_msg(mut tui, { m => m is .SwitchRequested { .. } })?
+            assert asked == .SwitchRequested { from_session_id: sid, target_session_id: other }
+            let missing: u64 = cli.alloc_req_id()
+            assert mxt_fail_code(mut cli, .RequestSwitch { request_id: missing, from_pane_id: pane, target_session_id: 999u64 }, missing) == .Some(.NotFound)
+
+            // Leaving keeps the shells; killing ends them and tells whoever is attached.
+            let leave: u64 = tui.alloc_req_id()
+            tui.send(.DetachSession { request_id: leave, session_id: sid, switching: false }, MXT_WAIT_NS)?
+            assert mxt_session_count(mut tui)? == 2u64
+            let _ = mxt_attach(mut gui, sid)?
+            let kill: u64 = cli.alloc_req_id()
+            let _ = cli.request(.KillSession { request_id: kill, session_id: sid }, kill, MXT_WAIT_NS)?
+            let closed: MxHostMsg = mxt_wait_msg(mut gui, { m => m is .SessionDetached { .. } })?
+            assert closed == .SessionDetached { session_id: sid, reason: .Closed }
+            assert mxt_session_count(mut cli)? == 1u64
+        }
+    }
+}
+
+test "mx host: reads wait for commands, exits and quiet" {
+    if !sht_is_windows() { return }
+    provide {
+        std.sys.SystemEnv,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.os.Libc,
+        pty.PtySys,
+        pipe.Sys,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let pipe_name: str = sht_unique_pipe("mx-read")
+        let stop: std.sync.Shared<std.sync.Atomic<u32>> = std.sync.Shared.new_atomic<u32>(0u32)
+        defer std.sync.Shared.release_atomic<u32>(move stop)
+        let env: ShEnv = sh_capture_env()
+        let cfg: ShConfig = ShConfig { no_marks_quiet_ns: 700_000_000u64 }
+        scope {
+            let host_task = fork { mx_run_host_stoppable(pipe_name, false, cfg, env, .Some(stop.share())) }
+            defer {
+                sht_set_stop(stop)
+                let _ = std.tasks.Task.join_ok(move host_task)
+            }
+            let cli: MxRpcClient = mxt_connect(pipe_name, .Cli)?
+            defer MxRpcClient.close(move cli)
+
+            // Sent before PowerShell has started, so there is no prompt mark yet. Which text belongs to
+            // a command is tested in mux_store_tests: tests run on the console built into Windows, and
+            // the one in Windows 10 sends marks ahead of the text around them.
+            let (sid, ps): (u64, u64) = mxt_create(mut cli, "ps", "powershell.exe", [], false)?
+            mxt_type(mut cli, ps, "cmd /c 'echo first-result& exit 3'\r")?
+            let first: MxPaneTextReply = mxt_read(mut cli, ps, .Command, 0u32)?
+            assert first.cmd_exit_code == .Some(3i32) && first.state == .Running
+
+            // The command has already ended when the read arrives.
+            mxt_type(mut cli, ps, "echo second-result\r")?
+            std.sys.Clock.sleep(std.time.millis(800i64))
+            let second: MxPaneTextReply = mxt_read(mut cli, ps, .Command, 0u32)?
+            assert second.cmd_exit_code == .Some(0i32)
+
+            // cmd.exe has no marks: --wait-command says so instead of hanging, --wait-idle works.
+            let plain: u64 = mxt_split(mut cli, sid, 0u64, ps, "cmd.exe", [])?
+            assert mxt_read_fail_code(mut cli, plain, .Command, 0u32) == .Some(.InvalidRequest)
+            mxt_type(mut cli, plain, "echo quiet-result\r")?
+            let quiet: MxPaneTextReply = mxt_read(mut cli, plain, .Idle { ms: 400u32 }, 0u32)?
+            assert std.text.from_utf8(quiet.data)?.contains("\nquiet-result")
+
+            // A program that ends: the waiting read gets its last line and exit code, a busy one times out.
+            let job: u64 = mxt_split(mut cli, sid, 0u64, plain, "cmd.exe", ["/c", "ping -n 2 127.0.0.1 >nul & echo job-done & exit 7"])?
+            assert mxt_read_fail_code(mut cli, job, .Exit, 50u32) == .Some(.TimedOut)
+            let done: MxPaneTextReply = mxt_read(mut cli, job, .Exit, 0u32)?
+            assert std.text.from_utf8(done.data)?.contains("job-done") && done.state == .Exited(7i32)
+
+            // Closing the finished pane collapses its split, and its result stays readable.
+            cli.send(.AckExit { pane_id: job }, MXT_WAIT_NS)?
+            assert mxt_state(mut cli, sid)?.panes.len() == 2u64
+            let kept: MxPaneTextReply = mxt_read(mut cli, job, .Exit, 0u32)?
+            assert kept.data == done.data && kept.state == .Exited(7i32)
+            assert mxt_read(mut cli, job, .Command, 0u32)?.state == .Exited(7i32)
+
+            // Closing a pane someone is waiting on ends the wait.
+            let waiting: MxRpcClient = mxt_connect(pipe_name, .Cli)?
+            defer MxRpcClient.close(move waiting)
+            waiting.send(.ReadPane(MxReadPaneReq {
+                request_id: 50u64,
+                pane_id: plain,
+                lines: 0u32,
+                scrollback: false,
+                raw_vt: false,
+                wait_mode: .Exit,
+                timeout_ms: 0u32,
+            }), MXT_WAIT_NS)?
+            assert mxt_session_count(mut waiting)? == 1u64
+            let close: u64 = cli.alloc_req_id()
+            let _ = cli.request(.LayoutOp { request_id: close, session_id: sid, expected_rev: 0u64, op: .ClosePane { pane_id: plain } }, close, MXT_WAIT_NS)?
+            assert waiting.recv(MXT_WAIT_NS)? is .Failed { request_id: 50u64, code: .NotFound, .. }
+            assert mxt_read_fail_code(mut cli, 999u64, .None, 0u32) == .Some(.NotFound)
+        }
+    }
+}
+
+priv fn mxt_bad_clients(pipe_name: str) needs { pipe.Sys, std.sys.Clock } fails { MxRpcError } {
+    let good: MxRpcClient = mxt_connect(pipe_name, .Cli)?
+    defer MxRpcClient.close(move good)
+
+    // Raw clients reuse the v1 test client, whose frames the v2 host must refuse.
+    let garbage: ShTestClient = try { sht_connect_raw(pipe_name, 3000u64)? } catch { err => { fail .Pipe(err) } }
+    defer sht_close(move garbage)
+    let _ = sht_send_raw(mut garbage, [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x99u8, 1u8], 2000u64)
+    assert sht_wait_closed(mut garbage, 3000u64)
+    let silent: ShTestClient = try { sht_connect_raw(pipe_name, 3000u64)? } catch { err => { fail .Pipe(err) } }
+    defer sht_close(move silent)
+    assert sht_wait_closed(mut silent, 3000u64)
+
+    // This window stops reading while its shell prints far more than the queues hold.
+    let stalled: MxRpcClient = mxt_connect(pipe_name, .Gui)?
+    defer MxRpcClient.close(move stalled)
+    let (sid, flood): (u64, u64) = mxt_create(mut stalled, "flood", "cmd.exe", ["/c", "for /l %i in (1,1,6000) do @echo line-%i-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"], true)?
+    let end: MxPaneTextReply = mxt_read(mut good, flood, .Exit, 0u32)?
+    let text: str = std.text.from_utf8_lossy(end.data.view_of())
+    assert sht_count_occurrences(text, "line-6000-") == 1u64 && sht_count_occurrences(text, "line-5999-") == 1u64
+    assert end.state == .Exited(0i32)
+
+    // Whoever attaches next still gets the exit, then the last pane closes the session.
+    let _ = mxt_attach(mut good, sid)?
+    let _ = mxt_wait_msg(mut good, { m => m is .Exited { .. } })?
+    good.send(.AckExit { pane_id: flood }, MXT_WAIT_NS)?
+    let _ = mxt_wait_msg(mut good, { m => m is .SessionDetached { .. } })?
+    assert mxt_session_count(mut good)? == 0u64
+}
+
+test "mx host: a stalled or broken client does not hold up others, and an idle host exits" {
+    if !sht_is_windows() { return }
+    provide {
+        std.sys.SystemEnv,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.os.Libc,
+        pty.PtySys,
+        pipe.Sys,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let pipe_name: str = sht_unique_pipe("mx-bad")
+        let env: ShEnv = sh_capture_env()
+        let cfg: ShConfig = ShConfig {
+            idle_timeout_ns: 700_000_000u64,
+            hello_timeout_ns: 600_000_000u64,
+            stall_timeout_ns: 800_000_000u64,
+            client_write_cap: 65_536u64,
+            held_output_cap: 65_536u64,
+        }
+        let host_exit: u8 = SH_EXIT_ERROR
+        let second_exit: u8 = SH_EXIT_ERROR
+        let survived: bool = false
+        scope {
+            let host_task = fork { mx_run_host_stoppable(pipe_name, false, cfg, env, .None) }
+            survived = try {
+                MxRpcClient.close(mxt_connect(pipe_name, .Cli)?)
+                second_exit = mx_run_host_stoppable(pipe_name, false, cfg, env, .None)
+                mxt_bad_clients(pipe_name)?
+                true
+            } catch {
+                _ => false,
+            }
+            host_exit = std.tasks.Task.join_ok(move host_task)
+        }
+        assert survived
+        assert second_exit == SH_EXIT_ALREADY_RUNNING
+        assert host_exit == SH_EXIT_OK
+    }
+}

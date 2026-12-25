@@ -116,7 +116,9 @@ Every shell spawned by the host receives `BMUX_PANE=<pane_id>`, `BMUX_SESSION=<s
 
 **Results outlive the pane**: Bloodterm acknowledges an exit at once and closes the split (`exit_behavior`), so a fast command would be gone before `read --wait-exit` arrives. The host therefore answers waiting reads before it handles `AckExit`, and keeps the exit code and last 1,000 lines of panes started by a `Cli` client for 10 minutes, at most 32 of them.
 
-Host resolves `--wait-exit` on `ss_mark_exited`, `--wait-command` on the next finished mark, and `--wait-idle` once `now - pane.last_output_ns >= idle_ms` (checked in `sh_compute_wait_ns`, never blocking the loop).
+Host resolves `--wait-exit` when the pane exits, `--wait-command` on the next finished mark, and `--wait-idle` once the pane has been quiet for `idle_ms` (`mx_compute_wait_ns` sets the wake-up time, so the loop never blocks). `bmux send` counts as activity, so `send` then `--wait-idle` waits for the reply. Any wait on a pane that already exited is answered at once with what it shows.
+
+**Older console**: the console built into Windows 10 sends the command marks ahead of the text around them. `--wait-command` still gives the right exit code there, but its text can be wrong. The installed `conpty.dll` and `OpenConsole.exe` send them in order.
 
 **Exit codes**: `0` ok, `1` runtime/host error, `2` bad arguments or missing target, `3` session/pane not found, `4` wait timed out, `5` permission or privilege mismatch.
 
@@ -182,7 +184,7 @@ Every step keeps `bloodterm` building and passing `blood check` and `blood test`
 | 1 (done) | Move, not copy: `pkg/session/` with `pty_shell`, `shell_env`, `console_win.c`, `projects`, and the protocol, store, host and client files as they are. Bloodterm uses the package; messages and behaviour stay the same | - | All tests; no `ui` in `pkg/session/package.blood`; shells from before the change reattach; typing latency check |
 | 2 (done) | v2 messages in `mux_proto.blood`, beside v1 until step 7 | 3 | Round-trip and corrupt-frame tests |
 | 3 (done) | Host-owned sessions, tabs and splits in `mux_store.blood`, `layout.blood`; reading text; `build_sessionizer_items` | 2 | Tree edits, conflicts, plain read |
-| 4 | v2 host and client beside v1 (`host_v2.blood`, `client_v2.blood`), on their own pipe | - | Real shells, no window; reconnect; send, read, results, waits |
+| 4 (done) | v2 host and client beside v1 (`mux_host.blood`, `mux_client.blood`), on their own pipe | - | Real shells, no window; reconnect; send, read, results, waits |
 | 5 | `bmux` commands and its own tabs and splits in `apps/bmux/` | 6 | `blood test apps/bmux/`; a full day of use in WezTerm |
 | 6 | Bloodterm on v2 (`src/session_bridge.blood`, `src/main.blood`) behind a hidden setting, off by default | 5 | All tests with the setting on and off; typing latency check |
 | 7 | v2 on by default, v1 files removed | - | Session started in WezTerm opens in Bloodterm with its splits, and back |

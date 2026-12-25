@@ -390,14 +390,24 @@ pub fn current_user_sid() -> str needs { Sys } fails { Error } {
 }
 
 /// Returns the default per-user, per-integrity-level pipe name
-/// `\\.\pipe\bloodterm-<user SID>-<integrity RID>-v<protocol_version>`.
-/// Fails `Error.Unsupported` off Windows.
-pub fn default_name(protocol_version: u32) -> str needs { Sys } fails { Error } {
+/// `\\.\pipe\<prefix>-<user SID>-<integrity RID>-v<protocol_version>`.
+/// Fails `Error.Unsupported` off Windows or `Error.Invalid` if `prefix` is empty or contains `\` or NUL.
+pub fn default_name_for(prefix: str, protocol_version: u32) -> str needs { Sys } fails { Error } {
     if std.os.target_os() != 2u8 {
         fail .Unsupported
     }
+    if prefix.is_empty() || has_nul(prefix) || std.text.find_byte_in(prefix, 0u64, prefix.len(), '\\') < prefix.len() {
+        fail .Invalid("pipe prefix must be non-empty without backslash or NUL")
+    }
     let (sid, rid): (str, u32) = win_current_user_sid_and_rid()?
-    format_default_name(sid, rid, protocol_version)
+    format_named_default(prefix, sid, rid, protocol_version)
+}
+
+/// Returns the default per-user, per-integrity-level pipe name
+/// `\\.\pipe\bloodterm-<user SID>-<integrity RID>-v<protocol_version>`.
+/// Fails `Error.Unsupported` off Windows.
+pub fn default_name(protocol_version: u32) -> str needs { Sys } fails { Error } {
+    default_name_for("bloodterm", protocol_version)?
 }
 
 /// Creates a named pipe listener for `name` with `FILE_FLAG_FIRST_PIPE_INSTANCE`,

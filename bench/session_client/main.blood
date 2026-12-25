@@ -579,6 +579,129 @@ priv fn sc_report_rtts(label: str, mut rtts: Vec<u64>) needs { std.sys.Stdio } {
     sc_println("${label}: n=${n} median_ms=${sc_fmt_us_ms(med)} p95_ms=${sc_fmt_us_ms(p95)} min_ms=${sc_fmt_us_ms(min_v)} max_ms=${sc_fmt_us_ms(max_v)}")
 }
 
+priv fn sc_bench_rtt_host_v2(pipe_name: str, samples: u64, spacing_ms: u64) -> Vec<u64>
+    needs { pipe.Sys, std.sys.Clock }
+{
+    let rtts: Vec<u64> = Vec.with_capacity<u64>(samples)
+    let client_res: Result<session.MxRpcClient, session.MxRpcError> = try {
+        .Ok(session.MxRpcClient.connect(session.MxConnectConfig {
+            pipe_name: pipe_name.clone(),
+            client_kind: .Gui,
+            connect_budget_ns: 5_000_000_000u64,
+        })?)
+    } catch {
+        err => .Err(err),
+    }
+    let .Ok(c) = move client_res else { return rtts }
+    defer session.MxRpcClient.close(move c)
+
+    let sz: session.SpTermSize = session.SpTermSize { rows: 24u16, cols: 80u16 }
+    let cr_res: Result<session.MxHostMsg, session.MxRpcError> = try {
+        .Ok(c.request(.CreateSession(session.MxCreateSessionReq {
+            request_id: 1u64,
+            name: .None,
+            folder: "",
+            program: "cmd.exe",
+            args: Vec.new<str>(),
+            env: Vec.new<session.SpEnvVar>(),
+            size: sz,
+            attach: false,
+            auto_restore: false,
+        }), 1u64, 10_000_000_000u64)?)
+    } catch {
+        err => .Err(err),
+    }
+    let (sid, pid): (u64, u64) = match move cr_res {
+        .Ok(.SessionCreated { session_id, pane_id, .. }) => (session_id, pane_id),
+        _ => { return rtts },
+    }
+    let att_ok: bool = try {
+        let _ = c.request(.AttachSession { request_id: 2u64, session_id: sid }, 2u64, 5_000_000_000u64)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !att_ok { return rtts }
+
+    // Drain initial Snapshot(s) before waiting for the cmd.exe prompt.
+    let snap_dl: u64 = std.perf.now_ns() + 5_000_000_000u64
+    while std.perf.now_ns() < snap_dl {
+        let m: Option<session.MxHostMsg> = try { .Some(c.recv(500_000_000u64)?) } catch { _ => .None }
+        if m is .Some(.Snapshot { pane_id: spid, more, .. }) && spid == pid && !more {
+            break
+        }
+    }
+
+    let boot_dl: u64 = std.perf.now_ns() + 5_000_000_000u64
+    while std.perf.now_ns() < boot_dl {
+        let m: Option<session.MxHostMsg> = try { .Some(c.recv(100_000_000u64)?) } catch { _ => .None }
+        if m is .Some(.Output { pane_id: opid, data }) && opid == pid {
+            if std.text.from_utf8_lossy(data.view_of()).contains(">") { break }
+        }
+    }
+    std.sys.Clock.sleep(std.time.millis(100i64))
+    loop {
+        let m: Option<session.MxHostMsg> = try { .Some(c.recv(10_000_000u64)?) } catch { _ => .None }
+        if m is .None { break }
+    }
+
+    let alphabet: [u8] = b"abcdefghijklmnopqrstuvwxyz0123456789"
+    let total: u64 = samples + 5u64
+    let i: u64 = 0u64
+    while i < total {
+        let ch: u8 = alphabet[i % alphabet.len()]
+        let payload: Vec<u8> = [ch]
+        let t0: u64 = std.perf.now_ns()
+        let _ = try { c.send(.Input { pane_id: pid, data: move payload }, 2_000_000_000u64)?; true } catch { _ => false }
+        let dl: u64 = t0 + 2_000_000_000u64
+        let got_ns: u64 = 0u64
+        while std.perf.now_ns() < dl {
+            let rem_ns: u64 = dl - std.perf.now_ns()
+            let m: Option<session.MxHostMsg> = try { .Some(c.recv(rem_ns)?) } catch { _ => .None }
+            let .Some(msg) = move m else { break }
+            if msg is .Output { pane_id: opid, data } && opid == pid {
+                let v: [u8] = data.view_of()
+                let found: bool = false
+                let k: u64 = 0u64
+                while k < v.len() {
+                    if v[k] == ch { found = true; break }
+                    k += 1u64
+                }
+                if found {
+                    got_ns = std.perf.now_ns() - t0
+                    break
+                }
+            }
+        }
+        if i >= 5u64 && got_ns > 0u64 {
+            rtts.push(got_ns)
+        }
+        if (i % 20u64) == 19u64 {
+            let esc: Vec<u8> = [0x1Bu8]
+            let _ = try { c.send(.Input { pane_id: pid, data: move esc }, 2_000_000_000u64)?; true } catch { _ => false }
+            std.sys.Clock.sleep(std.time.millis(20i64))
+            loop {
+                let m2: Option<session.MxHostMsg> = try { .Some(c.recv(5_000_000u64)?) } catch { _ => .None }
+                if m2 is .None { break }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(spacing_ms.to_i64()))
+        i += 1u64
+    }
+    let _ = try { let _ = c.request(.KillSession { request_id: 99u64, session_id: sid }, 99u64, 3_000_000_000u64)?; true } catch { _ => false }
+    rtts
+}
+
+priv fn sc_cmd_bench_rtt_v2(pipe_name: str, samples: u64, spacing_ms: u64) -> u8
+    needs { pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Stdio }
+{
+    let direct: Vec<u64> = sc_bench_rtt_direct(samples, spacing_ms)
+    let hosted: Vec<u64> = sc_bench_rtt_host_v2(pipe_name, samples, spacing_ms)
+    sc_report_rtts("DIRECT_RTT_spacing_${spacing_ms}ms", mut direct)
+    sc_report_rtts("HOSTED_V2_RTT_spacing_${spacing_ms}ms", mut hosted)
+    0u8
+}
+
 priv fn sc_cmd_bench_rtt(pipe_name: str, samples: u64, spacing_ms: u64) -> u8
     needs { pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Clock, std.sys.Stdio }
 {
@@ -732,7 +855,7 @@ pub fn sh_client_run() -> u8
 {
     let args: Vec<str> = std.os.args()
     if args.len() == 0u64 {
-        sc_println("usage: sh_client <spawn-host|accept-client1|accept-client2|bench-rtt|bench-throughput|hold-sessions|stall-flood> ...")
+        sc_println("usage: sh_client <spawn-host|accept-client1|accept-client2|bench-rtt|bench-rtt-v2|bench-throughput|hold-sessions|stall-flood> ...")
         return 2u8
     }
     let cmd: str = args[0u64]
@@ -749,6 +872,10 @@ pub fn sh_client_run() -> u8
         let n: u64 = try { std.text.parse_u64(args[2u64])? } catch { _ => 80u64 }
         let sp: u64 = try { std.text.parse_u64(args[3u64])? } catch { _ => 60u64 }
         sc_cmd_bench_rtt(args[1u64], n, sp)
+    } else if cmd == "bench-rtt-v2" && args.len() == 4u64 {
+        let n: u64 = try { std.text.parse_u64(args[2u64])? } catch { _ => 80u64 }
+        let sp: u64 = try { std.text.parse_u64(args[3u64])? } catch { _ => 60u64 }
+        sc_cmd_bench_rtt_v2(args[1u64], n, sp)
     } else if cmd == "bench-throughput" && args.len() == 2u64 {
         sc_cmd_bench_throughput(args[1u64])
     } else if cmd == "hold-sessions" && args.len() == 4u64 {

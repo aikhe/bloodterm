@@ -1,0 +1,1169 @@
+/// Clients for the bmux session host: `MxRpcClient` asks one thing at a time for commands, and
+/// `mx_worker_main` keeps an interactive window or terminal connected on its own thread. The worker
+/// shares its wake-ups, outbound queue, paste limits and reconnect rules with `client.blood`.
+namespace session
+
+/// Captures the caller's environment variables for v2 session/tab/pane spawns, stripping `BMUX_*`,
+/// `TERM`, `COLORTERM`, and `BLOODTERM_PS_HOOK`. When `term_program` is `.Some(name)`, sets
+/// `TERM_PROGRAM` to `name`; when `.None`, preserves the caller's outer `TERM_PROGRAM` if any.
+pub fn mx_capture_client_env(term_program: Option<str>) -> Vec<SpEnvVar> needs { std.sys.Env } {
+    sc_capture_env_filtered(true, term_program is .None, term_program)
+}
+
+// ---------------------------------------------------------------------------
+// Connecting, shared by both clients
+// ---------------------------------------------------------------------------
+
+/// Why a connection or a request failed.
+@derive(Eq, Show)
+pub enum MxRpcError {
+    Pipe(pipe.Error),
+    Proto(MxError),
+    HostFailed { code: MxFailCode, message: str },
+    VersionMismatch { host_version: u32 },
+    TimedOut,
+    Closed,
+    Cancelled,
+}
+
+/// Which host to connect to, and how long to try.
+@derive(Eq, Show)
+pub struct MxConnectConfig {
+    pub pipe_name: str,
+    pub client_kind: MxClientKind,
+    /// Program started with `--session-host` when no host is running. Empty never starts one.
+    pub exe_path: str = "",
+    /// With `0` a missing host fails at once instead of being waited for.
+    pub connect_budget_ns: u64 = SC_DEFAULT_CONNECT_BUDGET_NS,
+    pub hello_timeout_ns: u64 = SC_DEFAULT_HELLO_TIMEOUT_NS,
+}
+
+priv struct MxConnection {
+    conn: pipe.Conn,
+    dec: MxDecoder,
+    server_pid: u32,
+}
+
+/// Sleeps until the pipe or `wake_handle` (when not `0`) signals, at most 50 ms so the caller can
+/// check for cancellation.
+priv fn mx_wait_conn(mut ws: pipe.WaitSet, conn: pipe.Conn, wake_handle: u64, rem_ns: u64) needs { pipe.Sys } {
+    ws.clear()
+    ws.add_conn(conn)
+    if wake_handle != 0u64 {
+        ws.add_wake_handle(wake_handle)
+    }
+    let slice: u64 = if rem_ns > 50_000_000u64 { 50_000_000u64 } else { rem_ns }
+    let _ = try { let _ = ws.wait(std.time.nanos(slice))?; true } catch { _ => false }
+}
+
+priv fn mx_send_blocking(
+    mut conn: pipe.Conn,
+    msg: MxClientMsg,
+    deadline_ns: u64,
+    wake_handle: u64,
+    cancelled: () -> bool,
+) needs { pipe.Sys, std.sys.Clock } fails { MxRpcError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    if mx_encode_client(msg, mut buf) is .Err(e) {
+        fail .Proto(e)
+    }
+    let sent: bool = false
+    let ws: pipe.WaitSet = pipe.WaitSet.new()
+    loop {
+        if cancelled() {
+            fail .Cancelled
+        }
+        try {
+            // A frame is at most 1 MiB, so it always fits the 2 MiB pipe queue once that drains.
+            if !sent {
+                sent = conn.write(buf.view_of())? is .Accepted
+            }
+            conn.flush()?
+        } catch {
+            err => { fail .Pipe(err) },
+        }
+        if sent && conn.pending_len() == 0u64 {
+            return
+        }
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline_ns {
+            fail .TimedOut
+        }
+        mx_wait_conn(mut ws, conn, wake_handle, deadline_ns - now)
+    }
+}
+
+priv fn mx_recv_blocking(
+    mut conn: pipe.Conn,
+    mut dec: MxDecoder,
+    mut rx: std.bytes.Bytes,
+    deadline_ns: u64,
+    wake_handle: u64,
+    cancelled: () -> bool,
+) -> MxHostMsg needs { pipe.Sys, std.sys.Clock } fails { MxRpcError } {
+    let ws: pipe.WaitSet = pipe.WaitSet.new()
+    loop {
+        if cancelled() {
+            fail .Cancelled
+        }
+        match mx_decoder_next_host(mut dec) {
+            .Ok(.Some(msg)) => { return move msg },
+            .Ok(.None) => {},
+            .Err(e) => { fail .Proto(e) },
+        }
+        rx.clear()
+        let status: pipe.ReadStatus = try { conn.read(mut rx)? } catch { err => { fail .Pipe(err) } }
+        match status {
+            .Data(_) => {
+                mx_decoder_push(mut dec, rx.view_of())
+                continue
+            },
+            .Closed => { fail .Closed },
+            .Empty => {},
+        }
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline_ns {
+            fail .TimedOut
+        }
+        mx_wait_conn(mut ws, conn, wake_handle, deadline_ns - now)
+    }
+}
+
+/// Says Hello on a fresh pipe and waits for the host's Welcome.
+priv fn mx_handshake(
+    cfg: MxConnectConfig,
+    mut conn: pipe.Conn,
+    mut dec: MxDecoder,
+    mut rx: std.bytes.Bytes,
+    deadline_ns: u64,
+    wake_handle: u64,
+    cancelled: () -> bool,
+) needs { pipe.Sys, std.sys.Clock } fails { MxRpcError } {
+    let hello: MxClientMsg = .Hello { version: MX_PROTOCOL_VERSION, client_kind: cfg.client_kind }
+    mx_send_blocking(mut conn, hello, deadline_ns, wake_handle, cancelled)?
+    match mx_recv_blocking(mut conn, mut dec, mut rx, deadline_ns, wake_handle, cancelled)? {
+        .Welcome { version, .. } => {
+            if version != MX_PROTOCOL_VERSION {
+                fail .VersionMismatch { host_version: version }
+            }
+        },
+        .Failed { code: .VersionMismatch, .. } => { fail .VersionMismatch { host_version: 0u32 } },
+        .Failed { code, message, .. } => { fail .HostFailed { code, message: message.clone() } },
+        _ => { fail .Closed },
+    }
+}
+
+/// Connects to the host named in `cfg`, starting it when needed, and completes the handshake.
+/// `cancelled` is asked regularly so a closing window never waits for the whole budget.
+priv fn mx_open(
+    cfg: MxConnectConfig,
+    budget_ns: u64,
+    mut rx: std.bytes.Bytes,
+    wake_handle: u64,
+    cancelled: () -> bool,
+) -> MxConnection needs { pipe.Sys, std.sys.Clock } fails { MxRpcError } {
+    let deadline_ns: u64 = std.sys.Clock.now().saturating_add(budget_ns)
+    let spawned: bool = false
+    loop {
+        if cancelled() {
+            fail .Cancelled
+        }
+        let now: u64 = std.sys.Clock.now()
+        let rem_ms: u64 = if now >= deadline_ns { 0u64 } else { (deadline_ns - now) / 1_000_000u64 }
+        let slice_ms: i64 = if !spawned && !cfg.exe_path.is_empty() {
+            10i64
+        } else if rem_ms > SC_CONNECT_SLICE_MS.to_u64() {
+            SC_CONNECT_SLICE_MS
+        } else {
+            rem_ms.to_i64()
+        }
+        let attempt: Result<pipe.Conn, pipe.Error> = try {
+            .Ok(pipe.connect(cfg.pipe_name, std.time.millis(slice_ms))?)
+        } catch {
+            err => .Err(err),
+        }
+        let last_error: MxRpcError = .TimedOut
+        match move attempt {
+            .Ok(c) => {
+                let conn: pipe.Conn = move c
+                conn.set_write_cap(SC_CLIENT_PIPE_WRITE_CAP)
+                let dec: MxDecoder = mx_decoder_new()
+                let hello_dl: u64 = std.sys.Clock.now().saturating_add(cfg.hello_timeout_ns)
+                let shaken: Result<(), MxRpcError> = try {
+                    mx_handshake(cfg, mut conn, mut dec, mut rx, hello_dl, wake_handle, cancelled)?
+                    .Ok(())
+                } catch {
+                    err => .Err(err),
+                }
+                match shaken {
+                    .Ok(_) => {
+                        let server_pid: u32 = conn.peer_pid()
+                        return MxConnection { conn: move conn, dec, server_pid }
+                    },
+                    .Err(err) => {
+                        pipe.Conn.close(move conn)
+                        if (err is .VersionMismatch { .. }) || (err is .HostFailed { .. }) || (err is .Cancelled) {
+                            fail err.clone()
+                        }
+                        // An idle host can exit just as we connect, so try again with a new one.
+                        last_error = err.clone()
+                        spawned = false
+                    },
+                }
+            },
+            .Err(.NotFound) => {
+                last_error = .Pipe(.NotFound)
+                if !spawned && !cfg.exe_path.is_empty() {
+                    spawned = true
+                    if !sc_try_spawn_host_pipe(cfg.exe_path, cfg.pipe_name, true) {
+                        fail .Pipe(.NotFound)
+                    }
+                }
+            },
+            .Err(.Busy) => { last_error = .Pipe(.Busy) },
+            .Err(err) => { fail .Pipe(err.clone()) },
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            fail last_error
+        }
+        std.sys.Clock.sleep(std.time.millis(15i64))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// (a) Blocking client for commands
+// ---------------------------------------------------------------------------
+
+/// The whole answer to a `ReadPane`, joined from its pieces.
+@derive(Eq, Show)
+pub struct MxPaneTextReply {
+    pub pane_id: u64,
+    pub alt_screen: bool,
+    pub state: SpSessionState,
+    pub cmd_exit_code: Option<i32>,
+    pub data: Vec<u8>,
+}
+
+/// Blocking request/reply client for one short command. Close it with `MxRpcClient.close(move c)`.
+pub struct MxRpcClient {
+    priv conn: pipe.Conn,
+    priv dec: MxDecoder,
+    priv rx: std.bytes.Bytes,
+    priv queued: Vec<MxHostMsg>,
+    priv server_pid: u32,
+    priv next_req: u64,
+}
+
+priv fn mx_host_msg_request_id(msg: MxHostMsg) -> Option<u64> {
+    match msg {
+        .Ok { request_id } => .Some(request_id),
+        .Failed { request_id, .. } => .Some(request_id),
+        .SessionList { request_id, .. } => .Some(request_id),
+        .SessionCreated { request_id, .. } => .Some(request_id),
+        .PaneCreated { request_id, .. } => .Some(request_id),
+        .SessionState(st) => if st.request_id != 0u64 { .Some(st.request_id) } else { .None },
+        .PaneText { request_id, .. } => .Some(request_id),
+        .Welcome { .. }
+        | .PaneMeta { .. }
+        | .Snapshot { .. }
+        | .Output { .. }
+        | .Password { .. }
+        | .Exited { .. }
+        | .SessionDetached { .. }
+        | .SwitchRequested { .. } => .None,
+    }
+}
+
+pub fn MxRpcClient.connect(
+    cfg: MxConnectConfig,
+) -> MxRpcClient needs { pipe.Sys, std.sys.Clock } fails { MxRpcError } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_536u64)
+    let MxConnection { conn, dec, server_pid } = mx_open(cfg, cfg.connect_budget_ns, mut rx, 0u64, { => false })?
+    MxRpcClient {
+        conn: move conn,
+        dec,
+        rx,
+        queued: Vec.new<MxHostMsg>(),
+        server_pid,
+        next_req: 1u64,
+    }
+}
+
+pub fn MxRpcClient.close(move c: MxRpcClient) needs { pipe.Sys } {
+    let MxRpcClient { conn, .. } = move c
+    pipe.Conn.close(move conn)
+}
+
+/// Returns the connected host's process ID.
+pub fn MxRpcClient.server_pid(c: MxRpcClient) -> u32 { c.server_pid }
+
+/// Returns a request ID not used before on this connection.
+pub fn MxRpcClient.alloc_req_id(mut c: MxRpcClient) -> u64 {
+    let id: u64 = c.next_req
+    c.next_req += 1u64
+    id
+}
+
+/// Sends a message that gets no direct reply, such as `Input` or `AckExit`.
+pub fn MxRpcClient.send(
+    mut c: MxRpcClient,
+    msg: MxClientMsg,
+    timeout_ns: u64,
+) needs { pipe.Sys, std.sys.Clock } fails { MxRpcError } {
+    let deadline_ns: u64 = std.sys.Clock.now().saturating_add(timeout_ns)
+    mx_send_blocking(mut c.conn, msg, deadline_ns, 0u64, { => false })?
+}
+
+/// Returns the next message, starting with those that arrived while waiting for a reply.
+pub fn MxRpcClient.recv(
+    mut c: MxRpcClient,
+    timeout_ns: u64,
+) -> MxHostMsg needs { pipe.Sys, std.sys.Clock } fails { MxRpcError } {
+    if c.queued.try_remove(0u64) is .Some(msg) {
+        return move msg
+    }
+    let deadline_ns: u64 = std.sys.Clock.now().saturating_add(timeout_ns)
+    mx_recv_blocking(mut c.conn, mut c.dec, mut c.rx, deadline_ns, 0u64, { => false })?
+}
+
+/// Sends `msg` and waits for the reply to `request_id`, keeping other messages for `recv`.
+/// A `Failed` reply becomes `HostFailed`.
+pub fn MxRpcClient.request(
+    mut c: MxRpcClient,
+    msg: MxClientMsg,
+    request_id: u64,
+    timeout_ns: u64,
+) -> MxHostMsg needs { pipe.Sys, std.sys.Clock } fails { MxRpcError } {
+    let deadline_ns: u64 = std.sys.Clock.now().saturating_add(timeout_ns)
+    mx_send_blocking(mut c.conn, msg, deadline_ns, 0u64, { => false })?
+    mx_recv_reply(mut c, request_id, deadline_ns)?
+}
+
+priv fn mx_recv_reply(
+    mut c: MxRpcClient,
+    request_id: u64,
+    deadline_ns: u64,
+) -> MxHostMsg needs { pipe.Sys, std.sys.Clock } fails { MxRpcError } {
+    loop {
+        let reply: MxHostMsg = mx_recv_blocking(mut c.conn, mut c.dec, mut c.rx, deadline_ns, 0u64, { => false })?
+        if mx_host_msg_request_id(reply) != .Some(request_id) {
+            c.queued.push(move reply)
+            continue
+        }
+        if reply is .Failed { code, message, .. } {
+            fail .HostFailed { code, message: message.clone() }
+        }
+        return move reply
+    }
+}
+
+/// Sends a `ReadPane` and joins the pieces of its answer.
+pub fn MxRpcClient.read_pane(
+    mut c: MxRpcClient,
+    req: MxReadPaneReq,
+    timeout_ns: u64,
+) -> MxPaneTextReply needs { pipe.Sys, std.sys.Clock } fails { MxRpcError } {
+    let deadline_ns: u64 = std.sys.Clock.now().saturating_add(timeout_ns)
+    mx_send_blocking(mut c.conn, .ReadPane(req), deadline_ns, 0u64, { => false })?
+    let text: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let reply: MxHostMsg = mx_recv_reply(mut c, req.request_id, deadline_ns)?
+        let .PaneText { pane_id, more, alt_screen, state, cmd_exit_code, data, .. } = move reply else {
+            fail .Closed
+        }
+        text.push_bytes(data.view_of())
+        if !more {
+            return MxPaneTextReply { pane_id, alt_screen, state, cmd_exit_code, data: text.into_vec() }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// (b) Interactive background worker (`mx_worker_main`)
+// ---------------------------------------------------------------------------
+
+/// Configuration for `mx_worker_main`.
+@derive(Eq, Show)
+pub struct MxClientConfig {
+    pub connect: MxConnectConfig,
+    pub reconnect_budget_ns: u64 = SC_DEFAULT_RECONNECT_BUDGET_NS,
+    pub shutdown_flush_ns: u64 = SC_DEFAULT_SHUTDOWN_FLUSH_NS,
+    pub max_queued_output_bytes: u64 = SC_MAX_QUEUED_OUTPUT_BYTES,
+}
+
+/// Events delivered from `mx_worker_main` to an interactive GUI or TUI caller.
+pub enum MxClientEvent {
+    Ready { sessions: Vec<MxSessionSummary>, server_pid: u32 },
+    Fallback { notice: str },
+    HostMsg(MxHostMsg),
+    Snapshot { pane_id: u64, is_first: bool, more: bool, data: Vec<u8> },
+    Output { pane_id: u64, data: Vec<u8> },
+    Reattached { session_id: u64 },
+    SessionGone { session_id: u64 },
+    HostDied,
+    HostRestarted { sessions: Vec<MxSessionSummary>, server_pid: u32 },
+}
+
+/// Shared mutex-protected mailbox between the caller thread and `mx_worker_main`.
+pub struct MxClientShared {
+    cmds: Vec<MxClientMsg>,
+    events: Vec<MxClientEvent>,
+    queued_output_bytes: u64,
+    host_handles: Vec<u64>,
+    wake_posted: bool,
+    shutdown: bool,
+    inline_fallback: bool,
+}
+
+/// Caller-side handle to the running v2 session client worker.
+pub struct MxClientHandle {
+    pub shared: std.sync.Shared<std.sync.Mutex<Vec<MxClientShared>>>,
+    pub wake_handle: u64,
+}
+
+/// Creates a heap-boxed `MxClientShared` mailbox.
+pub fn mx_new_shared() -> std.sync.Shared<std.sync.Mutex<Vec<MxClientShared>>> {
+    let boxed: Vec<MxClientShared> = Vec.with_capacity<MxClientShared>(1u64)
+    boxed.push(MxClientShared {
+        cmds: Vec.new<MxClientMsg>(),
+        events: Vec.new<MxClientEvent>(),
+        queued_output_bytes: 0u64,
+        host_handles: Vec.new<u64>(),
+        wake_posted: false,
+        shutdown: false,
+        inline_fallback: false,
+    })
+    std.sync.Shared.new_mutex<Vec<MxClientShared>>(move boxed)
+}
+
+/// Releases one reference to `MxClientShared`.
+pub fn mx_release_shared(move shared: std.sync.Shared<std.sync.Mutex<Vec<MxClientShared>>>) {
+    std.sync.Shared.release_mutex<Vec<MxClientShared>>(move shared)
+}
+
+/// Releases an `MxClientHandle`'s shared reference (close `WakeEvent` after joining the worker).
+pub fn mx_release_handle(move h: MxClientHandle) {
+    let MxClientHandle { shared, .. } = move h
+    mx_release_shared(move shared)
+}
+
+/// Enqueues a v2 client message for `mx_worker_main` and wakes it immediately without blocking.
+pub fn mx_push_cmd(h: view MxClientHandle, move msg: MxClientMsg) needs { pipe.Sys } {
+    std.sync.Shared.with_mutex<Vec<MxClientShared>, ()>(h.shared, |mut stb: Vec<MxClientShared>| {
+        stb[0u64].cmds.push(move msg)
+    })
+    pipe.signal_raw_wake(h.wake_handle)
+}
+
+/// Updates the set of caller handles woken via `ScWake` when host events arrive.
+pub fn mx_set_hosts(h: view MxClientHandle, handles: [u64]) {
+    let next: Vec<u64> = Vec.with_capacity<u64>(handles.len())
+    let i: u64 = 0u64
+    while i < handles.len() {
+        if handles[i] != 0u64 {
+            next.push(handles[i])
+        }
+        i += 1u64
+    }
+    std.sync.Shared.with_mutex<Vec<MxClientShared>, ()>(h.shared, |mut stb: Vec<MxClientShared>| {
+        stb[0u64].host_handles = move next
+    })
+}
+
+/// Drains all pending events from `mx_worker_main`, clearing output backpressure and waking the
+/// worker if it had paused reading.
+pub fn mx_drain_events(h: view MxClientHandle, max_cap: u64) -> Vec<MxClientEvent> needs { pipe.Sys } {
+    let was_paused: bool = false
+    let events: Vec<MxClientEvent> = std.sync.Shared.with_mutex<Vec<MxClientShared>, Vec<MxClientEvent>>(
+        h.shared,
+        |mut stb: Vec<MxClientShared>| -> Vec<MxClientEvent> {
+            let drained: Vec<MxClientEvent> = std.mem.replace(mut stb[0u64].events, Vec.new<MxClientEvent>())
+            stb[0u64].wake_posted = false
+            if stb[0u64].queued_output_bytes >= max_cap {
+                was_paused = true
+            }
+            stb[0u64].queued_output_bytes = 0u64
+            move drained
+        },
+    )
+    if was_paused {
+        pipe.signal_raw_wake(h.wake_handle)
+    }
+    events
+}
+
+/// Signals `mx_worker_main` to flush pending outbound messages and exit cleanly.
+pub fn mx_signal_shutdown(
+    shared: view std.sync.Shared<std.sync.Mutex<Vec<MxClientShared>>>,
+    wake_handle: u64,
+) needs { pipe.Sys } {
+    std.sync.Shared.with_mutex<Vec<MxClientShared>, ()>(shared, |mut stb: Vec<MxClientShared>| {
+        stb[0u64].shutdown = true
+    })
+    pipe.signal_raw_wake(wake_handle)
+}
+
+/// Returns `true` if `mx_worker_main` ran inline on the caller thread and aborted.
+pub fn mx_is_inline_fallback(shared: view std.sync.Shared<std.sync.Mutex<Vec<MxClientShared>>>) -> bool {
+    std.sync.Shared.with_mutex<Vec<MxClientShared>, bool>(shared, |mut stb: Vec<MxClientShared>| -> bool {
+        stb[0u64].inline_fallback
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Pure reconnect decision and internal worker loop
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv enum MxReconnectDecision {
+    Reattach { reattach_ids: Vec<u64>, taken_over_ids: Vec<u64>, gone_ids: Vec<u64> },
+    HostDiedRestart,
+    Fallback,
+}
+
+priv fn mx_find_summary_idx(sessions: [MxSessionSummary], session_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < sessions.len() {
+        if sessions[i].session_id == session_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Decides how `mx_worker_main` recovers after an unexpected pipe drop.
+priv fn mx_decide_reconnect(
+    prev_server_pid: u32,
+    connect_ok: bool,
+    new_server_pid: u32,
+    version_mismatch: bool,
+    tracked_session_ids: [u64],
+    live_sessions: [MxSessionSummary],
+) -> MxReconnectDecision {
+    if version_mismatch || !connect_ok {
+        return .Fallback
+    }
+    if prev_server_pid != 0u32 && new_server_pid != prev_server_pid {
+        return .HostDiedRestart
+    }
+    let reattach_ids: Vec<u64> = Vec.new<u64>()
+    let taken_over_ids: Vec<u64> = Vec.new<u64>()
+    let gone_ids: Vec<u64> = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < tracked_session_ids.len() {
+        let sid: u64 = tracked_session_ids[i]
+        match mx_find_summary_idx(live_sessions, sid) {
+            .Some(idx) => {
+                if live_sessions[idx].attached {
+                    taken_over_ids.push(sid)
+                } else {
+                    reattach_ids.push(sid)
+                }
+            },
+            .None => { gone_ids.push(sid) },
+        }
+        i += 1u64
+    }
+    .Reattach { reattach_ids, taken_over_ids, gone_ids }
+}
+
+priv enum MxConnectOutcome {
+    Connected { conn: pipe.Conn, dec: MxDecoder, sessions: Vec<MxSessionSummary>, server_pid: u32 },
+    VersionMismatch,
+    Unavailable,
+    Shutdown,
+}
+
+priv struct MxWorkerState {
+    cfg: MxClientConfig,
+    next_internal_req: u64,
+    attached_sessions: Vec<u64>,
+    snap_panes: Vec<u64>,
+    pending_attaches: Vec<(u64, u64)>,
+    pending_creates: Vec<(u64, bool)>,
+    durable_kills: Vec<(u64, u64)>,
+    durable_acks: Vec<u64>,
+    outbound: ScOutboundQueue,
+    tx_scratch: std.bytes.Bytes,
+    rx_scratch: std.bytes.Bytes,
+}
+
+priv fn mx_worker_is_shutdown(shared: view std.sync.Shared<std.sync.Mutex<Vec<MxClientShared>>>) -> bool {
+    std.sync.Shared.with_mutex<Vec<MxClientShared>, bool>(shared, |mut stb: Vec<MxClientShared>| -> bool {
+        stb[0u64].shutdown
+    })
+}
+
+priv fn mx_push_event_coalesced(mut out: Vec<MxClientEvent>, move ev: MxClientEvent) {
+    match move ev {
+        .Output { pane_id, data } => {
+            if data.len() == 0u64 {
+                return
+            }
+            match out.try_pop() {
+                .Some(prev) => {
+                    match move prev {
+                        .Output { pane_id: prev_pid, data: prev_data } => {
+                            if prev_pid == pane_id
+                                && prev_data.len() <= SC_COALESCE_MAX_BYTES
+                                && data.len() <= SC_COALESCE_MAX_BYTES - prev_data.len()
+                            {
+                                let merged: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prev_data.len() + data.len())
+                                merged.push_bytes(prev_data.view_of())
+                                merged.push_bytes(data.view_of())
+                                out.push(.Output { pane_id: prev_pid, data: merged.into_vec() })
+                                return
+                            }
+                            out.push(.Output { pane_id: prev_pid, data: move prev_data })
+                        },
+                        other => { out.push(move other) },
+                    }
+                },
+                .None => {},
+            }
+            out.push(.Output { pane_id, data: move data })
+        },
+        other => { out.push(move other) },
+    }
+}
+
+priv fn mx_publish_events(
+    shared: view std.sync.Shared<std.sync.Mutex<Vec<MxClientShared>>>,
+    mut batch: Vec<MxClientEvent>,
+    added_output_bytes: u64,
+    drop_stale_streams: bool,
+) needs { ScWake } {
+    if batch.len() == 0u64 && !drop_stale_streams {
+        return
+    }
+    let hosts_to_wake: Vec<u64> = Vec.new<u64>()
+    std.sync.Shared.with_mutex<Vec<MxClientShared>, ()>(shared, |mut stb: Vec<MxClientShared>| {
+        if drop_stale_streams && stb[0u64].events.len() > 0u64 {
+            let old: Vec<MxClientEvent> = std.mem.replace(mut stb[0u64].events, Vec.new<MxClientEvent>())
+            for ev in move old {
+                match move ev {
+                    .Output { .. } | .Snapshot { .. } => {},
+                    other => { stb[0u64].events.push(move other) },
+                }
+            }
+            stb[0u64].queued_output_bytes = 0u64
+        }
+        let drained: Vec<MxClientEvent> = std.mem.replace(mut batch, Vec.new<MxClientEvent>())
+        for ev in move drained {
+            mx_push_event_coalesced(mut stb[0u64].events, move ev)
+        }
+        stb[0u64].queued_output_bytes = stb[0u64].queued_output_bytes.saturating_add(added_output_bytes)
+        if !stb[0u64].wake_posted && stb[0u64].events.len() > 0u64 {
+            stb[0u64].wake_posted = true
+            let i: u64 = 0u64
+            while i < stb[0u64].host_handles.len() {
+                hosts_to_wake.push(stb[0u64].host_handles[i])
+                i += 1u64
+            }
+        }
+    })
+    let woken: bool = false
+    let hi: u64 = 0u64
+    while hi < hosts_to_wake.len() {
+        if ScWake.wake(hosts_to_wake[hi]) {
+            woken = true
+        }
+        hi += 1u64
+    }
+    if hosts_to_wake.len() > 0u64 && !woken {
+        std.sync.Shared.with_mutex<Vec<MxClientShared>, ()>(shared, |mut stb: Vec<MxClientShared>| {
+            stb[0u64].wake_posted = false
+        })
+    }
+}
+
+priv fn mx_publish_one(
+    shared: view std.sync.Shared<std.sync.Mutex<Vec<MxClientShared>>>,
+    move ev: MxClientEvent,
+) needs { ScWake } {
+    let batch: Vec<MxClientEvent> = Vec.with_capacity<MxClientEvent>(1u64)
+    batch.push(move ev)
+    mx_publish_events(shared, mut batch, 0u64, false)
+}
+
+priv fn mx_worker_enqueue(mut conn: pipe.Conn, mut st: MxWorkerState, msg: MxClientMsg) -> bool needs { pipe.Sys } {
+    st.tx_scratch.clear()
+    if mx_encode_client(msg, mut st.tx_scratch) is .Err(_) {
+        return true
+    }
+    sc_outbound_queue_enqueue_raw(mut conn, mut st.outbound, st.tx_scratch.view_of())
+}
+
+/// Connects for the worker and fetches the session list it needs to start or recover.
+priv fn mx_worker_connect(
+    cfg: MxClientConfig,
+    budget_ns: u64,
+    wake_handle: u64,
+    shared: view std.sync.Shared<std.sync.Mutex<Vec<MxClientShared>>>,
+    mut rx: std.bytes.Bytes,
+) -> MxConnectOutcome needs { pipe.Sys, std.sys.Clock } {
+    let opened: Result<MxConnection, MxRpcError> = try {
+        .Ok(mx_open(cfg.connect, budget_ns, mut rx, wake_handle, { => mx_worker_is_shutdown(shared) })?)
+    } catch {
+        err => .Err(err),
+    }
+    let connection: MxConnection = match move opened {
+        .Ok(c) => move c,
+        .Err(.Cancelled) => { return .Shutdown },
+        .Err(.VersionMismatch { .. }) => { return .VersionMismatch },
+        .Err(_) => { return .Unavailable },
+    }
+    let MxConnection { conn, dec, server_pid } = move connection
+    let deadline_ns: u64 = std.sys.Clock.now().saturating_add(cfg.connect.hello_timeout_ns)
+    let listed: Result<MxHostMsg, MxRpcError> = try {
+        mx_send_blocking(mut conn, .ListSessions { request_id: SC_INTERNAL_REQ_BASE }, deadline_ns, wake_handle, { => mx_worker_is_shutdown(shared) })?
+        .Ok(mx_recv_blocking(mut conn, mut dec, mut rx, deadline_ns, wake_handle, { => mx_worker_is_shutdown(shared) })?)
+    } catch {
+        err => .Err(err),
+    }
+    match move listed {
+        .Ok(.SessionList { sessions, .. }) => .Connected { conn: move conn, dec, sessions: move sessions, server_pid },
+        .Err(.Cancelled) => {
+            pipe.Conn.close(move conn)
+            .Shutdown
+        },
+        _ => {
+            pipe.Conn.close(move conn)
+            .Unavailable
+        },
+    }
+}
+
+priv fn mx_take_pending_create(mut xs: Vec<(u64, bool)>, request_id: u64) -> Option<bool> {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i].0 == request_id {
+            let att: bool = xs[i].1
+            let _ = xs.try_remove(i)
+            return .Some(att)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mx_record_durable_kill(mut kills: Vec<(u64, u64)>, request_id: u64, session_id: u64) {
+    let i: u64 = 0u64
+    while i < kills.len() {
+        if kills[i].1 == session_id {
+            kills[i] = (request_id, session_id)
+            return
+        }
+        i += 1u64
+    }
+    kills.push((request_id, session_id))
+}
+
+priv fn mx_clear_durable_kill(mut kills: Vec<(u64, u64)>, session_id: u64) {
+    let i: u64 = 0u64
+    while i < kills.len() {
+        if kills[i].1 == session_id {
+            let _ = kills.try_remove(i)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn mx_record_durable_msg(mut st: MxWorkerState, msg: MxClientMsg) {
+    match msg {
+        .KillSession { request_id, session_id } => {
+            mx_record_durable_kill(mut st.durable_kills, request_id, session_id)
+            let _ = sc_vec_remove_val(mut st.attached_sessions, session_id)
+            sc_pending_attach_clear_sid(mut st.pending_attaches, session_id)
+        },
+        .AckExit { pane_id } => {
+            sc_vec_add_unique(mut st.durable_acks, pane_id)
+        },
+        .DetachSession { session_id, .. } => {
+            let _ = sc_vec_remove_val(mut st.attached_sessions, session_id)
+            sc_pending_attach_clear_sid(mut st.pending_attaches, session_id)
+        },
+        _ => {},
+    }
+}
+
+priv fn mx_process_worker_cmd(
+    mut conn: pipe.Conn,
+    mut st: MxWorkerState,
+    move msg: MxClientMsg,
+) -> bool needs { pipe.Sys } {
+    match move msg {
+        .CreateSession(req) => {
+            st.pending_creates.push((req.request_id, req.attach))
+            mx_worker_enqueue(mut conn, mut st, .CreateSession(move req))
+        },
+        .AttachSession { request_id, session_id } => {
+            sc_vec_add_unique(mut st.attached_sessions, session_id)
+            sc_pending_attach_add(mut st.pending_attaches, request_id, session_id)
+            mx_worker_enqueue(mut conn, mut st, .AttachSession { request_id, session_id })
+        },
+        .DetachSession { request_id, session_id, switching } => {
+            let _ = sc_vec_remove_val(mut st.attached_sessions, session_id)
+            sc_pending_attach_clear_sid(mut st.pending_attaches, session_id)
+            mx_worker_enqueue(mut conn, mut st, .DetachSession { request_id, session_id, switching })
+        },
+        .KillSession { request_id, session_id } => {
+            mx_record_durable_kill(mut st.durable_kills, request_id, session_id)
+            let _ = sc_vec_remove_val(mut st.attached_sessions, session_id)
+            sc_pending_attach_clear_sid(mut st.pending_attaches, session_id)
+            mx_worker_enqueue(mut conn, mut st, .KillSession { request_id, session_id })
+        },
+        .Input { pane_id, data } => {
+            let queued_now: u64 = conn.pending_len().saturating_add(st.outbound.bytes)
+            if !sc_input_fits_hosted_queue(data.view_of(), queued_now) {
+                return true
+            }
+            mx_worker_enqueue(mut conn, mut st, .Input { pane_id, data: move data })
+        },
+        .AckExit { pane_id } => {
+            sc_vec_add_unique(mut st.durable_acks, pane_id)
+            mx_worker_enqueue(mut conn, mut st, .AckExit { pane_id })
+        },
+        other => {
+            mx_worker_enqueue(mut conn, mut st, other)
+        },
+    }
+}
+
+priv fn mx_handle_worker_host_msg(
+    mut st: MxWorkerState,
+    move msg: MxHostMsg,
+    mut out_events: Vec<MxClientEvent>,
+    mut out_bytes: u64,
+) {
+    match move msg {
+        .SessionCreated { request_id, session_id, tab_id, pane_id } => {
+            if mx_take_pending_create(mut st.pending_creates, request_id) == .Some(true) {
+                sc_vec_add_unique(mut st.attached_sessions, session_id)
+            }
+            out_events.push(.HostMsg(.SessionCreated { request_id, session_id, tab_id, pane_id }))
+        },
+        .SessionState(state) => {
+            if state.request_id != 0u64 {
+                let _ = sc_pending_attach_take_req(mut st.pending_attaches, state.request_id)
+            }
+            out_events.push(.HostMsg(.SessionState(move state)))
+        },
+        .Failed { request_id, code, message } => {
+            let _ = mx_take_pending_create(mut st.pending_creates, request_id)
+            if sc_pending_attach_take_req(mut st.pending_attaches, request_id) is .Some(sid) {
+                let _ = sc_vec_remove_val(mut st.attached_sessions, sid)
+                if request_id >= SC_INTERNAL_REQ_BASE {
+                    out_events.push(.SessionGone { session_id: sid })
+                    return
+                }
+            }
+            out_events.push(.HostMsg(.Failed { request_id, code, message }))
+        },
+        .Snapshot { pane_id, more, data } => {
+            let is_first: bool = !sc_u64_contains(st.snap_panes.view_of(), pane_id)
+            if more {
+                sc_vec_add_unique(mut st.snap_panes, pane_id)
+            } else {
+                let _ = sc_vec_remove_val(mut st.snap_panes, pane_id)
+            }
+            out_events.push(.Snapshot { pane_id, is_first, more, data: move data })
+        },
+        .Output { pane_id, data } => {
+            out_bytes = out_bytes.saturating_add(data.len())
+            mx_push_event_coalesced(mut out_events, .Output { pane_id, data: move data })
+        },
+        .SessionDetached { session_id, reason } => {
+            let _ = sc_vec_remove_val(mut st.attached_sessions, session_id)
+            sc_pending_attach_clear_sid(mut st.pending_attaches, session_id)
+            if reason is .Closed {
+                mx_clear_durable_kill(mut st.durable_kills, session_id)
+            }
+            out_events.push(.HostMsg(.SessionDetached { session_id, reason }))
+        },
+        .Welcome { .. } => {},
+        other => {
+            out_events.push(.HostMsg(move other))
+        },
+    }
+}
+
+/// Entry point for the v2 background session-host client thread.
+/// Aborts cleanly with `inline_fallback = true` if `fork` ran inline on the caller thread.
+pub fn mx_worker_main(
+    parent_tid: u64,
+    cfg: MxClientConfig,
+    wake_handle: u64,
+    move shared: std.sync.Shared<std.sync.Mutex<Vec<MxClientShared>>>,
+) needs { pipe.Sys, ScWake, std.sys.Clock } {
+    defer mx_release_shared(move shared)
+    if std.perf.thread_id() == parent_tid {
+        std.sync.Shared.with_mutex<Vec<MxClientShared>, ()>(shared, |mut stb: Vec<MxClientShared>| {
+            stb[0u64].inline_fallback = true
+        })
+        return
+    }
+
+    let st: MxWorkerState = MxWorkerState {
+        cfg: cfg.clone(),
+        next_internal_req: SC_INTERNAL_REQ_BASE + 1u64,
+        attached_sessions: Vec.new<u64>(),
+        snap_panes: Vec.new<u64>(),
+        pending_attaches: Vec.new<(u64, u64)>(),
+        pending_creates: Vec.new<(u64, bool)>(),
+        durable_kills: Vec.new<(u64, u64)>(),
+        durable_acks: Vec.new<u64>(),
+        outbound: sc_outbound_queue_new(),
+        tx_scratch: std.bytes.Bytes.with_capacity(4096u64),
+        rx_scratch: std.bytes.Bytes.with_capacity(65_536u64),
+    }
+
+    let dec: MxDecoder = mx_decoder_new()
+    let init_res: MxConnectOutcome = mx_worker_connect(st.cfg, st.cfg.connect.connect_budget_ns, wake_handle, shared, mut st.rx_scratch)
+    let server_pid: u32 = 0u32
+    let conn: pipe.Conn = match move init_res {
+        .Connected { conn: c, dec: d, sessions, server_pid: pid } => {
+            dec = d
+            server_pid = pid
+            mx_publish_one(shared, .Ready { sessions: move sessions, server_pid: pid })
+            move c
+        },
+        .VersionMismatch => {
+            mx_publish_one(shared, .Fallback { notice: "Session host version mismatch" })
+            return
+        },
+        .Unavailable => {
+            mx_publish_one(shared, .Fallback { notice: "Session host unavailable" })
+            return
+        },
+        .Shutdown => { return },
+    }
+
+    let ws: pipe.WaitSet = pipe.WaitSet.new()
+    let out_events: Vec<MxClientEvent> = Vec.new<MxClientEvent>()
+
+    loop {
+        pipe.reset_raw_wake(wake_handle)
+        let shutdown: bool = false
+        let read_paused: bool = false
+        let cmds: Vec<MxClientMsg> = std.sync.Shared.with_mutex<Vec<MxClientShared>, Vec<MxClientMsg>>(
+            shared,
+            |mut stb: Vec<MxClientShared>| -> Vec<MxClientMsg> {
+                shutdown = stb[0u64].shutdown
+                read_paused = stb[0u64].queued_output_bytes >= st.cfg.max_queued_output_bytes
+                std.mem.replace(mut stb[0u64].cmds, Vec.new<MxClientMsg>())
+            },
+        )
+
+        let did_work: bool = false
+        let conn_broken: bool = false
+        for cmd in move cmds {
+            did_work = true
+            if conn_broken {
+                mx_record_durable_msg(mut st, cmd)
+                continue
+            }
+            if !mx_process_worker_cmd(mut conn, mut st, move cmd) {
+                conn_broken = true
+            }
+        }
+        if !conn_broken && (sc_outbound_queue_has_pending(st.outbound) || conn.pending_len() > 0u64) {
+            if !sc_outbound_queue_pump(mut conn, mut st.outbound) {
+                conn_broken = true
+            }
+        }
+
+        if shutdown {
+            if !conn_broken {
+                sc_outbound_queue_flush_before_close(mut conn, mut st.outbound, st.cfg.shutdown_flush_ns)
+            }
+            pipe.Conn.close(move conn)
+            return
+        }
+
+        let out_bytes: u64 = 0u64
+        if !conn_broken && !read_paused {
+            let read_total: u64 = 0u64
+            while read_total < SC_MAX_READ_PER_TICK {
+                st.rx_scratch.clear()
+                let rr: Result<pipe.ReadStatus, pipe.Error> = try {
+                    .Ok(conn.read(mut st.rx_scratch)?)
+                } catch {
+                    err => .Err(err),
+                }
+                match rr {
+                    .Ok(.Data(n)) => {
+                        did_work = true
+                        read_total += n
+                        mx_decoder_push(mut dec, st.rx_scratch.view_of())
+                    },
+                    .Ok(.Empty) => { break },
+                    .Ok(.Closed) | .Err(_) => {
+                        conn_broken = true
+                        break
+                    },
+                }
+            }
+            loop {
+                match mx_decoder_next_host(mut dec) {
+                    .Ok(.Some(msg)) => {
+                        did_work = true
+                        mx_handle_worker_host_msg(mut st, move msg, mut out_events, mut out_bytes)
+                    },
+                    .Ok(.None) => { break },
+                    .Err(_) => {
+                        conn_broken = true
+                        break
+                    },
+                }
+            }
+            if !conn_broken && (sc_outbound_queue_has_pending(st.outbound) || conn.pending_len() > 0u64) {
+                if !sc_outbound_queue_pump(mut conn, mut st.outbound) {
+                    conn_broken = true
+                }
+            }
+        }
+
+        if out_events.len() > 0u64 {
+            mx_publish_events(shared, mut out_events, out_bytes, false)
+        }
+
+        if conn_broken {
+            pipe.Conn.close(move conn)
+            sc_outbound_queue_clear(mut st.outbound)
+            st.snap_panes.clear()
+            st.pending_attaches.clear()
+            st.pending_creates.clear()
+            if mx_worker_is_shutdown(shared) {
+                return
+            }
+
+            let rec_res: MxConnectOutcome = mx_worker_connect(st.cfg, st.cfg.reconnect_budget_ns, wake_handle, shared, mut st.rx_scratch)
+            let rec_ok: bool = false
+            let rec_ver_mismatch: bool = false
+            let rec_pid: u32 = 0u32
+            let rec_sessions: Vec<MxSessionSummary> = Vec.new<MxSessionSummary>()
+            let rec_conn_opt: Option<pipe.Conn> = match move rec_res {
+                .Connected { conn: c, dec: d, sessions, server_pid: pid } => {
+                    dec = d
+                    rec_ok = true
+                    rec_pid = pid
+                    rec_sessions = move sessions
+                    .Some(move c)
+                },
+                .VersionMismatch => {
+                    rec_ver_mismatch = true
+                    .None
+                },
+                .Unavailable => .None,
+                .Shutdown => { return },
+            }
+            let decision: MxReconnectDecision = mx_decide_reconnect(
+                server_pid,
+                rec_ok,
+                rec_pid,
+                rec_ver_mismatch,
+                st.attached_sessions.view_of(),
+                rec_sessions.view_of(),
+            )
+            match move decision {
+                .Reattach { reattach_ids, taken_over_ids, gone_ids } => {
+                    let .Some(next_conn) = move rec_conn_opt else { return }
+                    conn = move next_conn
+                    server_pid = rec_pid
+                    let rec_events: Vec<MxClientEvent> = Vec.new<MxClientEvent>()
+                    let ti: u64 = 0u64
+                    while ti < taken_over_ids.len() {
+                        let _ = sc_vec_remove_val(mut st.attached_sessions, taken_over_ids[ti])
+                        rec_events.push(.HostMsg(.SessionDetached {
+                            session_id: taken_over_ids[ti],
+                            reason: .TakenOver,
+                        }))
+                        ti += 1u64
+                    }
+                    let gi: u64 = 0u64
+                    while gi < gone_ids.len() {
+                        let _ = sc_vec_remove_val(mut st.attached_sessions, gone_ids[gi])
+                        rec_events.push(.SessionGone { session_id: gone_ids[gi] })
+                        gi += 1u64
+                    }
+                    // Replay unsent KillSession and AckExit requests.
+                    let ki: u64 = 0u64
+                    while ki < st.durable_kills.len() {
+                        let (krid, ksid): (u64, u64) = st.durable_kills[ki]
+                        if mx_find_summary_idx(rec_sessions.view_of(), ksid) is .Some(_) {
+                            let _ = mx_worker_enqueue(mut conn, mut st, .KillSession { request_id: krid, session_id: ksid })
+                            ki += 1u64
+                        } else {
+                            let _ = st.durable_kills.try_remove(ki)
+                        }
+                    }
+                    let acks: Vec<u64> = std.mem.replace(mut st.durable_acks, Vec.new<u64>())
+                    let ai: u64 = 0u64
+                    while ai < acks.len() {
+                        let _ = mx_worker_enqueue(mut conn, mut st, .AckExit { pane_id: acks[ai] })
+                        ai += 1u64
+                    }
+                    let ri: u64 = 0u64
+                    while ri < reattach_ids.len() {
+                        let sid: u64 = reattach_ids[ri]
+                        rec_events.push(.Reattached { session_id: sid })
+                        let att_req: u64 = st.next_internal_req
+                        st.next_internal_req += 1u64
+                        sc_pending_attach_add(mut st.pending_attaches, att_req, sid)
+                        let _ = mx_worker_enqueue(mut conn, mut st, .AttachSession { request_id: att_req, session_id: sid })
+                        ri += 1u64
+                    }
+                    mx_publish_events(shared, mut rec_events, 0u64, reattach_ids.len() > 0u64)
+                    continue
+                },
+                .HostDiedRestart => {
+                    let .Some(fresh_conn) = move rec_conn_opt else { return }
+                    conn = move fresh_conn
+                    server_pid = rec_pid
+                    st.attached_sessions.clear()
+                    st.durable_kills.clear()
+                    st.durable_acks.clear()
+                    let evs: Vec<MxClientEvent> = Vec.with_capacity<MxClientEvent>(2u64)
+                    evs.push(.HostDied)
+                    evs.push(.HostRestarted { sessions: move rec_sessions, server_pid: rec_pid })
+                    mx_publish_events(shared, mut evs, 0u64, true)
+                    continue
+                },
+                .Fallback => {
+                    if move rec_conn_opt is .Some(other_conn) {
+                        pipe.Conn.close(move other_conn)
+                    }
+                    st.attached_sessions.clear()
+                    st.durable_kills.clear()
+                    st.durable_acks.clear()
+                    let evs: Vec<MxClientEvent> = Vec.with_capacity<MxClientEvent>(2u64)
+                    evs.push(.HostDied)
+                    evs.push(.Fallback {
+                        notice: if rec_ver_mismatch { "Session host version mismatch" } else { "Session host unavailable" },
+                    })
+                    mx_publish_events(shared, mut evs, 0u64, true)
+                    return
+                },
+            }
+        }
+
+        if did_work {
+            continue
+        }
+
+        ws.clear()
+        ws.add_wake_handle(wake_handle)
+        if !read_paused {
+            ws.add_conn(conn)
+        }
+        let wait_ms: i64 = if read_paused && (sc_outbound_queue_has_pending(st.outbound) || conn.pending_len() > 0u64) {
+            25i64
+        } else {
+            250i64
+        }
+        let _ = try { let _ = ws.wait(std.time.millis(wait_ms))?; true } catch { _ => false }
+    }
+}

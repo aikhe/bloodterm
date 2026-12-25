@@ -211,7 +211,9 @@ test "mx tracks OSC 133 cmd_seq, exit code, output range, and SendInput race pro
     assert mx_command_wait_state(mut store, pid, false) == .Ok(.Waiting { target_cmd_seq: 1u64 })
 
     // SendInput with \r records cmd_seq=0; command finishes BEFORE ReadPane arrives.
-    assert mx_note_send_input(mut store, pid, b"echo hello\r") is .Ok(_)
+    assert mx_note_send_input(mut store, pid, b"echo hello\r", 25u64) is .Ok(_)
+    // A send restarts the quiet time that --wait-idle measures.
+    assert mx_pane_quiet_since_ns(store, pid) == .Some(25u64)
     let .Ok(f1) = mx_feed_output(
         mut store,
         pid,
@@ -276,7 +278,7 @@ test "mx ack_exit collapses splits/tabs/sessions and retains Cli pane results fo
 
     // Exit at t=100, AckExit at t=110 removes pane, collapses split, and retains last 1000 lines.
     assert mx_mark_pane_exited(mut store, cli_pane, 7i32, 100u64) == .Ok(.Some(1u64))
-    assert mx_note_send_input(mut store, cli_pane, b"x") is .Err(.InvalidRequest)
+    assert mx_note_send_input(mut store, cli_pane, b"x", 9_000u64) is .Err(.InvalidRequest)
     let .Ok(ack) = mx_ack_exit(mut store, cli_pane, 110u64) else { assert false; return }
     assert !ack.session_closed && ack.retained_cli_result
     assert mx_pane_count(store) == 1u64

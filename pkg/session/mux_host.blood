@@ -1,0 +1,1916 @@
+/// Background v2 bmux/Bloodterm session host (`namespace session`, prefix `mx_`).
+/// Single-threaded `pipe.WaitSet` event loop sharing pipe client queues, PTY polling, shell
+/// spawning, backpressure, and adaptive 0.5 ms fast polling with v1 (`host.blood`), backed by
+/// `MxStore` (`mux_store.blood`) and `mux_proto.blood`.
+namespace session
+
+priv const MX_MAX_READ_WAITERS_PER_CLIENT: u64 = 64u64
+priv const MX_PANE_TEXT_HEADER_OVERHEAD: u64 = SP_HEADER_LEN + 28u64
+
+/// Returns the default v2 per-user, per-integrity-level pipe name
+/// `\\.\pipe\bmux-<user SID>-<integrity RID>-v2`.
+pub fn mx_default_pipe_name() -> str needs { pipe.Sys } fails { pipe.Error } {
+    pipe.default_name_for("bmux", MX_PROTOCOL_VERSION)?
+}
+
+/// Computes the maximum `PaneText` data chunk that fits within `client_cap` and protocol limits.
+priv fn mx_pane_text_piece_for_cap(client_cap: u64) -> u64 {
+    let half: u64 = client_cap / 2u64
+    let max_fit: u64 = if client_cap > MX_PANE_TEXT_HEADER_OVERHEAD {
+        client_cap - MX_PANE_TEXT_HEADER_OVERHEAD
+    } else {
+        1u64
+    }
+    let capped: u64 = if half > 0u64 && half < max_fit { half } else { max_fit }
+    let limit: u64 = if SH_SNAPSHOT_PIECE < MX_MAX_PANE_TEXT_CHUNK {
+        SH_SNAPSHOT_PIECE
+    } else {
+        MX_MAX_PANE_TEXT_CHUNK
+    }
+    if capped > limit { limit } else if capped == 0u64 { 1u64 } else { capped }
+}
+
+/// Builds the host-managed `BMUX_*` environment variables for a spawned pane.
+/// `BMUX_PIPE` is included only when running on a non-default pipe.
+priv fn mx_build_host_pane_env(
+    session_id: u64,
+    pane_id: u64,
+    pipe_name: str,
+    is_default_pipe: bool,
+) -> Vec<(str, str)> {
+    let env: Vec<(str, str)> = Vec.with_capacity< (str, str) >(if is_default_pipe { 2u64 } else { 3u64 })
+    env.push(("BMUX_PANE", "${pane_id}"))
+    env.push(("BMUX_SESSION", "${session_id}"))
+    if !is_default_pipe {
+        env.push(("BMUX_PIPE", pipe_name.clone()))
+    }
+    env
+}
+
+// ---------------------------------------------------------------------------
+// Host runtime structures
+// ---------------------------------------------------------------------------
+
+priv struct MxPendingPaneText {
+    request_id: u64,
+    pane_id: u64,
+    alt_screen: bool,
+    state: SpSessionState,
+    cmd_exit_code: Option<i32>,
+    data: Vec<u8>,
+    off: u64,
+}
+
+priv struct MxClient {
+    pipe: ShConnPipe,
+    dec: MxDecoder,
+    kind: MxClientKind,
+    pending_pane_texts: Vec<MxPendingPaneText>,
+    pending_pane_texts_head: u64,
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum MxReadWaitKind {
+    Exit,
+    Idle { ms: u32 },
+    CommandSeq { target_cmd_seq: u64 },
+    CommandAwaitMarks { quiet_grace_ns: u64 },
+}
+
+priv struct MxReadWaiter {
+    client_id: u64,
+    request_id: u64,
+    pane_id: u64,
+    lines: u32,
+    scrollback: bool,
+    raw_vt: bool,
+    kind: MxReadWaitKind,
+    deadline_ns: u64,
+}
+
+/// Active-tab-first ordered snapshot delivery queue for a session attach.
+priv struct MxSessionSnapQueue {
+    session_id: u64,
+    pane_ids: Vec<u64>,
+    head: u64,
+}
+
+priv struct MxHost {
+    pipe_name: str,
+    is_default_pipe: bool,
+    cfg: ShConfig,
+    env: ShEnv,
+    store: MxStore,
+    clients: Vec<MxClient>,
+    panes: Vec<ShPtyRuntime>,
+    snap_queues: Vec<MxSessionSnapQueue>,
+    read_waiters: Vec<MxReadWaiter>,
+    next_client_id: u64,
+    fast_until_ns: u64,
+    idle_since_ns: Option<u64>,
+    rx_scratch: std.bytes.Bytes,
+    frame_scratch: std.bytes.Bytes,
+    pty_rx_scratch: std.bytes.Bytes,
+}
+
+priv fn mx_new_host(pipe_name: str, is_default_pipe: bool, cfg: ShConfig, env: ShEnv, now_ns: u64) -> MxHost {
+    MxHost {
+        pipe_name: pipe_name.clone(),
+        is_default_pipe,
+        cfg,
+        env: ShEnv {
+            default_shell: env.default_shell.clone(),
+            integration_root: match env.integration_root {
+                .Some(r) => .Some(r.clone()),
+                .None => .None,
+            },
+            safe_cwd: env.safe_cwd.clone(),
+            local_host: env.local_host.clone(),
+        },
+        store: mx_store_new(cfg.scrollback_lines),
+        clients: Vec.new<MxClient>(),
+        panes: Vec.new<ShPtyRuntime>(),
+        snap_queues: Vec.new<MxSessionSnapQueue>(),
+        read_waiters: Vec.new<MxReadWaiter>(),
+        next_client_id: 1u64,
+        fast_until_ns: 0u64,
+        idle_since_ns: .Some(now_ns),
+        rx_scratch: std.bytes.Bytes.with_capacity(65_536u64),
+        frame_scratch: std.bytes.Bytes.with_capacity(65_536u64),
+        pty_rx_scratch: std.bytes.Bytes.with_capacity(65_536u64),
+    }
+}
+
+priv fn mx_find_client_idx(clients: Vec<MxClient>, client_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < clients.len() {
+        if clients[i].pipe.id == client_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mx_client_pane_texts_len(c: MxClient) -> u64 {
+    if c.pending_pane_texts_head >= c.pending_pane_texts.len() {
+        0u64
+    } else {
+        c.pending_pane_texts.len() - c.pending_pane_texts_head
+    }
+}
+
+priv fn mx_find_snap_queue_idx(queues: Vec<MxSessionSnapQueue>, session_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < queues.len() {
+        if queues[i].session_id == session_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mx_session_has_pending_snapshot(host: MxHost, session_id: u64) -> bool {
+    if mx_find_snap_queue_idx(host.snap_queues, session_id) is .Some(qi) {
+        return host.snap_queues[qi].head < host.snap_queues[qi].pane_ids.len()
+    }
+    false
+}
+
+priv fn mx_clear_session_snap_queue(mut host: MxHost, session_id: u64) {
+    if mx_find_snap_queue_idx(host.snap_queues, session_id) is .Some(qi) {
+        let _ = host.snap_queues.try_remove(qi)
+    }
+}
+
+priv fn mx_clear_session_delivery(mut host: MxHost, session_id: u64) {
+    mx_clear_session_snap_queue(mut host, session_id)
+    let pane_ids: Vec<u64> = mx_session_pane_ids(host.store, session_id)
+    let i: u64 = 0u64
+    while i < pane_ids.len() {
+        if sh_find_rt_idx(host.panes, pane_ids[i]) is .Some(pidx) {
+            sh_rt_clear_delivery(mut host.panes[pidx])
+        }
+        i += 1u64
+    }
+}
+
+priv fn mx_remove_pane_runtime(mut host: MxHost, pane_id: u64, kill: bool) needs { pty.PtySys, std.os.Libc } {
+    if sh_find_rt_idx(host.panes, pane_id) is .Some(pidx) {
+        if host.panes.try_remove(pidx) is .Some(removed) {
+            sh_rt_close(move removed, kill)
+        }
+    }
+}
+
+priv fn mx_send_control_to_idx(mut host: MxHost, client_idx: u64, msg: MxHostMsg) needs { pipe.Sys } {
+    if client_idx >= host.clients.len()
+        || host.clients[client_idx].pipe.dead
+        || host.clients[client_idx].pipe.write_failed
+    {
+        return
+    }
+    host.frame_scratch.clear()
+    // Dropping the connection tells the client at once; a silent skip would leave it waiting.
+    if mx_encode_host(msg, mut host.frame_scratch) is .Err(_) {
+        host.clients[client_idx].pipe.dead = true
+        return
+    }
+    sh_conn_pipe_send_frame(mut host.clients[client_idx].pipe, host.frame_scratch.view_of())
+}
+
+priv fn mx_send_control_to_id(mut host: MxHost, client_id: u64, msg: MxHostMsg) needs { pipe.Sys } {
+    if mx_find_client_idx(host.clients, client_id) is .Some(idx) {
+        mx_send_control_to_idx(mut host, idx, msg)
+    }
+}
+
+priv fn mx_store_error_message(err: MxStoreError) -> str {
+    match err {
+        .NotFound => "not found",
+        .InvalidSize => "invalid terminal size",
+        .InvalidRequest => "invalid request",
+        .Conflict => "session revision conflict",
+        .LimitReached => "limit reached",
+        .NameInUse => "session name already in use",
+        .NoPromptMarks => "pane has no prompt marks; use --wait-idle",
+    }
+}
+
+priv fn mx_reply_failed(
+    mut host: MxHost,
+    client_id: u64,
+    request_id: u64,
+    code: MxFailCode,
+    message: str,
+) needs { pipe.Sys } {
+    mx_send_control_to_id(mut host, client_id, .Failed { request_id, code, message: message.clone() })
+}
+
+priv fn mx_reply_store_error(
+    mut host: MxHost,
+    client_id: u64,
+    request_id: u64,
+    err: MxStoreError,
+) needs { pipe.Sys } {
+    mx_reply_failed(mut host, client_id, request_id, mx_store_error_to_fail_code(err), mx_store_error_message(err))
+}
+
+priv fn mx_normalize_session_state(mut st: MxSessionState, is_win: bool, local_host: str) {
+    st.folder = sh_normalize_session_folder(st.folder, is_win, local_host)
+    let i: u64 = 0u64
+    while i < st.panes.len() {
+        st.panes[i].cwd = sh_normalize_session_folder(st.panes[i].cwd, is_win, local_host)
+        i += 1u64
+    }
+}
+
+/// Pushes an unsolicited `SessionState` (`request_id = 0`) to the session's attached client.
+priv fn mx_push_session_state(mut host: MxHost, session_id: u64) needs { pipe.Sys } {
+    let .Some(target_cid) = mx_session_attached_client(host.store, session_id) else { return }
+    let .Ok(state) = mx_build_session_state(host.store, session_id, 0u64) else { return }
+    mx_normalize_session_state(mut state, std.os.target() is .Windows, host.env.local_host)
+    mx_send_control_to_id(mut host, target_cid, .SessionState(move state))
+}
+
+priv fn mx_drop_client_waiters(mut host: MxHost, client_id: u64) {
+    let i: u64 = 0u64
+    while i < host.read_waiters.len() {
+        if host.read_waiters[i].client_id == client_id {
+            let _ = host.read_waiters.try_remove(i)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn mx_detach_client_sessions(mut host: MxHost, client_id: u64) {
+    mx_drop_client_waiters(mut host, client_id)
+    let detached: Vec<u64> = mx_disconnect_client(mut host.store, client_id)
+    let i: u64 = 0u64
+    while i < detached.len() {
+        mx_clear_session_delivery(mut host, detached[i])
+        i += 1u64
+    }
+}
+
+priv fn mx_begin_client_close(mut host: MxHost, client_idx: u64, msg: MxHostMsg, now_ns: u64) needs { pipe.Sys } {
+    if client_idx >= host.clients.len() {
+        return
+    }
+    let cid: u64 = host.clients[client_idx].pipe.id
+    mx_detach_client_sessions(mut host, cid)
+    mx_send_control_to_idx(mut host, client_idx, msg)
+    host.clients[client_idx].pipe.closing = true
+    host.clients[client_idx].pipe.close_deadline_ns = now_ns.saturating_add(SH_CLOSE_FLUSH_TIMEOUT_NS)
+    sh_conn_pipe_flush_conn(mut host.clients[client_idx].pipe)
+}
+
+priv fn mx_close_client(move c: MxClient) needs { pipe.Sys } {
+    let MxClient { pipe: p, .. } = move c
+    sh_conn_pipe_close(move p)
+}
+
+priv fn mx_sweep_dead_clients(mut host: MxHost, now_ns: u64) needs { pipe.Sys } {
+    let i: u64 = 0u64
+    while i < host.clients.len() {
+        let no_pt: bool = mx_client_pane_texts_len(host.clients[i]) == 0u64
+        let should_drop: bool = host.clients[i].pipe.dead
+            || (host.clients[i].pipe.closing
+                && (host.clients[i].pipe.write_failed
+                    || (no_pt && sh_conn_pipe_should_drop(host.clients[i].pipe, now_ns))
+                    || now_ns >= host.clients[i].pipe.close_deadline_ns))
+        if should_drop {
+            let cid: u64 = host.clients[i].pipe.id
+            mx_detach_client_sessions(mut host, cid)
+            if host.clients.try_remove(i) is .Some(removed) {
+                mx_close_client(move removed)
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn mx_client_has_pending_outbound(host: MxHost, client_idx: u64) -> bool {
+    let cid: u64 = host.clients[client_idx].pipe.id
+    if host.clients[client_idx].pipe.conn.pending_len() > 0u64
+        || sh_conn_pipe_control_len(host.clients[client_idx].pipe) > 0u64
+        || mx_client_pane_texts_len(host.clients[client_idx]) > 0u64
+    {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < host.panes.len() {
+        let pid: u64 = host.panes[i].id
+        if ss_attached_client(host.store.panes, pid) == .Some(cid) {
+            if host.panes[i].snap_pending
+                || sh_rt_held_len(host.panes[i]) > 0u64
+                || host.panes[i].exit_notify_pending
+            {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Chunked PaneText delivery and ReadPane waiting list
+// ---------------------------------------------------------------------------
+
+/// Streams pending `PaneText` replies for `clients[cidx]` in bounded chunks as the pipe drains.
+priv fn mx_client_flush_pane_texts(mut host: MxHost, cidx: u64) -> bool needs { pipe.Sys } {
+    if cidx >= host.clients.len() || host.clients[cidx].pipe.dead || host.clients[cidx].pipe.write_failed {
+        return false
+    }
+    sh_conn_pipe_flush_control(mut host.clients[cidx].pipe)
+    if host.clients[cidx].pipe.dead || sh_conn_pipe_control_len(host.clients[cidx].pipe) > 0u64 {
+        return false
+    }
+    let sent_any: bool = false
+    let piece_cap: u64 = mx_pane_text_piece_for_cap(host.clients[cidx].pipe.conn.write_cap())
+    while !host.clients[cidx].pipe.dead
+        && host.clients[cidx].pending_pane_texts_head < host.clients[cidx].pending_pane_texts.len()
+    {
+        let idx: u64 = host.clients[cidx].pending_pane_texts_head
+        let total: u64 = host.clients[cidx].pending_pane_texts[idx].data.len()
+        let off: u64 = host.clients[cidx].pending_pane_texts[idx].off
+        let (take, more): (u64, bool) = sh_next_snapshot_slice(total, off, piece_cap)
+        let piece: [u8] = if take > 0u64 {
+            host.clients[cidx].pending_pane_texts[idx].data.view_of()[off..(off + take)]
+        } else {
+            host.clients[cidx].pending_pane_texts[idx].data.view_of()[0u64..0u64]
+        }
+        host.frame_scratch.clear()
+        mx_encode_pane_text_chunks_with_more(
+            host.clients[cidx].pending_pane_texts[idx].request_id,
+            host.clients[cidx].pending_pane_texts[idx].pane_id,
+            host.clients[cidx].pending_pane_texts[idx].alt_screen,
+            host.clients[cidx].pending_pane_texts[idx].state,
+            host.clients[cidx].pending_pane_texts[idx].cmd_exit_code,
+            piece,
+            more,
+            mut host.frame_scratch,
+        )
+        match sh_conn_pipe_write_raw(mut host.clients[cidx].pipe, host.frame_scratch.view_of()) {
+            .Ok(true) => {
+                sent_any = true
+                host.clients[cidx].pending_pane_texts[idx].off = off + take
+                if !more {
+                    host.clients[cidx].pending_pane_texts[idx].data = Vec.new<u8>()
+                    host.clients[cidx].pending_pane_texts_head += 1u64
+                }
+            },
+            .Ok(false) => { break },
+            .Err(_) => { break },
+        }
+    }
+    if host.clients[cidx].pending_pane_texts_head >= host.clients[cidx].pending_pane_texts.len() {
+        host.clients[cidx].pending_pane_texts.clear()
+        host.clients[cidx].pending_pane_texts_head = 0u64
+    } else if host.clients[cidx].pending_pane_texts_head >= 16u64
+        && host.clients[cidx].pending_pane_texts_head * 2u64 >= host.clients[cidx].pending_pane_texts.len()
+    {
+        host.clients[cidx].pending_pane_texts.drop_front(host.clients[cidx].pending_pane_texts_head)
+        host.clients[cidx].pending_pane_texts_head = 0u64
+    }
+    sent_any
+}
+
+priv fn mx_enqueue_pane_text_to_id(
+    mut host: MxHost,
+    client_id: u64,
+    request_id: u64,
+    pane_id: u64,
+    alt_screen: bool,
+    state: SpSessionState,
+    cmd_exit_code: Option<i32>,
+    text: str,
+) needs { pipe.Sys } {
+    let .Some(cidx) = mx_find_client_idx(host.clients, client_id) else { return }
+    if host.clients[cidx].pipe.dead || host.clients[cidx].pipe.write_failed {
+        return
+    }
+    if mx_client_pane_texts_len(host.clients[cidx]) >= SH_MAX_PENDING_CONTROL {
+        host.clients[cidx].pipe.dead = true
+        return
+    }
+    let data: Vec<u8> = std.bytes.of_str(text)
+    host.clients[cidx].pending_pane_texts.push(MxPendingPaneText {
+        request_id,
+        pane_id,
+        alt_screen,
+        state,
+        cmd_exit_code,
+        data: move data,
+        off: 0u64,
+    })
+    let _ = mx_client_flush_pane_texts(mut host, cidx)
+}
+
+priv fn mx_send_read_pane_reply(
+    mut host: MxHost,
+    client_id: u64,
+    request_id: u64,
+    pane_id: u64,
+    lines: u32,
+    scrollback: bool,
+    raw_vt: bool,
+    now_ns: u64,
+) needs { pipe.Sys } {
+    match mx_read_pane(mut host.store, pane_id, lines, scrollback, raw_vt, now_ns) {
+        .Ok(res) => {
+            mx_enqueue_pane_text_to_id(
+                mut host,
+                client_id,
+                request_id,
+                res.pane_id,
+                res.alt_screen,
+                res.state,
+                res.cmd_exit_code,
+                res.text,
+            )
+        },
+        .Err(err) => {
+            mx_reply_store_error(mut host, client_id, request_id, err)
+        },
+    }
+}
+
+priv fn mx_send_command_pane_reply(
+    mut host: MxHost,
+    client_id: u64,
+    request_id: u64,
+    pane_id: u64,
+    lines: u32,
+    scrollback: bool,
+    raw_vt: bool,
+    now_ns: u64,
+) needs { pipe.Sys } {
+    let .Ok(cmd) = mx_read_last_command(host.store, pane_id) else {
+        mx_send_read_pane_reply(mut host, client_id, request_id, pane_id, lines, scrollback, raw_vt, now_ns)
+        return
+    }
+    if raw_vt {
+        match mx_read_pane(mut host.store, pane_id, lines, scrollback, true, now_ns) {
+            .Ok(res) => {
+                mx_enqueue_pane_text_to_id(
+                    mut host,
+                    client_id,
+                    request_id,
+                    pane_id,
+                    res.alt_screen,
+                    res.state,
+                    cmd.exit_code,
+                    res.text,
+                )
+            },
+            .Err(err) => {
+                mx_reply_store_error(mut host, client_id, request_id, err)
+            },
+        }
+        return
+    }
+    let alt_screen: bool = match ss_terminal_view(host.store.panes, pane_id) {
+        .Some(term) => term.is_alt_screen(),
+        .None => false,
+    }
+    let state: SpSessionState = match ss_session_info(host.store.panes, pane_id) {
+        .Some(info) => info.state,
+        .None => .Running,
+    }
+    let text: str = if lines > 0u32 {
+        mx_tail_lines(cmd.text, lines.to_u64())
+    } else {
+        cmd.text
+    }
+    mx_enqueue_pane_text_to_id(
+        mut host,
+        client_id,
+        request_id,
+        pane_id,
+        alt_screen,
+        state,
+        cmd.exit_code,
+        text,
+    )
+}
+
+priv fn mx_count_client_waiters(host: MxHost, client_id: u64) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < host.read_waiters.len() {
+        if host.read_waiters[i].client_id == client_id {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+/// Evaluates all waiting `ReadPane` requests targeting `pane_id` (or every waiter when `filter_pane == 0`).
+/// Called on pane output/exit, before `AckExit` removes a pane, and once per event-loop tick.
+priv fn mx_resolve_read_waiters(
+    mut host: MxHost,
+    filter_pane: u64,
+    now_ns: u64,
+    force_exit: bool,
+    check_timeouts: bool,
+) -> bool needs { pipe.Sys } {
+    let resolved_any: bool = false
+    let i: u64 = 0u64
+    while i < host.read_waiters.len() {
+        let w: MxReadWaiter = host.read_waiters[i]
+        if filter_pane != 0u64 && w.pane_id != filter_pane {
+            i += 1u64
+            continue
+        }
+        // Drop waiters belonging to disconnected/closing clients.
+        let client_alive: bool = match mx_find_client_idx(host.clients, w.client_id) {
+            .Some(cidx) => !host.clients[cidx].pipe.dead && !host.clients[cidx].pipe.closing,
+            .None => false,
+        }
+        if !client_alive {
+            let _ = host.read_waiters.try_remove(i)
+            continue
+        }
+
+        let pane_state: Option<SpSessionState> = mx_pane_state(mut host.store, w.pane_id, now_ns)
+        let is_exited: bool = force_exit || (pane_state is .Some(.Exited(_)))
+        let is_missing: bool = pane_state is .None
+
+        if is_missing {
+            let _ = host.read_waiters.try_remove(i)
+            mx_reply_failed(mut host, w.client_id, w.request_id, .NotFound, "pane not found")
+            resolved_any = true
+            continue
+        }
+
+        let done: bool = false
+        match w.kind {
+            .Exit => {
+                if is_exited {
+                    let _ = host.read_waiters.try_remove(i)
+                    mx_send_read_pane_reply(mut host, w.client_id, w.request_id, w.pane_id, w.lines, w.scrollback, w.raw_vt, now_ns)
+                    resolved_any = true
+                    done = true
+                }
+            },
+            .Idle { ms } => {
+                let idle_ok: bool = is_exited || match mx_pane_quiet_since_ns(host.store, w.pane_id) {
+                    .Some(last_ns) => sh_is_timed_out(last_ns, now_ns, ms.to_u64() * 1_000_000u64),
+                    .None => true,
+                }
+                if idle_ok {
+                    let _ = host.read_waiters.try_remove(i)
+                    mx_send_read_pane_reply(mut host, w.client_id, w.request_id, w.pane_id, w.lines, w.scrollback, w.raw_vt, now_ns)
+                    resolved_any = true
+                    done = true
+                }
+            },
+            .CommandAwaitMarks { quiet_grace_ns } => {
+                if mx_pane_has_prompt_marks(host.store, w.pane_id) == .Some(true) {
+                    match mx_command_wait_state(mut host.store, w.pane_id, true) {
+                        .Ok(.Ready { .. }) => {
+                            let _ = host.read_waiters.try_remove(i)
+                            mx_send_command_pane_reply(mut host, w.client_id, w.request_id, w.pane_id, w.lines, w.scrollback, w.raw_vt, now_ns)
+                            resolved_any = true
+                            done = true
+                        },
+                        .Ok(.Waiting { target_cmd_seq }) => {
+                            host.read_waiters[i].kind = .CommandSeq { target_cmd_seq }
+                        },
+                        .Err(err) => {
+                            let _ = host.read_waiters.try_remove(i)
+                            mx_reply_store_error(mut host, w.client_id, w.request_id, err)
+                            resolved_any = true
+                            done = true
+                        },
+                    }
+                } else if is_exited {
+                    let _ = host.read_waiters.try_remove(i)
+                    mx_send_read_pane_reply(mut host, w.client_id, w.request_id, w.pane_id, w.lines, w.scrollback, w.raw_vt, now_ns)
+                    resolved_any = true
+                    done = true
+                } else if mx_pane_quiet_since_ns(host.store, w.pane_id) is .Some(last_ns)
+                    && sh_is_timed_out(last_ns, now_ns, quiet_grace_ns)
+                {
+                    let _ = host.read_waiters.try_remove(i)
+                    mx_reply_failed(mut host, w.client_id, w.request_id, .InvalidRequest, "pane has no prompt marks; use --wait-idle")
+                    resolved_any = true
+                    done = true
+                }
+            },
+            .CommandSeq { target_cmd_seq } => {
+                if mx_pane_cmd_seq(host.store, w.pane_id) is .Some(cur) && cur >= target_cmd_seq {
+                    let _ = host.read_waiters.try_remove(i)
+                    mx_clear_send_cmd_seq(mut host.store, w.pane_id)
+                    mx_send_command_pane_reply(mut host, w.client_id, w.request_id, w.pane_id, w.lines, w.scrollback, w.raw_vt, now_ns)
+                    resolved_any = true
+                    done = true
+                } else if is_exited {
+                    let _ = host.read_waiters.try_remove(i)
+                    mx_send_read_pane_reply(mut host, w.client_id, w.request_id, w.pane_id, w.lines, w.scrollback, w.raw_vt, now_ns)
+                    resolved_any = true
+                    done = true
+                }
+            },
+        }
+
+        if done {
+            continue
+        }
+        if check_timeouts && w.deadline_ns != 0u64 && now_ns >= w.deadline_ns {
+            let _ = host.read_waiters.try_remove(i)
+            mx_reply_failed(mut host, w.client_id, w.request_id, .TimedOut, "read timed out")
+            resolved_any = true
+            continue
+        }
+        i += 1u64
+    }
+    resolved_any
+}
+
+// ---------------------------------------------------------------------------
+// Ordered session/pane delivery (SessionState -> Snapshots active tab first -> Output -> Exited)
+// ---------------------------------------------------------------------------
+
+/// Flushes pending `Snapshot` pieces for `snap_queues[qidx]` in active-tab-first pane order.
+priv fn mx_flush_session_snap_queue(mut host: MxHost, qidx: u64) -> bool needs { pipe.Sys } {
+    if qidx >= host.snap_queues.len() {
+        return false
+    }
+    let sid: u64 = host.snap_queues[qidx].session_id
+    let .Some(cid) = mx_session_attached_client(host.store, sid) else {
+        mx_clear_session_delivery(mut host, sid)
+        return false
+    }
+    let .Some(cidx) = mx_find_client_idx(host.clients, cid) else {
+        mx_clear_session_delivery(mut host, sid)
+        return false
+    }
+    if host.clients[cidx].pipe.dead || host.clients[cidx].pipe.closing {
+        return false
+    }
+    sh_conn_pipe_flush_control(mut host.clients[cidx].pipe)
+    if host.clients[cidx].pipe.dead || sh_conn_pipe_control_len(host.clients[cidx].pipe) > 0u64 {
+        return false
+    }
+
+    let sent_any: bool = false
+    let snap_piece_cap: u64 = sh_snapshot_piece_for_cap(host.clients[cidx].pipe.conn.write_cap())
+    while host.snap_queues[qidx].head < host.snap_queues[qidx].pane_ids.len() && !host.clients[cidx].pipe.dead {
+        let pid: u64 = host.snap_queues[qidx].pane_ids[host.snap_queues[qidx].head]
+        let .Some(pidx) = sh_find_rt_idx(host.panes, pid) else {
+            host.snap_queues[qidx].head += 1u64
+            continue
+        }
+        if !host.panes[pidx].snap_pending {
+            host.snap_queues[qidx].head += 1u64
+            continue
+        }
+        let total: u64 = host.panes[pidx].snap_buf.len()
+        let off: u64 = host.panes[pidx].snap_off
+        let (take, more): (u64, bool) = sh_next_snapshot_slice(total, off, snap_piece_cap)
+        host.frame_scratch.clear()
+        let piece: [u8] = if take > 0u64 {
+            host.panes[pidx].snap_buf.view_of()[off..(off + take)]
+        } else {
+            host.panes[pidx].snap_buf.view_of()[0u64..0u64]
+        }
+        mx_encode_snapshot_chunks_with_more(pid, piece, more, mut host.frame_scratch)
+        match sh_conn_pipe_write_raw(mut host.clients[cidx].pipe, host.frame_scratch.view_of()) {
+            .Ok(true) => {
+                sent_any = true
+                host.panes[pidx].snap_off = off + take
+                if !more {
+                    host.panes[pidx].snap_pending = false
+                    host.panes[pidx].snap_buf = Vec.new<u8>()
+                    host.panes[pidx].snap_off = 0u64
+                    host.snap_queues[qidx].head += 1u64
+                }
+            },
+            .Ok(false) => { return sent_any },
+            .Err(_) => { return sent_any },
+        }
+    }
+    if host.snap_queues[qidx].head >= host.snap_queues[qidx].pane_ids.len() {
+        let _ = host.snap_queues.try_remove(qidx)
+    }
+    sent_any
+}
+
+/// Flushes queued Password state, held Output, and pending Exited for `panes[pidx]` strictly after
+/// all snapshots for its owning session have finished.
+priv fn mx_flush_pane_to_client(mut host: MxHost, pidx: u64) -> bool needs { pipe.Sys } {
+    if pidx >= host.panes.len() {
+        return false
+    }
+    let pid: u64 = host.panes[pidx].id
+    let .Some(sid) = mx_pane_session_id(host.store, pid) else {
+        sh_rt_clear_delivery(mut host.panes[pidx])
+        return false
+    }
+    if mx_session_has_pending_snapshot(host, sid) || host.panes[pidx].snap_pending {
+        return false
+    }
+    let .Some(cid) = ss_attached_client(host.store.panes, pid) else {
+        sh_rt_clear_delivery(mut host.panes[pidx])
+        return false
+    }
+    let .Some(cidx) = mx_find_client_idx(host.clients, cid) else {
+        sh_rt_clear_delivery(mut host.panes[pidx])
+        return false
+    }
+    if host.clients[cidx].pipe.dead || host.clients[cidx].pipe.closing {
+        return false
+    }
+    sh_conn_pipe_flush_control(mut host.clients[cidx].pipe)
+    if host.clients[cidx].pipe.dead || sh_conn_pipe_control_len(host.clients[cidx].pipe) > 0u64 {
+        return false
+    }
+
+    let sent_any: bool = false
+    let out_piece_cap: u64 = sh_output_piece_for_cap(host.clients[cidx].pipe.conn.write_cap())
+
+    if host.panes[pidx].snap_password_pending is .Some(hidden) {
+        host.frame_scratch.clear()
+        if mx_encode_host(.Password { pane_id: pid, hidden }, mut host.frame_scratch) is .Ok(_) {
+            match sh_conn_pipe_write_raw(mut host.clients[cidx].pipe, host.frame_scratch.view_of()) {
+                .Ok(true) => {
+                    sent_any = true
+                    host.panes[pidx].snap_password_pending = .None
+                },
+                .Ok(false) => { return sent_any },
+                .Err(_) => { return sent_any },
+            }
+        }
+    }
+
+    while sh_rt_held_len(host.panes[pidx]) > 0u64 && !host.clients[cidx].pipe.dead {
+        let avail: u64 = sh_rt_held_len(host.panes[pidx])
+        let take: u64 = if avail > out_piece_cap { out_piece_cap } else { avail }
+        let off: u64 = host.panes[pidx].held_off
+        host.frame_scratch.clear()
+        mx_encode_output_chunks(
+            pid,
+            host.panes[pidx].held_out.view_range(off, off + take),
+            mut host.frame_scratch,
+        )
+        match sh_conn_pipe_write_raw(mut host.clients[cidx].pipe, host.frame_scratch.view_of()) {
+            .Ok(true) => {
+                sent_any = true
+                sh_rt_held_consume(mut host.panes[pidx], take)
+            },
+            .Ok(false) => { return sent_any },
+            .Err(_) => { return sent_any },
+        }
+    }
+
+    if host.panes[pidx].exit_notify_pending
+        && sh_rt_held_len(host.panes[pidx]) == 0u64
+        && !host.clients[cidx].pipe.dead
+    {
+        let code: i32 = host.panes[pidx].exit_code
+        host.frame_scratch.clear()
+        if mx_encode_host(.Exited { pane_id: pid, exit_code: code }, mut host.frame_scratch) is .Ok(_) {
+            match sh_conn_pipe_write_raw(mut host.clients[cidx].pipe, host.frame_scratch.view_of()) {
+                .Ok(true) => {
+                    sent_any = true
+                    host.panes[pidx].exit_notify_pending = false
+                },
+                .Ok(false) => {},
+                .Err(_) => {},
+            }
+        }
+    }
+    sent_any
+}
+
+priv fn mx_flush_all_delivery(mut host: MxHost) -> bool needs { pipe.Sys } {
+    let any_sent: bool = false
+    let ci: u64 = 0u64
+    while ci < host.clients.len() {
+        if mx_client_pane_texts_len(host.clients[ci]) > 0u64 {
+            if mx_client_flush_pane_texts(mut host, ci) {
+                any_sent = true
+            }
+        }
+        ci += 1u64
+    }
+    let qi: u64 = 0u64
+    while qi < host.snap_queues.len() {
+        let before_len: u64 = host.snap_queues.len()
+        if mx_flush_session_snap_queue(mut host, qi) {
+            any_sent = true
+        }
+        if host.snap_queues.len() == before_len {
+            qi += 1u64
+        }
+    }
+    let pi: u64 = 0u64
+    while pi < host.panes.len() {
+        if host.panes[pi].snap_password_pending is .Some(_)
+            || sh_rt_held_len(host.panes[pi]) > 0u64
+            || host.panes[pi].exit_notify_pending
+        {
+            if mx_flush_pane_to_client(mut host, pi) {
+                any_sent = true
+            }
+        }
+        pi += 1u64
+    }
+    any_sent
+}
+
+/// Answers the reads waiting on panes that left the store, then stops their shells.
+priv fn mx_close_panes(
+    mut host: MxHost,
+    pane_ids: [u64],
+    now_ns: u64,
+) needs { pipe.Sys, pty.PtySys, std.os.Libc } {
+    let i: u64 = 0u64
+    while i < pane_ids.len() {
+        let _ = mx_resolve_read_waiters(mut host, pane_ids[i], now_ns, false, false)
+        mx_remove_pane_runtime(mut host, pane_ids[i], true)
+        i += 1u64
+    }
+}
+
+/// Drops what was still queued for a closed session and tells the client that had it open.
+priv fn mx_finish_session_close(
+    mut host: MxHost,
+    session_id: u64,
+    detached_client: Option<u64>,
+) needs { pipe.Sys } {
+    mx_clear_session_snap_queue(mut host, session_id)
+    if detached_client is .Some(prev_cid) {
+        mx_send_control_to_id(mut host, prev_cid, .SessionDetached { session_id, reason: .Closed })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Client request dispatch
+// ---------------------------------------------------------------------------
+
+priv fn mx_client_msg_request_id(msg: MxClientMsg) -> u64 {
+    match msg {
+        .ListSessions { request_id } => request_id,
+        .InspectSession { request_id, .. } => request_id,
+        .CreateSession(req) => req.request_id,
+        .AttachSession { request_id, .. } => request_id,
+        .DetachSession { request_id, .. } => request_id,
+        .RenameSession { request_id, .. } => request_id,
+        .KillSession { request_id, .. } => request_id,
+        .NewTab(req) => req.request_id,
+        .SplitPane(req) => req.request_id,
+        .LayoutOp { request_id, .. } => request_id,
+        .SendInput { request_id, .. } => request_id,
+        .ReadPane(req) => req.request_id,
+        .RequestSwitch { request_id, .. } => request_id,
+        .Hello { .. } | .Input { .. } | .Resize { .. } | .AckExit { .. } => 0u64,
+    }
+}
+
+priv fn mx_spawn_pane_pty(
+    host: MxHost,
+    session_id: u64,
+    pane_id: u64,
+    program: str,
+    args: [str],
+    folder: str,
+    req_env: [SpEnvVar],
+    size: SpTermSize,
+) -> Result<PtyShell, std.sys.IoError> needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let extra_env: Vec<(str, str)> = mx_build_host_pane_env(session_id, pane_id, host.pipe_name, host.is_default_pipe)
+    sh_spawn_pty_shell(
+        program,
+        args,
+        folder,
+        req_env,
+        size,
+        host.env,
+        .None,
+        true,
+        extra_env.view_of(),
+    )
+}
+
+priv fn mx_queue_session_snapshots(
+    mut host: MxHost,
+    session_id: u64,
+    move snapshots: Vec<MxPaneSnapshot>,
+) needs { pipe.Sys } {
+    mx_clear_session_delivery(mut host, session_id)
+    let order: Vec<u64> = Vec.with_capacity<u64>(snapshots.len())
+    for ps in move snapshots {
+        if sh_find_rt_idx(host.panes, ps.pane_id) is .Some(pidx) {
+            sh_rt_clear_delivery(mut host.panes[pidx])
+            host.panes[pidx].snap_buf = move ps.snapshot
+            host.panes[pidx].snap_off = 0u64
+            host.panes[pidx].snap_pending = true
+            host.panes[pidx].snap_password_pending = if ps.password_hidden { .Some(true) } else { .None }
+            if ps.pending_exit is .Some(code) {
+                host.panes[pidx].exit_code = code
+                host.panes[pidx].exit_notify_pending = true
+            }
+            order.push(ps.pane_id)
+        }
+    }
+    if order.len() > 0u64 {
+        host.snap_queues.push(MxSessionSnapQueue {
+            session_id,
+            pane_ids: move order,
+            head: 0u64,
+        })
+        if mx_find_snap_queue_idx(host.snap_queues, session_id) is .Some(qi) {
+            let _ = mx_flush_session_snap_queue(mut host, qi)
+        }
+    }
+}
+
+/// Starts running a pane just added to an existing session, then tells the requester and the
+/// attached client.
+priv fn mx_register_pane(
+    mut host: MxHost,
+    client_idx: u64,
+    request_id: u64,
+    created: MxPaneCreatedResult,
+    move local: PtyShell,
+    now_ns: u64,
+) needs { pipe.Sys } {
+    host.panes.push(sh_rt_new(created.pane_id, move local))
+    host.fast_until_ns = now_ns.saturating_add(SH_FAST_WINDOW_NS)
+    mx_send_control_to_idx(mut host, client_idx, .PaneCreated {
+        request_id,
+        session_id: created.session_id,
+        tab_id: created.tab_id,
+        pane_id: created.pane_id,
+    })
+    mx_push_session_state(mut host, created.session_id)
+}
+
+priv fn mx_handle_create_session(
+    mut host: MxHost,
+    client_idx: u64,
+    req: MxCreateSessionReq,
+    now_ns: u64,
+) needs { pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let cid: u64 = host.clients[client_idx].pipe.id
+    if mx_validate_create_session(host.store, req.size) is .Err(err) {
+        mx_reply_store_error(mut host, cid, req.request_id, err)
+        return
+    }
+    let (next_sid, next_pid): (u64, u64) = mx_next_ids(host.store)
+    let local: PtyShell = match mx_spawn_pane_pty(
+        host,
+        next_sid,
+        next_pid,
+        req.program,
+        req.args.view_of(),
+        req.folder,
+        req.env.view_of(),
+        req.size,
+    ) {
+        .Ok(p) => move p,
+        .Err(err) => {
+            mx_reply_failed(mut host, cid, req.request_id, .SpawnFailed, std.text.show(err))
+            return
+        },
+    }
+    let ckind: MxClientKind = host.clients[client_idx].kind
+    let created: MxCreateSessionResult = match mx_create_session(
+        mut host.store,
+        req.name,
+        req.folder,
+        req.size,
+        req.attach,
+        req.auto_restore,
+        cid,
+        ckind,
+        now_ns,
+    ) {
+        .Ok(r) => r,
+        .Err(err) => {
+            let _ = PtyShell.kill_and_close(move local)
+            mx_reply_store_error(mut host, cid, req.request_id, err)
+            return
+        },
+    }
+    host.panes.push(sh_rt_new(created.pane_id, move local))
+    host.fast_until_ns = now_ns.saturating_add(SH_FAST_WINDOW_NS)
+    mx_send_control_to_idx(mut host, client_idx, .SessionCreated {
+        request_id: req.request_id,
+        session_id: created.session_id,
+        tab_id: created.tab_id,
+        pane_id: created.pane_id,
+    })
+    if req.attach {
+        mx_push_session_state(mut host, created.session_id)
+        let init_snaps: Vec<MxPaneSnapshot> = Vec.with_capacity<MxPaneSnapshot>(1u64)
+        init_snaps.push(MxPaneSnapshot {
+            pane_id: created.pane_id,
+            snapshot: Vec.new<u8>(),
+            password_hidden: false,
+            pending_exit: .None,
+        })
+        mx_queue_session_snapshots(mut host, created.session_id, move init_snaps)
+    }
+}
+
+priv fn mx_handle_new_tab(
+    mut host: MxHost,
+    client_idx: u64,
+    req: MxNewTabReq,
+    now_ns: u64,
+) needs { pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let cid: u64 = host.clients[client_idx].pipe.id
+    if mx_validate_new_tab(host.store, req.session_id, req.expected_rev, req.size) is .Err(err) {
+        mx_reply_store_error(mut host, cid, req.request_id, err)
+        return
+    }
+    let (_next_sid, next_pid): (u64, u64) = mx_next_ids(host.store)
+    let local: PtyShell = match mx_spawn_pane_pty(
+        host,
+        req.session_id,
+        next_pid,
+        req.program,
+        req.args.view_of(),
+        req.folder,
+        req.env.view_of(),
+        req.size,
+    ) {
+        .Ok(p) => move p,
+        .Err(err) => {
+            mx_reply_failed(mut host, cid, req.request_id, .SpawnFailed, std.text.show(err))
+            return
+        },
+    }
+    let ckind: MxClientKind = host.clients[client_idx].kind
+    let created: MxPaneCreatedResult = match mx_new_tab(
+        mut host.store,
+        req.session_id,
+        req.expected_rev,
+        req.title,
+        req.folder,
+        req.size,
+        ckind,
+        now_ns,
+    ) {
+        .Ok(r) => r,
+        .Err(err) => {
+            let _ = PtyShell.kill_and_close(move local)
+            mx_reply_store_error(mut host, cid, req.request_id, err)
+            return
+        },
+    }
+    mx_register_pane(mut host, client_idx, req.request_id, created, move local, now_ns)
+}
+
+priv fn mx_handle_split_pane(
+    mut host: MxHost,
+    client_idx: u64,
+    req: MxSplitPaneReq,
+    now_ns: u64,
+) needs { pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let cid: u64 = host.clients[client_idx].pipe.id
+    if mx_validate_split_pane(
+        host.store,
+        req.session_id,
+        req.expected_rev,
+        req.target_pane_id,
+        req.ratio,
+        req.size,
+    ) is .Err(err) {
+        mx_reply_store_error(mut host, cid, req.request_id, err)
+        return
+    }
+    let (_next_sid, next_pid): (u64, u64) = mx_next_ids(host.store)
+    let local: PtyShell = match mx_spawn_pane_pty(
+        host,
+        req.session_id,
+        next_pid,
+        req.program,
+        req.args.view_of(),
+        req.folder,
+        req.env.view_of(),
+        req.size,
+    ) {
+        .Ok(p) => move p,
+        .Err(err) => {
+            mx_reply_failed(mut host, cid, req.request_id, .SpawnFailed, std.text.show(err))
+            return
+        },
+    }
+    let ckind: MxClientKind = host.clients[client_idx].kind
+    let created: MxPaneCreatedResult = match mx_split_pane(
+        mut host.store,
+        req.session_id,
+        req.expected_rev,
+        req.target_pane_id,
+        req.dir,
+        req.ratio,
+        req.folder,
+        req.size,
+        ckind,
+        now_ns,
+    ) {
+        .Ok(r) => r,
+        .Err(err) => {
+            let _ = PtyShell.kill_and_close(move local)
+            mx_reply_store_error(mut host, cid, req.request_id, err)
+            return
+        },
+    }
+    mx_register_pane(mut host, client_idx, req.request_id, created, move local, now_ns)
+}
+
+/// Queues a waiting read, then lets `mx_resolve_read_waiters` answer it at once if it already can.
+priv fn mx_handle_read_pane(
+    mut host: MxHost,
+    cid: u64,
+    req: MxReadPaneReq,
+    now_ns: u64,
+) needs { pipe.Sys } {
+    let kind: MxReadWaitKind = match req.wait_mode {
+        .None => {
+            mx_send_read_pane_reply(mut host, cid, req.request_id, req.pane_id, req.lines, req.scrollback, req.raw_vt, now_ns)
+            return
+        },
+        .Exit => .Exit,
+        .Idle { ms } => .Idle { ms },
+        .Command => .CommandAwaitMarks { quiet_grace_ns: host.cfg.no_marks_quiet_ns },
+    }
+    if mx_count_client_waiters(host, cid) >= MX_MAX_READ_WAITERS_PER_CLIENT {
+        mx_reply_failed(mut host, cid, req.request_id, .LimitReached, "too many pending reads")
+        return
+    }
+    host.read_waiters.push(MxReadWaiter {
+        client_id: cid,
+        request_id: req.request_id,
+        pane_id: req.pane_id,
+        lines: req.lines,
+        scrollback: req.scrollback,
+        raw_vt: req.raw_vt,
+        kind,
+        deadline_ns: if req.timeout_ms > 0u32 {
+            now_ns.saturating_add(req.timeout_ms.to_u64() * 1_000_000u64)
+        } else {
+            0u64
+        },
+    })
+    let _ = mx_resolve_read_waiters(mut host, req.pane_id, now_ns, false, false)
+}
+
+priv fn mx_dispatch_client_msg(
+    mut host: MxHost,
+    client_idx: u64,
+    move msg: MxClientMsg,
+    now_ns: u64,
+) needs { pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process } {
+    if client_idx >= host.clients.len()
+        || host.clients[client_idx].pipe.dead
+        || host.clients[client_idx].pipe.closing
+    {
+        return
+    }
+    let cid: u64 = host.clients[client_idx].pipe.id
+
+    if !host.clients[client_idx].pipe.authed {
+        match move msg {
+            .Hello { version, client_kind } => {
+                if version != MX_PROTOCOL_VERSION {
+                    mx_begin_client_close(mut host, client_idx, .Failed {
+                        request_id: 0u64,
+                        code: .VersionMismatch,
+                        message: "protocol version mismatch",
+                    }, now_ns)
+                    return
+                }
+                host.clients[client_idx].pipe.authed = true
+                host.clients[client_idx].kind = client_kind
+                mx_send_control_to_idx(mut host, client_idx, .Welcome {
+                    version: MX_PROTOCOL_VERSION,
+                    flags: 0u32,
+                })
+            },
+            other => {
+                let req_id: u64 = mx_client_msg_request_id(other)
+                mx_begin_client_close(mut host, client_idx, .Failed {
+                    request_id: req_id,
+                    code: .InvalidRequest,
+                    message: "Hello must be the first message",
+                }, now_ns)
+            },
+        }
+        return
+    }
+
+    match move msg {
+        .Hello { .. } => {
+            mx_begin_client_close(mut host, client_idx, .Failed {
+                request_id: 0u64,
+                code: .InvalidRequest,
+                message: "unexpected Hello",
+            }, now_ns)
+        },
+        .ListSessions { request_id } => {
+            let sessions: Vec<MxSessionSummary> = mx_build_session_list(host.store)
+            let is_win: bool = std.os.target() is .Windows
+            let li: u64 = 0u64
+            while li < sessions.len() {
+                sessions[li].folder = sh_normalize_session_folder(sessions[li].folder, is_win, host.env.local_host)
+                li += 1u64
+            }
+            mx_send_control_to_idx(mut host, client_idx, .SessionList { request_id, sessions })
+        },
+        .InspectSession { request_id, session_id } => {
+            match mx_build_session_state(host.store, session_id, request_id) {
+                .Ok(state) => {
+                    mx_normalize_session_state(mut state, std.os.target() is .Windows, host.env.local_host)
+                    mx_send_control_to_idx(mut host, client_idx, .SessionState(move state))
+                },
+                .Err(err) => {
+                    mx_reply_store_error(mut host, cid, request_id, err)
+                },
+            }
+        },
+        .CreateSession(req) => {
+            mx_handle_create_session(mut host, client_idx, req, now_ns)
+        },
+        .AttachSession { request_id, session_id } => {
+            let ckind: MxClientKind = host.clients[client_idx].kind
+            match mx_attach_session(mut host.store, session_id, cid, ckind, now_ns) {
+                .Err(err) => {
+                    mx_reply_store_error(mut host, cid, request_id, err)
+                },
+                .Ok(att) => {
+                    if att.displaced_client is .Some(prev_cid) {
+                        mx_send_control_to_id(mut host, prev_cid, .SessionDetached {
+                            session_id,
+                            reason: .TakenOver,
+                        })
+                    }
+                    let state: MxSessionState = MxSessionState { request_id, ..move att.state }
+                    mx_normalize_session_state(mut state, std.os.target() is .Windows, host.env.local_host)
+                    mx_send_control_to_idx(mut host, client_idx, .SessionState(move state))
+                    mx_queue_session_snapshots(mut host, session_id, move att.snapshots)
+                },
+            }
+        },
+        .DetachSession { request_id, session_id, switching } => {
+            match mx_detach_session(mut host.store, session_id, cid, switching, now_ns) {
+                .Err(err) => {
+                    mx_reply_store_error(mut host, cid, request_id, err)
+                },
+                .Ok(was_attached) => {
+                    if was_attached {
+                        mx_clear_session_delivery(mut host, session_id)
+                    }
+                },
+            }
+        },
+        .RenameSession { request_id, session_id, name } => {
+            match mx_rename_session(mut host.store, session_id, name, now_ns) {
+                .Err(err) => {
+                    mx_reply_store_error(mut host, cid, request_id, err)
+                },
+                .Ok(_) => {
+                    mx_send_control_to_idx(mut host, client_idx, .Ok { request_id })
+                    mx_push_session_state(mut host, session_id)
+                },
+            }
+        },
+        .KillSession { request_id, session_id } => {
+            match mx_kill_session(mut host.store, session_id) {
+                .Err(err) => {
+                    mx_reply_store_error(mut host, cid, request_id, err)
+                },
+                .Ok(res) => {
+                    mx_close_panes(mut host, res.closed_pane_ids.view_of(), now_ns)
+                    mx_send_control_to_idx(mut host, client_idx, .Ok { request_id })
+                    mx_finish_session_close(mut host, session_id, res.detached_client)
+                },
+            }
+        },
+        .NewTab(req) => {
+            mx_handle_new_tab(mut host, client_idx, req, now_ns)
+        },
+        .SplitPane(req) => {
+            mx_handle_split_pane(mut host, client_idx, req, now_ns)
+        },
+        .LayoutOp { request_id, session_id, expected_rev, op } => {
+            match mx_apply_layout_op(mut host.store, session_id, expected_rev, op, now_ns) {
+                .Err(err) => {
+                    mx_reply_store_error(mut host, cid, request_id, err)
+                },
+                .Ok(res) => {
+                    mx_close_panes(mut host, res.closed_pane_ids.view_of(), now_ns)
+                    mx_send_control_to_idx(mut host, client_idx, .Ok { request_id })
+                    if res.session_closed {
+                        mx_finish_session_close(mut host, session_id, res.detached_client)
+                    } else if res.changed {
+                        mx_push_session_state(mut host, session_id)
+                    }
+                },
+            }
+        },
+        .Input { pane_id, data } => {
+            if ss_attached_client(host.store.panes, pane_id) != .Some(cid) {
+                return
+            }
+            if sh_find_rt_idx(host.panes, pane_id) is .Some(pidx) {
+                let _ = sh_rt_enqueue_pty_input(mut host.panes[pidx], data.view_of(), now_ns)
+                host.fast_until_ns = now_ns.saturating_add(SH_FAST_WINDOW_NS)
+            }
+        },
+        .SendInput { request_id, pane_id, data } => {
+            let .Some(pidx) = sh_find_rt_idx(host.panes, pane_id) else {
+                mx_reply_failed(mut host, cid, request_id, .NotFound, "pane not found")
+                return
+            }
+            if host.panes[pidx].draining || host.panes[pidx].exited {
+                mx_reply_failed(mut host, cid, request_id, .InvalidRequest, "pane has exited")
+                return
+            }
+            if !sh_rt_enqueue_pty_input(mut host.panes[pidx], data.view_of(), now_ns) {
+                mx_reply_failed(mut host, cid, request_id, .LimitReached, "pane input queue full")
+                return
+            }
+            match mx_note_send_input(mut host.store, pane_id, data.view_of(), now_ns) {
+                .Ok(_) => {
+                    host.fast_until_ns = now_ns.saturating_add(SH_FAST_WINDOW_NS)
+                    mx_send_control_to_idx(mut host, client_idx, .Ok { request_id })
+                },
+                .Err(err) => {
+                    mx_reply_store_error(mut host, cid, request_id, err)
+                },
+            }
+        },
+        .Resize { pane_id, size } => {
+            if ss_attached_client(host.store.panes, pane_id) != .Some(cid) {
+                return
+            }
+            if mx_resize_pane(mut host.store, pane_id, size) is .Ok(replies) {
+                if sh_find_rt_idx(host.panes, pane_id) is .Some(pidx) {
+                    sh_rt_resize_pty(mut host.panes[pidx], size)
+                    let ri: u64 = 0u64
+                    while ri < replies.len() {
+                        let _ = sh_rt_enqueue_pty_input(mut host.panes[pidx], replies[ri].view_of(), now_ns)
+                        ri += 1u64
+                    }
+                    host.fast_until_ns = now_ns.saturating_add(SH_FAST_WINDOW_NS)
+                }
+            }
+        },
+        .AckExit { pane_id } => {
+            if !(mx_pane_state(mut host.store, pane_id, now_ns) is .Some(.Exited(_))) {
+                return
+            }
+            // Answer every waiting read BEFORE AckExit removes the pane from the store.
+            let _ = mx_resolve_read_waiters(mut host, pane_id, now_ns, true, false)
+            if mx_ack_exit(mut host.store, pane_id, now_ns) is .Ok(res) {
+                mx_remove_pane_runtime(mut host, pane_id, false)
+                if res.session_closed {
+                    mx_finish_session_close(mut host, res.session_id, res.detached_client)
+                } else {
+                    mx_push_session_state(mut host, res.session_id)
+                }
+            }
+        },
+        .ReadPane(req) => {
+            mx_handle_read_pane(mut host, cid, req, now_ns)
+        },
+        .RequestSwitch { request_id, from_pane_id, target_session_id } => {
+            match mx_resolve_switch_source(host.store, from_pane_id) {
+                .Err(err) => {
+                    mx_reply_store_error(mut host, cid, request_id, err)
+                },
+                .Ok(route) => {
+                    if target_session_id != 0u64 && mx_find_session_idx(host.store, target_session_id) is .None {
+                        mx_reply_failed(mut host, cid, request_id, .NotFound, "target session not found")
+                        return
+                    }
+                    match route.attached_client {
+                        .Some(target_cid) => {
+                            mx_send_control_to_id(mut host, target_cid, .SwitchRequested {
+                                from_session_id: route.from_session_id,
+                                target_session_id,
+                            })
+                            mx_send_control_to_idx(mut host, client_idx, .Ok { request_id })
+                        },
+                        .None => {
+                            mx_reply_failed(mut host, cid, request_id, .InvalidRequest, "source session has no attached client")
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Accepting, polling clients, and polling panes
+// ---------------------------------------------------------------------------
+
+priv fn mx_accept_clients(mut server: pipe.Server, mut host: MxHost, now_ns: u64) -> bool needs { pipe.Sys } {
+    loop {
+        let accepted: Result<Option<pipe.Conn>, pipe.Error> = try {
+            .Ok(server.try_accept()?)
+        } catch {
+            err => .Err(err),
+        }
+        let conn: pipe.Conn = match move accepted {
+            .Ok(.Some(c)) => move c,
+            .Ok(.None) => { return true },
+            .Err(.PeerMismatch) | .Err(.Closed) => { continue },
+            .Err(_) => { return false },
+        }
+        conn.set_write_cap(host.cfg.client_write_cap)
+        if host.clients.len() >= SH_MAX_CLIENTS {
+            host.frame_scratch.clear()
+            if mx_encode_host(.Failed {
+                request_id: 0u64,
+                code: .LimitReached,
+                message: "too many clients",
+            }, mut host.frame_scratch) is .Ok(_) {
+                let _ = try { conn.write(host.frame_scratch.view_of())?; true } catch { _ => false }
+                let _ = try { conn.flush()?; true } catch { _ => false }
+            }
+            pipe.Conn.close(move conn)
+            continue
+        }
+        let id: u64 = host.next_client_id
+        host.next_client_id += 1u64
+        host.clients.push(MxClient {
+            pipe: sh_conn_pipe_new(id, move conn, now_ns),
+            dec: mx_decoder_new(),
+            kind: .Cli,
+            pending_pane_texts: Vec.new<MxPendingPaneText>(),
+            pending_pane_texts_head: 0u64,
+        })
+    }
+}
+
+priv fn mx_poll_clients(
+    mut host: MxHost,
+    now_ns: u64,
+) -> bool needs { pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let did_work: bool = false
+    let i: u64 = 0u64
+    while i < host.clients.len() {
+        host.clients[i].pipe.made_progress = false
+        sh_conn_pipe_flush_conn(mut host.clients[i].pipe)
+        sh_conn_pipe_flush_control(mut host.clients[i].pipe)
+        if mx_client_pane_texts_len(host.clients[i]) > 0u64 {
+            if mx_client_flush_pane_texts(mut host, i) {
+                did_work = true
+            }
+        }
+        if host.clients[i].pipe.dead || host.clients[i].pipe.closing {
+            i += 1u64
+            continue
+        }
+        if !host.clients[i].pipe.authed
+            && sh_is_timed_out(host.clients[i].pipe.connected_at_ns, now_ns, host.cfg.hello_timeout_ns)
+        {
+            host.clients[i].pipe.dead = true
+            i += 1u64
+            continue
+        }
+
+        let read_total: u64 = 0u64
+        let gone: bool = false
+        while read_total < SH_MAX_CLIENT_READ_PER_TICK && !host.clients[i].pipe.dead {
+            host.rx_scratch.clear()
+            let r: Result<pipe.ReadStatus, pipe.Error> = try {
+                .Ok(host.clients[i].pipe.conn.read(mut host.rx_scratch)?)
+            } catch {
+                err => .Err(err),
+            }
+            match r {
+                .Ok(.Data(n)) => {
+                    did_work = true
+                    read_total += n
+                    mx_decoder_push(mut host.clients[i].dec, host.rx_scratch.view_of())
+                },
+                .Ok(.Empty) => {
+                    gone = host.clients[i].pipe.write_failed
+                    break
+                },
+                .Ok(.Closed) | .Err(_) => {
+                    gone = true
+                    break
+                },
+            }
+        }
+
+        let cid: u64 = host.clients[i].pipe.id
+        loop {
+            let .Some(cur_idx) = mx_find_client_idx(host.clients, cid) else { break }
+            if host.clients[cur_idx].pipe.dead || host.clients[cur_idx].pipe.closing {
+                break
+            }
+            match mx_decoder_next_client(mut host.clients[cur_idx].dec) {
+                .Ok(.Some(msg)) => {
+                    did_work = true
+                    mx_dispatch_client_msg(mut host, cur_idx, move msg, now_ns)
+                },
+                .Ok(.None) => { break },
+                .Err(_) => {
+                    host.clients[cur_idx].pipe.dead = true
+                    break
+                },
+            }
+        }
+        if gone {
+            if mx_find_client_idx(host.clients, cid) is .Some(gone_idx) {
+                host.clients[gone_idx].pipe.dead = true
+            }
+        }
+        i += 1u64
+    }
+    did_work
+}
+
+priv fn mx_poll_one_pane_read(mut host: MxHost, pidx: u64, now_ns: u64) -> bool needs { pipe.Sys, pty.PtySys, std.os.Libc } {
+    let pid: u64 = host.panes[pidx].id
+    let sid: u64 = mx_pane_session_id(host.store, pid) ?? 0u64
+    let owner: Option<u64> = ss_attached_client(host.store.panes, pid)
+    let (attached, client_pending, client_cap): (bool, u64, u64) = match owner {
+        .Some(cid) => match mx_find_client_idx(host.clients, cid) {
+            .Some(cidx) => (true, host.clients[cidx].pipe.conn.pending_len(), host.clients[cidx].pipe.conn.write_cap()),
+            .None => (false, 0u64, host.cfg.client_write_cap),
+        },
+        .None => (false, 0u64, host.cfg.client_write_cap),
+    }
+    let snap_blocking: bool = host.panes[pidx].snap_pending
+        || (sid != 0u64 && mx_session_has_pending_snapshot(host, sid))
+
+    if !sh_can_read_shell(
+        attached,
+        snap_blocking,
+        sh_rt_held_len(host.panes[pidx]),
+        host.cfg.held_output_cap,
+        client_pending,
+        client_cap,
+    ) {
+        return false
+    }
+
+    let (read_bytes, hit_eof, pw_sample): (u64, bool, Option<bool>) = sh_rt_poll_pty_read(
+        mut host.panes[pidx],
+        attached,
+        now_ns,
+        mut host.pty_rx_scratch,
+    )
+
+    let pw_changed_client: Option<(u64, bool)> = .None
+    if pw_sample is .Some(pw) {
+        if mx_set_password_hidden(mut host.store, pid, pw) is .Ok(.Some(pw_cid)) {
+            pw_changed_client = .Some((pw_cid, pw))
+        }
+    }
+
+    if host.pty_rx_scratch.len() > 0u64 {
+        host.fast_until_ns = now_ns.saturating_add(SH_FAST_WINDOW_NS)
+        if mx_feed_output(mut host.store, pid, host.pty_rx_scratch.view_of(), now_ns) is .Ok(res) {
+            match res.target_client {
+                .None => {
+                    let ri: u64 = 0u64
+                    while ri < res.replies.len() {
+                        let _ = sh_rt_enqueue_pty_input(mut host.panes[pidx], res.replies[ri].view_of(), now_ns)
+                        ri += 1u64
+                    }
+                },
+                .Some(target_cid) => {
+                    if snap_blocking || sh_rt_held_len(host.panes[pidx]) > 0u64 {
+                        sh_rt_held_push(mut host.panes[pidx], host.pty_rx_scratch.view_of())
+                    } else if mx_find_client_idx(host.clients, target_cid) is .Some(cidx) {
+                        if !host.clients[cidx].pipe.dead && !host.clients[cidx].pipe.closing {
+                            sh_conn_pipe_flush_control(mut host.clients[cidx].pipe)
+                            if !host.clients[cidx].pipe.dead && sh_conn_pipe_control_len(host.clients[cidx].pipe) == 0u64 {
+                                host.frame_scratch.clear()
+                                mx_encode_output_chunks(pid, host.pty_rx_scratch.view_of(), mut host.frame_scratch)
+                                match sh_conn_pipe_write_raw(mut host.clients[cidx].pipe, host.frame_scratch.view_of()) {
+                                    .Ok(true) => {},
+                                    .Ok(false) => {
+                                        sh_rt_held_push(mut host.panes[pidx], host.pty_rx_scratch.view_of())
+                                    },
+                                    .Err(_) => {},
+                                }
+                            } else if !host.clients[cidx].pipe.dead {
+                                sh_rt_held_push(mut host.panes[pidx], host.pty_rx_scratch.view_of())
+                            }
+                        }
+                    }
+                    if res.title_changed || res.folder_changed {
+                        let norm_folder: str = sh_normalize_session_folder(
+                            res.folder,
+                            std.os.target() is .Windows,
+                            host.env.local_host,
+                        )
+                        mx_send_control_to_id(mut host, target_cid, .PaneMeta {
+                            pane_id: pid,
+                            title: res.title,
+                            folder: norm_folder,
+                        })
+                    }
+                },
+            }
+            if host.read_waiters.len() > 0u64 {
+                let _ = mx_resolve_read_waiters(mut host, pid, now_ns, false, false)
+            }
+        }
+    }
+
+    if pw_changed_client is .Some((pw_cid, pw_val)) {
+        if snap_blocking {
+            host.panes[pidx].snap_password_pending = .Some(pw_val)
+        } else {
+            mx_send_control_to_id(mut host, pw_cid, .Password { pane_id: pid, hidden: pw_val })
+        }
+    }
+
+    read_bytes > 0u64 || hit_eof
+}
+
+priv fn mx_poll_panes(mut host: MxHost, now_ns: u64) -> bool needs { pipe.Sys, pty.PtySys, std.os.Libc } {
+    let any_io: bool = false
+    let i: u64 = 0u64
+    while i < host.panes.len() {
+        if (host.panes[i].pty is .Some(_)) && !host.panes[i].draining {
+            if now_ns >= host.panes[i].tx_backoff_until_ns {
+                sh_rt_try_flush_pty_tx(mut host.panes[i], now_ns)
+            }
+            if mx_poll_one_pane_read(mut host, i, now_ns) {
+                any_io = true
+                if host.panes[i].tx_backoff_until_ns > 0u64 {
+                    host.panes[i].tx_backoff_until_ns = 0u64
+                    sh_rt_try_flush_pty_tx(mut host.panes[i], now_ns)
+                }
+            }
+        }
+        if sh_rt_try_reap_exit(mut host.panes[i]) is .Some(code) {
+            let pid: u64 = host.panes[i].id
+            if mx_mark_pane_exited(mut host.store, pid, code, now_ns) is .Ok(.Some(_)) {
+                host.panes[i].exit_notify_pending = true
+            }
+            let _ = mx_resolve_read_waiters(mut host, pid, now_ns, true, false)
+            let _ = mx_flush_pane_to_client(mut host, i)
+            any_io = true
+        }
+        i += 1u64
+    }
+    any_io
+}
+
+priv fn mx_update_stalls_and_flush(mut host: MxHost, now_ns: u64) needs { pipe.Sys } {
+    let i: u64 = 0u64
+    while i < host.clients.len() {
+        sh_conn_pipe_flush_conn(mut host.clients[i].pipe)
+        sh_conn_pipe_flush_control(mut host.clients[i].pipe)
+        if mx_client_pane_texts_len(host.clients[i]) > 0u64 {
+            let _ = mx_client_flush_pane_texts(mut host, i)
+        }
+        let has_out: bool = mx_client_has_pending_outbound(host, i)
+        sh_conn_pipe_update_stall(mut host.clients[i].pipe, has_out, now_ns, host.cfg.stall_timeout_ns)
+        i += 1u64
+    }
+}
+
+priv fn mx_compute_wait_ns(host: MxHost, now_ns: u64, has_stop_flag: bool) -> u64 {
+    let wait_ns: u64 = if has_stop_flag { 50_000_000u64 } else { SH_MAX_WAIT_NS }
+
+    if mx_session_count(host.store) == 0u64 && host.clients.len() == 0u64 {
+        if host.idle_since_ns is .Some(since) {
+            let dl: u64 = since.saturating_add(host.cfg.idle_timeout_ns)
+            if !has_stop_flag {
+                wait_ns = if now_ns >= dl { 0u64 } else { dl - now_ns }
+            } else {
+                wait_ns = sh_clamp_wait_ns(wait_ns, now_ns, dl)
+            }
+        }
+        return wait_ns
+    }
+
+    let ci: u64 = 0u64
+    while ci < host.clients.len() {
+        wait_ns = sh_conn_pipe_clamp_wait(
+            host.clients[ci].pipe,
+            wait_ns,
+            now_ns,
+            host.cfg.hello_timeout_ns,
+            host.cfg.stall_timeout_ns,
+        )
+        if wait_ns == 0u64 {
+            return 0u64
+        }
+        ci += 1u64
+    }
+
+    let wi: u64 = 0u64
+    while wi < host.read_waiters.len() {
+        let w: MxReadWaiter = host.read_waiters[wi]
+        if w.deadline_ns != 0u64 {
+            wait_ns = sh_clamp_wait_ns(wait_ns, now_ns, w.deadline_ns)
+        }
+        match w.kind {
+            .Idle { ms } => {
+                if mx_pane_quiet_since_ns(host.store, w.pane_id) is .Some(last_ns) {
+                    wait_ns = sh_clamp_wait_ns(wait_ns, now_ns, last_ns.saturating_add(ms.to_u64() * 1_000_000u64))
+                }
+            },
+            .CommandAwaitMarks { quiet_grace_ns } => {
+                if mx_pane_quiet_since_ns(host.store, w.pane_id) is .Some(last_ns) {
+                    wait_ns = sh_clamp_wait_ns(wait_ns, now_ns, last_ns.saturating_add(quiet_grace_ns))
+                }
+            },
+            .Exit | .CommandSeq { .. } => {},
+        }
+        if wait_ns == 0u64 {
+            return 0u64
+        }
+        wi += 1u64
+    }
+
+    sh_clamp_shell_cadence_wait_ns(host.panes, host.fast_until_ns, host.cfg, now_ns, wait_ns)
+}
+
+priv fn mx_cleanup_host(move server: pipe.Server, move host: MxHost) needs { pipe.Sys, pty.PtySys, std.os.Libc } {
+    pipe.Server.close(move server)
+    let MxHost { clients, panes, .. } = move host
+    for c in move clients {
+        mx_close_client(move c)
+    }
+    for p in move panes {
+        sh_rt_close(move p, true)
+    }
+}
+
+/// Runs the v2 session host event loop on `pipe_name` until idle exit or `stop` becomes non-zero.
+/// Returns `SH_EXIT_OK` (0), `SH_EXIT_ALREADY_RUNNING` (3), or `SH_EXIT_ERROR` (1).
+priv fn mx_run_host_stoppable(
+    pipe_name: str,
+    is_default_pipe: bool,
+    cfg: ShConfig,
+    env: ShEnv,
+    move stop: Option<std.sync.Shared<std.sync.Atomic<u32>>>,
+) -> u8 needs { pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    defer sh_release_stop(move stop)
+    if cfg.chdir_safe {
+        sh_move_to_safe_cwd(env.safe_cwd)
+    }
+    let server_res: Result<pipe.Server, pipe.Error> = try {
+        .Ok(pipe.Server.listen(pipe_name)?)
+    } catch {
+        err => .Err(err),
+    }
+    let server: pipe.Server = match move server_res {
+        .Ok(s) => move s,
+        .Err(.AlreadyExists) => { return SH_EXIT_ALREADY_RUNNING },
+        .Err(_) => { return SH_EXIT_ERROR },
+    }
+
+    let host: MxHost = mx_new_host(pipe_name, is_default_pipe, cfg, env, std.sys.Clock.now())
+    let wait_set: pipe.WaitSet = pipe.WaitSet.new()
+    let has_stop: bool = stop is .Some(_)
+
+    loop {
+        if sh_stop_requested(stop) {
+            break
+        }
+        let now_ns: u64 = std.sys.Clock.now()
+
+        let listening: bool = mx_accept_clients(mut server, mut host, now_ns)
+        let client_work: bool = mx_poll_clients(mut host, now_ns)
+        let flushed_before: bool = mx_flush_all_delivery(mut host)
+        let shell_io: bool = mx_poll_panes(mut host, now_ns)
+        let waiters_done: bool = if host.read_waiters.len() > 0u64 {
+            mx_resolve_read_waiters(mut host, 0u64, now_ns, false, true)
+        } else {
+            false
+        }
+        let flushed_after: bool = mx_flush_all_delivery(mut host)
+        mx_update_stalls_and_flush(mut host, now_ns)
+        mx_sweep_dead_clients(mut host, now_ns)
+
+        if mx_session_count(host.store) == 0u64 && host.clients.len() == 0u64 {
+            match host.idle_since_ns {
+                .None => { host.idle_since_ns = .Some(now_ns) },
+                .Some(since) => {
+                    if sh_is_timed_out(since, now_ns, host.cfg.idle_timeout_ns) {
+                        let _ = mx_accept_clients(mut server, mut host, now_ns)
+                        if host.clients.len() == 0u64 && mx_session_count(host.store) == 0u64 {
+                            break
+                        }
+                        host.idle_since_ns = .None
+                    }
+                },
+            }
+        } else {
+            host.idle_since_ns = .None
+        }
+
+        if client_work || flushed_before || shell_io || waiters_done || flushed_after {
+            continue
+        }
+
+        let wait_ns: u64 = mx_compute_wait_ns(host, std.sys.Clock.now(), has_stop)
+        if wait_ns == 0u64 {
+            continue
+        }
+
+        wait_set.clear()
+        if listening {
+            wait_set.add_server(server)
+        } else if wait_ns > SH_LISTEN_RETRY_NS {
+            wait_ns = SH_LISTEN_RETRY_NS
+        }
+        let wi: u64 = 0u64
+        while wi < host.clients.len() {
+            wait_set.add_conn(host.clients[wi].pipe.conn)
+            wi += 1u64
+        }
+        let _ = try {
+            let _ = wait_set.wait(std.time.nanos(wait_ns))?
+            true
+        } catch {
+            _ => false,
+        }
+    }
+
+    mx_cleanup_host(move server, move host)
+    SH_EXIT_OK
+}
+
+/// Entry point for `--session-host [--session-pipe <name>]` (v2 bmux/Bloodterm host).
+/// Uses `\\.\pipe\bmux-<sid>-<rid>-v2` when `pipe_name_opt` is `.None`, moves CWD away from the
+/// launch directory, and runs headless until idle exit.
+pub fn mx_run_cli(
+    pipe_name_opt: Option<str>,
+) -> u8 needs { pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let default_opt: Option<str> = try {
+        .Some(mx_default_pipe_name()?)
+    } catch {
+        _ => .None,
+    }
+    let (pipe_name, is_default): (str, bool) = match pipe_name_opt {
+        .Some(name) => {
+            let same_as_default: bool = match default_opt {
+                .Some(d) => std.text.eq_ignore_ascii_case(d, name),
+                .None => false,
+            }
+            (name.clone(), same_as_default)
+        },
+        .None => match default_opt {
+            .Some(d) => (d, true),
+            .None => { return SH_EXIT_ERROR },
+        },
+    }
+    let env: ShEnv = sh_capture_env()
+    mx_run_host_stoppable(pipe_name, is_default, ShConfig { chdir_safe: true }, env, .None)
+}

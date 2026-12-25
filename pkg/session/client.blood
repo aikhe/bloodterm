@@ -443,11 +443,15 @@ priv fn sc_is_filtered_env_key(key: str) -> bool {
         || std.text.eq_ignore_ascii_case(key, "BLOODTERM_PS_HOOK")
 }
 
-/// Snapshots the window's own environment variables for `Spawn` requests so hosted shells receive
-/// the launching window's environment rather than a stale copy captured when the host started.
-pub fn sc_capture_window_env() -> Vec<SpEnvVar> needs { std.sys.Env } {
+/// Captures the caller's environment variables within wire budget.
+priv fn sc_capture_env_filtered(
+    filter_bmux: bool,
+    preserve_term_program: bool,
+    term_program_override: Option<str>,
+) -> Vec<SpEnvVar> needs { std.sys.Env } {
     let raw: Vec<std.sys.EnvEntryBytes> = std.sys.Env.vars_bytes()
-    let out: Vec<SpEnvVar> = Vec.with_capacity<SpEnvVar>(if raw.len() > SP_MAX_ENV_VARS { SP_MAX_ENV_VARS } else { raw.len() })
+    let cap: u64 = if raw.len() > SP_MAX_ENV_VARS { SP_MAX_ENV_VARS } else { raw.len() }
+    let out: Vec<SpEnvVar> = Vec.with_capacity<SpEnvVar>(cap)
     let budget: u64 = SP_MAX_PAYLOAD_LEN / 2u64
     let used: u64 = 0u64
     for entry in move raw {
@@ -458,7 +462,14 @@ pub fn sc_capture_window_env() -> Vec<SpEnvVar> needs { std.sys.Env } {
         let val_opt: Option<str> = try { .Some(std.bytes.to_str(entry.value.view_of())?) } catch { std.Malformed { .. } => .None }
         match (key_opt, val_opt) {
             (.Some(key), .Some(value)) => {
-                if !key.is_empty() && !sc_is_filtered_env_key(key) {
+                let is_tp: bool = std.text.eq_ignore_ascii_case(key, "TERM_PROGRAM")
+                    || std.text.eq_ignore_ascii_case(key, "TERM_PROGRAM_VERSION")
+                let filtered: bool = if is_tp {
+                    !preserve_term_program
+                } else {
+                    sc_is_filtered_env_key(key) || (filter_bmux && sh_is_bmux_env_key(key))
+                }
+                if !key.is_empty() && !filtered {
                     let cost: u64 = 8u64 + key.len() + value.len()
                     if used <= budget && cost <= budget - used {
                         used += cost
@@ -469,7 +480,24 @@ pub fn sc_capture_window_env() -> Vec<SpEnvVar> needs { std.sys.Env } {
             _ => {},
         }
     }
+    if term_program_override is .Some(tp) && !tp.is_empty() && out.len() + 2u64 <= SP_MAX_ENV_VARS {
+        let c1: u64 = 8u64 + 12u64 + tp.len()
+        if used <= budget && c1 <= budget - used {
+            used += c1
+            out.push(SpEnvVar { key: "TERM_PROGRAM", value: tp.clone() })
+        }
+        let c2: u64 = 8u64 + 20u64 + VERSION_TRIPLE.len()
+        if used <= budget && c2 <= budget - used {
+            out.push(SpEnvVar { key: "TERM_PROGRAM_VERSION", value: VERSION_TRIPLE })
+        }
+    }
     out
+}
+
+/// Snapshots the window's own environment variables for `Spawn` requests so hosted shells receive
+/// the launching window's environment rather than a stale copy captured when the host started.
+pub fn sc_capture_window_env() -> Vec<SpEnvVar> needs { std.sys.Env } {
+    sc_capture_env_filtered(false, false, .None)
 }
 
 /// Resolves a shell's start folder against the window's own folder, because the host runs from the
@@ -698,6 +726,147 @@ priv enum ScConnectOutcome {
     Shutdown,
 }
 
+/// Bounded outbound wire-frame queue shared by v1 and v2 background client workers.
+priv struct ScOutboundQueue {
+    frames: Vec<Vec<u8>>,
+    head: u64,
+    bytes: u64,
+}
+
+priv fn sc_outbound_queue_new() -> ScOutboundQueue {
+    ScOutboundQueue {
+        frames: Vec.new<Vec<u8>>(),
+        head: 0u64,
+        bytes: 0u64,
+    }
+}
+
+priv fn sc_outbound_queue_clear(mut q: ScOutboundQueue) {
+    q.frames.clear()
+    q.head = 0u64
+    q.bytes = 0u64
+}
+
+priv fn sc_outbound_queue_has_pending(q: ScOutboundQueue) -> bool {
+    q.head < q.frames.len()
+}
+
+priv fn sc_outbound_queue_push(mut q: ScOutboundQueue, move frame: Vec<u8>) -> bool {
+    let n: u64 = frame.len()
+    if n == 0u64 {
+        return true
+    }
+    if q.bytes > SC_MAX_OUTBOUND_BYTES || n > SC_MAX_OUTBOUND_BYTES - q.bytes {
+        return false
+    }
+    q.bytes += n
+    q.frames.push(move frame)
+    true
+}
+
+priv fn sc_outbound_queue_pump(mut conn: pipe.Conn, mut q: ScOutboundQueue) -> bool needs { pipe.Sys } {
+    let flush_ok: bool = try {
+        conn.flush()?
+        true
+    } catch {
+        _ => false,
+    }
+    if !flush_ok {
+        return false
+    }
+    while q.head < q.frames.len() {
+        let idx: u64 = q.head
+        let wr: Result<pipe.WriteStatus, pipe.Error> = try {
+            .Ok(conn.write(q.frames[idx].view_of())?)
+        } catch {
+            err => .Err(err),
+        }
+        match wr {
+            .Ok(.Accepted) => {
+                let sz: u64 = q.frames[idx].len()
+                q.bytes = if q.bytes >= sz { q.bytes - sz } else { 0u64 }
+                q.frames[idx] = Vec.new<u8>()
+                q.head += 1u64
+            },
+            .Ok(.QueueFull) => { break },
+            .Err(_) => { return false },
+        }
+    }
+    if q.head >= q.frames.len() {
+        q.frames.clear()
+        q.head = 0u64
+        q.bytes = 0u64
+    } else if q.head >= 16u64 && q.head * 2u64 >= q.frames.len() {
+        q.frames.drop_front(q.head)
+        q.head = 0u64
+    }
+    true
+}
+
+priv fn sc_outbound_queue_enqueue_raw(mut conn: pipe.Conn, mut q: ScOutboundQueue, frame: [u8]) -> bool needs { pipe.Sys } {
+    if !sc_outbound_queue_has_pending(q) {
+        let wr: Result<pipe.WriteStatus, pipe.Error> = try {
+            .Ok(conn.write(frame)?)
+        } catch {
+            err => .Err(err),
+        }
+        match wr {
+            .Ok(.Accepted) => { return true },
+            .Err(_) => { return false },
+            .Ok(.QueueFull) => {},
+        }
+    }
+    let copy: std.bytes.Bytes = std.bytes.Bytes.with_capacity(frame.len())
+    copy.push_bytes(frame)
+    let _ = sc_outbound_queue_push(mut q, copy.into_vec())
+    sc_outbound_queue_pump(mut conn, mut q)
+}
+
+priv fn sc_outbound_queue_flush_before_close(
+    mut conn: pipe.Conn,
+    mut q: ScOutboundQueue,
+    budget_ns: u64,
+) needs { pipe.Sys, std.sys.Clock } {
+    let deadline_ns: u64 = std.sys.Clock.now().saturating_add(budget_ns)
+    let ws: pipe.WaitSet = pipe.WaitSet.new()
+    loop {
+        if !sc_outbound_queue_pump(mut conn, mut q) {
+            return
+        }
+        if !sc_outbound_queue_has_pending(q) && conn.pending_len() == 0u64 {
+            return
+        }
+        let now_ns: u64 = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            return
+        }
+        ws.clear()
+        ws.add_conn(conn)
+        let rem: u64 = deadline_ns - now_ns
+        let slice: u64 = if rem > 25_000_000u64 { 25_000_000u64 } else { rem }
+        let _ = try { let _ = ws.wait(std.time.nanos(slice))?; true } catch { _ => false }
+    }
+}
+
+/// Spawns a detached `--session-host` executable (optionally with `--session-pipe <pipe_name>`).
+priv fn sc_try_spawn_host_pipe(exe_path: str, pipe_name: str, pass_pipe_arg: bool) -> bool needs { pipe.Sys } {
+    if exe_path.is_empty() {
+        return false
+    }
+    let args: Vec<str> = Vec.with_capacity<str>(3u64)
+    args.push("--session-host")
+    if pass_pipe_arg {
+        args.push("--session-pipe")
+        args.push(pipe_name.clone())
+    }
+    try {
+        let _ = pipe.spawn_detached(exe_path, args.view_of())?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
 priv struct ScWorkerState {
     cfg: ScConfig,
     wake_handle: u64,
@@ -706,9 +875,7 @@ priv struct ScWorkerState {
     snap_sessions: Vec<u64>,
     pending_attaches: Vec<(u64, u64)>,
     durable: ScDurableState,
-    outbound_frames: Vec<Vec<u8>>,
-    outbound_head: u64,
-    outbound_bytes: u64,
+    outbound: ScOutboundQueue,
     tx_scratch: std.bytes.Bytes,
     rx_scratch: std.bytes.Bytes,
 }
@@ -883,89 +1050,12 @@ priv fn sc_publish_one(
     sc_publish_events(shared, mut batch, 0u64, empty[0u64..0u64])
 }
 
-priv fn sc_outbound_clear(mut st: ScWorkerState) {
-    st.outbound_frames.clear()
-    st.outbound_head = 0u64
-    st.outbound_bytes = 0u64
-}
-
-priv fn sc_outbound_has_pending(st: ScWorkerState) -> bool {
-    st.outbound_head < st.outbound_frames.len()
-}
-
-priv fn sc_outbound_push(mut st: ScWorkerState, move frame: Vec<u8>) -> bool {
-    let n: u64 = frame.len()
-    if n == 0u64 {
-        return true
-    }
-    if st.outbound_bytes > SC_MAX_OUTBOUND_BYTES || n > SC_MAX_OUTBOUND_BYTES - st.outbound_bytes {
-        return false
-    }
-    st.outbound_bytes += n
-    st.outbound_frames.push(move frame)
-    true
-}
-
-priv fn sc_pump_outbound(mut conn: pipe.Conn, mut st: ScWorkerState) -> bool needs { pipe.Sys } {
-    let flush_ok: bool = try {
-        conn.flush()?
-        true
-    } catch {
-        _ => false,
-    }
-    if !flush_ok {
-        return false
-    }
-    while st.outbound_head < st.outbound_frames.len() {
-        let idx: u64 = st.outbound_head
-        let wr: Result<pipe.WriteStatus, pipe.Error> = try {
-            .Ok(conn.write(st.outbound_frames[idx].view_of())?)
-        } catch {
-            err => .Err(err),
-        }
-        match wr {
-            .Ok(.Accepted) => {
-                let sz: u64 = st.outbound_frames[idx].len()
-                st.outbound_bytes = if st.outbound_bytes >= sz { st.outbound_bytes - sz } else { 0u64 }
-                st.outbound_frames[idx] = Vec.new<u8>()
-                st.outbound_head += 1u64
-            },
-            .Ok(.QueueFull) => { break },
-            .Err(_) => { return false },
-        }
-    }
-    if st.outbound_head >= st.outbound_frames.len() {
-        st.outbound_frames.clear()
-        st.outbound_head = 0u64
-        st.outbound_bytes = 0u64
-    } else if st.outbound_head >= 16u64 && st.outbound_head * 2u64 >= st.outbound_frames.len() {
-        st.outbound_frames.drop_front(st.outbound_head)
-        st.outbound_head = 0u64
-    }
-    true
-}
-
 priv fn sc_enqueue_msg(mut conn: pipe.Conn, mut st: ScWorkerState, msg: SpClientMsg) -> bool needs { pipe.Sys } {
     st.tx_scratch.clear()
     if sp_encode_client(msg, mut st.tx_scratch) is .Err(_) {
         return true
     }
-    if !sc_outbound_has_pending(st) {
-        let wr: Result<pipe.WriteStatus, pipe.Error> = try {
-            .Ok(conn.write(st.tx_scratch.view_of())?)
-        } catch {
-            err => .Err(err),
-        }
-        match wr {
-            .Ok(.Accepted) => { return true },
-            .Err(_) => { return false },
-            .Ok(.QueueFull) => {},
-        }
-    }
-    let copy: std.bytes.Bytes = std.bytes.Bytes.with_capacity(st.tx_scratch.len())
-    copy.push_bytes(st.tx_scratch.view_of())
-    let _ = sc_outbound_push(mut st, copy.into_vec())
-    sc_pump_outbound(mut conn, mut st)
+    sc_outbound_queue_enqueue_raw(mut conn, mut st.outbound, st.tx_scratch.view_of())
 }
 
 /// Sends a message synchronously during the short connect/reconnect handshake, respecting `deadline_ns`
@@ -1066,21 +1156,7 @@ priv fn sc_sync_recv_handshake(
 }
 
 priv fn sc_try_spawn_host(cfg: ScConfig) -> bool needs { pipe.Sys } {
-    if cfg.exe_path.is_empty() {
-        return false
-    }
-    let args: Vec<str> = Vec.with_capacity<str>(3u64)
-    args.push("--session-host")
-    if cfg.pass_pipe_arg {
-        args.push("--session-pipe")
-        args.push(cfg.pipe_name.clone())
-    }
-    try {
-        let _ = pipe.spawn_detached(cfg.exe_path, args.view_of())?
-        true
-    } catch {
-        _ => false,
-    }
+    sc_try_spawn_host_pipe(cfg.exe_path, cfg.pipe_name, cfg.pass_pipe_arg)
 }
 
 /// Connects to `cfg.pipe_name` (launching a detached host on `NotFound` when `allow_spawn` is
@@ -1226,7 +1302,7 @@ priv fn sc_process_cmd(
             sc_enqueue_msg(mut conn, mut st, .Detach { request_id, session_id })
         },
         .Input { session_id, data } => {
-            let queued_now: u64 = conn.pending_len().saturating_add(st.outbound_bytes)
+            let queued_now: u64 = conn.pending_len().saturating_add(st.outbound.bytes)
             if !sc_input_fits_hosted_queue(data.view_of(), queued_now) {
                 return true
             }
@@ -1250,32 +1326,6 @@ priv fn sc_process_cmd(
         .SetLayout { request_id, layout } => {
             sc_enqueue_msg(mut conn, mut st, .SetLayout { request_id, layout: move layout })
         },
-    }
-}
-
-priv fn sc_flush_before_close(
-    mut conn: pipe.Conn,
-    mut st: ScWorkerState,
-    budget_ns: u64,
-) needs { pipe.Sys, std.sys.Clock } {
-    let deadline_ns: u64 = std.sys.Clock.now().saturating_add(budget_ns)
-    let ws: pipe.WaitSet = pipe.WaitSet.new()
-    loop {
-        if !sc_pump_outbound(mut conn, mut st) {
-            return
-        }
-        if !sc_outbound_has_pending(st) && conn.pending_len() == 0u64 {
-            return
-        }
-        let now_ns: u64 = std.sys.Clock.now()
-        if now_ns >= deadline_ns {
-            return
-        }
-        ws.clear()
-        ws.add_conn(conn)
-        let rem: u64 = deadline_ns - now_ns
-        let slice: u64 = if rem > 25_000_000u64 { 25_000_000u64 } else { rem }
-        let _ = try { let _ = ws.wait(std.time.nanos(slice))?; true } catch { _ => false }
     }
 }
 
@@ -1385,9 +1435,7 @@ pub fn sc_worker_main(
         snap_sessions: Vec.new<u64>(),
         pending_attaches: Vec.new<(u64, u64)>(),
         durable: sc_durable_new(),
-        outbound_frames: Vec.new<Vec<u8>>(),
-        outbound_head: 0u64,
-        outbound_bytes: 0u64,
+        outbound: sc_outbound_queue_new(),
         tx_scratch: std.bytes.Bytes.with_capacity(4096u64),
         rx_scratch: std.bytes.Bytes.with_capacity(65_536u64),
     }
@@ -1459,15 +1507,15 @@ pub fn sc_worker_main(
                 conn_broken = true
             }
         }
-        if !conn_broken && (sc_outbound_has_pending(st) || conn.pending_len() > 0u64) {
-            if !sc_pump_outbound(mut conn, mut st) {
+        if !conn_broken && (sc_outbound_queue_has_pending(st.outbound) || conn.pending_len() > 0u64) {
+            if !sc_outbound_queue_pump(mut conn, mut st.outbound) {
                 conn_broken = true
             }
         }
 
         if shutdown {
             if !conn_broken {
-                sc_flush_before_close(mut conn, mut st, st.cfg.shutdown_flush_ns)
+                sc_outbound_queue_flush_before_close(mut conn, mut st.outbound, st.cfg.shutdown_flush_ns)
             }
             pipe.Conn.close(move conn)
             return
@@ -1512,8 +1560,8 @@ pub fn sc_worker_main(
                     },
                 }
             }
-            if !conn_broken && (sc_outbound_has_pending(st) || conn.pending_len() > 0u64) {
-                if !sc_pump_outbound(mut conn, mut st) {
+            if !conn_broken && (sc_outbound_queue_has_pending(st.outbound) || conn.pending_len() > 0u64) {
+                if !sc_outbound_queue_pump(mut conn, mut st.outbound) {
                     conn_broken = true
                 }
             }
@@ -1525,7 +1573,7 @@ pub fn sc_worker_main(
 
         if conn_broken {
             pipe.Conn.close(move conn)
-            sc_outbound_clear(mut st)
+            sc_outbound_queue_clear(mut st.outbound)
             st.snap_sessions.clear()
             st.pending_attaches.clear()
             if sc_worker_is_shutdown(shared) {
@@ -1691,7 +1739,7 @@ pub fn sc_worker_main(
         if !read_paused {
             ws.add_conn(conn)
         }
-        let wait_ms: i64 = if read_paused && (sc_outbound_has_pending(st) || conn.pending_len() > 0u64) {
+        let wait_ms: i64 = if read_paused && (sc_outbound_queue_has_pending(st.outbound) || conn.pending_len() > 0u64) {
             25i64
         } else {
             250i64

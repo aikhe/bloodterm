@@ -31,10 +31,12 @@ pub struct CliArgs {
     pub program: str,
     pub args: Vec<str>,
     pub show_help: bool = false,
+    pub session_host: bool = false,
+    pub session_pipe: Option<str> = .None,
 }
 
-/// Parses `bmux [--cmd <program> [args...]]`. Defaults to `powershell.exe` on Windows and
-/// `$SHELL` (or `/bin/sh`) elsewhere.
+/// Parses `bmux [--session-host [--session-pipe <name>]]` or `bmux [--cmd <program> [args...]]`.
+/// Defaults to `powershell.exe` on Windows and `$SHELL` (or `/bin/sh`) elsewhere.
 pub fn parse_cli(raw: [str], is_windows: bool, env_shell: Option<str>) -> Result<CliArgs, str> {
     let program: str = ""
     let args: Vec<str> = Vec.new<str>()
@@ -42,6 +44,15 @@ pub fn parse_cli(raw: [str], is_windows: bool, env_shell: Option<str>) -> Result
         let a: str = raw[0u64]
         if a == "-h" || a == "--help" {
             return .Ok(CliArgs { program: "", args, show_help: true })
+        } else if a == "--session-host" {
+            let session_pipe: Option<str> = if raw.len == 1u64 {
+                .None
+            } else if raw.len == 3u64 && raw[1u64] == "--session-pipe" && !raw[2u64].is_empty() {
+                .Some(raw[2u64].clone())
+            } else {
+                return .Err("expected --session-host [--session-pipe <name>]")
+            }
+            return .Ok(CliArgs { program: "", args, session_host: true, session_pipe })
         } else if a == "--cmd" || a == "--" {
             if a == "--cmd" && raw.len < 2u64 {
                 return .Err("--cmd requires a program")
@@ -637,17 +648,19 @@ priv fn run_bmux(cli: CliArgs) -> u8
 pub fn main() -> u8 {
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.os.ExitCleanup,
-        terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, pty.PtySys, BmuxWinSys,
+        pipe.Sys, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, pty.PtySys, BmuxWinSys,
     } {
         match parse_cli(std.os.args().view_of(), std.os.target() is .Windows, std.sys.Env.var("SHELL")) {
             .Err(msg) => {
                 std.sys.Stdio.eprintln("bmux: $msg")
-                std.sys.Stdio.eprintln("usage: bmux [--cmd <program> [args...]]")
+                std.sys.Stdio.eprintln("usage: bmux [--session-host [--session-pipe <name>]] | [--cmd <program> [args...]]")
                 2u8
             },
             .Ok(cli) => if cli.show_help {
-                let _ = try { std.sys.Stdio.write_out(b"usage: bmux [--cmd <program> [args...]]\n")?; true } catch { std.sys.IoError { .. } => false }
+                let _ = try { std.sys.Stdio.write_out(b"usage: bmux [--session-host [--session-pipe <name>]] | [--cmd <program> [args...]]\n")?; true } catch { std.sys.IoError { .. } => false }
                 0u8
+            } else if cli.session_host {
+                session.mx_run_cli(cli.session_pipe)
             } else {
                 run_bmux(cli)
             },

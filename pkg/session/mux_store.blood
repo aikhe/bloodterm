@@ -183,6 +183,7 @@ priv struct MxPaneRecord {
     session_id: u64,
     created_by: MxClientKind,
     last_output_ns: u64,
+    last_send_ns: u64,
     exited_at_ns: Option<u64>,
     cmd_seq: u64,
     has_prompt_marks: bool,
@@ -358,6 +359,7 @@ priv fn mx_new_pane_record(pane_id: u64, session_id: u64, created_by: MxClientKi
         session_id,
         created_by,
         last_output_ns: now_ns,
+        last_send_ns: 0u64,
         exited_at_ns: .None,
         cmd_seq: 0u64,
         has_prompt_marks: false,
@@ -501,8 +503,8 @@ priv fn mx_create_session(
     client_kind: MxClientKind,
     now_ns: u64,
 ) -> Result<MxCreateSessionResult, MxStoreError> {
-    if store.sessions.len() >= MX_MAX_SESSIONS {
-        return .Err(.LimitReached)
+    if mx_validate_create_session(store, size) is .Err(err) {
+        return .Err(err)
     }
     let pane_id: u64 = match ss_create_session(mut store.panes, folder, "", size) {
         .Ok(id) => id,
@@ -609,17 +611,9 @@ priv fn mx_new_tab(
     created_by: MxClientKind,
     now_ns: u64,
 ) -> Result<MxPaneCreatedResult, MxStoreError> {
-    let .Some(idx) = mx_find_session_idx(store, session_id) else {
-        return .Err(.NotFound)
-    }
-    if expected_rev != 0u64 && store.sessions[idx].revision != expected_rev {
-        return .Err(.Conflict)
-    }
-    if store.sessions[idx].ws.tabs.len() >= LY_MAX_TABS {
-        return .Err(.LimitReached)
-    }
-    if !sp_valid_size(size) {
-        return .Err(.InvalidSize)
+    let idx: u64 = match mx_validate_new_tab(store, session_id, expected_rev, size) {
+        .Ok(i) => i,
+        .Err(err) => return .Err(err),
     }
     let pane_id: u64 = match ss_create_session(mut store.panes, folder, "", size) {
         .Ok(id) => id,
@@ -660,23 +654,9 @@ priv fn mx_split_pane(
     created_by: MxClientKind,
     now_ns: u64,
 ) -> Result<MxPaneCreatedResult, MxStoreError> {
-    if !std.f32.is_finite(ratio) {
-        return .Err(.InvalidRequest)
-    }
-    let .Some(idx) = mx_find_session_idx(store, session_id) else {
-        return .Err(.NotFound)
-    }
-    if expected_rev != 0u64 && store.sessions[idx].revision != expected_rev {
-        return .Err(.Conflict)
-    }
-    let .Some(found) = ly_find_pane(store.sessions[idx].ws, PaneId { raw: target_pane_id }) else {
-        return .Err(.NotFound)
-    }
-    if ly_pane_count(store.sessions[idx].ws.tabs[found.tab_idx]) >= LY_MAX_PANES_PER_TAB {
-        return .Err(.LimitReached)
-    }
-    if !sp_valid_size(size) {
-        return .Err(.InvalidSize)
+    let idx: u64 = match mx_validate_split_pane(store, session_id, expected_rev, target_pane_id, ratio, size) {
+        .Ok(i) => i,
+        .Err(err) => return .Err(err),
     }
     let pane_id: u64 = match ss_create_session(mut store.panes, folder, "", size) {
         .Ok(id) => id,
@@ -1038,7 +1018,7 @@ priv fn mx_feed_output(
 
 /// Records `SendInput` against `pane_id`, rejecting exited panes and remembering `cmd_seq`
 /// whenever the payload submits a line (`\r` or `\n`) so `--wait-command` never misses fast exits.
-priv fn mx_note_send_input(mut store: MxStore, pane_id: u64, data: [u8]) -> Result<(), MxStoreError> {
+priv fn mx_note_send_input(mut store: MxStore, pane_id: u64, data: [u8], now_ns: u64) -> Result<(), MxStoreError> {
     let .Some(mi) = mx_find_pane_meta_idx(store, pane_id) else {
         return .Err(.NotFound)
     }
@@ -1048,6 +1028,7 @@ priv fn mx_note_send_input(mut store: MxStore, pane_id: u64, data: [u8]) -> Resu
     if info.state is .Exited(_) {
         return .Err(.InvalidRequest)
     }
+    store.pane_meta[mi].last_send_ns = now_ns
     let has_enter: bool = false
     let i: u64 = 0u64
     while i < data.len() {
@@ -1644,4 +1625,133 @@ priv fn mx_resolve_switch_source(store: MxStore, from_pane_id: u64) -> Result<Mx
         attached_client: store.sessions[si].attached_client,
         attached_kind: store.sessions[si].attached_kind,
     })
+}
+
+/// Peeks `(next_session_id, next_pane_id)` so the host can pass exact `BMUX_SESSION` and
+/// `BMUX_PANE` values into a spawning shell before committing the store entry.
+priv fn mx_next_ids(store: MxStore) -> (u64, u64) {
+    (store.next_session_id, store.panes.next_id)
+}
+
+/// Validates a `CreateSession` request before spawning a PTY shell.
+priv fn mx_validate_create_session(store: MxStore, size: SpTermSize) -> Result<(), MxStoreError> {
+    if store.sessions.len() >= MX_MAX_SESSIONS {
+        return .Err(.LimitReached)
+    }
+    if !sp_valid_size(size) {
+        return .Err(.InvalidSize)
+    }
+    .Ok(())
+}
+
+/// Validates a `NewTab` request before spawning a PTY shell; returns the session index.
+priv fn mx_validate_new_tab(
+    store: MxStore,
+    session_id: u64,
+    expected_rev: u64,
+    size: SpTermSize,
+) -> Result<u64, MxStoreError> {
+    let .Some(idx) = mx_find_session_idx(store, session_id) else {
+        return .Err(.NotFound)
+    }
+    if expected_rev != 0u64 && store.sessions[idx].revision != expected_rev {
+        return .Err(.Conflict)
+    }
+    if store.sessions[idx].ws.tabs.len() >= LY_MAX_TABS {
+        return .Err(.LimitReached)
+    }
+    if !sp_valid_size(size) {
+        return .Err(.InvalidSize)
+    }
+    .Ok(idx)
+}
+
+/// Validates a `SplitPane` request before spawning a PTY shell; returns the session index.
+priv fn mx_validate_split_pane(
+    store: MxStore,
+    session_id: u64,
+    expected_rev: u64,
+    target_pane_id: u64,
+    ratio: f32,
+    size: SpTermSize,
+) -> Result<u64, MxStoreError> {
+    if !std.f32.is_finite(ratio) {
+        return .Err(.InvalidRequest)
+    }
+    let .Some(idx) = mx_find_session_idx(store, session_id) else {
+        return .Err(.NotFound)
+    }
+    if expected_rev != 0u64 && store.sessions[idx].revision != expected_rev {
+        return .Err(.Conflict)
+    }
+    let .Some(found) = ly_find_pane(store.sessions[idx].ws, PaneId { raw: target_pane_id }) else {
+        return .Err(.NotFound)
+    }
+    if ly_pane_count(store.sessions[idx].ws.tabs[found.tab_idx]) >= LY_MAX_PANES_PER_TAB {
+        return .Err(.LimitReached)
+    }
+    if !sp_valid_size(size) {
+        return .Err(.InvalidSize)
+    }
+    .Ok(idx)
+}
+
+priv fn mx_session_attached_client(store: MxStore, session_id: u64) -> Option<u64> {
+    let .Some(idx) = mx_find_session_idx(store, session_id) else { return .None }
+    store.sessions[idx].attached_client
+}
+
+priv fn mx_session_pane_ids(store: MxStore, session_id: u64) -> Vec<u64> {
+    let .Some(idx) = mx_find_session_idx(store, session_id) else { return Vec.new<u64>() }
+    mx_collect_session_panes(store.sessions[idx])
+}
+
+priv fn mx_pane_session_id(store: MxStore, pane_id: u64) -> Option<u64> {
+    let .Some(mi) = mx_find_pane_meta_idx(store, pane_id) else { return .None }
+    .Some(store.pane_meta[mi].session_id)
+}
+
+/// When `pane_id` last printed or was sent input. Counting `SendInput` stops `--wait-idle` from
+/// answering before the command it follows has had time to print.
+priv fn mx_pane_quiet_since_ns(store: MxStore, pane_id: u64) -> Option<u64> {
+    let .Some(mi) = mx_find_pane_meta_idx(store, pane_id) else { return .None }
+    let rec: MxPaneRecord = store.pane_meta[mi]
+    .Some(if rec.last_send_ns > rec.last_output_ns { rec.last_send_ns } else { rec.last_output_ns })
+}
+
+priv fn mx_pane_has_prompt_marks(store: MxStore, pane_id: u64) -> Option<bool> {
+    let .Some(mi) = mx_find_pane_meta_idx(store, pane_id) else { return .None }
+    .Some(store.pane_meta[mi].has_prompt_marks)
+}
+
+priv fn mx_pane_cmd_seq(store: MxStore, pane_id: u64) -> Option<u64> {
+    let .Some(mi) = mx_find_pane_meta_idx(store, pane_id) else { return .None }
+    .Some(store.pane_meta[mi].cmd_seq)
+}
+
+/// Returns the lifecycle state of a live pane or a retained exited CLI pane result.
+priv fn mx_pane_state(mut store: MxStore, pane_id: u64, now_ns: u64) -> Option<SpSessionState> {
+    mx_prune_cli_results(mut store, now_ns)
+    if ss_session_info(store.panes, pane_id) is .Some(info) {
+        return .Some(info.state)
+    }
+    let ci: u64 = 0u64
+    while ci < store.cli_results.len() {
+        if store.cli_results[ci].pane_id == pane_id {
+            return .Some(.Exited(store.cli_results[ci].exit_code))
+        }
+        ci += 1u64
+    }
+    .None
+}
+
+/// Clears a satisfied `last_send_cmd_seq` marker once a waiting `--wait-command` read has been answered.
+priv fn mx_clear_send_cmd_seq(mut store: MxStore, pane_id: u64) {
+    if mx_find_pane_meta_idx(store, pane_id) is .Some(mi) {
+        if store.pane_meta[mi].last_send_cmd_seq is .Some(sent) {
+            if store.pane_meta[mi].cmd_seq > sent {
+                store.pane_meta[mi].last_send_cmd_seq = .None
+            }
+        }
+    }
 }

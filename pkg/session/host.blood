@@ -13,6 +13,7 @@ priv const SH_DEFAULT_IDLE_TIMEOUT_NS: u64 = 10_000_000_000u64
 priv const SH_DEFAULT_HELLO_TIMEOUT_NS: u64 = 3_000_000_000u64
 priv const SH_DEFAULT_STALL_TIMEOUT_NS: u64 = 5_000_000_000u64
 priv const SH_CLOSE_FLUSH_TIMEOUT_NS: u64 = 500_000_000u64
+priv const SH_DEFAULT_NO_MARKS_QUIET_NS: u64 = 2_000_000_000u64
 
 /// Leaves room in Windows' 64-handle `WaitForMultipleObjects` limit for 1 accept event,
 /// up to 2 overlapped events per client, and 1 high-resolution waitable timer (`1 + 60 + 1 = 62`).
@@ -46,6 +47,7 @@ priv struct ShConfig {
     held_output_cap: u64 = SH_HELD_OUTPUT_CAP,
     fast_poll_ns: u64 = SH_FAST_POLL_NS,
     idle_poll_ns: u64 = SH_IDLE_POLL_NS,
+    no_marks_quiet_ns: u64 = SH_DEFAULT_NO_MARKS_QUIET_NS,
     chdir_safe: bool = false,
 }
 
@@ -195,14 +197,19 @@ priv fn sh_should_use_shell_integration(program: str, args_len: u64) -> bool {
     program.is_empty() || (args_len == 0u64 && (detect_shell_kind(program) is .Some(_)))
 }
 
+/// Returns `true` when `key` starts with `BMUX_` (ASCII case-insensitive).
+priv fn sh_is_bmux_env_key(key: str) -> bool {
+    key.len() >= 5u64 && std.text.eq_ignore_ascii_case(key[0u64..5u64], "BMUX_")
+}
+
 // ---------------------------------------------------------------------------
-// Host runtime state
+// Shared host runtime state (reused by both v1 `host.blood` and v2 `mux_host.blood`)
 // ---------------------------------------------------------------------------
 
-priv struct ShClient {
+/// Protocol-agnostic client pipe, control-frame queue, and stall/closing state.
+priv struct ShConnPipe {
     id: u64,
     conn: pipe.Conn,
-    dec: SpDecoder,
     connected_at_ns: u64,
     authed: bool,
     closing: bool,
@@ -215,7 +222,8 @@ priv struct ShClient {
     pending_control_head: u64,
 }
 
-priv struct ShSession {
+/// Per-shell (v1) or per-pane (v2) PTY process and ordered snapshot/output delivery state.
+priv struct ShPtyRuntime {
     id: u64,
     pty: Option<PtyShell>,
     draining: bool,
@@ -232,18 +240,290 @@ priv struct ShSession {
     exit_notify_pending: bool,
 }
 
+priv struct ShClient {
+    pipe: ShConnPipe,
+    dec: SpDecoder,
+}
+
 priv struct ShHost {
     cfg: ShConfig,
     env: ShEnv,
     store: SsStore,
     clients: Vec<ShClient>,
-    sessions: Vec<ShSession>,
+    sessions: Vec<ShPtyRuntime>,
     next_client_id: u64,
     fast_until_ns: u64,
     idle_since_ns: Option<u64>,
     rx_scratch: std.bytes.Bytes,
     frame_scratch: std.bytes.Bytes,
     pty_rx_scratch: std.bytes.Bytes,
+}
+
+priv fn sh_conn_pipe_new(id: u64, move conn: pipe.Conn, now_ns: u64) -> ShConnPipe {
+    ShConnPipe {
+        id,
+        conn: move conn,
+        connected_at_ns: now_ns,
+        authed: false,
+        closing: false,
+        dead: false,
+        write_failed: false,
+        close_deadline_ns: 0u64,
+        stalled_since_ns: .None,
+        made_progress: false,
+        pending_control: Vec.new<Vec<u8>>(),
+        pending_control_head: 0u64,
+    }
+}
+
+priv fn sh_conn_pipe_close(move p: ShConnPipe) needs { pipe.Sys } {
+    let ShConnPipe { conn, .. } = move p
+    pipe.Conn.close(move conn)
+}
+
+priv fn sh_conn_pipe_control_len(p: ShConnPipe) -> u64 {
+    if p.pending_control_head >= p.pending_control.len() {
+        0u64
+    } else {
+        p.pending_control.len() - p.pending_control_head
+    }
+}
+
+priv fn sh_conn_pipe_push_control(mut p: ShConnPipe, move frame: Vec<u8>) {
+    if sh_conn_pipe_control_len(p) >= SH_MAX_PENDING_CONTROL {
+        p.dead = true
+        return
+    }
+    p.pending_control.push(move frame)
+}
+
+/// Queues `data`, returning `false` when the queue is full. A failed write only sets `write_failed`:
+/// requests the client sent before leaving are still read before it is dropped.
+priv fn sh_conn_pipe_write_raw(mut p: ShConnPipe, data: [u8]) -> Result<bool, ()> needs { pipe.Sys } {
+    if p.dead || p.write_failed {
+        return .Err(())
+    }
+    let before: u64 = p.conn.pending_len()
+    let wr: Result<pipe.WriteStatus, pipe.Error> = try {
+        .Ok(p.conn.write(data)?)
+    } catch {
+        err => .Err(err),
+    }
+    match wr {
+        .Ok(.Accepted) => {
+            let after: u64 = p.conn.pending_len()
+            if after < before + data.len() {
+                p.made_progress = true
+            }
+            .Ok(true)
+        },
+        .Ok(.QueueFull) => {
+            let after: u64 = p.conn.pending_len()
+            if after < before {
+                p.made_progress = true
+            }
+            .Ok(false)
+        },
+        .Err(_) => {
+            p.write_failed = true
+            .Err(())
+        },
+    }
+}
+
+priv fn sh_conn_pipe_flush_conn(mut p: ShConnPipe) needs { pipe.Sys } {
+    if p.dead || p.write_failed {
+        return
+    }
+    let before: u64 = p.conn.pending_len()
+    let ok: bool = try {
+        p.conn.flush()?
+        true
+    } catch {
+        _ => false,
+    }
+    if !ok {
+        p.write_failed = true
+        return
+    }
+    if p.conn.pending_len() < before {
+        p.made_progress = true
+    }
+}
+
+priv fn sh_conn_pipe_flush_control(mut p: ShConnPipe) needs { pipe.Sys } {
+    while !p.dead && p.pending_control_head < p.pending_control.len() {
+        let idx: u64 = p.pending_control_head
+        match sh_conn_pipe_write_raw(mut p, p.pending_control[idx].view_of()) {
+            .Ok(true) => {
+                p.pending_control[idx] = Vec.new<u8>()
+                p.pending_control_head += 1u64
+            },
+            .Ok(false) => { break },
+            .Err(_) => { break },
+        }
+    }
+    if p.pending_control_head >= p.pending_control.len() {
+        p.pending_control.clear()
+        p.pending_control_head = 0u64
+    } else if p.pending_control_head >= 16u64 && p.pending_control_head * 2u64 >= p.pending_control.len() {
+        p.pending_control.drop_front(p.pending_control_head)
+        p.pending_control_head = 0u64
+    }
+}
+
+/// Writes an already-encoded control frame directly when the queue is clear, otherwise copies it
+/// into `pending_control` so replies and notifications are never dropped.
+priv fn sh_conn_pipe_send_frame(mut p: ShConnPipe, frame: [u8]) needs { pipe.Sys } {
+    if p.dead || p.write_failed {
+        return
+    }
+    sh_conn_pipe_flush_control(mut p)
+    if p.dead || p.write_failed {
+        return
+    }
+    if sh_conn_pipe_control_len(p) == 0u64 {
+        match sh_conn_pipe_write_raw(mut p, frame) {
+            .Ok(true) => { return },
+            .Err(_) => { return },
+            .Ok(false) => {},
+        }
+    }
+    let copy: std.bytes.Bytes = std.bytes.Bytes.with_capacity(frame.len())
+    copy.push_bytes(frame)
+    sh_conn_pipe_push_control(mut p, copy.into_vec())
+}
+
+priv fn sh_conn_pipe_should_drop(p: ShConnPipe, now_ns: u64) -> bool {
+    p.dead
+        || (p.closing
+            && (p.write_failed
+                || (p.conn.pending_len() == 0u64 && sh_conn_pipe_control_len(p) == 0u64)
+                || now_ns >= p.close_deadline_ns))
+}
+
+priv fn sh_conn_pipe_update_stall(mut p: ShConnPipe, has_outbound: bool, now_ns: u64, stall_timeout_ns: u64) {
+    if p.dead || p.closing {
+        return
+    }
+    let next_stall: Option<u64> = sh_update_stall_clock(p.stalled_since_ns, has_outbound, p.made_progress, now_ns)
+    p.stalled_since_ns = next_stall
+    if next_stall is .Some(since) && sh_is_timed_out(since, now_ns, stall_timeout_ns) {
+        // Disconnecting a stalled client keeps all its shells running and resumes reading them.
+        p.dead = true
+    }
+}
+
+priv fn sh_conn_pipe_clamp_wait(
+    p: ShConnPipe,
+    wait_ns: u64,
+    now_ns: u64,
+    hello_timeout_ns: u64,
+    stall_timeout_ns: u64,
+) -> u64 {
+    if p.dead {
+        return 0u64
+    }
+    let w: u64 = wait_ns
+    if p.closing {
+        w = sh_clamp_wait_ns(w, now_ns, p.close_deadline_ns)
+    } else if !p.authed {
+        w = sh_clamp_wait_ns(w, now_ns, p.connected_at_ns.saturating_add(hello_timeout_ns))
+    }
+    if p.stalled_since_ns is .Some(since) {
+        w = sh_clamp_wait_ns(w, now_ns, since.saturating_add(stall_timeout_ns))
+    }
+    w
+}
+
+priv fn sh_rt_new(id: u64, move local: PtyShell) -> ShPtyRuntime {
+    ShPtyRuntime {
+        id,
+        pty: .Some(move local),
+        draining: false,
+        exited: false,
+        exit_code: 0i32,
+        last_pw_check_ns: 0u64,
+        tx_backoff_until_ns: 0u64,
+        snap_buf: Vec.new<u8>(),
+        snap_off: 0u64,
+        snap_pending: false,
+        snap_password_pending: .None,
+        held_out: std.bytes.Bytes.new(),
+        held_off: 0u64,
+        exit_notify_pending: false,
+    }
+}
+
+priv fn sh_rt_close(move rt: ShPtyRuntime, kill: bool) needs { pty.PtySys, std.os.Libc } {
+    let ShPtyRuntime { pty, .. } = move rt
+    if move pty is .Some(local) {
+        if kill {
+            let _ = PtyShell.kill_and_close(move local)
+        } else {
+            let _ = PtyShell.close(move local)
+        }
+    }
+}
+
+priv fn sh_find_rt_idx(rts: Vec<ShPtyRuntime>, id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < rts.len() {
+        if rts[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn sh_rt_held_len(s: ShPtyRuntime) -> u64 {
+    let n: u64 = s.held_out.len()
+    if s.held_off >= n { 0u64 } else { n - s.held_off }
+}
+
+priv fn sh_rt_held_clear(mut s: ShPtyRuntime) {
+    if s.held_out.len() > 65_536u64 {
+        s.held_out = std.bytes.Bytes.new()
+    } else {
+        s.held_out.clear()
+    }
+    s.held_off = 0u64
+}
+
+priv fn sh_rt_held_push(mut s: ShPtyRuntime, data: [u8]) {
+    if data.len() == 0u64 {
+        return
+    }
+    if s.held_off >= s.held_out.len() {
+        s.held_out.clear()
+        s.held_off = 0u64
+    }
+    s.held_out.push_bytes(data)
+}
+
+priv fn sh_rt_held_consume(mut s: ShPtyRuntime, n: u64) {
+    s.held_off += n
+    let total: u64 = s.held_out.len()
+    if s.held_off >= total {
+        sh_rt_held_clear(mut s)
+        return
+    }
+    let rem: u64 = total - s.held_off
+    if s.held_off >= rem && s.held_off >= 16_384u64 {
+        s.held_out.copy_within(0u64, s.held_off, rem)
+        s.held_out.truncate(rem)
+        s.held_off = 0u64
+    }
+}
+
+priv fn sh_rt_clear_delivery(mut s: ShPtyRuntime) {
+    s.snap_buf = Vec.new<u8>()
+    s.snap_off = 0u64
+    s.snap_pending = false
+    s.snap_password_pending = .None
+    sh_rt_held_clear(mut s)
+    s.exit_notify_pending = false
 }
 
 priv fn sh_new_host(cfg: ShConfig, env: ShEnv, now_ns: u64) -> ShHost {
@@ -260,7 +540,7 @@ priv fn sh_new_host(cfg: ShConfig, env: ShEnv, now_ns: u64) -> ShHost {
         },
         store: ss_store_new(cfg.scrollback_lines),
         clients: Vec.new<ShClient>(),
-        sessions: Vec.new<ShSession>(),
+        sessions: Vec.new<ShPtyRuntime>(),
         next_client_id: 1u64,
         fast_until_ns: 0u64,
         idle_since_ns: .Some(now_ns),
@@ -273,190 +553,26 @@ priv fn sh_new_host(cfg: ShConfig, env: ShEnv, now_ns: u64) -> ShHost {
 priv fn sh_find_client_idx(clients: Vec<ShClient>, client_id: u64) -> Option<u64> {
     let i: u64 = 0u64
     while i < clients.len() {
-        if clients[i].id == client_id {
+        if clients[i].pipe.id == client_id {
             return .Some(i)
         }
         i += 1u64
     }
     .None
-}
-
-priv fn sh_find_session_idx(sessions: Vec<ShSession>, session_id: u64) -> Option<u64> {
-    let i: u64 = 0u64
-    while i < sessions.len() {
-        if sessions[i].id == session_id {
-            return .Some(i)
-        }
-        i += 1u64
-    }
-    .None
-}
-
-priv fn sh_held_len(s: ShSession) -> u64 {
-    let n: u64 = s.held_out.len()
-    if s.held_off >= n { 0u64 } else { n - s.held_off }
-}
-
-priv fn sh_held_clear(mut s: ShSession) {
-    if s.held_out.len() > 65_536u64 {
-        s.held_out = std.bytes.Bytes.new()
-    } else {
-        s.held_out.clear()
-    }
-    s.held_off = 0u64
-}
-
-priv fn sh_held_push(mut s: ShSession, data: [u8]) {
-    if data.len() == 0u64 {
-        return
-    }
-    if s.held_off >= s.held_out.len() {
-        s.held_out.clear()
-        s.held_off = 0u64
-    }
-    s.held_out.push_bytes(data)
-}
-
-priv fn sh_held_consume(mut s: ShSession, n: u64) {
-    s.held_off += n
-    let total: u64 = s.held_out.len()
-    if s.held_off >= total {
-        sh_held_clear(mut s)
-        return
-    }
-    let rem: u64 = total - s.held_off
-    if s.held_off >= rem && s.held_off >= 16_384u64 {
-        s.held_out.copy_within(0u64, s.held_off, rem)
-        s.held_out.truncate(rem)
-        s.held_off = 0u64
-    }
-}
-
-priv fn sh_clear_session_delivery(mut s: ShSession) {
-    s.snap_buf = Vec.new<u8>()
-    s.snap_off = 0u64
-    s.snap_pending = false
-    s.snap_password_pending = .None
-    sh_held_clear(mut s)
-    s.exit_notify_pending = false
-}
-
-priv fn sh_client_control_len(c: ShClient) -> u64 {
-    if c.pending_control_head >= c.pending_control.len() {
-        0u64
-    } else {
-        c.pending_control.len() - c.pending_control_head
-    }
-}
-
-priv fn sh_client_push_control(mut c: ShClient, move frame: Vec<u8>) {
-    if sh_client_control_len(c) >= SH_MAX_PENDING_CONTROL {
-        c.dead = true
-        return
-    }
-    c.pending_control.push(move frame)
-}
-
-/// Queues `data`, returning `false` when the queue is full. A failed write only sets `write_failed`:
-/// requests the client sent before leaving are still read before it is dropped.
-priv fn sh_client_write_raw(mut c: ShClient, data: [u8]) -> Result<bool, ()> needs { pipe.Sys } {
-    if c.dead || c.write_failed {
-        return .Err(())
-    }
-    let before: u64 = c.conn.pending_len()
-    let wr: Result<pipe.WriteStatus, pipe.Error> = try {
-        .Ok(c.conn.write(data)?)
-    } catch {
-        err => .Err(err),
-    }
-    match wr {
-        .Ok(.Accepted) => {
-            let after: u64 = c.conn.pending_len()
-            if after < before + data.len() {
-                c.made_progress = true
-            }
-            .Ok(true)
-        },
-        .Ok(.QueueFull) => {
-            let after: u64 = c.conn.pending_len()
-            if after < before {
-                c.made_progress = true
-            }
-            .Ok(false)
-        },
-        .Err(_) => {
-            c.write_failed = true
-            .Err(())
-        },
-    }
-}
-
-priv fn sh_client_flush_conn(mut c: ShClient) needs { pipe.Sys } {
-    if c.dead || c.write_failed {
-        return
-    }
-    let before: u64 = c.conn.pending_len()
-    let ok: bool = try {
-        c.conn.flush()?
-        true
-    } catch {
-        _ => false,
-    }
-    if !ok {
-        c.write_failed = true
-        return
-    }
-    if c.conn.pending_len() < before {
-        c.made_progress = true
-    }
-}
-
-priv fn sh_client_flush_control(mut c: ShClient) needs { pipe.Sys } {
-    while !c.dead && c.pending_control_head < c.pending_control.len() {
-        let idx: u64 = c.pending_control_head
-        match sh_client_write_raw(mut c, c.pending_control[idx].view_of()) {
-            .Ok(true) => {
-                c.pending_control[idx] = Vec.new<u8>()
-                c.pending_control_head += 1u64
-            },
-            .Ok(false) => { break },
-            .Err(_) => { break },
-        }
-    }
-    if c.pending_control_head >= c.pending_control.len() {
-        c.pending_control.clear()
-        c.pending_control_head = 0u64
-    } else if c.pending_control_head >= 16u64 && c.pending_control_head * 2u64 >= c.pending_control.len() {
-        c.pending_control.drop_front(c.pending_control_head)
-        c.pending_control_head = 0u64
-    }
 }
 
 /// Encodes and sends a control or reply message to `clients[client_idx]`, queuing it in
 /// `pending_control` if the pipe's write queue is temporarily full so replies and `Detached`
 /// notifications are never dropped.
 priv fn sh_send_control_to_idx(mut host: ShHost, client_idx: u64, msg: SpHostMsg) needs { pipe.Sys } {
-    if client_idx >= host.clients.len() || host.clients[client_idx].dead || host.clients[client_idx].write_failed {
+    if client_idx >= host.clients.len() || host.clients[client_idx].pipe.dead || host.clients[client_idx].pipe.write_failed {
         return
     }
     host.frame_scratch.clear()
     if sp_encode_host(msg, mut host.frame_scratch) is .Err(_) {
         return
     }
-    sh_client_flush_control(mut host.clients[client_idx])
-    if host.clients[client_idx].dead || host.clients[client_idx].write_failed {
-        return
-    }
-    if sh_client_control_len(host.clients[client_idx]) == 0u64 {
-        match sh_client_write_raw(mut host.clients[client_idx], host.frame_scratch.view_of()) {
-            .Ok(true) => { return },
-            .Err(_) => { return },
-            .Ok(false) => {},
-        }
-    }
-    let copy: std.bytes.Bytes = std.bytes.Bytes.with_capacity(host.frame_scratch.len())
-    copy.push_bytes(host.frame_scratch.view_of())
-    sh_client_push_control(mut host.clients[client_idx], copy.into_vec())
+    sh_conn_pipe_send_frame(mut host.clients[client_idx].pipe, host.frame_scratch.view_of())
 }
 
 priv fn sh_send_control_to_id(mut host: ShHost, client_id: u64, msg: SpHostMsg) needs { pipe.Sys } {
@@ -470,8 +586,8 @@ priv fn sh_detach_client_sessions(mut host: ShHost, client_id: u64) {
     let detached: Vec<u64> = ss_disconnect_client(mut host.store, client_id)
     let i: u64 = 0u64
     while i < detached.len() {
-        if sh_find_session_idx(host.sessions, detached[i]) is .Some(sidx) {
-            sh_clear_session_delivery(mut host.sessions[sidx])
+        if sh_find_rt_idx(host.sessions, detached[i]) is .Some(sidx) {
+            sh_rt_clear_delivery(mut host.sessions[sidx])
         }
         i += 1u64
     }
@@ -483,17 +599,17 @@ priv fn sh_begin_client_close(mut host: ShHost, client_idx: u64, msg: SpHostMsg,
     if client_idx >= host.clients.len() {
         return
     }
-    let cid: u64 = host.clients[client_idx].id
+    let cid: u64 = host.clients[client_idx].pipe.id
     sh_detach_client_sessions(mut host, cid)
     sh_send_control_to_idx(mut host, client_idx, msg)
-    host.clients[client_idx].closing = true
-    host.clients[client_idx].close_deadline_ns = now_ns.saturating_add(SH_CLOSE_FLUSH_TIMEOUT_NS)
-    sh_client_flush_conn(mut host.clients[client_idx])
+    host.clients[client_idx].pipe.closing = true
+    host.clients[client_idx].pipe.close_deadline_ns = now_ns.saturating_add(SH_CLOSE_FLUSH_TIMEOUT_NS)
+    sh_conn_pipe_flush_conn(mut host.clients[client_idx].pipe)
 }
 
 priv fn sh_close_client(move c: ShClient) needs { pipe.Sys } {
-    let ShClient { conn, .. } = move c
-    pipe.Conn.close(move conn)
+    let ShClient { pipe: p, .. } = move c
+    sh_conn_pipe_close(move p)
 }
 
 priv fn sh_put_pty(mut slot: Option<PtyShell>, move local: PtyShell) needs { pty.PtySys, std.os.Libc } {
@@ -505,14 +621,7 @@ priv fn sh_put_pty(mut slot: Option<PtyShell>, move local: PtyShell) needs { pty
 
 priv fn sh_remove_session_at(mut host: ShHost, sidx: u64, kill: bool) needs { pty.PtySys, std.os.Libc } {
     if host.sessions.try_remove(sidx) is .Some(removed) {
-        let ShSession { pty, .. } = move removed
-        if move pty is .Some(local) {
-            if kill {
-                let _ = PtyShell.kill_and_close(move local)
-            } else {
-                let _ = PtyShell.close(move local)
-            }
-        }
+        sh_rt_close(move removed, kill)
     }
 }
 
@@ -521,13 +630,8 @@ priv fn sh_remove_session_at(mut host: ShHost, sidx: u64, kill: bool) needs { pt
 priv fn sh_sweep_dead_clients(mut host: ShHost, now_ns: u64) needs { pipe.Sys } {
     let i: u64 = 0u64
     while i < host.clients.len() {
-        let should_drop: bool = host.clients[i].dead
-            || (host.clients[i].closing
-                && (host.clients[i].write_failed
-                    || (host.clients[i].conn.pending_len() == 0u64 && sh_client_control_len(host.clients[i]) == 0u64)
-                    || now_ns >= host.clients[i].close_deadline_ns))
-        if should_drop {
-            let cid: u64 = host.clients[i].id
+        if sh_conn_pipe_should_drop(host.clients[i].pipe, now_ns) {
+            let cid: u64 = host.clients[i].pipe.id
             sh_detach_client_sessions(mut host, cid)
             if host.clients.try_remove(i) is .Some(removed) {
                 sh_close_client(move removed)
@@ -539,8 +643,10 @@ priv fn sh_sweep_dead_clients(mut host: ShHost, now_ns: u64) needs { pipe.Sys } 
 }
 
 priv fn sh_client_has_pending_outbound(host: ShHost, client_idx: u64) -> bool {
-    let cid: u64 = host.clients[client_idx].id
-    if host.clients[client_idx].conn.pending_len() > 0u64 || sh_client_control_len(host.clients[client_idx]) > 0u64 {
+    let cid: u64 = host.clients[client_idx].pipe.id
+    if host.clients[client_idx].pipe.conn.pending_len() > 0u64
+        || sh_conn_pipe_control_len(host.clients[client_idx].pipe) > 0u64
+    {
         return true
     }
     let i: u64 = 0u64
@@ -548,7 +654,7 @@ priv fn sh_client_has_pending_outbound(host: ShHost, client_idx: u64) -> bool {
         let sid: u64 = host.sessions[i].id
         if ss_attached_client(host.store, sid) == .Some(cid) {
             if host.sessions[i].snap_pending
-                || sh_held_len(host.sessions[i]) > 0u64
+                || sh_rt_held_len(host.sessions[i]) > 0u64
                 || host.sessions[i].exit_notify_pending
             {
                 return true
@@ -563,7 +669,7 @@ priv fn sh_client_has_pending_outbound(host: ShHost, client_idx: u64) -> bool {
 // PTY I/O helpers (non-blocking bounded input, spawn, exit reaping)
 // ---------------------------------------------------------------------------
 
-priv fn sh_try_flush_pty_tx(mut s: ShSession, now_ns: u64) needs { pty.PtySys, std.os.Libc } {
+priv fn sh_rt_try_flush_pty_tx(mut s: ShPtyRuntime, now_ns: u64) needs { pty.PtySys, std.os.Libc } {
     let pty_opt: Option<PtyShell> = std.mem.replace(mut s.pty, .None)
     let .Some(local) = move pty_opt else { return }
     if local.has_pending_tx() {
@@ -587,22 +693,123 @@ priv fn sh_try_flush_pty_tx(mut s: ShSession, now_ns: u64) needs { pty.PtySys, s
     sh_put_pty(mut s.pty, move local)
 }
 
-/// Queues input for a shell. The shell's own queue holds 4 MiB; a message that does not fit is dropped whole.
-priv fn sh_enqueue_pty_input(mut s: ShSession, data: [u8], now_ns: u64) needs { pty.PtySys, std.os.Libc } {
-    if data.len() == 0u64 || s.draining || s.exited {
-        return
+/// Queues input for a shell atomically. Returns `false` if the shell is not running or `data`
+/// does not fit inside the 4 MiB per-shell TX queue cap.
+priv fn sh_rt_enqueue_pty_input(mut s: ShPtyRuntime, data: [u8], now_ns: u64) -> bool needs { pty.PtySys, std.os.Libc } {
+    if s.draining || s.exited {
+        return false
+    }
+    if data.len() == 0u64 {
+        return true
     }
     let pty_opt: Option<PtyShell> = std.mem.replace(mut s.pty, .None)
-    let .Some(local) = move pty_opt else { return }
-    let _ = try {
+    let .Some(local) = move pty_opt else { return false }
+    let accepted: bool = try {
         local.enqueue_write(data)?
         true
     } catch {
         _ => false,
     }
     sh_put_pty(mut s.pty, move local)
-    if now_ns >= s.tx_backoff_until_ns {
-        sh_try_flush_pty_tx(mut s, now_ns)
+    if accepted && now_ns >= s.tx_backoff_until_ns {
+        sh_rt_try_flush_pty_tx(mut s, now_ns)
+    }
+    accepted
+}
+
+priv fn sh_rt_resize_pty(mut s: ShPtyRuntime, size: SpTermSize) needs { pty.PtySys, std.os.Libc } {
+    let pty_opt: Option<PtyShell> = std.mem.replace(mut s.pty, .None)
+    if move pty_opt is .Some(local) {
+        if !s.draining {
+            let grid: vt.GridSize = vt.GridSize.new(size.rows.to_u64(), size.cols.to_u64())
+            let _ = try {
+                local.resize(grid, sh_pixel_size(size))?
+                true
+            } catch {
+                _ => false,
+            }
+        }
+        sh_put_pty(mut s.pty, move local)
+    }
+}
+
+/// Polls bounded output bytes from `s.pty` into `out_buf` and periodically samples POSIX line mode.
+/// Returns `(read_bytes, hit_eof, password_mode_sample)`.
+priv fn sh_rt_poll_pty_read(
+    mut s: ShPtyRuntime,
+    attached: bool,
+    now_ns: u64,
+    mut out_buf: std.bytes.Bytes,
+) -> (u64, bool, Option<bool>) needs { pty.PtySys, std.os.Libc } {
+    let pty_opt: Option<PtyShell> = std.mem.replace(mut s.pty, .None)
+    let .Some(local) = move pty_opt else { return (0u64, false, .None) }
+
+    let reads: u64 = 0u64
+    let read_bytes: u64 = 0u64
+    let hit_eof: bool = false
+    out_buf.clear()
+    while reads < SH_MAX_SHELL_READS_PER_TICK && out_buf.len() < SH_MAX_SHELL_READ_PER_TICK {
+        let status: PollRead = try {
+            local.poll_read(mut out_buf)?
+        } catch {
+            _ => PollRead.Eof,
+        }
+        match status {
+            .Ready(n) => {
+                reads += 1u64
+                read_bytes += n
+                // Keep batches bounded to one Output frame (64 KiB) when attached so a single read
+                // never overflows a near-full client queue unexpectedly.
+                if attached && out_buf.len() >= SH_OUTPUT_PIECE {
+                    break
+                }
+            },
+            .Pending => { break },
+            .Eof => {
+                hit_eof = true
+                local.clear_tx()
+                break
+            },
+        }
+    }
+
+    // Check POSIX password-hiding mode periodically (Windows ConPTY always reports Unknown).
+    let pw_sample: Option<bool> = .None
+    if !hit_eof && std.os.target_os() < 2u8 {
+        let last_pw_ns: u64 = s.last_pw_check_ns
+        if last_pw_ns == 0u64 || now_ns < last_pw_ns || (now_ns - last_pw_ns) >= SH_LINE_MODE_CHECK_NS {
+            s.last_pw_check_ns = now_ns
+            pw_sample = .Some(local.line_mode().is_password_prompt())
+        }
+    }
+
+    sh_put_pty(mut s.pty, move local)
+    if hit_eof {
+        s.draining = true
+    }
+    (read_bytes, hit_eof, pw_sample)
+}
+
+/// Reaps a draining shell process if it has exited, returning its wire `i32` exit code.
+priv fn sh_rt_try_reap_exit(mut s: ShPtyRuntime) -> Option<i32> needs { pty.PtySys, std.os.Libc } {
+    if !s.draining {
+        return .None
+    }
+    let pty_opt: Option<PtyShell> = std.mem.replace(mut s.pty, .None)
+    let .Some(local) = move pty_opt else { return .None }
+    match local.try_wait() {
+        .Some(exit_status) => {
+            let _ = PtyShell.close(move local)
+            let code: i32 = sh_exit_status_to_i32(exit_status)
+            s.draining = false
+            s.exited = true
+            s.exit_code = code
+            .Some(code)
+        },
+        .None => {
+            sh_put_pty(mut s.pty, move local)
+            .None
+        },
     }
 }
 
@@ -618,11 +825,13 @@ priv fn sh_stage_shell_env(
     shell: str,
     integration_root: Option<str>,
     is_win: bool,
+    force_term_program: Option<str>,
 ) -> (Vec<(str, str)>, ShellHook) needs { std.sys.Fs, std.sys.Process } {
-    let env: Vec<(str, str)> = [
-        ("TERM_PROGRAM", "Bloodterm"),
-        ("TERM_PROGRAM_VERSION", VERSION_TRIPLE),
-    ]
+    let env: Vec<(str, str)> = Vec.new<(str, str)>()
+    if force_term_program is .Some(tp) {
+        env.push(("TERM_PROGRAM", tp.clone()))
+        env.push(("TERM_PROGRAM_VERSION", VERSION_TRIPLE))
+    }
     if !is_win {
         return (move env, .None)
     }
@@ -636,6 +845,121 @@ priv fn sh_stage_shell_env(
         return (move env, .PowerShellHook)
     }
     (move env, .None)
+}
+
+/// Builds the final spawn environment list for a shell: applies `req_env` (optionally stripping
+/// `BMUX_*` and `BLOODTERM_PS_HOOK`), then `staged_env`, then `extra_host_env`.
+priv fn sh_compose_spawn_env(
+    req_env: [SpEnvVar],
+    staged_env: [(str, str)],
+    extra_host_env: [(str, str)],
+    filter_bmux_env: bool,
+) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity<(str, str)>(req_env.len() + staged_env.len() + extra_host_env.len())
+    let ei: u64 = 0u64
+    while ei < req_env.len() {
+        let k: str = req_env[ei].key
+        let drop: bool = filter_bmux_env
+            && (sh_is_bmux_env_key(k) || std.text.eq_ignore_ascii_case(k, "BLOODTERM_PS_HOOK"))
+        if !drop {
+            out.push((k.clone(), req_env[ei].value.clone()))
+        }
+        ei += 1u64
+    }
+    let si: u64 = 0u64
+    while si < staged_env.len() {
+        out.push((staged_env[si].0.clone(), staged_env[si].1.clone()))
+        si += 1u64
+    }
+    let hi: u64 = 0u64
+    while hi < extra_host_env.len() {
+        out.push((extra_host_env[hi].0.clone(), extra_host_env[hi].1.clone()))
+        hi += 1u64
+    }
+    out
+}
+
+/// Spawns a local `PtyShell` using shared shell-integration, `cmd.exe /d /s /c`, and environment
+/// staging rules. Used by both v1 (`force_term_program = .Some("Bloodterm")`) and v2
+/// (`force_term_program = .None`, `filter_bmux_env = true`, `BMUX_*` in `extra_host_env`).
+priv fn sh_spawn_pty_shell(
+    program: str,
+    req_args: [str],
+    folder: str,
+    req_env: [SpEnvVar],
+    size: SpTermSize,
+    env: ShEnv,
+    force_term_program: Option<str>,
+    filter_bmux_env: bool,
+    extra_host_env: [(str, str)],
+) -> Result<PtyShell, std.sys.IoError> needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process } {
+    let is_win: bool = std.os.target() is .Windows
+    let prog: str = ""
+    let args: Vec<str> = Vec.new<str>()
+    let staged_env: Vec<(str, str)> = Vec.new<(str, str)>()
+    let raw_win_args: Option<str> = .None
+
+    if sh_should_use_shell_integration(program, req_args.len()) {
+        let shell: str = if program.is_empty() {
+            env.default_shell.clone()
+        } else {
+            program.clone()
+        }
+        let shell_cmd: std.sys.Command = local_shell_command(shell, "", is_win)
+        let (s_env, hook) = sh_stage_shell_env(shell, env.integration_root, is_win, force_term_program)
+        apply_shell_integration_args(mut shell_cmd, shell, "", is_win, false, hook)
+        prog = shell_cmd.program.clone()
+        args = move shell_cmd.args
+        raw_win_args = shell_cmd.raw_win_args.clone()
+        staged_env = move s_env
+    } else {
+        prog = program.clone()
+        let base: str = shell_basename(prog)
+        let is_win_cmd_exec: bool = is_win
+            && (std.text.eq_ignore_ascii_case(base, "cmd")
+                || std.text.eq_ignore_ascii_case(base, "cmd.exe"))
+            && req_args.len() == 4u64
+            && std.text.eq_ignore_ascii_case(req_args[0u64], "/d")
+            && std.text.eq_ignore_ascii_case(req_args[1u64], "/s")
+            && std.text.eq_ignore_ascii_case(req_args[2u64], "/c")
+        if is_win_cmd_exec {
+            let cmd_obj: std.sys.Command = std.sys.Command.win_shell(prog, req_args[3u64])
+            args = move cmd_obj.args
+            raw_win_args = cmd_obj.raw_win_args.clone()
+        } else {
+            let ai: u64 = 0u64
+            while ai < req_args.len() {
+                args.push(req_args[ai].clone())
+                ai += 1u64
+            }
+        }
+        if force_term_program is .Some(tp) {
+            staged_env = [
+                ("TERM_PROGRAM", tp.clone()),
+                ("TERM_PROGRAM_VERSION", VERSION_TRIPLE),
+            ]
+        }
+    }
+
+    let final_env: Vec<(str, str)> = sh_compose_spawn_env(
+        req_env,
+        staged_env.view_of(),
+        extra_host_env,
+        filter_bmux_env,
+    )
+    let grid_sz: vt.GridSize = vt.GridSize.new(size.rows.to_u64(), size.cols.to_u64())
+    try {
+        .Ok(PtyShell.spawn_with_env(
+            prog,
+            args.view_of(),
+            folder,
+            grid_sz,
+            final_env.view_of(),
+            raw_win_args,
+        )?)
+    } catch {
+        err => .Err(err),
+    }
 }
 
 /// Spawns a local shell process for `req`, staging shell integration (including PowerShell folder
@@ -663,79 +987,18 @@ priv fn sh_spawn_session(
         return
     }
 
-    let is_win: bool = std.os.target() is .Windows
-    let prog: str = ""
-    let args: Vec<str> = Vec.new<str>()
-    let staged_env: Vec<(str, str)> = Vec.new<(str, str)>()
-    let raw_win_args: Option<str> = .None
-
-    if sh_should_use_shell_integration(req.program, req.args.len()) {
-        let shell: str = if req.program.is_empty() {
-            host.env.default_shell.clone()
-        } else {
-            req.program.clone()
-        }
-        let shell_cmd: std.sys.Command = local_shell_command(shell, "", is_win)
-        let (s_env, hook) = sh_stage_shell_env(shell, host.env.integration_root, is_win)
-        apply_shell_integration_args(mut shell_cmd, shell, "", is_win, false, hook)
-        prog = shell_cmd.program.clone()
-        args = move shell_cmd.args
-        raw_win_args = shell_cmd.raw_win_args.clone()
-        staged_env = move s_env
-    } else {
-        prog = req.program.clone()
-        let base: str = shell_basename(prog)
-        let is_win_cmd_exec: bool = is_win
-            && (std.text.eq_ignore_ascii_case(base, "cmd")
-                || std.text.eq_ignore_ascii_case(base, "cmd.exe"))
-            && req.args.len() == 4u64
-            && std.text.eq_ignore_ascii_case(req.args[0u64], "/d")
-            && std.text.eq_ignore_ascii_case(req.args[1u64], "/s")
-            && std.text.eq_ignore_ascii_case(req.args[2u64], "/c")
-        if is_win_cmd_exec {
-            let cmd_obj: std.sys.Command = std.sys.Command.win_shell(prog, req.args[3u64])
-            args = move cmd_obj.args
-            raw_win_args = cmd_obj.raw_win_args.clone()
-        } else {
-            let ai: u64 = 0u64
-            while ai < req.args.len() {
-                args.push(req.args[ai].clone())
-                ai += 1u64
-            }
-        }
-        staged_env = [
-            ("TERM_PROGRAM", "Bloodterm"),
-            ("TERM_PROGRAM_VERSION", VERSION_TRIPLE),
-        ]
-    }
-
-    // Apply the window's environment before host-staged integration variables so fresh window
-    // variables win over the host's copy without clobbering BLOODTERM_PS_HOOK or TERM_PROGRAM.
-    let extra_env: Vec<(str, str)> = Vec.with_capacity<(str, str)>(req.env.len() + staged_env.len())
-    let ei: u64 = 0u64
-    while ei < req.env.len() {
-        extra_env.push((req.env[ei].key.clone(), req.env[ei].value.clone()))
-        ei += 1u64
-    }
-    let si: u64 = 0u64
-    while si < staged_env.len() {
-        extra_env.push((staged_env[si].0.clone(), staged_env[si].1.clone()))
-        si += 1u64
-    }
-
-    let grid_sz: vt.GridSize = vt.GridSize.new(req.size.rows.to_u64(), req.size.cols.to_u64())
-    let spawned: Result<PtyShell, std.sys.IoError> = try {
-        .Ok(PtyShell.spawn_with_env(
-            prog,
-            args.view_of(),
-            req.folder,
-            grid_sz,
-            extra_env.view_of(),
-            raw_win_args,
-        )?)
-    } catch {
-        err => .Err(err),
-    }
+    let empty_extra: [(str, str); 0] = []
+    let spawned: Result<PtyShell, std.sys.IoError> = sh_spawn_pty_shell(
+        req.program,
+        req.args.view_of(),
+        req.folder,
+        req.env.view_of(),
+        req.size,
+        host.env,
+        .Some("Bloodterm"),
+        false,
+        empty_extra[0u64..0u64],
+    )
 
     let local: PtyShell = match move spawned {
         .Ok(l) => move l,
@@ -763,22 +1026,7 @@ priv fn sh_spawn_session(
         },
     }
 
-    host.sessions.push(ShSession {
-        id: sid,
-        pty: .Some(move local),
-        draining: false,
-        exited: false,
-        exit_code: 0i32,
-        last_pw_check_ns: 0u64,
-        tx_backoff_until_ns: 0u64,
-        snap_buf: Vec.new<u8>(),
-        snap_off: 0u64,
-        snap_pending: false,
-        snap_password_pending: .None,
-        held_out: std.bytes.Bytes.new(),
-        held_off: 0u64,
-        exit_notify_pending: false,
-    })
+    host.sessions.push(sh_rt_new(sid, move local))
     host.fast_until_ns = now_ns.saturating_add(SH_FAST_WINDOW_NS)
     sh_send_control_to_idx(mut host, client_idx, .Spawned { request_id: req.request_id, session_id: sid })
 }
@@ -795,29 +1043,29 @@ priv fn sh_flush_session_to_client(mut host: ShHost, sess_idx: u64) -> bool need
     }
     let sid: u64 = host.sessions[sess_idx].id
     let .Some(cid) = ss_attached_client(host.store, sid) else {
-        sh_clear_session_delivery(mut host.sessions[sess_idx])
+        sh_rt_clear_delivery(mut host.sessions[sess_idx])
         return false
     }
     let .Some(cidx) = sh_find_client_idx(host.clients, cid) else {
-        sh_clear_session_delivery(mut host.sessions[sess_idx])
+        sh_rt_clear_delivery(mut host.sessions[sess_idx])
         return false
     }
-    if host.clients[cidx].dead || host.clients[cidx].closing {
+    if host.clients[cidx].pipe.dead || host.clients[cidx].pipe.closing {
         return false
     }
 
-    sh_client_flush_control(mut host.clients[cidx])
-    if host.clients[cidx].dead || sh_client_control_len(host.clients[cidx]) > 0u64 {
+    sh_conn_pipe_flush_control(mut host.clients[cidx].pipe)
+    if host.clients[cidx].pipe.dead || sh_conn_pipe_control_len(host.clients[cidx].pipe) > 0u64 {
         return false
     }
 
     let sent_any: bool = false
-    let client_cap: u64 = host.clients[cidx].conn.write_cap()
+    let client_cap: u64 = host.clients[cidx].pipe.conn.write_cap()
     let snap_piece_cap: u64 = sh_snapshot_piece_for_cap(client_cap)
     let out_piece_cap: u64 = sh_output_piece_for_cap(client_cap)
 
     // 1. Stream Snapshot in bounded pieces as the client's pipe write queue drains.
-    while host.sessions[sess_idx].snap_pending && !host.clients[cidx].dead {
+    while host.sessions[sess_idx].snap_pending && !host.clients[cidx].pipe.dead {
         let total: u64 = host.sessions[sess_idx].snap_buf.len()
         let off: u64 = host.sessions[sess_idx].snap_off
         let (take, more): (u64, bool) = sh_next_snapshot_slice(total, off, snap_piece_cap)
@@ -828,7 +1076,7 @@ priv fn sh_flush_session_to_client(mut host: ShHost, sess_idx: u64) -> bool need
             host.sessions[sess_idx].snap_buf.view_of()[0u64..0u64]
         }
         sp_encode_snapshot_chunks_with_more(sid, piece, more, mut host.frame_scratch)
-        match sh_client_write_raw(mut host.clients[cidx], host.frame_scratch.view_of()) {
+        match sh_conn_pipe_write_raw(mut host.clients[cidx].pipe, host.frame_scratch.view_of()) {
             .Ok(true) => {
                 sent_any = true
                 host.sessions[sess_idx].snap_off = off + take
@@ -843,7 +1091,7 @@ priv fn sh_flush_session_to_client(mut host: ShHost, sess_idx: u64) -> bool need
         }
     }
 
-    if host.sessions[sess_idx].snap_pending || host.clients[cidx].dead {
+    if host.sessions[sess_idx].snap_pending || host.clients[cidx].pipe.dead {
         return sent_any
     }
 
@@ -851,7 +1099,7 @@ priv fn sh_flush_session_to_client(mut host: ShHost, sess_idx: u64) -> bool need
     if host.sessions[sess_idx].snap_password_pending is .Some(hidden) {
         host.frame_scratch.clear()
         if sp_encode_host(.Password { session_id: sid, hidden }, mut host.frame_scratch) is .Ok(_) {
-            match sh_client_write_raw(mut host.clients[cidx], host.frame_scratch.view_of()) {
+            match sh_conn_pipe_write_raw(mut host.clients[cidx].pipe, host.frame_scratch.view_of()) {
                 .Ok(true) => {
                     sent_any = true
                     host.sessions[sess_idx].snap_password_pending = .None
@@ -863,8 +1111,8 @@ priv fn sh_flush_session_to_client(mut host: ShHost, sess_idx: u64) -> bool need
     }
 
     // 3. Drain held newer shell output in exact FIFO order.
-    while sh_held_len(host.sessions[sess_idx]) > 0u64 && !host.clients[cidx].dead {
-        let avail: u64 = sh_held_len(host.sessions[sess_idx])
+    while sh_rt_held_len(host.sessions[sess_idx]) > 0u64 && !host.clients[cidx].pipe.dead {
+        let avail: u64 = sh_rt_held_len(host.sessions[sess_idx])
         let take: u64 = if avail > out_piece_cap { out_piece_cap } else { avail }
         let off: u64 = host.sessions[sess_idx].held_off
         host.frame_scratch.clear()
@@ -873,10 +1121,10 @@ priv fn sh_flush_session_to_client(mut host: ShHost, sess_idx: u64) -> bool need
             host.sessions[sess_idx].held_out.view_range(off, off + take),
             mut host.frame_scratch,
         )
-        match sh_client_write_raw(mut host.clients[cidx], host.frame_scratch.view_of()) {
+        match sh_conn_pipe_write_raw(mut host.clients[cidx].pipe, host.frame_scratch.view_of()) {
             .Ok(true) => {
                 sent_any = true
-                sh_held_consume(mut host.sessions[sess_idx], take)
+                sh_rt_held_consume(mut host.sessions[sess_idx], take)
             },
             .Ok(false) => { return sent_any },
             .Err(_) => { return sent_any },
@@ -886,13 +1134,13 @@ priv fn sh_flush_session_to_client(mut host: ShHost, sess_idx: u64) -> bool need
     // 4. Send Exited ONLY once Snapshot and all held Output have been queued.
     if host.sessions[sess_idx].exit_notify_pending
         && !host.sessions[sess_idx].snap_pending
-        && sh_held_len(host.sessions[sess_idx]) == 0u64
-        && !host.clients[cidx].dead
+        && sh_rt_held_len(host.sessions[sess_idx]) == 0u64
+        && !host.clients[cidx].pipe.dead
     {
         let code: i32 = host.sessions[sess_idx].exit_code
         host.frame_scratch.clear()
         if sp_encode_host(.Exited { session_id: sid, exit_code: code }, mut host.frame_scratch) is .Ok(_) {
-            match sh_client_write_raw(mut host.clients[cidx], host.frame_scratch.view_of()) {
+            match sh_conn_pipe_write_raw(mut host.clients[cidx].pipe, host.frame_scratch.view_of()) {
                 .Ok(true) => {
                     sent_any = true
                     host.sessions[sess_idx].exit_notify_pending = false
@@ -943,12 +1191,12 @@ priv fn sh_dispatch_client_msg(
     move msg: SpClientMsg,
     now_ns: u64,
 ) needs { pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process } {
-    if client_idx >= host.clients.len() || host.clients[client_idx].dead || host.clients[client_idx].closing {
+    if client_idx >= host.clients.len() || host.clients[client_idx].pipe.dead || host.clients[client_idx].pipe.closing {
         return
     }
-    let cid: u64 = host.clients[client_idx].id
+    let cid: u64 = host.clients[client_idx].pipe.id
 
-    if !host.clients[client_idx].authed {
+    if !host.clients[client_idx].pipe.authed {
         match move msg {
             .Hello { version } => {
                 if version != SP_PROTOCOL_VERSION {
@@ -959,7 +1207,7 @@ priv fn sh_dispatch_client_msg(
                     }, now_ns)
                     return
                 }
-                host.clients[client_idx].authed = true
+                host.clients[client_idx].pipe.authed = true
                 let lay_view: [u8] = ss_layout(host.store)
                 let lay_copy: std.bytes.Bytes = std.bytes.Bytes.with_capacity(lay_view.len())
                 lay_copy.push_bytes(lay_view)
@@ -1017,8 +1265,8 @@ priv fn sh_dispatch_client_msg(
                             reason: .TakenOver,
                         })
                     }
-                    if sh_find_session_idx(host.sessions, session_id) is .Some(sidx) {
-                        sh_clear_session_delivery(mut host.sessions[sidx])
+                    if sh_find_rt_idx(host.sessions, session_id) is .Some(sidx) {
+                        sh_rt_clear_delivery(mut host.sessions[sidx])
                         host.sessions[sidx].snap_buf = move att.snapshot
                         host.sessions[sidx].snap_off = 0u64
                         host.sessions[sidx].snap_pending = true
@@ -1047,8 +1295,8 @@ priv fn sh_dispatch_client_msg(
                 },
                 .Ok(was_attached) => {
                     if was_attached {
-                        if sh_find_session_idx(host.sessions, session_id) is .Some(sidx) {
-                            sh_clear_session_delivery(mut host.sessions[sidx])
+                        if sh_find_rt_idx(host.sessions, session_id) is .Some(sidx) {
+                            sh_rt_clear_delivery(mut host.sessions[sidx])
                         }
                     }
                 },
@@ -1059,8 +1307,8 @@ priv fn sh_dispatch_client_msg(
             if owner is .Some(other) && other != cid {
                 return
             }
-            if sh_find_session_idx(host.sessions, session_id) is .Some(sidx) {
-                sh_enqueue_pty_input(mut host.sessions[sidx], data.view_of(), now_ns)
+            if sh_find_rt_idx(host.sessions, session_id) is .Some(sidx) {
+                let _ = sh_rt_enqueue_pty_input(mut host.sessions[sidx], data.view_of(), now_ns)
                 host.fast_until_ns = now_ns.saturating_add(SH_FAST_WINDOW_NS)
             }
         },
@@ -1072,23 +1320,11 @@ priv fn sh_dispatch_client_msg(
             match ss_resize(mut host.store, session_id, size) {
                 .Err(_) => {},
                 .Ok(replies) => {
-                    if sh_find_session_idx(host.sessions, session_id) is .Some(sidx) {
-                        let pty_opt: Option<PtyShell> = std.mem.replace(mut host.sessions[sidx].pty, .None)
-                        if move pty_opt is .Some(local) {
-                            if !host.sessions[sidx].draining {
-                                let grid: vt.GridSize = vt.GridSize.new(size.rows.to_u64(), size.cols.to_u64())
-                                let _ = try {
-                                    local.resize(grid, sh_pixel_size(size))?
-                                    true
-                                } catch {
-                                    _ => false,
-                                }
-                            }
-                            sh_put_pty(mut host.sessions[sidx].pty, move local)
-                        }
+                    if sh_find_rt_idx(host.sessions, session_id) is .Some(sidx) {
+                        sh_rt_resize_pty(mut host.sessions[sidx], size)
                         let ri: u64 = 0u64
                         while ri < replies.len() {
-                            sh_enqueue_pty_input(mut host.sessions[sidx], replies[ri].view_of(), now_ns)
+                            let _ = sh_rt_enqueue_pty_input(mut host.sessions[sidx], replies[ri].view_of(), now_ns)
                             ri += 1u64
                         }
                         host.fast_until_ns = now_ns.saturating_add(SH_FAST_WINDOW_NS)
@@ -1106,7 +1342,7 @@ priv fn sh_dispatch_client_msg(
                     })
                 },
                 .Ok(prev_attached) => {
-                    if sh_find_session_idx(host.sessions, session_id) is .Some(sidx) {
+                    if sh_find_rt_idx(host.sessions, session_id) is .Some(sidx) {
                         sh_remove_session_at(mut host, sidx, true)
                     }
                     if prev_attached is .Some(prev_cid) {
@@ -1121,7 +1357,7 @@ priv fn sh_dispatch_client_msg(
         .AckExit { session_id } => {
             if ss_ack_exit(mut host.store, session_id) == .Ok(true) {
                 let _ = ss_close_session(mut host.store, session_id)
-                if sh_find_session_idx(host.sessions, session_id) is .Some(sidx) {
+                if sh_find_rt_idx(host.sessions, session_id) is .Some(sidx) {
                     sh_remove_session_at(mut host, sidx, false)
                 }
             }
@@ -1171,19 +1407,8 @@ priv fn sh_accept_clients(
         let id: u64 = host.next_client_id
         host.next_client_id += 1u64
         host.clients.push(ShClient {
-            id,
-            conn: move conn,
+            pipe: sh_conn_pipe_new(id, move conn, now_ns),
             dec: sp_decoder_new(),
-            connected_at_ns: now_ns,
-            authed: false,
-            closing: false,
-            dead: false,
-            write_failed: false,
-            close_deadline_ns: 0u64,
-            stalled_since_ns: .None,
-            made_progress: false,
-            pending_control: Vec.new<Vec<u8>>(),
-            pending_control_head: 0u64,
         })
     }
 }
@@ -1195,15 +1420,17 @@ priv fn sh_poll_clients(
     let did_work: bool = false
     let i: u64 = 0u64
     while i < host.clients.len() {
-        host.clients[i].made_progress = false
-        sh_client_flush_conn(mut host.clients[i])
-        sh_client_flush_control(mut host.clients[i])
-        if host.clients[i].dead || host.clients[i].closing {
+        host.clients[i].pipe.made_progress = false
+        sh_conn_pipe_flush_conn(mut host.clients[i].pipe)
+        sh_conn_pipe_flush_control(mut host.clients[i].pipe)
+        if host.clients[i].pipe.dead || host.clients[i].pipe.closing {
             i += 1u64
             continue
         }
-        if !host.clients[i].authed && sh_is_timed_out(host.clients[i].connected_at_ns, now_ns, host.cfg.hello_timeout_ns) {
-            host.clients[i].dead = true
+        if !host.clients[i].pipe.authed
+            && sh_is_timed_out(host.clients[i].pipe.connected_at_ns, now_ns, host.cfg.hello_timeout_ns)
+        {
+            host.clients[i].pipe.dead = true
             i += 1u64
             continue
         }
@@ -1211,10 +1438,10 @@ priv fn sh_poll_clients(
         // Read bounded bytes from this client pipe into its incremental decoder.
         let read_total: u64 = 0u64
         let gone: bool = false
-        while read_total < SH_MAX_CLIENT_READ_PER_TICK && !host.clients[i].dead {
+        while read_total < SH_MAX_CLIENT_READ_PER_TICK && !host.clients[i].pipe.dead {
             host.rx_scratch.clear()
             let r: Result<pipe.ReadStatus, pipe.Error> = try {
-                .Ok(host.clients[i].conn.read(mut host.rx_scratch)?)
+                .Ok(host.clients[i].pipe.conn.read(mut host.rx_scratch)?)
             } catch {
                 err => .Err(err),
             }
@@ -1225,7 +1452,7 @@ priv fn sh_poll_clients(
                     sp_decoder_push(mut host.clients[i].dec, host.rx_scratch.view_of())
                 },
                 .Ok(.Empty) => {
-                    gone = host.clients[i].write_failed
+                    gone = host.clients[i].pipe.write_failed
                     break
                 },
                 .Ok(.Closed) | .Err(_) => {
@@ -1236,10 +1463,10 @@ priv fn sh_poll_clients(
         }
 
         // Decode and dispatch complete messages; any protocol error disconnects only this client.
-        let cid: u64 = host.clients[i].id
+        let cid: u64 = host.clients[i].pipe.id
         loop {
             let .Some(cur_idx) = sh_find_client_idx(host.clients, cid) else { break }
-            if host.clients[cur_idx].dead || host.clients[cur_idx].closing {
+            if host.clients[cur_idx].pipe.dead || host.clients[cur_idx].pipe.closing {
                 break
             }
             match sp_decoder_next_client(mut host.clients[cur_idx].dec) {
@@ -1249,7 +1476,7 @@ priv fn sh_poll_clients(
                 },
                 .Ok(.None) => { break },
                 .Err(_) => {
-                    host.clients[cur_idx].dead = true
+                    host.clients[cur_idx].pipe.dead = true
                     break
                 },
             }
@@ -1257,7 +1484,7 @@ priv fn sh_poll_clients(
         // Dropped only now, so a close or exit acknowledgement sent right before leaving still counts.
         if gone {
             if sh_find_client_idx(host.clients, cid) is .Some(gone_idx) {
-                host.clients[gone_idx].dead = true
+                host.clients[gone_idx].pipe.dead = true
             }
         }
         i += 1u64
@@ -1270,7 +1497,7 @@ priv fn sh_poll_one_shell_read(mut host: ShHost, sidx: u64, now_ns: u64) -> bool
     let owner: Option<u64> = ss_attached_client(host.store, sid)
     let (attached, client_pending, client_cap): (bool, u64, u64) = match owner {
         .Some(cid) => match sh_find_client_idx(host.clients, cid) {
-            .Some(cidx) => (true, host.clients[cidx].conn.pending_len(), host.clients[cidx].conn.write_cap()),
+            .Some(cidx) => (true, host.clients[cidx].pipe.conn.pending_len(), host.clients[cidx].pipe.conn.write_cap()),
             .None => (false, 0u64, host.cfg.client_write_cap),
         },
         .None => (false, 0u64, host.cfg.client_write_cap),
@@ -1279,7 +1506,7 @@ priv fn sh_poll_one_shell_read(mut host: ShHost, sidx: u64, now_ns: u64) -> bool
     if !sh_can_read_shell(
         attached,
         host.sessions[sidx].snap_pending,
-        sh_held_len(host.sessions[sidx]),
+        sh_rt_held_len(host.sessions[sidx]),
         host.cfg.held_output_cap,
         client_pending,
         client_cap,
@@ -1287,54 +1514,18 @@ priv fn sh_poll_one_shell_read(mut host: ShHost, sidx: u64, now_ns: u64) -> bool
         return false
     }
 
-    let pty_opt: Option<PtyShell> = std.mem.replace(mut host.sessions[sidx].pty, .None)
-    let .Some(local) = move pty_opt else { return false }
+    let (read_bytes, hit_eof, pw_sample): (u64, bool, Option<bool>) = sh_rt_poll_pty_read(
+        mut host.sessions[sidx],
+        attached,
+        now_ns,
+        mut host.pty_rx_scratch,
+    )
 
-    let reads: u64 = 0u64
-    let read_bytes: u64 = 0u64
-    let hit_eof: bool = false
-    host.pty_rx_scratch.clear()
-    while reads < SH_MAX_SHELL_READS_PER_TICK && host.pty_rx_scratch.len() < SH_MAX_SHELL_READ_PER_TICK {
-        let status: PollRead = try {
-            local.poll_read(mut host.pty_rx_scratch)?
-        } catch {
-            _ => PollRead.Eof,
-        }
-        match status {
-            .Ready(n) => {
-                reads += 1u64
-                read_bytes += n
-                // Keep batches bounded to one Output frame (64 KiB) when attached so a single read
-                // never overflows a near-full client queue unexpectedly.
-                if attached && host.pty_rx_scratch.len() >= SH_OUTPUT_PIECE {
-                    break
-                }
-            },
-            .Pending => { break },
-            .Eof => {
-                hit_eof = true
-                local.clear_tx()
-                break
-            },
-        }
-    }
-
-    // Check POSIX password-hiding mode periodically (Windows ConPTY always reports Unknown).
     let pw_changed_client: Option<(u64, bool)> = .None
-    if !hit_eof && std.os.target_os() < 2u8 {
-        let last_pw_ns: u64 = host.sessions[sidx].last_pw_check_ns
-        if last_pw_ns == 0u64 || now_ns < last_pw_ns || (now_ns - last_pw_ns) >= SH_LINE_MODE_CHECK_NS {
-            host.sessions[sidx].last_pw_check_ns = now_ns
-            let pw: bool = local.line_mode().is_password_prompt()
-            if ss_set_password_hidden(mut host.store, sid, pw) is .Ok(.Some(pw_cid)) {
-                pw_changed_client = .Some((pw_cid, pw))
-            }
+    if pw_sample is .Some(pw) {
+        if ss_set_password_hidden(mut host.store, sid, pw) is .Ok(.Some(pw_cid)) {
+            pw_changed_client = .Some((pw_cid, pw))
         }
-    }
-
-    sh_put_pty(mut host.sessions[sidx].pty, move local)
-    if hit_eof {
-        host.sessions[sidx].draining = true
     }
 
     if host.pty_rx_scratch.len() > 0u64 {
@@ -1346,28 +1537,28 @@ priv fn sh_poll_one_shell_read(mut host: ShHost, sidx: u64, now_ns: u64) -> bool
                 .None => {
                     let ri: u64 = 0u64
                     while ri < res.replies.len() {
-                        sh_enqueue_pty_input(mut host.sessions[sidx], res.replies[ri].view_of(), now_ns)
+                        let _ = sh_rt_enqueue_pty_input(mut host.sessions[sidx], res.replies[ri].view_of(), now_ns)
                         ri += 1u64
                     }
                 },
                 .Some(target_cid) => {
-                    if host.sessions[sidx].snap_pending || sh_held_len(host.sessions[sidx]) > 0u64 {
-                        sh_held_push(mut host.sessions[sidx], host.pty_rx_scratch.view_of())
+                    if host.sessions[sidx].snap_pending || sh_rt_held_len(host.sessions[sidx]) > 0u64 {
+                        sh_rt_held_push(mut host.sessions[sidx], host.pty_rx_scratch.view_of())
                     } else if sh_find_client_idx(host.clients, target_cid) is .Some(cidx) {
-                        if !host.clients[cidx].dead && !host.clients[cidx].closing {
-                            sh_client_flush_control(mut host.clients[cidx])
-                            if !host.clients[cidx].dead && sh_client_control_len(host.clients[cidx]) == 0u64 {
+                        if !host.clients[cidx].pipe.dead && !host.clients[cidx].pipe.closing {
+                            sh_conn_pipe_flush_control(mut host.clients[cidx].pipe)
+                            if !host.clients[cidx].pipe.dead && sh_conn_pipe_control_len(host.clients[cidx].pipe) == 0u64 {
                                 host.frame_scratch.clear()
                                 sp_encode_output_chunks(sid, host.pty_rx_scratch.view_of(), mut host.frame_scratch)
-                                match sh_client_write_raw(mut host.clients[cidx], host.frame_scratch.view_of()) {
+                                match sh_conn_pipe_write_raw(mut host.clients[cidx].pipe, host.frame_scratch.view_of()) {
                                     .Ok(true) => {},
                                     .Ok(false) => {
-                                        sh_held_push(mut host.sessions[sidx], host.pty_rx_scratch.view_of())
+                                        sh_rt_held_push(mut host.sessions[sidx], host.pty_rx_scratch.view_of())
                                     },
                                     .Err(_) => {},
                                 }
-                            } else if !host.clients[cidx].dead {
-                                sh_held_push(mut host.sessions[sidx], host.pty_rx_scratch.view_of())
+                            } else if !host.clients[cidx].pipe.dead {
+                                sh_rt_held_push(mut host.sessions[sidx], host.pty_rx_scratch.view_of())
                             }
                         }
                     }
@@ -1393,39 +1584,24 @@ priv fn sh_poll_shells(mut host: ShHost, now_ns: u64) -> bool needs { pipe.Sys, 
     while i < host.sessions.len() {
         if (host.sessions[i].pty is .Some(_)) && !host.sessions[i].draining {
             if now_ns >= host.sessions[i].tx_backoff_until_ns {
-                sh_try_flush_pty_tx(mut host.sessions[i], now_ns)
+                sh_rt_try_flush_pty_tx(mut host.sessions[i], now_ns)
             }
             if sh_poll_one_shell_read(mut host, i, now_ns) {
                 any_io = true
                 // Output often means the child resumed reading stdin; retry pending TX immediately.
                 if host.sessions[i].tx_backoff_until_ns > 0u64 {
                     host.sessions[i].tx_backoff_until_ns = 0u64
-                    sh_try_flush_pty_tx(mut host.sessions[i], now_ns)
+                    sh_rt_try_flush_pty_tx(mut host.sessions[i], now_ns)
                 }
             }
         }
-        if host.sessions[i].draining {
-            let pty_opt: Option<PtyShell> = std.mem.replace(mut host.sessions[i].pty, .None)
-            if move pty_opt is .Some(local) {
-                match local.try_wait() {
-                    .Some(exit_status) => {
-                        let _ = PtyShell.close(move local)
-                        let code: i32 = sh_exit_status_to_i32(exit_status)
-                        host.sessions[i].draining = false
-                        host.sessions[i].exited = true
-                        host.sessions[i].exit_code = code
-                        let sid: u64 = host.sessions[i].id
-                        if ss_mark_exited(mut host.store, sid, code) is .Ok(.Some(_)) {
-                            host.sessions[i].exit_notify_pending = true
-                        }
-                        let _ = sh_flush_session_to_client(mut host, i)
-                        any_io = true
-                    },
-                    .None => {
-                        sh_put_pty(mut host.sessions[i].pty, move local)
-                    },
-                }
+        if sh_rt_try_reap_exit(mut host.sessions[i]) is .Some(code) {
+            let sid: u64 = host.sessions[i].id
+            if ss_mark_exited(mut host.store, sid, code) is .Ok(.Some(_)) {
+                host.sessions[i].exit_notify_pending = true
             }
+            let _ = sh_flush_session_to_client(mut host, i)
+            any_io = true
         }
         i += 1u64
     }
@@ -1437,7 +1613,7 @@ priv fn sh_flush_all_sessions(mut host: ShHost) -> bool needs { pipe.Sys } {
     let i: u64 = 0u64
     while i < host.sessions.len() {
         if host.sessions[i].snap_pending
-            || sh_held_len(host.sessions[i]) > 0u64
+            || sh_rt_held_len(host.sessions[i]) > 0u64
             || host.sessions[i].exit_notify_pending
         {
             if sh_flush_session_to_client(mut host, i) {
@@ -1452,24 +1628,45 @@ priv fn sh_flush_all_sessions(mut host: ShHost) -> bool needs { pipe.Sys } {
 priv fn sh_update_stalls_and_flush(mut host: ShHost, now_ns: u64) needs { pipe.Sys } {
     let i: u64 = 0u64
     while i < host.clients.len() {
-        sh_client_flush_conn(mut host.clients[i])
-        sh_client_flush_control(mut host.clients[i])
-        if !host.clients[i].dead && !host.clients[i].closing {
-            let has_out: bool = sh_client_has_pending_outbound(host, i)
-            let next_stall: Option<u64> = sh_update_stall_clock(
-                host.clients[i].stalled_since_ns,
-                has_out,
-                host.clients[i].made_progress,
-                now_ns,
-            )
-            host.clients[i].stalled_since_ns = next_stall
-            if next_stall is .Some(since) && sh_is_timed_out(since, now_ns, host.cfg.stall_timeout_ns) {
-                // Disconnecting a stalled client keeps all its shells running and resumes reading them.
-                host.clients[i].dead = true
-            }
-        }
+        sh_conn_pipe_flush_conn(mut host.clients[i].pipe)
+        sh_conn_pipe_flush_control(mut host.clients[i].pipe)
+        let has_out: bool = sh_client_has_pending_outbound(host, i)
+        sh_conn_pipe_update_stall(mut host.clients[i].pipe, has_out, now_ns, host.cfg.stall_timeout_ns)
         i += 1u64
     }
+}
+
+/// Clamps `wait_ns` for adaptive ConPTY shell polling cadence (fast after activity, slow when idle,
+/// draining poll when a shell hit EOF, and TX backoff deadlines).
+priv fn sh_clamp_shell_cadence_wait_ns(
+    rts: Vec<ShPtyRuntime>,
+    fast_until_ns: u64,
+    cfg: ShConfig,
+    now_ns: u64,
+    wait_ns: u64,
+) -> u64 {
+    let w: u64 = wait_ns
+    let has_live_shell: bool = false
+    let has_draining_shell: bool = false
+    let si: u64 = 0u64
+    while si < rts.len() {
+        if rts[si].pty is .Some(_) {
+            has_live_shell = true
+            if rts[si].draining {
+                has_draining_shell = true
+            } else if rts[si].tx_backoff_until_ns > 0u64 {
+                w = sh_clamp_wait_ns(w, now_ns, rts[si].tx_backoff_until_ns)
+            }
+        }
+        si += 1u64
+    }
+    if has_draining_shell {
+        if SH_DRAIN_POLL_NS < w { w = SH_DRAIN_POLL_NS }
+    } else if has_live_shell {
+        let cadence: u64 = if now_ns < fast_until_ns { cfg.fast_poll_ns } else { cfg.idle_poll_ns }
+        if cadence < w { w = cadence }
+    }
+    w
 }
 
 priv fn sh_compute_wait_ns(host: ShHost, now_ns: u64, has_stop_flag: bool) -> u64 {
@@ -1491,25 +1688,13 @@ priv fn sh_compute_wait_ns(host: ShHost, now_ns: u64, has_stop_flag: bool) -> u6
     // 2. Client handshake, closing-flush, and stall deadlines.
     let ci: u64 = 0u64
     while ci < host.clients.len() {
-        if host.clients[ci].dead {
-            return 0u64
-        }
-        if host.clients[ci].closing {
-            wait_ns = sh_clamp_wait_ns(wait_ns, now_ns, host.clients[ci].close_deadline_ns)
-        } else if !host.clients[ci].authed {
-            wait_ns = sh_clamp_wait_ns(
-                wait_ns,
-                now_ns,
-                host.clients[ci].connected_at_ns.saturating_add(host.cfg.hello_timeout_ns),
-            )
-        }
-        if host.clients[ci].stalled_since_ns is .Some(since) {
-            wait_ns = sh_clamp_wait_ns(
-                wait_ns,
-                now_ns,
-                since.saturating_add(host.cfg.stall_timeout_ns),
-            )
-        }
+        wait_ns = sh_conn_pipe_clamp_wait(
+            host.clients[ci].pipe,
+            wait_ns,
+            now_ns,
+            host.cfg.hello_timeout_ns,
+            host.cfg.stall_timeout_ns,
+        )
         if wait_ns == 0u64 {
             return 0u64
         }
@@ -1517,33 +1702,7 @@ priv fn sh_compute_wait_ns(host: ShHost, now_ns: u64, has_stop_flag: bool) -> u6
     }
 
     // 3. Adaptive ConPTY shell polling cadence (fast after activity, slow when idle).
-    let has_live_shell: bool = false
-    let has_draining_shell: bool = false
-    let si: u64 = 0u64
-    while si < host.sessions.len() {
-        if host.sessions[si].pty is .Some(_) {
-            has_live_shell = true
-            if host.sessions[si].draining {
-                has_draining_shell = true
-            } else if host.sessions[si].tx_backoff_until_ns > 0u64 {
-                wait_ns = sh_clamp_wait_ns(wait_ns, now_ns, host.sessions[si].tx_backoff_until_ns)
-            }
-        }
-        si += 1u64
-    }
-
-    if has_draining_shell {
-        if SH_DRAIN_POLL_NS < wait_ns { wait_ns = SH_DRAIN_POLL_NS }
-    } else if has_live_shell {
-        let cadence: u64 = if now_ns < host.fast_until_ns {
-            host.cfg.fast_poll_ns
-        } else {
-            host.cfg.idle_poll_ns
-        }
-        if cadence < wait_ns { wait_ns = cadence }
-    }
-
-    wait_ns
+    sh_clamp_shell_cadence_wait_ns(host.sessions, host.fast_until_ns, host.cfg, now_ns, wait_ns)
 }
 
 priv fn sh_cleanup_host(move server: pipe.Server, move host: ShHost) needs { pipe.Sys, pty.PtySys, std.os.Libc } {
@@ -1553,10 +1712,7 @@ priv fn sh_cleanup_host(move server: pipe.Server, move host: ShHost) needs { pip
         sh_close_client(move c)
     }
     for s in move sessions {
-        let ShSession { pty, .. } = move s
-        if move pty is .Some(local) {
-            let _ = PtyShell.kill_and_close(move local)
-        }
+        sh_rt_close(move s, true)
     }
 }
 
@@ -1666,7 +1822,7 @@ priv fn sh_run_host_stoppable(
         }
         let wi: u64 = 0u64
         while wi < host.clients.len() {
-            wait_set.add_conn(host.clients[wi].conn)
+            wait_set.add_conn(host.clients[wi].pipe.conn)
             wi += 1u64
         }
         let _ = try {

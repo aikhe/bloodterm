@@ -208,3 +208,14 @@ test "paste, mouse (with status-row clipping), and focus encode per vt modes" {
     let _ = handle_terminal_event(.Focus { gained: false }, b"", 10u64, form, modes, no_kitty, mut prefix, mut out)
     assert (out.to_str() ?? "") == "\x1b[I\x1b[O"
 }
+
+test "parse_cli accepts --session-host with optional --session-pipe" {
+    let .Ok(h1) = parse_cli(["--session-host"], true, .None) else { assert false; return }
+    assert h1.session_host && h1.session_pipe is .None
+
+    let .Ok(h2) = parse_cli(["--session-host", "--session-pipe", "\\\\.\\pipe\\bmux-test"], true, .None) else { assert false; return }
+    assert h2.session_host && h2.session_pipe == .Some("\\\\.\\pipe\\bmux-test")
+
+    assert parse_cli(["--session-host", "--session-pipe"], true, .None) is .Err(_)
+    assert parse_cli(["--session-host", "--session-pipe", ""], true, .None) is .Err(_)
+}

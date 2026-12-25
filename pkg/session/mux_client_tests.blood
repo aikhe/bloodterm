@@ -1,0 +1,181 @@
+/// Tests for `mux_client.blood`: reconnect decisions, and the worker against a real host.
+namespace session
+
+priv fn mct_summary(id: u64, attached: bool) -> MxSessionSummary {
+    MxSessionSummary {
+        session_id: id,
+        name: "s${id}",
+        folder: "",
+        tab_count: 1u32,
+        pane_count: 1u32,
+        attached,
+        attached_kind: .None,
+        in_window: false,
+        last_active_ns: 0u64,
+    }
+}
+
+test "mx_decide_reconnect tells a dropped pipe from a new, missing or newer host" {
+    let live: Vec<MxSessionSummary> = [mct_summary(1u64, false), mct_summary(2u64, true)]
+    assert mx_decide_reconnect(10u32, true, 10u32, false, [1u64, 2u64, 3u64], live.view_of())
+        == .Reattach { reattach_ids: [1u64], taken_over_ids: [2u64], gone_ids: [3u64] }
+    assert mx_decide_reconnect(10u32, true, 11u32, false, [1u64], live.view_of()) == .HostDiedRestart
+    assert mx_decide_reconnect(10u32, false, 0u32, false, [1u64], []) == .Fallback
+    assert mx_decide_reconnect(10u32, false, 0u32, true, [1u64], []) == .Fallback
+}
+
+priv fn mct_wait_events(h: view MxClientHandle, max_cap: u64, deadline_ns: u64) -> Vec<MxClientEvent> needs { pipe.Sys, std.sys.Clock } {
+    loop {
+        let evs: Vec<MxClientEvent> = mx_drain_events(h, max_cap)
+        if evs.len() > 0u64 || std.sys.Clock.now() >= deadline_ns {
+            return evs
+        }
+        std.sys.Clock.sleep(std.time.millis(2i64))
+    }
+}
+
+test "mx worker: a stalled window reconnects and still gets every line once" {
+    if !sht_is_windows() { return }
+    provide {
+        pipe.Sys,
+        pty.PtySys,
+        std.os.Libc,
+        std.sys.SystemEnv,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        SctNoopWake,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let pipe_name: str = sht_unique_pipe("mx-reconnect")
+        let stop: std.sync.Shared<std.sync.Atomic<u32>> = std.sync.Shared.new_atomic<u32>(0u32)
+        defer std.sync.Shared.release_atomic<u32>(move stop)
+        // Small queues and a short stall limit, so a paused window is dropped within a second.
+        let host_cfg: ShConfig = ShConfig {
+            stall_timeout_ns: 400_000_000u64,
+            client_write_cap: 32_768u64,
+            held_output_cap: 524_288u64,
+        }
+        let env: ShEnv = sh_capture_env()
+        let wake: pipe.WakeEvent = pipe.WakeEvent.new()?
+        let wake_h: u64 = wake.raw_handle()
+        let shared: std.sync.Shared<std.sync.Mutex<Vec<MxClientShared>>> = mx_new_shared()
+        let cap: u64 = 16_384u64
+        let cfg: MxClientConfig = MxClientConfig {
+            connect: MxConnectConfig { pipe_name: pipe_name.clone(), client_kind: .Gui },
+            max_queued_output_bytes: cap,
+        }
+        let parent_tid: u64 = std.perf.thread_id()
+        let term: vt.Terminal = sht_make_term(24u64, 100u64, 10_000u64)
+        let ready: bool = false
+        let reattached: bool = false
+        let exited: bool = false
+        let gone: bool = false
+        scope {
+            let host_task = fork {
+                let _ = mx_run_host_stoppable(pipe_name, false, host_cfg, env, .Some(stop.share()))
+            }
+            let client_task = fork { mx_worker_main(parent_tid, cfg, wake_h, shared.share()) }
+            let handle: MxClientHandle = MxClientHandle { shared: shared.share(), wake_handle: wake_h }
+            let script: str = r##"$pad = 'X' * 2400; 1..120 | ForEach-Object { [Console]::WriteLine(('NUM_' + $_.ToString('D3') + ' ' + $pad)); Start-Sleep -Milliseconds 15 }; exit 0"##
+            mx_push_cmd(handle, .CreateSession(MxCreateSessionReq {
+                request_id: 1u64,
+                name: .None,
+                folder: "",
+                program: "powershell.exe",
+                args: ["-NoLogo", "-NoProfile", "-Command", script],
+                env: Vec.new<SpEnvVar>(),
+                size: SpTermSize { rows: 24u16, cols: 100u16 },
+                attach: true,
+                auto_restore: true,
+            }))
+            let paused_once: bool = false
+            let deadline_ns: u64 = std.sys.Clock.now() + 25_000_000_000u64
+            while !gone && std.sys.Clock.now() < deadline_ns {
+                let evs: Vec<MxClientEvent> = mct_wait_events(handle, cap, deadline_ns)
+                for ev in move evs {
+                    match move ev {
+                        .Ready { .. } => { ready = true },
+                        .Reattached { .. } => {
+                            reattached = true
+                            term = sht_make_term(24u64, 100u64, 10_000u64)
+                        },
+                        .Snapshot { data, .. } => { term.feed(data.view_of()) },
+                        .Output { data, .. } => {
+                            term.feed(data.view_of())
+                            if !paused_once && sht_term_all_text(term).contains("NUM_010") {
+                                paused_once = true
+                                std.sys.Clock.sleep(std.time.millis(1500i64))
+                            }
+                        },
+                        .HostMsg(.Exited { pane_id, .. }) => {
+                            exited = true
+                            mx_push_cmd(handle, .AckExit { pane_id })
+                        },
+                        .HostMsg(.SessionDetached { reason: .Closed, .. }) => { gone = true },
+                        _ => {},
+                    }
+                }
+            }
+            mx_release_handle(move handle)
+            mx_signal_shutdown(shared, wake_h)
+            std.tasks.Task.join_ok(move client_task)
+            sht_set_stop(stop)
+            std.tasks.Task.join_ok(move host_task)
+        }
+        mx_release_shared(move shared)
+        pipe.WakeEvent.close(move wake)
+        assert ready && reattached && exited && gone
+        let text: str = sht_term_all_text(term)
+        for n in 1u64..=120u64 {
+            assert sht_count_occurrences(text, "NUM_${sct_pad3(n)}") == 1u64
+        }
+    }
+}
+
+test "mx clients: a missing host fails a command at once and never delays closing a window" {
+    if !sht_is_windows() { return }
+    provide {
+        pipe.Sys,
+        pty.PtySys,
+        std.os.Libc,
+        std.sys.SystemEnv,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        SctNoopWake,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let pipe_name: str = sht_unique_pipe("mx-shutdown")
+        // A command must learn at once that no host is running.
+        let missing: Option<MxRpcError> = try {
+            MxRpcClient.close(MxRpcClient.connect(MxConnectConfig { pipe_name: pipe_name.clone(), client_kind: .Cli, connect_budget_ns: 0u64 })?)
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        assert missing == .Some(.Pipe(.NotFound))
+
+        let wake: pipe.WakeEvent = pipe.WakeEvent.new()?
+        let wake_h: u64 = wake.raw_handle()
+        let shared: std.sync.Shared<std.sync.Mutex<Vec<MxClientShared>>> = mx_new_shared()
+        let cfg: MxClientConfig = MxClientConfig {
+            connect: MxConnectConfig { pipe_name: pipe_name.clone(), client_kind: .Gui, connect_budget_ns: 20_000_000_000u64 },
+        }
+        let parent_tid: u64 = std.perf.thread_id()
+        let took_ms: u64 = 0u64
+        scope {
+            let client_task = fork { mx_worker_main(parent_tid, cfg, wake_h, shared.share()) }
+            std.sys.Clock.sleep(std.time.millis(100i64))
+            let t0: u64 = std.sys.Clock.now()
+            mx_signal_shutdown(shared, wake_h)
+            std.tasks.Task.join_ok(move client_task)
+            took_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        }
+        mx_release_shared(move shared)
+        pipe.WakeEvent.close(move wake)
+        assert took_ms < 1000u64
+    }
+}
