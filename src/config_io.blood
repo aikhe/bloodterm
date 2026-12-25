@@ -190,6 +190,7 @@ priv fn cfg_clone(cfg: BtConfig) -> BtConfig {
         focus_follows_mouse: cfg.focus_follows_mouse,
         clipboard_write: cfg.clipboard_write,
         bell_visual: cfg.bell_visual,
+        notifications: cfg.notifications,
         bell_haptic: cfg.bell_haptic,
         cursor_blink: cfg.cursor_blink,
         cursor_style: cfg.cursor_style,

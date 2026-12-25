@@ -425,3 +425,30 @@ test "chrome bar buttons expose accessible labels and long paths/errors keep tra
     let (_, csp) = cht_render_a11y(mc)
     assert csp.contains("(+more lines)")
 }
+
+test "progress keeps its percentage, caps at 100 and shows on the tab and the window" {
+    let half = bt_next_progress(.None, .Normal, .Some(50u8), 0u64)
+    assert half is .Some(p) && p.shown == .Normal(50u8) && p.until_ns == BT_PROGRESS_NS
+    assert bt_next_progress(half, .Paused, .None, 0u64) is .Some(p) && p.shown == .Paused(50u8)
+    assert bt_next_progress(half, .Normal, .Some(200u8), 0u64) is .Some(p) && p.shown == .Normal(100u8)
+    assert bt_next_progress(half, .Hidden, .None, 0u64) is .None
+
+    let m = cht_model()
+    let first = m.ws.tabs[0].focused
+    m.panes.push(cht_pane(first))
+    assert bt_window_progress(m) == .Hidden
+    m.panes[0].progress = half
+    assert bt_window_progress(m) == .Normal(50u8)
+    let .Some(second) = session.ly_new_tab(mut m.ws) else { return }
+    m.panes.push(cht_pane(second))
+    assert bt_window_progress(m) == .Normal(50u8)
+    m.panes[1].progress = bt_next_progress(.None, .Error, .None, 0u64)
+    assert bt_window_progress(m) == .Error(0u8)
+    assert ch_progress_text(bt_tab_progress(m, m.ws.tabs[0])) == "50%"
+}
+
+test "programs can pick the pointer, and unknown names keep the current one" {
+    assert bt_next_pointer(.None, .Some("Pointer")) == .Some(.Pointer)
+    assert bt_next_pointer(.Some(.Pointer), .Some("zoom-in")) == .Some(.Pointer)
+    assert bt_next_pointer(.Some(.Pointer), .None) is .None
+}

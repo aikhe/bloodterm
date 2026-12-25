@@ -69,6 +69,16 @@ pub struct SaveFileOptions {
     allowed_extensions: Vec<str> = [],
 }
 
+/// Progress on a taskbar button. The number is a percentage.
+@derive(Copy, Eq, Show)
+pub enum WindowProgress {
+    Hidden,
+    Normal(u8),
+    Busy,
+    Paused(u8),
+    Error(u8),
+}
+
 /// Content for a local desktop notification.
 @derive(Eq, Show)
 pub struct Notification {
@@ -142,6 +152,10 @@ pub service Host {
     fn minimize_window(window: u64)
     /// Maximizes a window from `adopt_window`, or restores it when it already is.
     fn maximize_window(window: u64)
+    /// Brings a window from `adopt_window` to the front.
+    fn activate_window(window: u64)
+    /// Shows `progress` on the taskbar button of a window from `adopt_window`.
+    fn set_window_progress(window: u64, progress: WindowProgress)
     /// Takes the oldest right or middle click of a window from `adopt_window`. `ui` only reports the left
     /// button, so check this on every pointer move.
     fn take_click(window: u64) -> Option<Click>

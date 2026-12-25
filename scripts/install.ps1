@@ -17,7 +17,7 @@ if (-not $Exe) {
     Push-Location $root
     try {
         blood pkg fetch
-        if ($LASTEXITCODE -eq 0) { blood build --dev bloodterm.main -o $Exe }
+        if ($LASTEXITCODE -eq 0) { blood build --release bloodterm.main -o $Exe }
     } finally { Pop-Location }
     if ($LASTEXITCODE -ne 0) { throw "The build failed." }
 }
@@ -110,6 +110,12 @@ $shortcut.TargetPath = $target
 $shortcut.WorkingDirectory = $env:USERPROFILE
 $shortcut.IconLocation = "$icon,0"
 $shortcut.Save()
+
+# The icon on notifications.
+$notifications = "HKCU:\Software\Classes\AppUserModelId\Bloodterm"
+New-Item $notifications -Force | Out-Null
+Set-ItemProperty $notifications DisplayName "Bloodterm"
+Set-ItemProperty $notifications IconUri $icon
 
 # Windows search keeps its own picture of each app and never renews it, so an update would show the old icon.
 $searchIcons = Join-Path $env:LOCALAPPDATA "Packages\Microsoft.Windows.Search_cw5n1h2txyewy\LocalState\AppIconCache"

@@ -10,6 +10,8 @@ Early development, tested on Windows 10 so far. The app started from Blood's own
 - Tabs, splits and multiple windows.
 - PowerShell, cmd, or any other shell. New splits open in the current folder in PowerShell.
 - One box to go anywhere (`Ctrl+Shift+P`): open tabs, Git projects and commands.
+- Notifications from programs, such as a coding agent that needs you. Click one to jump to its split.
+- Progress of long tasks next to the tab name and on the taskbar button.
 - Search in the output (`Ctrl+Shift+F`) and settings in a tab (`Ctrl+,`).
 - One theme in the colors of [blood-lang.org](https://blood-lang.org), with your own colors, fonts and keys on top, and a [config file](docs/config.md) that reloads as you save it.
 
@@ -23,17 +25,17 @@ On the test PC, typed characters appear about 37% sooner than in bterm, and 41% 
 
 ## Install
 
-Needs Blood 0.0.21, Clang 16 or newer, and the Visual Studio C++ build tools.
+Needs Blood 0.0.23, Clang 16 or newer, and the Visual Studio C++ build tools.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 ```
 
-This builds bloodterm, adds it to the Start menu, and adds a `bloodterm` command to new terminals. Run it again to update.
+This builds bloodterm (about 5 minutes the first time), adds it to the Start menu, and adds a `bloodterm` command to new terminals. Run it again to update.
 
 It also downloads Microsoft's newer console (about 2 MB), so shells behave the same on every Windows version. Without it, bloodterm uses the console built into Windows.
 
-To build without installing:
+To build without installing, for example while changing the code (`--dev` builds faster, but the result prints output about three times slower):
 
 ```powershell
 blood pkg fetch

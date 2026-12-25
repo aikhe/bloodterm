@@ -235,8 +235,39 @@ priv fn dm_notif_ingest(
         return .None
     }
     if title.len() == 0u64 {
-        title = if app_name.len() > 0u64 { move app_name } else { "bloodterm" }
+        title = if app_name.len() > 0u64 { move app_name } else { dm_DEFAULT_TITLE.clone() }
     }
     let identifier: Option<str> = if notification.id.len() > 0u64 { .Some(notification.id.clone()) } else { .None }
     DmNotifAction.Post(DmReadyNotif { title, body, identifier })
+}
+
+/// Turns a program's notification request into what to do about it. Other requests give `.None`.
+priv fn dm_notif_action(ext: vt.OscExtEvent, mut notif_buf: Vec<DmNotifPending>) -> DmNotifAction {
+    match ext {
+        .KittyNotification { notification, .. } => dm_notif_ingest(notification, mut notif_buf),
+        .Notification { title: raw_title, body: raw_body } => {
+            let title: str = ""
+            let body: str = ""
+            dm_push_str_capped(mut title, raw_title, dm_NOTIF_MAX_BYTES)
+            dm_push_str_capped(mut body, raw_body, dm_NOTIF_MAX_BYTES)
+            if title.is_empty() && body.is_empty() { return .None }
+            if title.is_empty() { title = dm_DEFAULT_TITLE.clone() }
+            .Post(DmReadyNotif { title, body, identifier: .None })
+        }
+        _ => .None,
+    }
+}
+
+/// Names the pane a notification came from, so a click can lead back to it.
+priv fn bt_notif_id(win_id: u64, pane_id: session.PaneId, id: str) -> str {
+    "${win_id}:${session.ly_pane_raw(pane_id)}:${id}"
+}
+
+/// Reads the window and pane back from `bt_notif_id`.
+priv fn bt_notif_source(id: str) -> Option<(u64, u64)> {
+    let parts = std.text.split(id, ":")
+    if parts.len() < 3u64 { return .None }
+    let .Some(win_id) = dm_parse_u64(parts[0u64]) else { return .None }
+    let .Some(pane) = dm_parse_u64(parts[1u64]) else { return .None }
+    .Some((win_id, pane))
 }

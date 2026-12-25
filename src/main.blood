@@ -337,37 +337,57 @@ priv fn dm_handle_osc_ext(
     ext: vt.OscExtEvent,
     mut notif_buf: Vec<DmNotifPending>,
 ) needs { desktop.Host, std.Log } {
-    if ext is vt.OscExtEvent.KittyNotification { notification, .. } {
-        let action: DmNotifAction = dm_notif_ingest(notification, mut notif_buf)
+    dm_run_notif(dm_notif_action(ext, mut notif_buf))
+}
+
+priv fn dm_run_notif(move action: DmNotifAction) needs { desktop.Host, std.Log } {
+    let _ = try {
         match move action {
             .None => {}
             .Post(ready) => {
                 let DmReadyNotif { title, body, identifier } = move ready
-                let _ = try {
-                    desktop.notify(desktop.Notification { title, body, identifier })?
-                    true
-                } catch {
-                    desktop.Error.Unsupported | desktop.Error.InvalidInput { .. } | desktop.Error.InvalidUrl { .. } => false
-                    desktop.Error.Failed { message } => {
-                        std.Log.log(.Warn, "bloodterm", "failed to post notification", [.Str("error", message)])
-                        false
-                    }
-                }
+                desktop.notify(desktop.Notification { title, body, identifier })?
             }
-            .Dismiss(id) => {
-                let _ = try {
-                    desktop.dismiss_notification(id)?
-                    true
-                } catch {
-                    desktop.Error.Unsupported | desktop.Error.InvalidInput { .. } | desktop.Error.InvalidUrl { .. } => false
-                    desktop.Error.Failed { message } => {
-                        std.Log.log(.Warn, "bloodterm", "failed to dismiss notification", [.Str("error", message)])
-                        false
-                    }
-                }
-            }
+            .Dismiss(id) => desktop.dismiss_notification(id)?,
+        }
+        true
+    } catch {
+        desktop.Error.Unsupported | desktop.Error.InvalidInput { .. } | desktop.Error.InvalidUrl { .. } => false
+        desktop.Error.Failed { message } => {
+            std.Log.log(.Warn, "bloodterm", "notification failed", [.Str("error", message)])
+            false
         }
     }
+}
+
+/// Shows a program's notification, unless its split is the one in use. A click on it leads to that split.
+priv fn bt_run_pane_notif(app: BtApp, wi: u64, pane_id: session.PaneId, move action: DmNotifAction) needs { desktop.Host, std.Log } {
+    let win_id: u64 = app.wins[wi].model.win_id
+    match move action {
+        .None => {}
+        .Post(ready) => {
+            let in_use: bool = app.wins[wi].model.is_focused && session.ly_active_pane(app.wins[wi].model.ws) == .Some(pane_id)
+            if !app.cfg.notifications || in_use { return }
+            let DmReadyNotif { title, body, identifier } = move ready
+            let id: str = bt_notif_id(win_id, pane_id, identifier ?? "")
+            dm_run_notif(.Post(DmReadyNotif { title, body, identifier: .Some(id) }))
+        }
+        .Dismiss(id) => dm_run_notif(.Dismiss(bt_notif_id(win_id, pane_id, id))),
+    }
+}
+
+/// Opens the split whose notification the user clicked.
+priv fn bt_follow_notif_clicks(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
+    if !(std.os.target() is .Windows) { return }
+    let clicked: Option<str> = try { desktop.poll_notification_click()? } catch { _ => .None }
+    let .Some(id) = clicked else { return }
+    let .Some((win_id, raw)) = bt_notif_source(id) else { return }
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if session.ly_focus_pane(mut app.wins[wi].model.ws, session.PaneId { raw }) {
+        app.layout_dirty = true
+        bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+    }
+    desktop.Host.activate_window(app.wins[wi].model.frame)
 }
 
 priv fn dm_dispatch_actions(
@@ -1870,7 +1890,7 @@ priv struct BtWin {
     tracker: ui.terminal.InputTracker,
     last_ime: DmCursorIme,
     ime_has_state: bool = false,
-    last_cursor_kind: u8 = 0u8,
+    last_cursor: ui.PointerCursor = .Default,
     glass_synced: bool = false,
     last_glass: bool = false,
     last_light_chrome: bool = false,
@@ -1889,6 +1909,7 @@ priv struct BtWin {
     pointer_y: f32 = 0.0,
     bell_until_ns: u64 = 0u64,
     toast_until_ns: u64 = 0u64,
+    taskbar_progress: desktop.WindowProgress = .Hidden,
     prev_app_pid: i32 = 0i32,
     pending_clipboard: str = "",
     visible: bool = false,
@@ -2704,8 +2725,8 @@ priv fn bt_clear_win_pointer_state(mut win: BtWin) needs { ui.WindowHost } {
     }
     win.pane_drag_active = false
     win.last_ptr_in_bar = false
-    if win.last_cursor_kind == 1u8 || win.last_cursor_kind == 2u8 {
-        win.last_cursor_kind = 0u8
+    if win.last_cursor == .ResizeEW || win.last_cursor == .ResizeNS {
+        win.last_cursor = .Default
         let _ = win.sh.set_cursor(ui.PointerCursor.Default)
     }
 }
@@ -3223,8 +3244,20 @@ priv fn bt_dispatch_pane_actions(
             .OpenLink(target) => {
                 dm_open_link(target, !is_remote)
             }
-            .OscExt(ext) => {
-                dm_handle_osc_ext(ext, mut app.wins[wi].model.panes[pi].notif_buf)
+            .OscExt(ext) => match ext {
+                .Progress { state, progress } => {
+                    let next = bt_next_progress(app.wins[wi].model.panes[pi].progress, state, progress, now_ns)
+                    app.wins[wi].model.panes[pi].progress = next
+                    app.wins[wi].model.dirty = true
+                }
+                .PointerShape(name) => {
+                    app.wins[wi].model.panes[pi].pointer_shape = bt_next_pointer(app.wins[wi].model.panes[pi].pointer_shape, name)
+                    app.wins[wi].model.dirty = true
+                }
+                _ => {
+                    let action: DmNotifAction = dm_notif_action(ext, mut app.wins[wi].model.panes[pi].notif_buf)
+                    bt_run_pane_notif(app, wi, pane_id, move action)
+                }
             }
             .TitleChanged(raw_title) => {
                 let next_title: str = dm_sanitize_title(raw_title)
@@ -5478,6 +5511,12 @@ priv fn bt_handle_msg(
             bt_persist_field(mut app, win_id, "bell_visual", raw, false, now_ns)
             bt_apply_config_all(mut app, mux, now_ns, false)
         }
+        .ToggleNotifications => {
+            app.cfg.notifications = !app.cfg.notifications
+            let raw: str = if app.cfg.notifications { "true" } else { "false" }
+            bt_persist_field(mut app, win_id, "notifications", raw, false, now_ns)
+            bt_apply_config_all(mut app, mux, now_ns, false)
+        }
         .ToggleBellHaptic => {
             app.cfg.bell_haptic = !app.cfg.bell_haptic
             let raw: str = if app.cfg.bell_haptic { "true" } else { "false" }
@@ -6539,20 +6578,16 @@ priv fn bt_handle_host_event(
 }
 
 priv fn bt_sync_cursor_and_ime(mut win: BtWin, update_ime: bool) needs { ui.WindowHost } {
-    let want_kind: u8 = 0u8
     let want_cursor: ui.PointerCursor = ui.PointerCursor.Default
     if win.dragging {
         if win.drag_dir == session.SplitDir.Horizontal {
-            want_kind = 1u8
             want_cursor = ui.PointerCursor.ResizeEW
         } else {
-            want_kind = 2u8
             want_cursor = ui.PointerCursor.ResizeNS
         }
     } else if win.model.overlay is BtOverlay.None {
         let bar_h: f32 = bt_chrome_bar_height(win.model)
         if !win.pane_drag_active && win.has_ptr && bar_h > 0.0 && win.pointer_y < bar_h {
-            want_kind = 0u8
             want_cursor = ui.PointerCursor.Default
         } else {
             let bounds: session.LyRect = bt_ws_bounds(win.model)
@@ -6564,33 +6599,25 @@ priv fn bt_sync_cursor_and_ime(mut win: BtWin, update_ime: bool) needs { ui.Wind
             }
             if hit_div is .Some(div) {
                 if div.dir == session.SplitDir.Horizontal {
-                    want_kind = 1u8
                     want_cursor = ui.PointerCursor.ResizeEW
                 } else {
-                    want_kind = 2u8
                     want_cursor = ui.PointerCursor.ResizeNS
                 }
             } else {
-                let over_link: bool = false
+                want_cursor = .Text
                 if win.has_ptr {
                     if bt_hit_pane(res.panes.view_of(), win.pointer_x, win.pointer_y) is .Some(pr) {
-                    if bt_find_pane_idx(win.model.panes.view_of(), pr.pane) is .Some(pi) {
-                        over_link = win.model.panes[pi].state.hover is .Some(_)
+                        if bt_find_pane_idx(win.model.panes.view_of(), pr.pane) is .Some(pi) {
+                            let over_link: bool = win.model.panes[pi].state.hover is .Some(_)
+                            want_cursor = if over_link { .Pointer } else { win.model.panes[pi].pointer_shape ?? .Text }
+                        }
                     }
-                    }
-                }
-                if over_link {
-                    want_kind = 4u8
-                    want_cursor = ui.PointerCursor.Pointer
-                } else {
-                    want_kind = 3u8
-                    want_cursor = ui.PointerCursor.Text
                 }
             }
         }
     }
-    if want_kind != win.last_cursor_kind {
-        win.last_cursor_kind = want_kind
+    if want_cursor != win.last_cursor {
+        win.last_cursor = want_cursor
         let _ = win.sh.set_cursor(want_cursor)
     }
     if !update_ime || !win.sh.has_cap(ui.CAP_IME) {
@@ -6967,6 +6994,17 @@ priv fn bt_tick_windows(
             app.wins[wi].toast_until_ns = 0u64
             app.wins[wi].model.dirty = true
         }
+        for i in 0..app.wins[wi].model.panes.len() {
+            if app.wins[wi].model.panes[i].progress is .Some(progress) && now_ns >= progress.until_ns {
+                app.wins[wi].model.panes[i].progress = .None
+                app.wins[wi].model.dirty = true
+            }
+        }
+        let progress: desktop.WindowProgress = bt_window_progress(app.wins[wi].model)
+        if progress != app.wins[wi].taskbar_progress {
+            app.wins[wi].taskbar_progress = progress
+            desktop.Host.set_window_progress(app.wins[wi].model.frame, progress)
+        }
         let pi: u64 = 0u64
         while pi < app.wins[wi].model.panes.len() {
             let pid: session.PaneId = app.wins[wi].model.panes[pi].id
@@ -7008,6 +7046,9 @@ priv fn bt_win_wait_ms(w: BtWin, now_ns: u64, cur_wait: u64) -> u64 {
             } else {
                 other_pane_dirty = true
             }
+        }
+        if w.model.panes[pi].progress is .Some(progress) {
+            wait = dm_clamp_deadline_ms(wait, now_ns, .Some(progress.until_ns))
         }
         if !dm_should_defer_snapshot_tick(w.model.panes[pi].state) {
             wait = dm_clamp_deadline_ms(wait, now_ns, w.model.panes[pi].state.next_tick_deadline_ns(now_ns))
@@ -7909,6 +7950,7 @@ priv fn bt_run_app_inner(
                 pty_rx_bytes = pty_rx_bytes.saturating_add(bt_apply_session_events(mut app, move sc_evs, mux, now_ns))
             }
         }
+        bt_follow_notif_clicks(mut app, mux, now_ns)
         bt_reconcile_hotkey_and_liveness(mut app, mux, now_ns)
         if app.quitting || app.wins.len() == 0u64 {
             break

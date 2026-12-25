@@ -550,3 +550,13 @@ test "dm_parse_args handles version, config, dir, headless-mode, and -psn_" {
     assert dm_parse_args(["--headless-mode", "nope"]).error is .Some(_)
     assert session.VERSION_TRIPLE == "0.1.0" && VERSION == "bloodterm 0.1.0"
 }
+
+test "plain notifications get a title and lead back to their split" {
+    let buf: Vec<DmNotifPending> = []
+    let done: DmNotifAction = dm_notif_action(.Notification { title: "", body: "Build finished" }, mut buf)
+    assert done == .Post(DmReadyNotif { title: "Bloodterm", body: "Build finished", identifier: .None })
+    assert dm_notif_action(.Notification { title: "", body: "" }, mut buf) is .None
+    let id: str = bt_notif_id(3u64, session.PaneId { raw: 7u64 }, "a:b")
+    assert bt_notif_source(id) == .Some((3u64, 7u64))
+    assert bt_notif_source("a:b") is .None
+}

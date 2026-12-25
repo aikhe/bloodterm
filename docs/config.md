@@ -120,6 +120,7 @@ The `[env]` table sets environment variables for new shells.
 | `paste_protection` | `true` | Asks before pasting several lines, which could run right away. |
 | `clipboard_write` | `"allow"` | Whether apps can set the clipboard: `"allow"`, `"ask"` or `"deny"`. |
 | `bell_visual` | `true` | Flashes the window when an app rings the bell. |
+| `notifications` | `true` | Shows notifications from programs, unless you are looking at that split. |
 
 ## Keys
 

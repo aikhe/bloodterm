@@ -110,6 +110,7 @@ priv struct BtConfig {
     focus_follows_mouse: bool = false,
     clipboard_write: BtClipboardPolicy = .Allow,
     bell_visual: bool = true,
+    notifications: bool = true,
     bell_haptic: bool = true,
     cursor_blink: bool = true,
     cursor_style: vt.CursorShape = .Block,
@@ -507,6 +508,9 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
         },
         "bell_visual" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
             cfg.bell_visual = v
+        },
+        "notifications" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
+            cfg.notifications = v
         },
         "bell_haptic" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
             cfg.bell_haptic = v
@@ -1165,6 +1169,7 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         focus_follows_mouse,
         clipboard_write,
         bell_visual,
+        notifications,
         bell_haptic,
         cursor_blink,
         cursor_style,
@@ -1212,6 +1217,7 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         focus_follows_mouse: d_focus_follows_mouse,
         clipboard_write: d_clipboard_write,
         bell_visual: d_bell_visual,
+        notifications: d_notifications,
         bell_haptic: d_bell_haptic,
         cursor_blink: d_cursor_blink,
         cursor_style: d_cursor_style,
@@ -1339,6 +1345,9 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
     }
     if include_defaults || bell_visual != d_bell_visual {
         cfg_push_kv_bool(mut out, "bell_visual", bell_visual)
+    }
+    if include_defaults || notifications != d_notifications {
+        cfg_push_kv_bool(mut out, "notifications", notifications)
     }
     if include_defaults || bell_haptic != d_bell_haptic {
         cfg_push_kv_bool(mut out, "bell_haptic", bell_haptic)

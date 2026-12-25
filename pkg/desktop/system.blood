@@ -103,6 +103,12 @@ pub extern service DesktopSys {
     fn window_maximize(window: u64) = "blood_ui_desktop_window_maximize"
 
     @target(os = "windows")
+    fn window_activate(window: u64) = "blood_ui_desktop_window_activate"
+
+    @target(os = "windows")
+    fn window_progress(window: u64, state: u32, percent: u32) = "blood_ui_desktop_window_progress"
+
+    @target(os = "windows")
     fn window_click(window: u64, mut out_x: f32, mut out_y: f32) -> u32 = "blood_ui_desktop_window_click"
 
     @target(os = "windows")
@@ -429,6 +435,21 @@ pub layer Host.Live: Host needs { DesktopSys } {
 
     fn maximize_window(window: u64) {
         if std.os.target() is .Windows { DesktopSys.window_maximize(window) }
+    }
+
+    fn activate_window(window: u64) {
+        if std.os.target() is .Windows { DesktopSys.window_activate(window) }
+    }
+
+    fn set_window_progress(window: u64, progress: WindowProgress) {
+        let (state, percent): (u32, u32) = match progress {
+            .Hidden => (0u32, 0u32),
+            .Normal(p) => (1u32, p.to_u32()),
+            .Busy => (2u32, 0u32),
+            .Paused(p) => (3u32, p.to_u32()),
+            .Error(p) => (4u32, p.to_u32()),
+        }
+        if std.os.target() is .Windows { DesktopSys.window_progress(window, state, percent) }
     }
 
     fn take_click(window: u64) -> Option<Click> {

@@ -3,8 +3,8 @@
 // - Scheme-validated external URL opening via ShellExecuteW
 // - Clipboard CF_HDROP (DROPFILES) and PNG read/write
 // - Generation-checked, SRWLOCK-guarded 64-slot result token table
-// - Taskbar badges and toast notifications validate inputs and return
-//   BLOOD_DESKTOP_ERR_UNSUPPORTED (require a host HWND / AppUserModelID / TrayHost).
+// - Notifications (`toast_win.c`) and progress on the taskbar button
+// - Taskbar badges validate inputs and return BLOOD_DESKTOP_ERR_UNSUPPORTED (require a host HWND).
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -37,6 +37,7 @@
 #include <wchar.h>
 
 #include "../desktop_abi.h"
+#include "toast_win.h"
 
 #ifndef MB_ERR_INVALID_CHARS
 #define MB_ERR_INVALID_CHARS 0x00000008u
@@ -1575,6 +1576,23 @@ void blood_ui_desktop_window_maximize(uint64_t window) {
     (void)PostMessageW(hwnd, WM_SYSCOMMAND, IsZoomed(hwnd) ? SC_RESTORE : SC_MAXIMIZE, 0);
 }
 
+void blood_ui_desktop_window_activate(uint64_t window) {
+    HWND hwnd = (HWND)(uintptr_t)window;
+    if (IsIconic(hwnd)) (void)ShowWindow(hwnd, SW_RESTORE);
+    // Windows refuses when it thinks the user is busy elsewhere, so the taskbar button blinks instead.
+    if (!SetForegroundWindow(hwnd)) (void)FlashWindow(hwnd, TRUE);
+}
+
+void blood_ui_desktop_window_progress(uint64_t window, uint32_t state, uint32_t percent) {
+    static ITaskbarList3 *taskbar;
+    static const TBPFLAG flags[] = { TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_INDETERMINATE, TBPF_PAUSED, TBPF_ERROR };
+    HWND hwnd = (HWND)(uintptr_t)window;
+    if (state >= ARRAYSIZE(flags)) return;
+    if (!taskbar && FAILED(CoCreateInstance(&CLSID_TaskbarList, NULL, CLSCTX_INPROC_SERVER, &IID_ITaskbarList3, (void **)&taskbar))) return;
+    if (flags[state] != TBPF_NOPROGRESS && flags[state] != TBPF_INDETERMINATE) (void)ITaskbarList3_SetProgressValue(taskbar, hwnd, percent, 100u);
+    (void)ITaskbarList3_SetProgressState(taskbar, hwnd, flags[state]);
+}
+
 uint32_t blood_ui_desktop_window_click(uint64_t window, float *out_x, float *out_y) {
     HWND hwnd = (HWND)(uintptr_t)window;
     desktop_frame_t *f = hwnd ? (desktop_frame_t *)GetPropW(hwnd, DESKTOP_FRAME_PROP) : NULL;
@@ -1628,16 +1646,23 @@ int32_t blood_ui_desktop_notify(
     if (has_identifier != 0u && !desktop_validate_utf8_no_nul(identifier, identifier_len, BLOOD_DESKTOP_MAX_INPUT_BYTES)) {
         return BLOOD_DESKTOP_ERR_INVALID_ARG;
     }
-    // Windows toast notifications require an AppUserModelID and host HWND / TrayHost.
-    return BLOOD_DESKTOP_ERR_UNSUPPORTED;
+    wchar_t *wide_title = NULL;
+    wchar_t *wide_body = NULL;
+    int32_t rc = desktop_utf8_to_wide_opt(title, title_len, BLOOD_DESKTOP_MAX_INPUT_BYTES, &wide_title, NULL);
+    if (rc == BLOOD_DESKTOP_OK) rc = desktop_utf8_to_wide_opt(body, body_len, BLOOD_DESKTOP_MAX_INPUT_BYTES, &wide_body, NULL);
+    if (rc == BLOOD_DESKTOP_OK && !desktop_toast_show(wide_title ? wide_title : L"", wide_body ? wide_body : L"", identifier, (size_t)identifier_len)) {
+        rc = BLOOD_DESKTOP_ERR_FAILED;
+    }
+    free(wide_title);
+    free(wide_body);
+    return rc;
 }
 
 int32_t blood_ui_desktop_dismiss_notification(const uint8_t *identifier, uint64_t identifier_len) {
     if (identifier_len == 0u || !desktop_validate_utf8_no_nul(identifier, identifier_len, BLOOD_DESKTOP_MAX_INPUT_BYTES)) {
         return BLOOD_DESKTOP_ERR_INVALID_ARG;
     }
-    // Windows toast notifications require an AppUserModelID and host HWND / TrayHost.
-    return BLOOD_DESKTOP_ERR_UNSUPPORTED;
+    return desktop_toast_hide(identifier, (size_t)identifier_len) ? BLOOD_DESKTOP_OK : BLOOD_DESKTOP_ERR_FAILED;
 }
 
 int32_t blood_ui_desktop_poll_notification_click(uint64_t *out_token, uint64_t *out_len) {
@@ -1646,6 +1671,8 @@ int32_t blood_ui_desktop_poll_notification_click(uint64_t *out_token, uint64_t *
     }
     *out_token = 0u;
     *out_len = 0u;
-    // Windows toast click activation requires an AppUserModelID and host HWND / TrayHost.
-    return BLOOD_DESKTOP_ERR_UNSUPPORTED;
+    uint8_t *id = NULL;
+    size_t len = 0u;
+    if (!desktop_toast_take_click(&id, &len)) return BLOOD_DESKTOP_OK;
+    return desktop_slot_store_owned(id, len, BLOOD_DESKTOP_MAX_INPUT_BYTES, out_token, out_len) ? BLOOD_DESKTOP_OK : BLOOD_DESKTOP_ERR_FAILED;
 }

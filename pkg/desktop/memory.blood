@@ -401,6 +401,10 @@ pub layer Host.Memory: Host, MemoryDesktopCtrl {
 
     fn maximize_window(_window: u64) {}
 
+    fn activate_window(_window: u64) {}
+
+    fn set_window_progress(_window: u64, _progress: WindowProgress) {}
+
     fn take_click(_window: u64) -> Option<Click> { .None }
 
     fn window_overhang(_window: u64) -> f32 { 0.0 }

@@ -26,6 +26,7 @@ priv const BT_HOTKEY_PRESETS: [str; 4] = [
     "cmd+shift+grave",
 ]
 
+priv const BT_PROGRESS_NS: u64 = 15_000_000_000u64
 priv const CH_QUICK_TABBAR_H_PT: f32 = 34.0
 priv const CH_MAX_SPLIT_DEPTH: u64 = 64u64
 priv const CH_SPLIT_KEY_OFFSET: u64 = 1_000_000u64
@@ -116,6 +117,7 @@ priv enum BtMsg {
     ToggleConfirmClose,
     TogglePersistSessions,
     ToggleBellVisual,
+    ToggleNotifications,
     ToggleBellHaptic,
     PickFont(u64),
     PickHotkeyPreset(u64),
@@ -125,6 +127,14 @@ priv enum BtMsg {
     PalettePick(u64),
     ConfirmAccept,
     ConfirmCancel,
+}
+
+/// Progress a program reports. It is dropped at `until_ns` unless the program reports again, as a stopped
+/// program can't take it back.
+@derive(Copy)
+priv struct BtProgress {
+    shown: desktop.WindowProgress,
+    until_ns: u64,
 }
 
 priv struct BtPaneEntry {
@@ -138,6 +148,8 @@ priv struct BtPaneEntry {
     exit_status: str,
     is_remote: bool,
     notif_buf: Vec<DmNotifPending>,
+    progress: Option<BtProgress> = .None,
+    pointer_shape: Option<ui.PointerCursor> = .None,
     a11y_tracker: DmA11yTracker,
     is_hosted: bool = false,
     session_id: u64 = 0u64,
@@ -304,6 +316,73 @@ priv fn bt_tab_label(m: BtWinModel, tab: session.LyTab, idx: u64) -> str {
     }
     if m.ws.tabs.len() <= 1u64 { return dm_DEFAULT_TITLE.clone() }
     "Tab ${idx + 1}"
+}
+
+priv fn bt_next_progress(current: Option<BtProgress>, state: vt.ProgressState, percent: Option<u8>, now_ns: u64) -> Option<BtProgress> {
+    let kept: u8 = match current {
+        .Some(p) => match p.shown {
+            .Normal(n) | .Paused(n) | .Error(n) => n,
+            .Hidden | .Busy => 0u8,
+        },
+        .None => 0u8,
+    }
+    let at: u8 = std.num.min<u8>(percent ?? kept, 100u8)
+    let shown: desktop.WindowProgress = match state {
+        .Hidden => return .None,
+        .Normal => .Normal(at),
+        .Indeterminate => .Busy,
+        .Paused => .Paused(at),
+        .Error => .Error(at),
+    }
+    .Some(BtProgress { shown, until_ns: now_ns.saturating_add(BT_PROGRESS_NS) })
+}
+
+/// The progress of a tab: its focused split's, or else the first split that has any.
+priv fn bt_tab_progress(m: BtWinModel, tab: session.LyTab) -> desktop.WindowProgress {
+    let first: desktop.WindowProgress = .Hidden
+    for pid in session.ly_tab_panes(tab) {
+        let .Some(pi) = bt_find_pane_idx(m.panes.view_of(), pid) else { continue }
+        let .Some(progress) = m.panes[pi].progress else { continue }
+        if pid == tab.focused { return progress.shown }
+        if first == .Hidden { first = progress.shown }
+    }
+    first
+}
+
+/// The progress for the taskbar button: the open tab's, or else the first tab that has any.
+priv fn bt_window_progress(m: BtWinModel) -> desktop.WindowProgress {
+    if m.ws.active < m.ws.tabs.len() {
+        let open = bt_tab_progress(m, m.ws.tabs[m.ws.active])
+        if open != .Hidden { return open }
+    }
+    for i in 0..m.ws.tabs.len() {
+        let other = bt_tab_progress(m, m.ws.tabs[i])
+        if other != .Hidden { return other }
+    }
+    .Hidden
+}
+
+priv fn ch_progress_text(progress: desktop.WindowProgress) -> str {
+    match progress {
+        .Hidden => "",
+        .Normal(p) => "${p}%",
+        .Busy => "…",
+        .Paused(_) => "Paused",
+        .Error(_) => "Failed",
+    }
+}
+
+/// The pointer for a name from a program. `.None` goes back to the usual one, unknown names change nothing.
+priv fn bt_next_pointer(current: Option<ui.PointerCursor>, name: Option<str>) -> Option<ui.PointerCursor> {
+    let .Some(raw) = name else { return .None }
+    match std.text.ascii_lower_str(raw) {
+        "default" | "arrow" | "left_ptr" => .Some(.Default),
+        "pointer" | "hand" | "hand1" | "hand2" => .Some(.Pointer),
+        "text" | "ibeam" | "xterm" => .Some(.Text),
+        "ew-resize" | "col-resize" | "e-resize" | "w-resize" | "sb_h_double_arrow" => .Some(.ResizeEW),
+        "ns-resize" | "row-resize" | "n-resize" | "s-resize" | "sb_v_double_arrow" => .Some(.ResizeNS),
+        _ => current,
+    }
 }
 
 /// Enqueues an emitted UI message for the window host loop to drain.
@@ -728,10 +807,10 @@ priv fn bt_draw_tabs(m: BtWinModel, pal: ChPalette, room: f32, mut v: ui.View<Bt
     v.row("bt_tabs", ui.Box { w: .Hug, h: .Fill, max_w: std.f32.max(room, 0.0), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
         for i in 0..m.ws.tabs.len() {
             let is_active = i == m.ws.active && !in_settings
-            ch_tab(mut v, pal, st, i, bt_tab_label(m, m.ws.tabs[i], i), is_active, m.ws.tabs[i].unread && !is_active, .SelectTab(i), .CloseTab(i))
+            ch_tab(mut v, pal, st, i, bt_tab_label(m, m.ws.tabs[i], i), is_active, m.ws.tabs[i].unread && !is_active, ch_progress_text(bt_tab_progress(m, m.ws.tabs[i])), .SelectTab(i), .CloseTab(i))
         }
         if m.settings is .Some(page) {
-            ch_tab(mut v, pal, st, m.ws.tabs.len(), "Settings", in_settings, false, .SettingsTab(page), .CloseSettings)
+            ch_tab(mut v, pal, st, m.ws.tabs.len(), "Settings", in_settings, false, "", .SettingsTab(page), .CloseSettings)
         }
     }
 }
@@ -744,6 +823,7 @@ priv fn ch_tab(
     label: str,
     is_active: bool,
     unread: bool,
+    progress: str,
     select: BtMsg,
     close: BtMsg,
 ) {
@@ -752,8 +832,10 @@ priv fn ch_tab(
         pad: ui.Insets { left: CH_TAB_PAD_PT, top: 0.0, right: if st.many { 2.0 } else { CH_TAB_PAD_PT }, bottom: 0.0 },
     }) { mut v =>
         v.on_click(select)
-        v.describe(ch_selection(is_active), label)
-        v.text("tab_lbl", ch_truncate_utf8(label, st.chars), if is_active { st.active } else { st.idle })
+        v.describe(ch_selection(is_active), if progress.is_empty() { label.clone() } else { "${label}, ${progress}" })
+        let chars: u64 = if progress.is_empty() { st.chars } else { st.chars.saturating_sub(progress.len() + 1u64) }
+        v.text("tab_lbl", ch_truncate_utf8(label, chars), if is_active { st.active } else { st.idle })
+        if !progress.is_empty() { v.text("progress", progress, st.idle) }
         if st.many {
             v.stack("slot", ui.Box { w: .Fixed { pt: CH_TAB_SLOT_PT }, h: .Fixed { pt: CH_TAB_SLOT_PT } }) { mut v =>
                 if unread {
@@ -1154,6 +1236,7 @@ priv fn bt_settings_general(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>
     ch_set_row(mut v, "clip_write", pal, "Programs may copy to the clipboard", ch_clipboard_label(m.cfg.clipboard_write), .CycleClipboardWrite)
     ch_set_stepper(mut v, "scrollback", pal, "History lines", ch_fmt_u64(m.cfg.scrollback_lines), .StepScrollback(-1), .StepScrollback(1))
     ch_set_toggle(mut v, "bell_visual", pal, "Flash on bell", m.cfg.bell_visual, .ToggleBellVisual)
+    ch_set_toggle(mut v, "notifications", pal, "Notifications from programs", m.cfg.notifications, .ToggleNotifications)
     if is_mac {
         ch_set_toggle(mut v, "bell_haptic", pal, "Haptic bell", m.cfg.bell_haptic, .ToggleBellHaptic)
         ch_set_row(mut v, "opt_alt", pal, "Option as Alt", ch_option_as_alt_label(m.cfg.option_as_alt), .CycleOptionAsAlt)

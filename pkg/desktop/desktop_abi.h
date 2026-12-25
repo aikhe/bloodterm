@@ -106,6 +106,10 @@ void blood_ui_desktop_window_frame(uint64_t window, uint32_t title_bar, uint32_t
 void blood_ui_desktop_window_minimize(uint64_t window);
 /* Maximizes the window, or restores it when it already is. */
 void blood_ui_desktop_window_maximize(uint64_t window);
+/* Brings a window to the front, or blinks its taskbar button when Windows does not allow that. */
+void blood_ui_desktop_window_activate(uint64_t window);
+/* Shows progress on the taskbar button. `state`: 0 none, 1 normal, 2 busy, 3 paused, 4 error. */
+void blood_ui_desktop_window_progress(uint64_t window, uint32_t state, uint32_t percent);
 #define BLOOD_DESKTOP_CLICK_RIGHT 1u
 #define BLOOD_DESKTOP_CLICK_MIDDLE 2u
 #define BLOOD_DESKTOP_CLICK_DOWN 4u

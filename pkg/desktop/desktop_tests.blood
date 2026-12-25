@@ -697,12 +697,12 @@ test "Host.Live returns Unsupported on Linux and Windows and still validates inp
         // Ops that remain stubbed on both Linux and Windows return Unsupported without side effects.
         assert (try desktop.set_dock_badge(.Some("1"))) is .Err(.Unsupported)
         assert (try desktop.set_dock_badge(.None)) is .Err(.Unsupported)
-        assert (try desktop.notify(desktop.Notification { title: "Hi", body: "There", subtitle: .Some("Sub"), identifier: .Some("tag-1") })) is .Err(.Unsupported)
-        assert (try desktop.dismiss_notification("tag-1")) is .Err(.Unsupported)
-        assert (try desktop.poll_notification_click()) is .Err(.Unsupported)
 
         if std.os.target() is .Linux {
             // Linux links desktop_stub.c for all operations.
+            assert (try desktop.notify(desktop.Notification { title: "Hi", body: "There", subtitle: .Some("Sub"), identifier: .Some("tag-1") })) is .Err(.Unsupported)
+            assert (try desktop.dismiss_notification("tag-1")) is .Err(.Unsupported)
+            assert (try desktop.poll_notification_click()) is .Err(.Unsupported)
             assert (try desktop.open_files(desktop.OpenFileOptions {})) is .Err(.Unsupported)
             assert (try desktop.save_file(desktop.SaveFileOptions {})) is .Err(.Unsupported)
             assert (try desktop.open_url("https://example.com")) is .Err(.Unsupported)
@@ -714,9 +714,10 @@ test "Host.Live returns Unsupported on Linux and Windows and still validates inp
             assert (try desktop.clipboard_write_png(png)) is .Err(.Unsupported)
         } else {
             // Windows implements dialogs, open_url, reveal_file, and clipboard in win/desktop_win.c;
-            // avoid opening modal UI or Explorer, and check POSIX-path and mixed file/dir refusal.
+            // avoid opening modal UI, Explorer or a notification, and check POSIX-path and mixed file/dir refusal.
             assert (try desktop.open_files(desktop.OpenFileOptions { can_choose_files: true, can_choose_directories: true })) is .Err(.Unsupported)
             assert (try desktop.reveal_file("/tmp/a.txt")) is .Err(.InvalidInput { .. })
+            assert desktop.poll_notification_click()? is .None
         }
 
         // Optional string fields are borrowed into DesktopSys without heap-cloning (>23-byte strings).
@@ -745,10 +746,10 @@ test "Host.Live returns Unsupported on Linux and Windows and still validates inp
             assert (try desktop.open_files(long_open)) is .Err(.Unsupported)
             assert (try desktop.save_file(long_save)) is .Err(.Unsupported)
             assert (try desktop.reveal_file(long_path)) is .Err(.Unsupported)
+            assert (try desktop.notify(long_note)) is .Err(.Unsupported)
+            assert (try desktop.dismiss_notification(long_s)) is .Err(.Unsupported)
         }
         assert (try desktop.set_dock_badge(long_badge)) is .Err(.Unsupported)
-        assert (try desktop.notify(long_note)) is .Err(.Unsupported)
-        assert (try desktop.dismiss_notification(long_s)) is .Err(.Unsupported)
         assert std.perf.heap_allocs() == sys_a0
     }
 }
