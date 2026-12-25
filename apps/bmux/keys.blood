@@ -1,0 +1,138 @@
+/// Prefix key-binding table and action lookup for `bmux`.
+/// All prefix bindings live in one table so a config file can override them later.
+namespace bmux
+
+/// Prefix state for `Ctrl+B` commands.
+@derive(Copy, Eq, Show)
+pub struct PrefixState {
+    pub active: bool = false,
+}
+
+/// Interactive action triggered after the `Ctrl+B` prefix.
+@derive(Copy, Eq, Hash, Show)
+pub enum BmuxAction {
+    NewTab,
+    NextTab,
+    PrevTab,
+    SelectTab(u8),
+    SplitVertical,
+    SplitHorizontal,
+    FocusPane(session.NavDir),
+    ResizePane(session.NavDir),
+    ToggleZoom,
+    ClosePane,
+    CloseTab,
+    RenameTab,
+    RenameSession,
+    Detach,
+    SendPrefix,
+    ShowHelp,
+    OpenPicker,
+}
+
+/// Single entry in the prefix key-binding table.
+/// Empty `key_label` suppresses duplicate rows in the `?` help list (e.g. tabs 2-9 and extra arrows).
+@derive(Eq, Show)
+pub struct KeyBinding {
+    pub code: u32,
+    pub mods: u8,
+    pub action: BmuxAction,
+    pub key_label: str,
+    pub desc: str,
+}
+
+/// Returns the default tmux-compatible `Ctrl+B` prefix key table.
+pub fn default_prefix_bindings() -> Vec<KeyBinding> {
+    [
+        KeyBinding { code: 'c', mods: 0u8, action: .NewTab, key_label: "c", desc: "new tab" },
+        KeyBinding { code: 'n', mods: 0u8, action: .NextTab, key_label: "n", desc: "next tab" },
+        KeyBinding { code: 'p', mods: 0u8, action: .PrevTab, key_label: "p", desc: "previous tab" },
+        KeyBinding { code: '1', mods: 0u8, action: .SelectTab(1u8), key_label: "1-9", desc: "go to tab" },
+        KeyBinding { code: '2', mods: 0u8, action: .SelectTab(2u8), key_label: "", desc: "" },
+        KeyBinding { code: '3', mods: 0u8, action: .SelectTab(3u8), key_label: "", desc: "" },
+        KeyBinding { code: '4', mods: 0u8, action: .SelectTab(4u8), key_label: "", desc: "" },
+        KeyBinding { code: '5', mods: 0u8, action: .SelectTab(5u8), key_label: "", desc: "" },
+        KeyBinding { code: '6', mods: 0u8, action: .SelectTab(6u8), key_label: "", desc: "" },
+        KeyBinding { code: '7', mods: 0u8, action: .SelectTab(7u8), key_label: "", desc: "" },
+        KeyBinding { code: '8', mods: 0u8, action: .SelectTab(8u8), key_label: "", desc: "" },
+        KeyBinding { code: '9', mods: 0u8, action: .SelectTab(9u8), key_label: "", desc: "" },
+        KeyBinding { code: '"', mods: 0u8, action: .SplitVertical, key_label: "\"", desc: "split top/bottom" },
+        KeyBinding { code: '%', mods: 0u8, action: .SplitHorizontal, key_label: "%", desc: "split left/right" },
+        KeyBinding { code: terminal.KEY_LEFT, mods: 0u8, action: .FocusPane(.Left), key_label: "arrows", desc: "move focus" },
+        KeyBinding { code: terminal.KEY_RIGHT, mods: 0u8, action: .FocusPane(.Right), key_label: "", desc: "" },
+        KeyBinding { code: terminal.KEY_UP, mods: 0u8, action: .FocusPane(.Up), key_label: "", desc: "" },
+        KeyBinding { code: terminal.KEY_DOWN, mods: 0u8, action: .FocusPane(.Down), key_label: "", desc: "" },
+        KeyBinding { code: terminal.KEY_LEFT, mods: terminal.MOD_CTRL, action: .ResizePane(.Left), key_label: "C-arrows", desc: "resize pane" },
+        KeyBinding { code: terminal.KEY_RIGHT, mods: terminal.MOD_CTRL, action: .ResizePane(.Right), key_label: "", desc: "" },
+        KeyBinding { code: terminal.KEY_UP, mods: terminal.MOD_CTRL, action: .ResizePane(.Up), key_label: "", desc: "" },
+        KeyBinding { code: terminal.KEY_DOWN, mods: terminal.MOD_CTRL, action: .ResizePane(.Down), key_label: "", desc: "" },
+        KeyBinding { code: 'z', mods: 0u8, action: .ToggleZoom, key_label: "z", desc: "toggle zoom" },
+        KeyBinding { code: 'x', mods: 0u8, action: .ClosePane, key_label: "x", desc: "close pane" },
+        KeyBinding { code: '&', mods: 0u8, action: .CloseTab, key_label: "&", desc: "close tab" },
+        KeyBinding { code: ',', mods: 0u8, action: .RenameTab, key_label: ",", desc: "rename tab" },
+        KeyBinding { code: '$', mods: 0u8, action: .RenameSession, key_label: "$", desc: "rename session" },
+        KeyBinding { code: 'd', mods: 0u8, action: .Detach, key_label: "d", desc: "detach" },
+        KeyBinding { code: 'b', mods: terminal.MOD_CTRL, action: .SendPrefix, key_label: "C-b", desc: "send Ctrl+B" },
+        KeyBinding { code: 's', mods: 0u8, action: .OpenPicker, key_label: "s", desc: "sessions (soon)" },
+        KeyBinding { code: '?', mods: 0u8, action: .ShowHelp, key_label: "?", desc: "key list" },
+    ]
+}
+
+/// Returns `true` when the key event is a `Ctrl+B` prefix press.
+pub fn is_prefix_trigger(code: u32, mods: u8, kind: u8, key: u32) -> bool {
+    kind == terminal.KEY_PRESS && mods == terminal.MOD_CTRL && (code == 'b' || key == 'b')
+}
+
+/// Looks up the prefix action for `(code, mods, key)`.
+/// Shifted ASCII symbols (`"`, `%`, `&`, `$`, `?`) match whether or not `MOD_SHIFT` is reported.
+pub fn lookup_prefix_binding(
+    bindings: [KeyBinding],
+    code: u32,
+    mods: u8,
+    key: u32,
+) -> Option<BmuxAction> {
+    let non_shift: u8 = mods & ~terminal.MOD_SHIFT
+    let i: u64 = 0u64
+    while i < bindings.len() {
+        let b: KeyBinding = bindings[i]
+        if b.mods == 0u8 {
+            if b.code >= 32u32 && b.code < 127u32 {
+                if non_shift == 0u8 && code == b.code {
+                    return .Some(b.action)
+                }
+            } else if mods == 0u8 && (code == b.code || (key != 0u32 && key == b.code)) {
+                return .Some(b.action)
+            }
+        } else if mods == b.mods && (code == b.code || (key != 0u32 && key == b.code)) {
+            return .Some(b.action)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Formats a compact list of prefix keys from `bindings` for the `?` overlay.
+pub fn help_overlay_lines(bindings: [KeyBinding]) -> Vec<str> {
+    let lines: Vec<str> = Vec.with_capacity<str>(20u64)
+    lines.push("Prefix: Ctrl+B  (Esc or ? to close)")
+    lines.push("")
+    let i: u64 = 0u64
+    while i < bindings.len() {
+        let b: KeyBinding = bindings[i]
+        if !b.key_label.is_empty() {
+            let row: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40u64)
+            row.push_str("  ")
+            row.push_str(b.key_label)
+            let pad: u64 = if b.key_label.len() < 10u64 { 10u64 - b.key_label.len() } else { 1u64 }
+            let p: u64 = 0u64
+            while p < pad {
+                row.push_byte(' ')
+                p += 1u64
+            }
+            row.push_str(b.desc)
+            lines.push(row.into_str_lossy())
+        }
+        i += 1u64
+    }
+    lines
+}

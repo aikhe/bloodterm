@@ -173,12 +173,20 @@ test "parse_subcommand parses new, split, send, read, list, kill, detach, and he
 }
 
 test "parse_subcommand rejects bad arguments with clear errors" {
-    // new without -d
-    let .Err(no_d) = parse_subcommand(["new", "demo"]) else { assert false; return }
-    assert no_d.contains("-d")
+    // attach (with or without name) and new without -d are valid subcommands
+    let .Ok(.Some(.Attach(att0))) = parse_subcommand(["attach"]) else { assert false; return }
+    assert att0.name is .None && att0.pipe_name is .None
+    let .Ok(.Some(.Attach(att1))) = parse_subcommand(["attach", "demo", "--pipe", "\\\\.\\pipe\\p1"]) else { assert false; return }
+    assert att1.name == .Some("demo") && att1.pipe_name == .Some("\\\\.\\pipe\\p1")
+    let .Ok(.Some(.Attach(att_pipe))) = parse_subcommand(["--pipe", "\\\\.\\pipe\\p"]) else { assert false; return }
+    assert att_pipe.name is .None && att_pipe.pipe_name == .Some("\\\\.\\pipe\\p")
+    let .Ok(.Some(.New(n_att))) = parse_subcommand(["new", "demo"]) else { assert false; return }
+    assert !n_att.detached && n_att.name == .Some("demo")
+    assert parse_subcommand(["attach", "--help"]) == .Ok(.Some(.Help(.Attach)))
 
-    // attach / pick not ready yet
-    assert parse_subcommand(["attach", "demo"]) is .Err(_)
+    // new --json requires -d; pick not ready yet
+    assert parse_subcommand(["new", "demo", "--json"]) is .Err(_)
+    assert parse_subcommand(["attach", "a", "b"]) is .Err(_)
     assert parse_subcommand(["pick"]) is .Err(_)
 
     // Invalid numeric bounds and missing option values
@@ -201,8 +209,7 @@ test "parse_subcommand rejects bad arguments with clear errors" {
     assert parse_subcommand(["list", "--bogus"]) is .Err(_)
     assert parse_subcommand(["detach", "-t"]) is .Err(_)
     assert parse_subcommand(["--pipe", ""]) is .Err(_)
-    assert parse_subcommand(["--pipe", "\\\\.\\pipe\\p"]) is .Err(_)
-    assert parse_cli(["bogus"], true, .None) is .Err(_)
+    assert parse_cli(["bogus"]) is .Err(_)
 }
 
 test "parse_key_name and assemble_send_bytes cover all documented keys and --enter" {

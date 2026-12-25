@@ -1,0 +1,808 @@
+/// Pure cell-grid layout, hit testing, directional focus/resize, separator drawing, status bar,
+/// and `?` key-list overlay for `bmux`.
+namespace bmux
+
+/// Integer cell rectangle on the outer terminal grid.
+@derive(Copy, Eq, Hash, Show)
+pub struct CellRect {
+    pub x: u64,
+    pub y: u64,
+    pub w: u64,
+    pub h: u64,
+}
+
+/// One visible pane's cell rectangle on the active tab.
+@derive(Copy, Eq, Hash, Show)
+pub struct PaneCellRect {
+    pub pane_id: u64,
+    pub rect: CellRect,
+}
+
+/// One 1-cell separator between two split children, keyed by its host `split_id`.
+@derive(Copy, Eq, Hash, Show)
+pub struct CellDivider {
+    pub split_id: u64,
+    pub dir: session.SplitDir,
+    pub rect: CellRect,
+    pub container_start: u64,
+    pub container_span: u64,
+}
+
+/// Computed cell geometry for the active tab.
+@derive(Eq, Show)
+pub struct TabLayout {
+    pub panes: Vec<PaneCellRect>,
+    pub dividers: Vec<CellDivider>,
+}
+
+/// Clickable column span `[start_col, end_col)` of one tab on the bottom status row.
+@derive(Copy, Eq, Hash, Show)
+pub struct TabHitSpan {
+    pub tab_id: u64,
+    pub start_col: u64,
+    pub end_col: u64,
+}
+
+/// Styled run on the bottom status row.
+@derive(Eq, Show)
+pub struct StatusSegment {
+    pub text: str,
+    pub bold: bool,
+}
+
+/// Precomputed content and tab hit regions for the monochrome bottom status row.
+@derive(Eq, Show)
+pub struct StatusBarLayout {
+    pub left: Vec<StatusSegment>,
+    pub right: str,
+    pub tab_hits: Vec<TabHitSpan>,
+    pub prompt_cursor_col: Option<u64>,
+}
+
+priv const SEP_UP: u8 = 1u8
+priv const SEP_DOWN: u8 = 2u8
+priv const SEP_LEFT: u8 = 4u8
+priv const SEP_RIGHT: u8 = 8u8
+
+@derive(Copy)
+priv struct CellLayoutFrame {
+    node_idx: u64,
+    rect: CellRect,
+}
+
+priv fn tab_contains_pane(tab: session.MxTabState, pane_id: u64) -> bool {
+    let i: u64 = 0u64
+    while i < tab.nodes.len() {
+        if tab.nodes[i] is .Leaf { pane } && pane.raw == pane_id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn split_cell_span(span: u64, ratio: f32) -> (u64, u64, u64) {
+    if span <= 1u64 {
+        return (span, 0u64, span)
+    }
+    if span == 2u64 {
+        return (1u64, 0u64, 1u64)
+    }
+    let avail: u64 = span - 1u64
+    let r: f32 = session.ly_clamp_ratio(ratio)
+    let raw: f32 = avail.to_f32() * r + 0.5f32
+    let first: u64 = if raw < 1.0f32 { 1u64 } else { raw.to_u64() }
+    let clamped_first: u64 = if first < 1u64 {
+        1u64
+    } else if first >= avail {
+        avail - 1u64
+    } else {
+        first
+    }
+    (clamped_first, 1u64, avail - clamped_first)
+}
+
+/// Computes integer cell rectangles and 1-cell separators for `tab` inside `(cols, inner_rows)`.
+/// Honors `tab.zoomed_pane` by expanding the zoomed pane to the full area with no separators.
+pub fn compute_tab_layout(tab: session.MxTabState, cols: u64, inner_rows: u64) -> TabLayout {
+    let panes: Vec<PaneCellRect> = Vec.new<PaneCellRect>()
+    let dividers: Vec<CellDivider> = Vec.new<CellDivider>()
+    if cols == 0u64 || inner_rows == 0u64 || tab.nodes.len() == 0u64 || tab.root >= tab.nodes.len() {
+        return TabLayout { panes, dividers }
+    }
+    let full: CellRect = CellRect { x: 0u64, y: 0u64, w: cols, h: inner_rows }
+    if tab.zoomed_pane is .Some(zpid) && tab_contains_pane(tab, zpid) {
+        panes.push(PaneCellRect { pane_id: zpid, rect: full })
+        return TabLayout { panes, dividers }
+    }
+
+    let n: u64 = tab.nodes.len()
+    let visited: Vec<bool> = Vec.filled<bool>(n, false)
+    let stack: Vec<CellLayoutFrame> = Vec.with_capacity<CellLayoutFrame>(n)
+    stack.push(CellLayoutFrame { node_idx: tab.root, rect: full })
+    while stack.try_pop() is .Some(frame) {
+        if frame.node_idx >= n || visited[frame.node_idx] {
+            continue
+        }
+        visited[frame.node_idx] = true
+        let r: CellRect = frame.rect
+        match tab.nodes[frame.node_idx] {
+            .Leaf { pane } => {
+                panes.push(PaneCellRect { pane_id: pane.raw, rect: r })
+            },
+            .Split { id, dir, ratio, first, second } => {
+                match dir {
+                    .Horizontal => {
+                        let (w1, sep, w2): (u64, u64, u64) = split_cell_span(r.w, ratio)
+                        let r1: CellRect = CellRect { x: r.x, y: r.y, w: w1, h: r.h }
+                        let r2_x: u64 = if sep > 0u64 { r.x + w1 + sep } else if r.w == 2u64 { r.x + 1u64 } else { r.x }
+                        let r2: CellRect = CellRect { x: r2_x, y: r.y, w: w2, h: r.h }
+                        if sep > 0u64 {
+                            dividers.push(CellDivider {
+                                split_id: id.raw,
+                                dir: .Horizontal,
+                                rect: CellRect { x: r.x + w1, y: r.y, w: 1u64, h: r.h },
+                                container_start: r.x,
+                                container_span: r.w,
+                            })
+                        }
+                        stack.push(CellLayoutFrame { node_idx: second, rect: r2 })
+                        stack.push(CellLayoutFrame { node_idx: first, rect: r1 })
+                    },
+                    .Vertical => {
+                        let (h1, sep, h2): (u64, u64, u64) = split_cell_span(r.h, ratio)
+                        let r1: CellRect = CellRect { x: r.x, y: r.y, w: r.w, h: h1 }
+                        let r2_y: u64 = if sep > 0u64 { r.y + h1 + sep } else if r.h == 2u64 { r.y + 1u64 } else { r.y }
+                        let r2: CellRect = CellRect { x: r.x, y: r2_y, w: r.w, h: h2 }
+                        if sep > 0u64 {
+                            dividers.push(CellDivider {
+                                split_id: id.raw,
+                                dir: .Vertical,
+                                rect: CellRect { x: r.x, y: r.y + h1, w: r.w, h: 1u64 },
+                                container_start: r.y,
+                                container_span: r.h,
+                            })
+                        }
+                        stack.push(CellLayoutFrame { node_idx: second, rect: r2 })
+                        stack.push(CellLayoutFrame { node_idx: first, rect: r1 })
+                    },
+                }
+            },
+        }
+    }
+    TabLayout { panes, dividers }
+}
+
+priv fn rect_contains(r: CellRect, col: u64, row: u64) -> bool {
+    col >= r.x && col < r.x + r.w && row >= r.y && row < r.y + r.h
+}
+
+/// Returns the pane containing `(col, row)`, if any.
+pub fn hit_test_pane(layout: TabLayout, col: u64, row: u64) -> Option<PaneCellRect> {
+    let i: u64 = 0u64
+    while i < layout.panes.len() {
+        if rect_contains(layout.panes[i].rect, col, row) {
+            return .Some(layout.panes[i])
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns the separator divider at `(col, row)`, if any.
+pub fn hit_test_divider(layout: TabLayout, col: u64, row: u64) -> Option<CellDivider> {
+    let i: u64 = 0u64
+    while i < layout.dividers.len() {
+        if rect_contains(layout.dividers[i].rect, col, row) {
+            return .Some(layout.dividers[i])
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Computes the clamped split ratio (`0.1..=0.9`) for dragging `div` to pointer cell `(col, row)`.
+pub fn divider_ratio_at(div: CellDivider, col: u64, row: u64) -> f32 {
+    if div.container_span <= 2u64 {
+        return 0.5f32
+    }
+    let pos: u64 = match div.dir {
+        .Horizontal => col,
+        .Vertical => row,
+    }
+    let rel: u64 = if pos <= div.container_start { 0u64 } else { pos - div.container_start }
+    let avail: u64 = div.container_span - 1u64
+    let raw: f32 = rel.to_f32() / avail.to_f32()
+    session.ly_clamp_ratio(raw)
+}
+
+/// Finds the initial child terminal size for splitting `parent` along `dir`.
+pub fn compute_split_child_size(parent: CellRect, dir: session.SplitDir) -> session.SpTermSize {
+    let (w, h): (u64, u64) = match dir {
+        .Horizontal => {
+            let (_, _, w2) = split_cell_span(parent.w, 0.5f32)
+            (w2, parent.h)
+        },
+        .Vertical => {
+            let (_, _, h2) = split_cell_span(parent.h, 0.5f32)
+            (parent.w, h2)
+        },
+    }
+    session.SpTermSize {
+        rows: (if h > 0u64 { h } else { 1u64 }).to_u16(),
+        cols: (if w > 0u64 { w } else { 1u64 }).to_u16(),
+    }
+}
+
+priv fn interval_overlap_u64(a0: u64, a1: u64, b0: u64, b1: u64) -> u64 {
+    let lo: u64 = std.num.max<u64>(a0, b0)
+    let hi: u64 = std.num.min<u64>(a1, b1)
+    if hi > lo { hi - lo } else { 0u64 }
+}
+
+priv fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+/// Finds the best adjacent pane to `focused_pane` in direction `dir` (overlapping span first,
+/// then smallest gap, largest overlap, and smallest perpendicular distance).
+pub fn find_neighbor_pane(layout: TabLayout, focused_pane: u64, dir: session.NavDir) -> Option<u64> {
+    if layout.panes.len() <= 1u64 {
+        return .None
+    }
+    let has_src: bool = false
+    let src: CellRect = CellRect { x: 0u64, y: 0u64, w: 0u64, h: 0u64 }
+    let i: u64 = 0u64
+    while i < layout.panes.len() {
+        if layout.panes[i].pane_id == focused_pane {
+            src = layout.panes[i].rect
+            has_src = true
+            break
+        }
+        i += 1u64
+    }
+    if !has_src {
+        return .None
+    }
+
+    let src_cx2: u64 = src.x * 2u64 + src.w
+    let src_cy2: u64 = src.y * 2u64 + src.h
+    let best_id: Option<u64> = .None
+    let best_has_ov: bool = false
+    let best_gap: u64 = std.u64.MAX
+    let best_ov: u64 = 0u64
+    let best_perp: u64 = std.u64.MAX
+
+    let j: u64 = 0u64
+    while j < layout.panes.len() {
+        let cand_entry: PaneCellRect = layout.panes[j]
+        j += 1u64
+        if cand_entry.pane_id == focused_pane {
+            continue
+        }
+        let c: CellRect = cand_entry.rect
+        let c_cx2: u64 = c.x * 2u64 + c.w
+        let c_cy2: u64 = c.y * 2u64 + c.h
+        let ok: bool = false
+        let gap: u64 = 0u64
+        let ov: u64 = 0u64
+        let perp: u64 = 0u64
+        match dir {
+            .Left => {
+                if c.x + c.w <= src.x && c_cx2 < src_cx2 {
+                    ok = true
+                    gap = src.x - (c.x + c.w)
+                    ov = interval_overlap_u64(src.y, src.y + src.h, c.y, c.y + c.h)
+                    perp = abs_diff_u64(c_cy2, src_cy2)
+                }
+            },
+            .Right => {
+                if c.x >= src.x + src.w && c_cx2 > src_cx2 {
+                    ok = true
+                    gap = c.x - (src.x + src.w)
+                    ov = interval_overlap_u64(src.y, src.y + src.h, c.y, c.y + c.h)
+                    perp = abs_diff_u64(c_cy2, src_cy2)
+                }
+            },
+            .Up => {
+                if c.y + c.h <= src.y && c_cy2 < src_cy2 {
+                    ok = true
+                    gap = src.y - (c.y + c.h)
+                    ov = interval_overlap_u64(src.x, src.x + src.w, c.x, c.x + c.w)
+                    perp = abs_diff_u64(c_cx2, src_cx2)
+                }
+            },
+            .Down => {
+                if c.y >= src.y + src.h && c_cy2 > src_cy2 {
+                    ok = true
+                    gap = c.y - (src.y + src.h)
+                    ov = interval_overlap_u64(src.x, src.x + src.w, c.x, c.x + c.w)
+                    perp = abs_diff_u64(c_cx2, src_cx2)
+                }
+            },
+        }
+        if !ok {
+            continue
+        }
+        let has_ov: bool = ov > 0u64
+        let better: bool = if best_id is .None {
+            true
+        } else if has_ov != best_has_ov {
+            has_ov
+        } else if gap != best_gap {
+            gap < best_gap
+        } else if ov != best_ov {
+            ov > best_ov
+        } else {
+            perp < best_perp
+        }
+        if better {
+            best_id = .Some(cand_entry.pane_id)
+            best_has_ov = has_ov
+            best_gap = gap
+            best_ov = ov
+            best_perp = perp
+        }
+    }
+    best_id
+}
+
+@derive(Copy)
+priv struct AncestorSplit {
+    split_id: u64,
+    dir: session.SplitDir,
+    ratio: f32,
+}
+
+priv fn find_pane_ancestors(
+    nodes: [session.LyNode],
+    idx: u64,
+    target_pane: u64,
+    mut path: Vec<AncestorSplit>,
+    depth: u64,
+) -> bool {
+    if idx >= nodes.len() || depth > 64u64 {
+        return false
+    }
+    match nodes[idx] {
+        .Leaf { pane } => pane.raw == target_pane,
+        .Split { id, dir, ratio, first, second } => {
+            path.push(AncestorSplit { split_id: id.raw, dir, ratio })
+            if find_pane_ancestors(nodes, first, target_pane, mut path, depth + 1u64) {
+                return true
+            }
+            if find_pane_ancestors(nodes, second, target_pane, mut path, depth + 1u64) {
+                return true
+            }
+            let _ = path.try_pop()
+            false
+        },
+    }
+}
+
+/// Finds the nearest ancestor split of `tab.focused_pane` matching `dir`'s axis and returns
+/// `(split_id, new_ratio)` shifted by `step` (Left/Up decreases ratio, Right/Down increases it).
+pub fn find_resize_split(tab: session.MxTabState, dir: session.NavDir, step: f32) -> Option<(u64, f32)> {
+    if tab.zoomed_pane is .Some(_) || tab.nodes.len() == 0u64 || tab.root >= tab.nodes.len() {
+        return .None
+    }
+    let want_dir: session.SplitDir = match dir {
+        .Left | .Right => .Horizontal,
+        .Up | .Down => .Vertical,
+    }
+    let delta: f32 = match dir {
+        .Left | .Up => 0.0f32 - step,
+        .Right | .Down => step,
+    }
+    let path: Vec<AncestorSplit> = Vec.new<AncestorSplit>()
+    if !find_pane_ancestors(tab.nodes.view_of(), tab.root, tab.focused_pane, mut path, 0u64) {
+        return .None
+    }
+    let i: u64 = path.len()
+    while i > 0u64 {
+        i -= 1u64
+        if path[i].dir == want_dir {
+            let next_ratio: f32 = session.ly_clamp_ratio(path[i].ratio + delta)
+            return .Some((path[i].split_id, next_ratio))
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Separators (1-cell box-drawing with junctions; focused pane border brighter)
+// ---------------------------------------------------------------------------
+
+/// Maps a 4-bit `(UP | DOWN | LEFT | RIGHT)` adjacency bitmask to a single-line box-drawing scalar.
+pub fn separator_glyph(mask: u8) -> u32 {
+    match mask {
+        1u8 | 2u8 | 3u8 => 0x2502u32,   // │
+        4u8 | 8u8 | 12u8 => 0x2500u32,  // ─
+        11u8 => 0x251Cu32,              // ├ (UP | DOWN | RIGHT)
+        7u8 => 0x2524u32,               // ┤ (UP | DOWN | LEFT)
+        14u8 => 0x252Cu32,              // ┬ (DOWN | LEFT | RIGHT)
+        13u8 => 0x2534u32,              // ┴ (UP | LEFT | RIGHT)
+        15u8 => 0x253Cu32,              // ┼ (all four)
+        10u8 => 0x250Cu32,              // ┌ (DOWN | RIGHT)
+        6u8 => 0x2510u32,               // ┐ (DOWN | LEFT)
+        9u8 => 0x2514u32,               // └ (UP | RIGHT)
+        5u8 => 0x2518u32,               // ┘ (UP | LEFT)
+        _ => 0x2502u32,
+    }
+}
+
+/// Returns `true` when separator cell `(col, row)` borders the focused pane rectangle `r`.
+pub fn divider_touches_rect(col: u64, row: u64, r: CellRect) -> bool {
+    let vert_edge: bool = (col + 1u64 == r.x || col == r.x + r.w) && row >= r.y && row < r.y + r.h
+    let horiz_edge: bool = (row + 1u64 == r.y || row == r.y + r.h) && col >= r.x && col < r.x + r.w
+    vert_edge || horiz_edge
+}
+
+/// Draws all 1-cell separators in `layout` onto `g` with box-drawing junctions.
+/// Separator cells bordering `focused_pane` are slightly brighter than unfocused separators.
+pub fn render_dividers(
+    layout: TabLayout,
+    focused_pane: u64,
+    cols: u64,
+    inner_rows: u64,
+    mut g: terminal.Grid,
+) {
+    if layout.dividers.len() == 0u64 || cols == 0u64 || inner_rows == 0u64 {
+        return
+    }
+    let total: u64 = cols * inner_rows
+    let masks: Vec<u8> = Vec.filled<u8>(total, 0u8)
+
+    let di: u64 = 0u64
+    while di < layout.dividers.len() {
+        let d: CellDivider = layout.dividers[di]
+        let r: CellRect = d.rect
+        match d.dir {
+            .Horizontal => {
+                // Vertical separator line at column r.x, rows r.y..r.y+r.h
+                if r.x < cols {
+                    let y: u64 = r.y
+                    let y_end: u64 = std.num.min<u64>(r.y + r.h, inner_rows)
+                    while y < y_end {
+                        let idx: u64 = y * cols + r.x
+                        masks[idx] = masks[idx] | SEP_UP | SEP_DOWN
+                        y += 1u64
+                    }
+                }
+            },
+            .Vertical => {
+                // Horizontal separator line at row r.y, cols r.x..r.x+r.w
+                if r.y < inner_rows {
+                    let x: u64 = r.x
+                    let x_end: u64 = std.num.min<u64>(r.x + r.w, cols)
+                    while x < x_end {
+                        let idx: u64 = r.y * cols + x
+                        masks[idx] = masks[idx] | SEP_LEFT | SEP_RIGHT
+                        x += 1u64
+                    }
+                }
+            },
+        }
+        di += 1u64
+    }
+
+    // Connect T-junctions where a vertical divider touches an adjacent horizontal divider (and vice versa).
+    let y: u64 = 0u64
+    while y < inner_rows {
+        let x: u64 = 0u64
+        while x < cols {
+            let idx: u64 = y * cols + x
+            let m: u8 = masks[idx]
+            if m != 0u8 {
+                if x > 0u64 && (masks[idx - 1u64] & SEP_RIGHT) != 0u8 {
+                    m = m | SEP_LEFT
+                }
+                if x + 1u64 < cols && (masks[idx + 1u64] & SEP_LEFT) != 0u8 {
+                    m = m | SEP_RIGHT
+                }
+                if y > 0u64 && (masks[idx - cols] & SEP_DOWN) != 0u8 {
+                    m = m | SEP_UP
+                }
+                if y + 1u64 < inner_rows && (masks[idx + cols] & SEP_UP) != 0u8 {
+                    m = m | SEP_DOWN
+                }
+                masks[idx] = m
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+
+    let focused_rect: Option<CellRect> = .None
+    let pi: u64 = 0u64
+    while pi < layout.panes.len() {
+        if layout.panes[pi].pane_id == focused_pane {
+            focused_rect = .Some(layout.panes[pi].rect)
+            break
+        }
+        pi += 1u64
+    }
+
+    let subtle_sty: terminal.Style = terminal.Style {
+        fg: terminal.ansi(terminal.ANSI_BRIGHT_BLACK),
+        bg: terminal.Color.Default,
+        attr: terminal.ATTR_DIM,
+    }
+    let active_sty: terminal.Style = terminal.Style {
+        fg: terminal.Color.Default,
+        bg: terminal.Color.Default,
+        attr: terminal.ATTR_NONE,
+    }
+    let subtle_b: u64 = terminal.pack_cell_b(subtle_sty.fg, subtle_sty.bg)
+    let active_b: u64 = terminal.pack_cell_b(active_sty.fg, active_sty.bg)
+
+    let ry: u64 = 0u64
+    while ry < inner_rows && ry < g.rows {
+        let row_dirty: bool = false
+        let rx: u64 = 0u64
+        while rx < cols && rx < g.cols {
+            let m: u8 = masks[ry * cols + rx]
+            if m != 0u8 {
+                let is_bright: bool = match focused_rect {
+                    .Some(fr) => divider_touches_rect(rx, ry, fr),
+                    .None => false,
+                }
+                let cp: u32 = separator_glyph(m)
+                let attr: terminal.Attr = if is_bright { active_sty.attr } else { subtle_sty.attr }
+                let na: u64 = terminal.pack_cell_a_flags(cp, attr, 1u8, 0u16)
+                let nb: u64 = if is_bright { active_b } else { subtle_b }
+                let gidx: u64 = ry * g.cols + rx
+                if g.next_a.get(gidx) != na || g.next_b.get(gidx) != nb {
+                    g.next_a.set(gidx, na)
+                    g.next_b.set(gidx, nb)
+                    row_dirty = true
+                }
+            }
+            rx += 1u64
+        }
+        if row_dirty {
+            terminal.mark_row_damaged(mut g, ry)
+        }
+        ry += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Monochrome status bar & tab hit testing
+// ---------------------------------------------------------------------------
+
+priv fn folder_basename(path: str) -> str {
+    let t: str = path.trim()
+    let end: u64 = t.len()
+    while end > 0u64 && (t.byte(end - 1u64) == '/' || t.byte(end - 1u64) == '\\') {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return ""
+    }
+    let start: u64 = end
+    while start > 0u64 && t.byte(start - 1u64) != '/' && t.byte(start - 1u64) != '\\' {
+        start -= 1u64
+    }
+    t[start..end].clone()
+}
+
+priv fn clip_label(s: str, max_chars: u64) -> str {
+    let trimmed: str = s.trim()
+    if trimmed.len() <= max_chars {
+        return trimmed
+    }
+    let cut: u64 = trimmed.floor_char_boundary(max_chars)
+    trimmed[0u64..cut].clone()
+}
+
+/// Chooses the short display title for `tab`: user title, focused pane title, focused pane folder
+/// basename, or `"shell"`.
+pub fn tab_display_title(tab: session.MxTabState, panes: [session.MxPaneInfo]) -> str {
+    if tab.title is .Some(custom) {
+        let t: str = custom.trim()
+        if !t.is_empty() {
+            return clip_label(t, 24u64)
+        }
+    }
+    let i: u64 = 0u64
+    while i < panes.len() {
+        if panes[i].pane_id == tab.focused_pane {
+            let ptitle: str = panes[i].title.trim()
+            if !ptitle.is_empty() {
+                // cmd titles are the full program path, possibly followed by the running command.
+                let is_path: bool = ptitle.len() > 3u64 && ptitle.byte(1u64) == ':' && ptitle.byte(2u64) == '\\'
+                return clip_label(if is_path { folder_basename(ptitle) } else { ptitle }, 24u64)
+            }
+            let base: str = folder_basename(panes[i].cwd)
+            if !base.is_empty() {
+                return clip_label(base, 24u64)
+            }
+            break
+        }
+        i += 1u64
+    }
+    "shell"
+}
+
+priv fn text_cells(s: str) -> u64 {
+    ui.tokens.str_width_with(s, ui.tokens.WidthMethod.Unicode)
+}
+
+/// Builds the monochrome bottom status bar segments and clickable tab column spans.
+pub fn build_status_bar(
+    session_name: str,
+    tabs: [session.MxTabState],
+    active_tab: u64,
+    panes: [session.MxPaneInfo],
+    prefix_active: bool,
+    notice: str,
+    prompt_label: str,
+    prompt_text: str,
+    cols: u64,
+) -> StatusBarLayout {
+    let left: Vec<StatusSegment> = Vec.new<StatusSegment>()
+    let tab_hits: Vec<TabHitSpan> = Vec.new<TabHitSpan>()
+
+    if !prompt_label.is_empty() {
+        let line: str = " ${prompt_label}: ${prompt_text}"
+        left.push(StatusSegment { text: line.clone(), bold: true })
+        let cur: u64 = text_cells(line)
+        let clamped_cur: u64 = if cols > 0u64 && cur >= cols { cols - 1u64 } else { cur }
+        return StatusBarLayout {
+            left,
+            right: "",
+            tab_hits,
+            prompt_cursor_col: .Some(clamped_cur),
+        }
+    }
+
+    let sname: str = if session_name.is_empty() { "bmux" } else { clip_label(session_name, 24u64) }
+    let head: str = " ${sname}  "
+    left.push(StatusSegment { text: head.clone(), bold: true })
+    let col: u64 = text_cells(head)
+
+    let i: u64 = 0u64
+    while i < tabs.len() {
+        let tab: session.MxTabState = tabs[i]
+        let is_active: bool = tab.tab_id == active_tab
+        let title: str = tab_display_title(tab, panes)
+        let num: u64 = i + 1u64
+        let mark: str = if is_active {
+            if tab.zoomed_pane is .Some(_) { "*Z" } else { "*" }
+        } else {
+            ""
+        }
+        let seg_text: str = "${num}:${title}${mark}"
+        let seg_w: u64 = text_cells(seg_text)
+        tab_hits.push(TabHitSpan {
+            tab_id: tab.tab_id,
+            start_col: col,
+            end_col: col + seg_w,
+        })
+        left.push(StatusSegment { text: seg_text, bold: is_active })
+        col += seg_w
+        if i + 1u64 < tabs.len() {
+            left.push(StatusSegment { text: "  ", bold: false })
+            col += 2u64
+        }
+        i += 1u64
+    }
+
+    let right: str = if prefix_active {
+        "[C-b] "
+    } else if !notice.is_empty() {
+        "${notice} "
+    } else {
+        ""
+    }
+    StatusBarLayout { left, right, tab_hits, prompt_cursor_col: .None }
+}
+
+/// Returns the `tab_id` clicked at `col` on the status row, if any.
+pub fn hit_test_status_tab(hits: [TabHitSpan], col: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < hits.len() {
+        if col >= hits[i].start_col && col < hits[i].end_col {
+            return .Some(hits[i].tab_id)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Paints `bar` onto the bottom row (`outer_rows - 1`) of `g`: dim text, bold for what is active.
+pub fn render_status_row(bar: StatusBarLayout, outer_rows: u64, mut g: terminal.Grid) {
+    if outer_rows <= 1u64 || g.rows < outer_rows || g.cols == 0u64 {
+        return
+    }
+    let row: u64 = outer_rows - 1u64
+    let base_sty: terminal.Style = terminal.Style {
+        fg: terminal.Color.Default,
+        bg: terminal.Color.Default,
+        attr: terminal.ATTR_DIM,
+    }
+    let bold_sty: terminal.Style = terminal.Style {
+        fg: terminal.Color.Default,
+        bg: terminal.Color.Default,
+        attr: terminal.ATTR_BOLD,
+    }
+    terminal.clear_rect(mut g, terminal.rect(0u64, row, g.cols, 1u64), base_sty)
+
+    let right_w: u64 = text_cells(bar.right)
+    let left_limit: u64 = if right_w > 0u64 && right_w + 1u64 < g.cols {
+        g.cols - right_w - 1u64
+    } else {
+        g.cols
+    }
+    let x: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bar.left.len() && x < left_limit {
+        let seg: StatusSegment = bar.left[i]
+        let sty: terminal.Style = if seg.bold { bold_sty } else { base_sty }
+        x = terminal.put_str_clipped(mut g, x, row, left_limit - x, seg.text, sty)
+        i += 1u64
+    }
+    if right_w > 0u64 && right_w <= g.cols {
+        let rx: u64 = g.cols - right_w
+        let _ = terminal.put_str_clipped(mut g, rx, row, right_w, bar.right, bold_sty)
+    }
+    if bar.prompt_cursor_col is .Some(cx) {
+        let col: u64 = if cx < g.cols { cx } else { g.cols - 1u64 }
+        terminal.set_cursor(mut g, col, row, true)
+    }
+}
+
+/// Draws the centered monochrome `?` key-list box over `g` inside `(cols, inner_rows)`.
+pub fn render_help_overlay(lines: [str], cols: u64, inner_rows: u64, mut g: terminal.Grid) {
+    if lines.len() == 0u64 || cols < 10u64 || inner_rows < 5u64 {
+        return
+    }
+    let max_w: u64 = 0u64
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let w: u64 = text_cells(lines[i])
+        if w > max_w { max_w = w }
+        i += 1u64
+    }
+    let box_w: u64 = std.num.min<u64>(max_w + 4u64, cols)
+    let box_h: u64 = std.num.min<u64>(lines.len() + 2u64, inner_rows)
+    if box_w < 4u64 || box_h < 3u64 {
+        return
+    }
+    let x0: u64 = (cols - box_w) / 2u64
+    let y0: u64 = (inner_rows - box_h) / 2u64
+    let sty: terminal.Style = terminal.Style {
+        fg: terminal.Color.Default,
+        bg: terminal.Color.Default,
+        attr: terminal.ATTR_NONE,
+    }
+    terminal.clear_rect(mut g, terminal.rect(x0, y0, box_w, box_h), sty)
+
+    // Top and bottom borders
+    let x: u64 = x0 + 1u64
+    while x + 1u64 < x0 + box_w {
+        let _ = terminal.put_str_clipped(mut g, x, y0, 1u64, "─", sty)
+        let _ = terminal.put_str_clipped(mut g, x, y0 + box_h - 1u64, 1u64, "─", sty)
+        x += 1u64
+    }
+    let y: u64 = y0 + 1u64
+    while y + 1u64 < y0 + box_h {
+        let _ = terminal.put_str_clipped(mut g, x0, y, 1u64, "│", sty)
+        let _ = terminal.put_str_clipped(mut g, x0 + box_w - 1u64, y, 1u64, "│", sty)
+        y += 1u64
+    }
+    let _ = terminal.put_str_clipped(mut g, x0, y0, 1u64, "┌", sty)
+    let _ = terminal.put_str_clipped(mut g, x0 + box_w - 1u64, y0, 1u64, "┐", sty)
+    let _ = terminal.put_str_clipped(mut g, x0, y0 + box_h - 1u64, 1u64, "└", sty)
+    let _ = terminal.put_str_clipped(mut g, x0 + box_w - 1u64, y0 + box_h - 1u64, 1u64, "┘", sty)
+
+    let inner_w: u64 = box_w - 4u64
+    let visible_lines: u64 = box_h - 2u64
+    let li: u64 = 0u64
+    while li < visible_lines && li < lines.len() {
+        let _ = terminal.put_str_clipped(mut g, x0 + 2u64, y0 + 1u64 + li, inner_w, lines[li], sty)
+        li += 1u64
+    }
+    terminal.hide_cursor(mut g)
+}

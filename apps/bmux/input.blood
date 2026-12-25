@@ -1,14 +1,9 @@
 /// Converts outer `terminal.Event` inputs (keys, paste, mouse, focus) into inner PTY wire bytes
-/// using `vt`'s encoders, and handles the `Ctrl+B` prefix (`Ctrl+B` then `d` quits).
+/// using `vt`'s encoders.
 namespace bmux
 
-/// Prefix state for `Ctrl+B` commands.
-@derive(Copy, Eq, Show)
-pub struct PrefixState {
-    pub active: bool = false,
-}
-
-priv fn is_modifier_pua(code: u32) -> bool {
+/// Returns `true` for Kitty keyboard modifier-only private-use codes (Shift, Ctrl, Alt, Super, etc.).
+pub fn is_modifier_pua(code: u32) -> bool {
     code >= 57441u32 && code <= 57454u32
 }
 
@@ -83,7 +78,8 @@ priv fn functional_key_from_code(c: u32) -> Option<vt.Key> {
     }
 }
 
-priv fn is_printable_scalar(cp: u32) -> bool {
+/// Returns `true` when `cp` is a printable non-PUA Unicode scalar.
+pub fn is_printable_scalar(cp: u32) -> bool {
     cp >= 32u32 && cp != 127u32 && (cp < 0x80u32 || cp >= 0xA0u32)
         && (cp < 0xD800u32 || cp > 0xDFFFu32)
         && (cp < 0xE000u32 || cp > 0xF8FFu32)
@@ -172,7 +168,7 @@ pub fn terminal_key_to_vt(
 /// When the inner terminal uses ConPTY `win32-input-mode` (`?9001h`) and the outer terminal does
 /// not deliver key-release events (`!outer_reports_releases`), appends a matching `KeyAction.Release`
 /// record after each `KeyAction.Press`/`Repeat` so `OpenConsole.exe` does not coalesce consecutive
-/// identical key-downs into an extra repeat (`pp` -> `ppp`).
+/// identical key-downs into an extra repeat.
 pub fn encode_terminal_key(
     code: u32,
     mods: u8,
@@ -219,21 +215,20 @@ priv fn mouse_button_from_u8(b: u8) -> vt.MouseButton {
     }
 }
 
-/// Encodes an outer `terminal.Event.Mouse` for the inner terminal (ignoring clicks on the status bar).
-pub fn encode_terminal_mouse(
+/// Encodes a pane-relative mouse event (`local_col`, `local_row`) into `out` per `modes`.
+pub fn encode_pane_mouse(
     kind: u8,
     button: u8,
-    col: u32,
-    row: u32,
+    local_col: u64,
+    local_row: u64,
     mods: u8,
     sub_x: u8,
     sub_y: u8,
-    inner_rows: u64,
     form: terminal.InputForm,
     modes: vt.Modes,
     mut out: std.bytes.Bytes,
 ) {
-    if row.to_u64() >= inner_rows || kind == terminal.MOUSE_LEAVE {
+    if kind == terminal.MOUSE_LEAVE {
         return
     }
     let (vbtn, vact): (vt.MouseButton, vt.MouseAction) = if kind == terminal.MOUSE_PRESS {
@@ -255,73 +250,33 @@ pub fn encode_terminal_mouse(
     } else {
         return
     }
-    let px_x: u32 = if form.w > 0u32 { col * form.w + (sub_x.to_u32() * form.w) / 256u32 } else { 0u32 }
-    let px_y: u32 = if form.h > 0u32 { row * form.h + (sub_y.to_u32() * form.h) / 256u32 } else { 0u32 }
+    let lc32: u32 = local_col.to_u32()
+    let lr32: u32 = local_row.to_u32()
+    let px_x: u32 = if form.w > 0u32 { lc32 * form.w + (sub_x.to_u32() * form.w) / 256u32 } else { 0u32 }
+    let px_y: u32 = if form.h > 0u32 { lr32 * form.h + (sub_y.to_u32() * form.h) / 256u32 } else { 0u32 }
     let mev: vt.MouseEvent = vt.MouseEvent {
         button: vbtn,
         action: vact,
         mods: vt.KeyMods.from_ui_bits(mods),
-        col: col.to_u64(),
-        row: row.to_u64(),
+        col: local_col,
+        row: local_row,
         px_x,
         px_y,
     }
     vt.encode_mouse_into(mev, modes, mut out)
 }
 
-priv fn is_ctrl_b_press(code: u32, mods: u8, kind: u8, key: u32) -> bool {
-    kind == terminal.KEY_PRESS && mods == terminal.MOD_CTRL && (code == 'b' || key == 'b')
-}
-
-/// Handles one decoded outer `terminal.Event`, appending inner PTY bytes to `out` and updating
-/// `prefix`. Returns `true` iff the user triggered `Ctrl+B` then `d` to quit.
-pub fn handle_terminal_event(
-    ev: terminal.Event,
+/// Encodes a bracketed or raw paste span from `rx` into `out`.
+pub fn encode_paste_span(
     rx: [u8],
-    inner_rows: u64,
-    form: terminal.InputForm,
-    modes: vt.Modes,
-    kitty: vt.KittyFlags,
-    mut prefix: PrefixState,
+    span: std.bytes.Span,
+    bracketed_paste: bool,
     mut out: std.bytes.Bytes,
-) -> bool {
-    match ev {
-        .Key { code, mods, kind, key, us_key } => {
-            if prefix.active {
-                if kind == terminal.KEY_RELEASE || is_modifier_pua(code) || is_modifier_pua(key) {
-                    return false
-                }
-                prefix.active = false
-                if mods == 0u8 && (code == 'd' || key == 'd') {
-                    return true
-                }
-                encode_terminal_key(code, mods, kind, key, us_key, modes, kitty, form.kitty_active, mut out)
-                false
-            } else if is_ctrl_b_press(code, mods, kind, key) {
-                prefix.active = true
-                false
-            } else {
-                encode_terminal_key(code, mods, kind, key, us_key, modes, kitty, form.kitty_active, mut out)
-                false
-            }
-        },
-        .Paste { span } => {
-            let off: u64 = span.off.to_u64()
-            let len: u64 = span.len.to_u64()
-            if off <= rx.len && len <= rx.len - off && len > 0u64 {
-                let text: str = std.text.from_utf8_lossy(rx[off..(off + len)])
-                vt.encode_paste_into(text, modes.bracketed_paste, mut out)
-            }
-            false
-        },
-        .Mouse { kind, button, col, row, mods, sub_x, sub_y } => {
-            encode_terminal_mouse(kind, button, col, row, mods, sub_x, sub_y, inner_rows, form, modes, mut out)
-            false
-        },
-        .Focus { gained } => {
-            vt.encode_focus_into(gained, modes, mut out)
-            false
-        },
-        _ => false,
+) {
+    let off: u64 = span.off.to_u64()
+    let len: u64 = span.len.to_u64()
+    if off <= rx.len && len <= rx.len - off && len > 0u64 {
+        let text: str = std.text.from_utf8_lossy(rx[off..(off + len)])
+        vt.encode_paste_into(text, bracketed_paste, mut out)
     }
 }

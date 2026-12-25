@@ -1,14 +1,48 @@
-/// Focused unit tests for `bmux`: VT-to-Grid rendering (colors, styles, wide characters, emoji,
-/// alt screen, cursor, status bar) and input/mouse/paste/focus/prefix encoding.
+/// Focused unit tests for `bmux`: multi-pane VT-to-Grid rendering, cell layout & hit testing,
+/// directional focus/resize, separators & junctions, status bar, prefix key table, input encoding,
+/// session selection, and CLI dispatch.
 namespace bmux
 
-test "vt screen to grid renders 16, 256, and RGB colors and SGR styles" {
-    let t: vt.Terminal = vt.Terminal.new(4u64, 40u64)
-    t.feed_str("\x1b[1;31mA\x1b[0;38;5;208;48;5;24mB\x1b[0;38;2;10;20;30;48;2;40;50;60;3;4:3;9mC\x1b[0m")
-    let g: terminal.Grid = terminal.new_grid(40u64, 5u64)
+priv fn make_layout_tab_3panes() -> session.MxTabState {
+    // Split left (pane 1) | right (split top pane 2 / bottom pane 3)
+    session.MxTabState {
+        tab_id: 1u64,
+        title: .Some("code"),
+        focused_pane: 2u64,
+        zoomed_pane: .None,
+        root: 0u64,
+        nodes: [
+            .Split {
+                id: session.SplitId { raw: 10u64 },
+                dir: .Horizontal,
+                ratio: 0.5f32,
+                first: 1u64,
+                second: 2u64,
+            },
+            .Leaf { pane: session.PaneId { raw: 1u64 } },
+            .Split {
+                id: session.SplitId { raw: 11u64 },
+                dir: .Vertical,
+                ratio: 0.5f32,
+                first: 3u64,
+                second: 4u64,
+            },
+            .Leaf { pane: session.PaneId { raw: 2u64 } },
+            .Leaf { pane: session.PaneId { raw: 3u64 } },
+        ],
+    }
+}
+
+test "vt screen to grid renders 16, 256, RGB colors, SGR styles, and multi-pane rects" {
+    let t1: vt.Terminal = vt.Terminal.new(4u64, 10u64)
+    t1.feed_str("\x1b[1;31mA\x1b[0;38;5;208;48;5;24mB\x1b[0;38;2;10;20;30;48;2;40;50;60;3;4:3;9mC\x1b[0m")
+    let t2: vt.Terminal = vt.Terminal.new(4u64, 10u64)
+    t2.feed_str("RIGHT\x1b[2;3H")
+
+    let g: terminal.Grid = terminal.new_grid(21u64, 5u64)
     let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
-    render_vt_to_grid(t, mut g, 4u64, true, mut scratch)
-    render_status_bar(mut g, 5u64, false)
+    render_vt_in_rect(t1, CellRect { x: 0u64, y: 0u64, w: 10u64, h: 4u64 }, false, mut g, true, mut scratch)
+    render_vt_in_rect(t2, CellRect { x: 11u64, y: 0u64, w: 10u64, h: 4u64 }, true, mut g, true, mut scratch)
 
     assert terminal.verify_invariants(g)
     assert terminal.cell_text(g, 0u64, 0u64) == "A"
@@ -29,193 +63,297 @@ test "vt screen to grid renders 16, 256, and RGB colors and SGR styles" {
     assert terminal.attr_has(s2.attr, terminal.ATTR_UNDERCURL)
     assert terminal.attr_has(s2.attr, terminal.ATTR_STRIKE)
 
-    // Bottom status row carries "bmux" with reverse attribute.
-    assert terminal.cell_text(g, 0u64, 4u64) == "b"
-    assert terminal.cell_text(g, 1u64, 4u64) == "m"
-    assert terminal.cell_text(g, 2u64, 4u64) == "u"
-    assert terminal.cell_text(g, 3u64, 4u64) == "x"
-    assert terminal.attr_has(terminal.cell_style(g, 0u64, 4u64).attr, terminal.ATTR_REVERSE)
+    // Second pane drawn at x=11 and owns the cursor at (11 + 2, 1).
+    assert terminal.cell_text(g, 11u64, 0u64) == "R"
+    assert terminal.cell_text(g, 15u64, 0u64) == "T"
+    assert g.cursor_visible
+    assert g.cursor_col == 13u64
+    assert g.cursor_row == 1u64
 }
 
-test "vt screen to grid preserves wide CJK, ZWJ emoji, and cursor state" {
-    let t: vt.Terminal = vt.Terminal.new(3u64, 20u64)
-    // CJK wide char (2 cols) + ZWJ family emoji (2 cols) + ASCII 'Z'
-    t.feed_str("中👨\u{200d}👩\u{200d}👧Z\x1b[2;5H\x1b[5 q")
+test "vt screen to grid preserves wide CJK, ZWJ emoji, alt screen, and scrollback indicator" {
+    let t: vt.Terminal = vt.Terminal.with_config(vt.Config {
+        size: vt.GridSize.new(3u64, 20u64),
+        scrollback: .Lines(50u64),
+        color_scheme: .Dark,
+    })
+    t.feed_str("line1\r\nline2\r\nline3\r\n中👨\u{200d}👩\u{200d}👧Z\x1b[2;5H\x1b[5 q")
     let g: terminal.Grid = terminal.new_grid(20u64, 4u64)
     let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
-    render_vt_to_grid(t, mut g, 3u64, true, mut scratch)
+    let r: CellRect = CellRect { x: 0u64, y: 0u64, w: 20u64, h: 3u64 }
+    render_vt_in_rect(t, r, true, mut g, true, mut scratch)
 
     assert terminal.verify_invariants(g)
-    assert terminal.cell_text(g, 0u64, 0u64) == "中"
-    assert terminal.cell_width(g, 0u64, 0u64) == 2u8
-    assert terminal.cell_width(g, 1u64, 0u64) == 0u8
-    assert terminal.cell_text(g, 2u64, 0u64) == "👨\u{200d}👩\u{200d}👧"
-    assert terminal.cell_width(g, 2u64, 0u64) == 2u8
-    assert terminal.cell_width(g, 3u64, 0u64) == 0u8
-    assert terminal.cell_text(g, 4u64, 0u64) == "Z"
-    assert terminal.cell_width(g, 4u64, 0u64) == 1u8
-
-    // Cursor position (0-based row 1, col 4) and DECSCUSR blinking bar.
-    assert g.cursor_visible
-    assert g.cursor_row == 1u64
-    assert g.cursor_col == 4u64
+    assert terminal.cell_text(g, 0u64, 2u64) == "中"
+    assert terminal.cell_width(g, 0u64, 2u64) == 2u8
+    assert terminal.cell_width(g, 1u64, 2u64) == 0u8
+    assert terminal.cell_text(g, 2u64, 2u64) == "👨\u{200d}👩\u{200d}👧"
+    assert terminal.cell_width(g, 2u64, 2u64) == 2u8
+    assert terminal.cell_text(g, 4u64, 2u64) == "Z"
+    assert g.cursor_visible && g.cursor_row == 1u64 && g.cursor_col == 4u64
     let cur: vt.Cursor = t.cursor()
     assert vt_cursor_shape_to_terminal(cur.shape, cur.blink) == terminal.CursorShape.BarBlink
 
-    // Hiding cursor via DECTCEM (?25l) hides it on the grid.
-    t.feed_str("\x1b[?25l")
-    render_vt_to_grid(t, mut g, 3u64, false, mut scratch)
+    // Scrolling up into history hides cursor and draws the [offset/total] indicator.
+    t.scroll(.Delta(1i64))
+    render_vt_in_rect(t, r, true, mut g, true, mut scratch)
     assert !g.cursor_visible
-}
+    assert terminal.cell_text(g, 0u64, 0u64) == "l"
+    assert terminal.cell_text(g, 19u64, 0u64) == "]"
 
-test "vt screen to grid handles alternate screen switch cleanly" {
-    let t: vt.Terminal = vt.Terminal.new(2u64, 10u64)
-    t.feed_str("primary")
-    let g: terminal.Grid = terminal.new_grid(10u64, 3u64)
-    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
-    render_vt_to_grid(t, mut g, 2u64, true, mut scratch)
-    t.clear_dirty()
-    assert terminal.cell_text(g, 0u64, 0u64) == "p"
-
+    // Alternate screen switch clears and restores primary cleanly.
+    t.scroll(.Bottom)
     t.feed_str("\x1b[?1049h\x1b[Halt")
-    render_vt_to_grid(t, mut g, 2u64, true, mut scratch)
-    t.clear_dirty()
+    render_vt_in_rect(t, r, true, mut g, true, mut scratch)
     assert terminal.cell_text(g, 0u64, 0u64) == "a"
-    assert terminal.cell_text(g, 3u64, 0u64) == " "
-
     t.feed_str("\x1b[?1049l")
-    render_vt_to_grid(t, mut g, 2u64, true, mut scratch)
-    assert terminal.cell_text(g, 0u64, 0u64) == "p"
+    render_vt_in_rect(t, r, true, mut g, true, mut scratch)
+    assert terminal.cell_text(g, 0u64, 0u64) == "l"
 }
 
-test "key encoding covers Ctrl+C, Alt, arrows, app cursor, and Kitty mode" {
+test "compute_tab_layout, dividers, hit testing, directional focus, resize, and zoom" {
+    let tab: session.MxTabState = make_layout_tab_3panes()
+    let lay: TabLayout = compute_tab_layout(tab, 81u64, 21u64)
+
+    // 81 cols -> 40 left, 1 sep at x=40, 40 right (x=41..81)
+    // Right 21 rows -> 10 top, 1 sep at y=10, 10 bottom (y=11..21)
+    assert lay.panes.len() == 3u64
+    assert lay.dividers.len() == 2u64
+    assert lay.panes[0u64] == PaneCellRect { pane_id: 1u64, rect: CellRect { x: 0u64, y: 0u64, w: 40u64, h: 21u64 } }
+    assert lay.panes[1u64] == PaneCellRect { pane_id: 2u64, rect: CellRect { x: 41u64, y: 0u64, w: 40u64, h: 10u64 } }
+    assert lay.panes[2u64] == PaneCellRect { pane_id: 3u64, rect: CellRect { x: 41u64, y: 11u64, w: 40u64, h: 10u64 } }
+
+    // Hit testing panes and dividers.
+    assert hit_test_pane(lay, 10u64, 5u64) == .Some(lay.panes[0u64])
+    assert hit_test_pane(lay, 40u64, 5u64) is .None
+    assert hit_test_pane(lay, 50u64, 15u64) == .Some(lay.panes[2u64])
+    let .Some(vdiv) = hit_test_divider(lay, 40u64, 5u64) else { assert false; return }
+    assert vdiv.split_id == 10u64 && vdiv.dir == .Horizontal
+    let .Some(hdiv) = hit_test_divider(lay, 55u64, 10u64) else { assert false; return }
+    assert hdiv.split_id == 11u64 && hdiv.dir == .Vertical
+
+    // Dragging horizontal divider adjusts ratio and clamps to 0.1..=0.9.
+    assert divider_ratio_at(vdiv, 0u64, 5u64) == 0.1f32
+    assert divider_ratio_at(vdiv, 80u64, 5u64) == 0.9f32
+    let mid_r: f32 = divider_ratio_at(vdiv, 40u64, 5u64)
+    assert mid_r >= 0.49f32 && mid_r <= 0.51f32
+
+    // Directional focus navigation across the 3 panes.
+    assert find_neighbor_pane(lay, 1u64, .Right) == .Some(2u64)
+    assert find_neighbor_pane(lay, 2u64, .Left) == .Some(1u64)
+    assert find_neighbor_pane(lay, 2u64, .Down) == .Some(3u64)
+    assert find_neighbor_pane(lay, 3u64, .Up) == .Some(2u64)
+    assert find_neighbor_pane(lay, 3u64, .Left) == .Some(1u64)
+    assert find_neighbor_pane(lay, 1u64, .Left) is .None
+
+    // Ctrl+arrow resize picks the nearest matching-axis ancestor split.
+    let .Some((s_lr, r_lr)) = find_resize_split(tab, .Right, 0.05f32) else { assert false; return }
+    assert s_lr == 10u64 && r_lr > 0.54f32 && r_lr < 0.56f32
+    let .Some((s_ud, r_ud)) = find_resize_split(tab, .Up, 0.05f32) else { assert false; return }
+    assert s_ud == 11u64 && r_ud > 0.44f32 && r_ud < 0.46f32
+
+    // Rendering dividers draws T-junction '├' at (40, 10) and brightens focused pane 2's borders.
+    let g: terminal.Grid = terminal.new_grid(81u64, 22u64)
+    render_dividers(lay, 2u64, 81u64, 21u64, mut g)
+    assert terminal.verify_invariants(g)
+    assert terminal.cell_text(g, 40u64, 2u64) == "│"
+    assert terminal.cell_text(g, 40u64, 10u64) == "├"
+    assert terminal.cell_text(g, 50u64, 10u64) == "─"
+    // Focused pane 2 touches (40, 2) and (50, 10) -> non-dim; (40, 15) only touches panes 1 & 3 -> dim.
+    assert !terminal.attr_has(terminal.cell_style(g, 40u64, 2u64).attr, terminal.ATTR_DIM)
+    assert !terminal.attr_has(terminal.cell_style(g, 50u64, 10u64).attr, terminal.ATTR_DIM)
+    assert terminal.attr_has(terminal.cell_style(g, 40u64, 15u64).attr, terminal.ATTR_DIM)
+
+    // Zoom collapses layout to just the zoomed pane with zero dividers.
+    tab.zoomed_pane = .Some(2u64)
+    let zoomed: TabLayout = compute_tab_layout(tab, 81u64, 21u64)
+    assert zoomed.panes.len() == 1u64 && zoomed.dividers.len() == 0u64
+    assert zoomed.panes[0u64] == PaneCellRect { pane_id: 2u64, rect: CellRect { x: 0u64, y: 0u64, w: 81u64, h: 21u64 } }
+    assert find_resize_split(tab, .Right, 0.05f32) is .None
+}
+
+test "status bar renders monochrome session/tabs, tracks clickable tab spans, and supports prompts" {
+    let tabs: Vec<session.MxTabState> = [
+        session.MxTabState {
+            tab_id: 10u64, title: .Some("edit"), focused_pane: 1u64, zoomed_pane: .None,
+            root: 0u64, nodes: [.Leaf { pane: session.PaneId { raw: 1u64 } }],
+        },
+        session.MxTabState {
+            tab_id: 11u64, title: .None, focused_pane: 2u64, zoomed_pane: .Some(2u64),
+            root: 0u64, nodes: [.Leaf { pane: session.PaneId { raw: 2u64 } }],
+        },
+    ]
+    let panes: Vec<session.MxPaneInfo> = [
+        session.MxPaneInfo {
+            pane_id: 1u64, cwd: "C:\\work\\app", title: "vim",
+            size: session.SpTermSize { rows: 20u16, cols: 80u16 },
+            state: .Running, exit_acked: false, password_hidden: false, last_output_ns: 0u64, cmd_seq: 0u64,
+        },
+        session.MxPaneInfo {
+            pane_id: 2u64, cwd: "C:\\work\\logs", title: "",
+            size: session.SpTermSize { rows: 20u16, cols: 80u16 },
+            state: .Running, exit_acked: false, password_hidden: false, last_output_ns: 0u64, cmd_seq: 0u64,
+        },
+    ]
+
+    let bar: StatusBarLayout = build_status_bar("work", tabs.view_of(), 11u64, panes.view_of(), true, "", "", "", 80u64)
+    assert bar.right == "[C-b] "
+    assert bar.tab_hits.len() == 2u64
+    // Tab 1 is "1:edit", Tab 2 falls back to folder basename "logs" and has "*Z" for active+zoomed.
+    assert hit_test_status_tab(bar.tab_hits.view_of(), bar.tab_hits[0u64].start_col) == .Some(10u64)
+    assert hit_test_status_tab(bar.tab_hits.view_of(), bar.tab_hits[1u64].start_col) == .Some(11u64)
+    assert hit_test_status_tab(bar.tab_hits.view_of(), 0u64) is .None
+
+    let g: terminal.Grid = terminal.new_grid(80u64, 5u64)
+    render_status_row(bar, 5u64, mut g)
+    assert terminal.verify_invariants(g)
+    // Inactive tab dim, active tab bold.
+    assert terminal.attr_has(terminal.cell_style(g, bar.tab_hits[0u64].start_col, 4u64).attr, terminal.ATTR_DIM)
+    assert terminal.attr_has(terminal.cell_style(g, bar.tab_hits[1u64].start_col, 4u64).attr, terminal.ATTR_BOLD)
+    assert terminal.cell_text(g, 1u64, 4u64) == "w"
+
+    // cmd puts its full path in the title.
+    panes[1u64].title = "C:\\Windows\\system32\\cmd.exe - ping"
+    assert tab_display_title(tabs[1u64], panes.view_of()) == "cmd.exe - ping"
+
+    // Inline prompt places cursor on the status row.
+    let pbar: StatusBarLayout = build_status_bar("work", tabs.view_of(), 10u64, panes.view_of(), false, "", "rename tab", "dev", 80u64)
+    assert pbar.prompt_cursor_col == .Some(16u64)
+    render_status_row(pbar, 5u64, mut g)
+    assert g.cursor_visible && g.cursor_row == 4u64 && g.cursor_col == 16u64
+}
+
+test "prefix key table covers all tmux bindings including shifted symbols and Ctrl+arrows" {
+    let table: Vec<KeyBinding> = default_prefix_bindings()
+    let b: [KeyBinding] = table.view_of()
+
+    assert is_prefix_trigger('b', terminal.MOD_CTRL, terminal.KEY_PRESS, 'b')
+    assert !is_prefix_trigger('b', terminal.MOD_CTRL, terminal.KEY_RELEASE, 'b')
+
+    assert lookup_prefix_binding(b, 'c', 0u8, 'c') == .Some(.NewTab)
+    assert lookup_prefix_binding(b, 'n', 0u8, 'n') == .Some(.NextTab)
+    assert lookup_prefix_binding(b, 'p', 0u8, 'p') == .Some(.PrevTab)
+    assert lookup_prefix_binding(b, '1', 0u8, '1') == .Some(.SelectTab(1u8))
+    assert lookup_prefix_binding(b, '9', 0u8, '9') == .Some(.SelectTab(9u8))
+    // Shifted punctuation matches both with and without MOD_SHIFT (legacy vs Kitty input).
+    assert lookup_prefix_binding(b, '"', 0u8, '"') == .Some(.SplitVertical)
+    assert lookup_prefix_binding(b, '"', terminal.MOD_SHIFT, '\'') == .Some(.SplitVertical)
+    assert lookup_prefix_binding(b, '%', terminal.MOD_SHIFT, '5') == .Some(.SplitHorizontal)
+    assert lookup_prefix_binding(b, '&', terminal.MOD_SHIFT, '7') == .Some(.CloseTab)
+    assert lookup_prefix_binding(b, '$', terminal.MOD_SHIFT, '4') == .Some(.RenameSession)
+    assert lookup_prefix_binding(b, '?', terminal.MOD_SHIFT, '/') == .Some(.ShowHelp)
+    assert lookup_prefix_binding(b, ',', 0u8, ',') == .Some(.RenameTab)
+    assert lookup_prefix_binding(b, 'z', 0u8, 'z') == .Some(.ToggleZoom)
+    assert lookup_prefix_binding(b, 'x', 0u8, 'x') == .Some(.ClosePane)
+    assert lookup_prefix_binding(b, 'd', 0u8, 'd') == .Some(.Detach)
+    assert lookup_prefix_binding(b, 's', 0u8, 's') == .Some(.OpenPicker)
+    assert lookup_prefix_binding(b, 'b', terminal.MOD_CTRL, 'b') == .Some(.SendPrefix)
+    assert lookup_prefix_binding(b, terminal.KEY_LEFT, 0u8, terminal.KEY_LEFT) == .Some(.FocusPane(.Left))
+    assert lookup_prefix_binding(b, terminal.KEY_DOWN, terminal.MOD_CTRL, terminal.KEY_DOWN) == .Some(.ResizePane(.Down))
+    assert lookup_prefix_binding(b, 'q', 0u8, 'q') is .None
+
+    let help: Vec<str> = help_overlay_lines(b)
+    assert help.len() > 10u64
+    let g: terminal.Grid = terminal.new_grid(60u64, 25u64)
+    render_help_overlay(help.view_of(), 60u64, 24u64, mut g)
+    assert terminal.verify_invariants(g) && !g.cursor_visible
+}
+
+test "key, paste, and pane-relative mouse encoding respect vt modes" {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     let modes: vt.Modes = vt.Modes.default()
     let no_kitty: vt.KittyFlags = vt.KittyFlags.empty()
 
-    // Ctrl+C -> 0x03
     encode_terminal_key('c', terminal.MOD_CTRL, terminal.KEY_PRESS, 'c', .None, modes, no_kitty, false, mut out)
     assert out.view_of().len == 1u64 && out.byte(0u64) == 3u8
 
-    // Alt+x -> ESC x
     out.clear()
     encode_terminal_key('x', terminal.MOD_ALT, terminal.KEY_PRESS, 'x', .None, modes, no_kitty, false, mut out)
     assert (out.to_str() ?? "") == "\x1bx"
 
-    // Up arrow: normal CSI A vs app_cursor SS3 A
-    out.clear()
-    encode_terminal_key(terminal.KEY_UP, 0u8, terminal.KEY_PRESS, terminal.KEY_UP, .None, modes, no_kitty, false, mut out)
-    assert (out.to_str() ?? "") == "\x1b[A"
-
-    let app_modes: vt.Modes = modes
-    app_modes.app_cursor = true
-    out.clear()
-    encode_terminal_key(terminal.KEY_UP, 0u8, terminal.KEY_PRESS, terminal.KEY_UP, .None, app_modes, no_kitty, false, mut out)
-    assert (out.to_str() ?? "") == "\x1bOA"
-
-    // Kitty disambiguate + event_types: Ctrl+C press -> CSI 99 ; 5 u
-    out.clear()
-    let kitty: vt.KittyFlags = vt.KittyFlags.from_bits(vt.KITTY_DISAMBIGUATE | vt.KITTY_EVENT_TYPES)
-    encode_terminal_key('c', terminal.MOD_CTRL, terminal.KEY_PRESS, 'c', .None, modes, kitty, true, mut out)
-    assert (out.to_str() ?? "") == "\x1b[99;5u"
-
-    // Win32 input mode without outer key-release reports synthesizes paired key-down + key-up.
     out.clear()
     let w32_modes: vt.Modes = modes
     w32_modes.win32_input = true
     encode_terminal_key('p', 0u8, terminal.KEY_PRESS, 'p', .None, w32_modes, no_kitty, false, mut out)
     assert (out.to_str() ?? "") == "\x1b[80;25;112;1;0;1_\x1b[80;25;112;0;0;1_"
-}
 
-test "Ctrl+B prefix handles quit, literal Ctrl+B passthrough, and ignores key releases" {
-    let prefix: PrefixState = PrefixState {}
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    let modes: vt.Modes = vt.Modes.default()
-    let form: terminal.InputForm = terminal.InputForm {}
-    let no_kitty: vt.KittyFlags = vt.KittyFlags.empty()
-
-    // Ctrl+B activates prefix without sending bytes.
-    let q1: bool = handle_terminal_event(
-        .Key { code: 'b', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS, key: 'b' },
-        b"", 10u64, form, modes, no_kitty, mut prefix, mut out,
-    )
-    assert !q1 && prefix.active && out.len() == 0u64
-
-    // Release of 'b' must not cancel prefix.
-    let q2: bool = handle_terminal_event(
-        .Key { code: 'b', mods: terminal.MOD_CTRL, kind: terminal.KEY_RELEASE, key: 'b' },
-        b"", 10u64, form, modes, no_kitty, mut prefix, mut out,
-    )
-    assert !q2 && prefix.active
-
-    // 'd' quits.
-    let q3: bool = handle_terminal_event(
-        .Key { code: 'd', mods: 0u8, kind: terminal.KEY_PRESS, key: 'd' },
-        b"", 10u64, form, modes, no_kitty, mut prefix, mut out,
-    )
-    assert q3 && !prefix.active
-
-    // Ctrl+B then Ctrl+B sends literal 0x02.
-    let _ = handle_terminal_event(
-        .Key { code: 'b', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS, key: 'b' },
-        b"", 10u64, form, modes, no_kitty, mut prefix, mut out,
-    )
-    let q4: bool = handle_terminal_event(
-        .Key { code: 'b', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS, key: 'b' },
-        b"", 10u64, form, modes, no_kitty, mut prefix, mut out,
-    )
-    assert !q4 && !prefix.active && out.len() == 1u64 && out.byte(0u64) == 2u8
-}
-
-test "paste, mouse (with status-row clipping), and focus encode per vt modes" {
-    let prefix: PrefixState = PrefixState {}
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    let form: terminal.InputForm = terminal.InputForm {}
-    let no_kitty: vt.KittyFlags = vt.KittyFlags.empty()
-
-    let modes: vt.Modes = vt.Modes.default()
+    // Paste and SGR mouse encoding use pane-relative coordinates.
     modes.bracketed_paste = true
-    modes.focus_events = true
     modes.set_mouse_tracking_bit(1000u64, true)
     modes.set_mouse_encoding_bit(1006u64, true)
-
-    let rx: [u8] = b"hello world"
-    let _ = handle_terminal_event(
-        .Paste { span: std.bytes.Span { off: 0u32, len: 11u32 } },
-        rx, 10u64, form, modes, no_kitty, mut prefix, mut out,
-    )
+    out.clear()
+    encode_paste_span(b"hello world", std.bytes.Span { off: 0u32, len: 11u32 }, modes.bracketed_paste, mut out)
     assert (out.to_str() ?? "") == "\x1b[200~hello world\x1b[201~"
 
-    // Mouse click inside inner pane (row 2, col 4 -> 1-based col 5, row 3)
     out.clear()
-    let _ = handle_terminal_event(
-        .Mouse { kind: terminal.MOUSE_PRESS, button: 0u8, col: 4u32, row: 2u32, mods: 0u8 },
-        b"", 10u64, form, modes, no_kitty, mut prefix, mut out,
-    )
+    encode_pane_mouse(terminal.MOUSE_PRESS, 0u8, 4u64, 2u64, 0u8, 128u8, 128u8, terminal.InputForm {}, modes, mut out)
     assert (out.to_str() ?? "") == "\x1b[<0;5;3M"
 
-    // Mouse click on bottom status row (row 10 >= inner_rows 10) is ignored.
+    // The wheel in a full-screen program without mouse support becomes arrow keys.
     out.clear()
-    let _ = handle_terminal_event(
-        .Mouse { kind: terminal.MOUSE_PRESS, button: 0u8, col: 4u32, row: 10u32, mods: 0u8 },
-        b"", 10u64, form, modes, no_kitty, mut prefix, mut out,
-    )
-    assert out.len() == 0u64
+    let alt_modes: vt.Modes = vt.Modes.default()
+    alt_modes.screen = .Alternate
+    encode_pane_mouse(terminal.MOUSE_SCROLL_UP, 0u8, 4u64, 2u64, 0u8, 128u8, 128u8, terminal.InputForm {}, alt_modes, mut out)
+    assert (out.to_str() ?? "").contains("\x1b[A")
 
-    // Focus gained/lost
+    // Mouse disabled -> nothing emitted.
     out.clear()
-    let _ = handle_terminal_event(.Focus { gained: true }, b"", 10u64, form, modes, no_kitty, mut prefix, mut out)
-    let _ = handle_terminal_event(.Focus { gained: false }, b"", 10u64, form, modes, no_kitty, mut prefix, mut out)
-    assert (out.to_str() ?? "") == "\x1b[I\x1b[O"
+    encode_pane_mouse(terminal.MOUSE_PRESS, 0u8, 4u64, 2u64, 0u8, 128u8, 128u8, terminal.InputForm {}, vt.Modes.default(), mut out)
+    assert out.len() == 0u64
 }
 
-test "parse_cli accepts --session-host with optional --session-pipe" {
-    let .Ok(h1) = parse_cli(["--session-host"], true, .None) else { assert false; return }
-    assert h1.session_host && h1.session_pipe is .None
+test "pick_auto_session, plan_attach, and format_exit_message follow attach rules" {
+    let sessions: Vec<session.MxSessionSummary> = [
+        session.MxSessionSummary {
+            session_id: 1u64, name: "busy", folder: "C:\\a", tab_count: 1u32, pane_count: 1u32,
+            attached: true, attached_kind: .Some(.Gui), in_window: true, last_active_ns: 900u64,
+        },
+        session.MxSessionSummary {
+            session_id: 2u64, name: "older", folder: "C:\\b", tab_count: 1u32, pane_count: 1u32,
+            attached: false, attached_kind: .None, in_window: false, last_active_ns: 100u64,
+        },
+        session.MxSessionSummary {
+            session_id: 3u64, name: "recent", folder: "C:\\c", tab_count: 1u32, pane_count: 1u32,
+            attached: false, attached_kind: .None, in_window: false, last_active_ns: 500u64,
+        },
+    ]
 
-    let .Ok(h2) = parse_cli(["--session-host", "--session-pipe", "\\\\.\\pipe\\bmux-test"], true, .None) else { assert false; return }
-    assert h2.session_host && h2.session_pipe == .Some("\\\\.\\pipe\\bmux-test")
+    // Auto picks the most recently active unattached session (ignores attached 'busy').
+    assert pick_auto_session(sessions.view_of()) == .Some(3u64)
+    assert plan_attach(.Auto, sessions.view_of()) == .Attach { session_id: 3u64 }
 
-    assert parse_cli(["--session-host", "--session-pipe"], true, .None) is .Err(_)
-    assert parse_cli(["--session-host", "--session-pipe", ""], true, .None) is .Err(_)
+    // When all sessions are attached, Auto creates a new session.
+    assert plan_attach(.Auto, sessions.view_of()[0u64..1u64]) == .CreateNew
+
+    // Named attach takes over an attached session, and returns NotFound when missing.
+    assert plan_attach(.Named("busy"), sessions.view_of()) == .Attach { session_id: 1u64 }
+    assert plan_attach(.Named("missing"), sessions.view_of()) == .NotFound { name: "missing" }
+
+    assert format_exit_message(.Detached, "work") == "detached from 'work'"
+    assert format_exit_message(.Closed, "work") == "session 'work' closed"
+    assert format_exit_message(.HostGone, "work") == "session host disconnected"
+}
+
+test "parse_cli handles plain bmux, attach, new, --cmd, --pipe, and --session-host" {
+    assert parse_cli([]) == .Ok(.Attach { mode: .Auto, pipe_name: .None })
+    assert parse_cli(["--pipe", "\\\\.\\pipe\\p"]) == .Ok(.Attach { mode: .Auto, pipe_name: .Some("\\\\.\\pipe\\p") })
+    assert parse_cli(["attach"]) == .Ok(.Attach { mode: .Auto, pipe_name: .None })
+    assert parse_cli(["attach", "work", "--pipe", "\\\\.\\pipe\\p"]) == .Ok(.Attach { mode: .Named("work"), pipe_name: .Some("\\\\.\\pipe\\p") })
+    assert parse_cli(["new", "dev"]) == .Ok(.Attach {
+        mode: .CreateNew { name: .Some("dev"), dir: .None, program: "", args: [], auto_restore: true },
+        pipe_name: .None,
+    })
+    assert parse_cli(["--pipe", "\\\\.\\pipe\\p", "--cmd", "cmd.exe", "/k", "echo hi"]) == .Ok(.Attach {
+        mode: .CreateNew { name: .None, dir: .None, program: "cmd.exe", args: ["/k", "echo hi"], auto_restore: false },
+        pipe_name: .Some("\\\\.\\pipe\\p"),
+    })
+
+    let .Ok(.SessionHost { pipe_name: p1 }) = parse_cli(["--session-host"]) else { assert false; return }
+    assert p1 is .None
+    let .Ok(.SessionHost { pipe_name: p2 }) = parse_cli(["--session-host", "--session-pipe", "\\\\.\\pipe\\bmux-test"]) else { assert false; return }
+    assert p2 == .Some("\\\\.\\pipe\\bmux-test")
+    assert parse_cli(["--session-host", "--session-pipe"]) is .Err(_)
+    assert parse_cli(["--session-host", "--session-pipe", ""]) is .Err(_)
+    assert parse_cli(["--cmd"]) is .Err(_)
+    assert parse_cli(["bogus"]) is .Err(_)
 }

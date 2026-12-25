@@ -1,0 +1,1614 @@
+/// Interactive TUI screen for `bmux`: attaches to a hosted session over `session.mx_worker_main`,
+/// draws multi-pane tabs with 1-cell separators and monochrome status bar, handles `Ctrl+B` prefix
+/// bindings, mouse focus/resize/wheel/forwarding, inline rename prompts, `?` help overlay, and
+/// `$BMUX_PANE` session switching.
+namespace bmux
+
+priv const SCREEN_SCROLLBACK_LINES: u64 = 2000u64
+priv const SCREEN_RESIZE_STEP: f32 = 0.05f32
+priv const SCREEN_NOTICE_NS: u64 = 2_500_000_000u64
+priv const SCREEN_CONNECT_WAIT_NS: u64 = 5_000_000_000u64
+priv const SCREEN_WHEEL_LINES: i64 = 3i64
+
+/// Requested interactive attach mode from CLI arguments.
+@derive(Eq, Show)
+pub enum AttachMode {
+    Auto,
+    Named(str),
+    CreateNew {
+        name: Option<str>,
+        dir: Option<str>,
+        program: str,
+        args: Vec<str>,
+        auto_restore: bool,
+    },
+}
+
+/// Pure decision produced from `AttachMode` and the host's live session list.
+@derive(Eq, Show)
+pub enum AttachPlan {
+    Attach { session_id: u64 },
+    CreateNew,
+    NotFound { name: str },
+}
+
+/// Why the interactive TUI exited.
+@derive(Copy, Eq, Hash, Show)
+pub enum ScreenExitReason {
+    Detached,
+    Closed,
+    HostGone,
+    OuterEof,
+}
+
+/// Picks the most recently active unattached session (tie-breaking by highest `session_id`).
+pub fn pick_auto_session(sessions: [session.MxSessionSummary]) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_ns: u64 = 0u64
+    let best_id: u64 = 0u64
+    let i: u64 = 0u64
+    while i < sessions.len() {
+        let s: session.MxSessionSummary = sessions[i]
+        if !s.attached {
+            let take: bool = if best is .None {
+                true
+            } else if s.last_active_ns != best_ns {
+                s.last_active_ns > best_ns
+            } else {
+                s.session_id > best_id
+            }
+            if take {
+                best = .Some(s.session_id)
+                best_ns = s.last_active_ns
+                best_id = s.session_id
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+/// Resolves `mode` against the host's current `sessions` list.
+pub fn plan_attach(mode: AttachMode, sessions: [session.MxSessionSummary]) -> AttachPlan {
+    match mode {
+        .Auto => match pick_auto_session(sessions) {
+            .Some(session_id) => .Attach { session_id },
+            .None => .CreateNew,
+        },
+        .Named(target) => match find_session(sessions, target) {
+            .Ok(s) => .Attach { session_id: s.session_id },
+            .Err(_) => .NotFound { name: target.clone() },
+        },
+        .CreateNew { .. } => .CreateNew,
+    }
+}
+
+/// Formats the one-line message printed after leaving the alternate screen.
+pub fn format_exit_message(reason: ScreenExitReason, session_name: str) -> str {
+    match reason {
+        .Detached => if session_name.is_empty() { "detached" } else { "detached from '${session_name}'" },
+        .Closed => if session_name.is_empty() { "session closed" } else { "session '${session_name}' closed" },
+        .HostGone => "session host disconnected",
+        .OuterEof => "",
+    }
+}
+
+priv fn not_found_attach_message(name: str) -> str {
+    "session '${name}' not found (use 'bmux new ${name}' to create it)"
+}
+
+/// `ScWake` bridge waking `terminal.WakeChannel` via `terminal.Waker`.
+priv layer BmuxTermWake(waker: terminal.Waker): session.ScWake needs { terminal.TermWakeSys } {
+    fn wake(_handle: u64) -> bool {
+        waker.wake() == 0i32
+    }
+}
+
+priv struct PaneTerm {
+    pane_id: u64,
+    term: vt.Terminal,
+    snap_done: bool,
+    prev_screen: vt.ActiveScreen = .Primary,
+    prev_reverse_video: bool = false,
+    prev_scroll_offset: u64 = 0u64,
+    force_redraw: bool = true,
+}
+
+priv enum PromptMode {
+    None,
+    RenameTab { tab_id: u64, buf: str },
+    RenameSession { buf: str },
+}
+
+@derive(Copy)
+priv struct ActiveDrag {
+    divider: CellDivider,
+    last_ratio: f32,
+}
+
+priv struct ScreenState {
+    session_id: u64 = 0u64,
+    session_name: str = "",
+    session_folder: str = "",
+    active_tab: u64 = 0u64,
+    tabs: Vec<session.MxTabState> = Vec.new<session.MxTabState>(),
+    panes_info: Vec<session.MxPaneInfo> = Vec.new<session.MxPaneInfo>(),
+    pane_terms: Vec<PaneTerm> = Vec.new<PaneTerm>(),
+    layout: TabLayout = TabLayout { panes: Vec.new<PaneCellRect>(), dividers: Vec.new<CellDivider>() },
+    status_bar: StatusBarLayout = StatusBarLayout {
+        left: Vec.new<StatusSegment>(),
+        right: "",
+        tab_hits: Vec.new<TabHitSpan>(),
+        prompt_cursor_col: .None,
+    },
+    bindings: Vec<KeyBinding>,
+    prefix: PrefixState = PrefixState {},
+    prompt: PromptMode = .None,
+    help_open: bool = false,
+    drag: Option<ActiveDrag> = .None,
+    notice: str = "",
+    notice_until_ns: u64 = 0u64,
+    awaiting_attach_state: bool = true,
+    pending_attach_req: u64 = 0u64,
+    pending_switch_from: Option<u64> = .None,
+    next_req_id: u64 = 1u64,
+    outer_cols: u16,
+    outer_rows: u16,
+    inner_cols: u16,
+    inner_rows: u16,
+    outer_ws: terminal.Winsize,
+    rev: u64 = 1u64,
+    force_full_render: bool = true,
+    status_dirty: bool = true,
+    has_unrendered: bool = true,
+    prev_cursor_shape: terminal.CursorShape = .Block,
+    last_title: str = "",
+    last_input_ns: u64 = 0u64,
+    running: bool = true,
+    exit_reason: ScreenExitReason = .OuterEof,
+    fail_error: Option<CmdFail> = .None,
+    vt_events: Vec<vt.Event> = Vec.new<vt.Event>(),
+    render_scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64),
+    title_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64),
+    tx_scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64),
+}
+
+priv fn screen_inner_dims(outer_cols: u16, outer_rows: u16) -> (u16, u16) {
+    (
+        if outer_cols > 0u16 { outer_cols } else { 80u16 },
+        if outer_rows > 1u16 { outer_rows - 1u16 } else { 1u16 },
+    )
+}
+
+priv fn pane_pixel_size(ws: terminal.Winsize, w: u64, h: u64) -> Option<vt.PixelSize> {
+    if ws.ws_xpixel > 0u16 && ws.ws_ypixel > 0u16 && ws.ws_col > 0u16 && ws.ws_row > 0u16 {
+        let px_w: u32 = ((ws.ws_xpixel.to_u64() * w) / ws.ws_col.to_u64()).to_u32()
+        let px_h: u32 = ((ws.ws_ypixel.to_u64() * h) / ws.ws_row.to_u64()).to_u32()
+        .Some(vt.PixelSize.new(px_w, px_h))
+    } else {
+        .None
+    }
+}
+
+priv fn make_pane_term(pane_id: u64, rows: u64, cols: u64, snap_done: bool, ws: terminal.Winsize) -> PaneTerm {
+    let r: u64 = if rows > 0u64 { rows } else { 1u64 }
+    let c: u64 = if cols > 0u64 { cols } else { 1u64 }
+    let term: vt.Terminal = vt.Terminal.with_config(vt.Config {
+        size: vt.GridSize.new(r, c),
+        scrollback: .Lines(SCREEN_SCROLLBACK_LINES),
+        color_scheme: .Dark,
+    })
+    term.pixel_size = pane_pixel_size(ws, c, r)
+    PaneTerm { pane_id, term, snap_done }
+}
+
+priv fn alloc_req(mut st: ScreenState) -> u64 {
+    let id: u64 = st.next_req_id
+    st.next_req_id += 1u64
+    id
+}
+
+priv fn set_notice(mut st: ScreenState, msg: str, now_ns: u64) {
+    st.notice = msg.clone()
+    st.notice_until_ns = now_ns.saturating_add(SCREEN_NOTICE_NS)
+    st.status_dirty = true
+    st.has_unrendered = true
+}
+
+priv fn find_pane_term_idx(st: ScreenState, pane_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < st.pane_terms.len() {
+        if st.pane_terms[i].pane_id == pane_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_pane_info_idx(st: ScreenState, pane_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < st.panes_info.len() {
+        if st.panes_info[i].pane_id == pane_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn active_tab_idx(st: ScreenState) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < st.tabs.len() {
+        if st.tabs[i].tab_id == st.active_tab {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    if st.tabs.len() > 0u64 { .Some(0u64) } else { .None }
+}
+
+priv fn focused_pane_id(st: ScreenState) -> Option<u64> {
+    let .Some(ti) = active_tab_idx(st) else { return .None }
+    .Some(st.tabs[ti].focused_pane)
+}
+
+priv fn focused_pane_rect(st: ScreenState) -> Option<CellRect> {
+    let .Some(fpid) = focused_pane_id(st) else { return .None }
+    let i: u64 = 0u64
+    while i < st.layout.panes.len() {
+        if st.layout.panes[i].pane_id == fpid {
+            return .Some(st.layout.panes[i].rect)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn focused_pane_folder(st: ScreenState) -> str needs { std.sys.Fs } {
+    if focused_pane_id(st) is .Some(fpid) {
+        if find_pane_info_idx(st, fpid) is .Some(pi) {
+            let cwd: str = st.panes_info[pi].cwd.trim()
+            if !cwd.is_empty() {
+                return cwd
+            }
+        }
+    }
+    if !st.session_folder.trim().is_empty() {
+        return st.session_folder.trim()
+    }
+    start_folder(.None)
+}
+
+priv fn recompute_active_layout(mut st: ScreenState) {
+    match active_tab_idx(st) {
+        .Some(ti) => {
+            st.layout = compute_tab_layout(st.tabs[ti], st.inner_cols.to_u64(), st.inner_rows.to_u64())
+        },
+        .None => {
+            st.layout = TabLayout { panes: Vec.new<PaneCellRect>(), dividers: Vec.new<CellDivider>() }
+        },
+    }
+}
+
+priv fn push_pane_input(client: view session.MxClientHandle, pane_id: u64, data: [u8]) needs { pipe.Sys } {
+    if data.len() == 0u64 {
+        return
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len())
+    b.push_bytes(data)
+    session.mx_push_cmd(client, .Input { pane_id, data: b.into_vec() })
+}
+
+/// Asks the host to change tabs, focus, splits or titles.
+/// Every op names its target, so it applies whatever else changed since the last state arrived;
+/// otherwise a quick second key press or a drag would be refused as out of date.
+priv fn push_layout_op(
+    mut st: ScreenState,
+    client: view session.MxClientHandle,
+    move op: session.MxLayoutOp,
+) needs { pipe.Sys } {
+    let request_id: u64 = alloc_req(mut st)
+    session.mx_push_cmd(client, .LayoutOp { request_id, session_id: st.session_id, expected_rev: 0u64, op: move op })
+}
+
+/// Resizes any pane whose `snap_done` is true and whose current `vt.Terminal` dimensions differ
+/// from its computed layout rectangle, notifying the host with `.Resize`.
+priv fn sync_pane_sizes(mut st: ScreenState, client: view session.MxClientHandle) needs { pipe.Sys } {
+    let ti: u64 = 0u64
+    while ti < st.tabs.len() {
+        let tl: TabLayout = compute_tab_layout(st.tabs[ti], st.inner_cols.to_u64(), st.inner_rows.to_u64())
+        let pi: u64 = 0u64
+        while pi < tl.panes.len() {
+            let pr: PaneCellRect = tl.panes[pi]
+            let want_cols: u64 = if pr.rect.w > 0u64 { pr.rect.w } else { 1u64 }
+            let want_rows: u64 = if pr.rect.h > 0u64 { pr.rect.h } else { 1u64 }
+            if find_pane_term_idx(st, pr.pane_id) is .Some(pti) {
+                if st.pane_terms[pti].snap_done {
+                    let cur_c: u64 = st.pane_terms[pti].term.cols()
+                    let cur_r: u64 = st.pane_terms[pti].term.rows()
+                    if cur_c != want_cols || cur_r != want_rows {
+                        let px: Option<vt.PixelSize> = pane_pixel_size(st.outer_ws, want_cols, want_rows)
+                        st.pane_terms[pti].term.resize_with_pixels(vt.GridSize.new(want_rows, want_cols), px)
+                        st.pane_terms[pti].term.drain_events(mut st.vt_events)
+                        let ei: u64 = 0u64
+                        while ei < st.vt_events.len() {
+                            if st.vt_events[ei] is .Reply(rep) {
+                                push_pane_input(client, pr.pane_id, rep.view_of())
+                            }
+                            ei += 1u64
+                        }
+                        st.pane_terms[pti].force_redraw = true
+                        session.mx_push_cmd(client, .Resize {
+                            pane_id: pr.pane_id,
+                            size: session.SpTermSize { rows: want_rows.to_u16(), cols: want_cols.to_u16() },
+                        })
+                        if find_pane_info_idx(st, pr.pane_id) is .Some(ii) {
+                            st.panes_info[ii].size = session.SpTermSize {
+                                rows: want_rows.to_u16(),
+                                cols: want_cols.to_u16(),
+                            }
+                        }
+                    }
+                }
+            }
+            pi += 1u64
+        }
+        ti += 1u64
+    }
+}
+
+priv fn maybe_update_outer_title(mut st: ScreenState, pane_id: u64, title: str) {
+    if focused_pane_id(st) == .Some(pane_id) && title != st.last_title {
+        st.last_title = title.clone()
+        st.title_buf.clear()
+        terminal.write_title(mut st.title_buf, title)
+    }
+}
+
+priv fn sync_focused_outer_title(mut st: ScreenState) {
+    let .Some(fpid) = focused_pane_id(st) else { return }
+    if find_pane_info_idx(st, fpid) is .Some(ii) {
+        let t: str = st.panes_info[ii].title
+        if !t.is_empty() && t != st.last_title {
+            st.last_title = t.clone()
+            st.title_buf.clear()
+            terminal.write_title(mut st.title_buf, t)
+        }
+    }
+}
+
+priv fn apply_session_state(
+    mut st: ScreenState,
+    move state: session.MxSessionState,
+    client: view session.MxClientHandle,
+) needs { pipe.Sys } {
+    let is_fresh_attach: bool = st.awaiting_attach_state || state.session_id != st.session_id
+    if is_fresh_attach {
+        st.pane_terms.clear()
+        st.awaiting_attach_state = false
+        st.pending_attach_req = 0u64
+        st.pending_switch_from = .None
+        st.drag = .None
+        st.prompt = .None
+    }
+    st.session_id = state.session_id
+    st.session_name = state.name.clone()
+    st.session_folder = state.folder.clone()
+    st.active_tab = state.active_tab
+    st.tabs = move state.tabs
+    st.panes_info = move state.panes
+
+    // Drop PaneTerms for panes no longer in the session.
+    let i: u64 = 0u64
+    while i < st.pane_terms.len() {
+        if find_pane_info_idx(st, st.pane_terms[i].pane_id) is .None {
+            let _ = st.pane_terms.try_remove(i)
+        } else {
+            i += 1u64
+        }
+    }
+
+    // Ensure every pane in the session has a local vt.Terminal.
+    let pi: u64 = 0u64
+    while pi < st.panes_info.len() {
+        let info: session.MxPaneInfo = st.panes_info[pi]
+        if find_pane_term_idx(st, info.pane_id) is .None {
+            let r: u64 = info.size.rows.to_u64()
+            let c: u64 = info.size.cols.to_u64()
+            st.pane_terms.push(make_pane_term(info.pane_id, r, c, !is_fresh_attach, st.outer_ws))
+        }
+        pi += 1u64
+    }
+
+    recompute_active_layout(mut st)
+    sync_pane_sizes(mut st, client)
+    sync_focused_outer_title(mut st)
+    st.force_full_render = true
+    st.status_dirty = true
+    st.has_unrendered = true
+}
+
+priv fn apply_pane_vt_events(
+    mut st: ScreenState,
+    pane_id: u64,
+    forward_replies: bool,
+    client: view session.MxClientHandle,
+) needs { pipe.Sys } {
+    let i: u64 = 0u64
+    while i < st.vt_events.len() {
+        match st.vt_events[i] {
+            .Reply(rep) => {
+                if forward_replies && rep.len() > 0u64 {
+                    push_pane_input(client, pane_id, rep.view_of())
+                }
+            },
+            .Title(t) => {
+                if find_pane_info_idx(st, pane_id) is .Some(ii) {
+                    if st.panes_info[ii].title != t {
+                        st.panes_info[ii].title = t.clone()
+                        st.status_dirty = true
+                    }
+                }
+                maybe_update_outer_title(mut st, pane_id, t)
+            },
+            .Cwd(c) => {
+                if find_pane_info_idx(st, pane_id) is .Some(ii) {
+                    if st.panes_info[ii].cwd != c {
+                        st.panes_info[ii].cwd = c.clone()
+                        st.status_dirty = true
+                    }
+                }
+            },
+            _ => (),
+        }
+        i += 1u64
+    }
+}
+
+priv fn handle_worker_events(
+    mut st: ScreenState,
+    client: view session.MxClientHandle,
+    now_ns: u64,
+) needs { pipe.Sys } {
+    let evs: Vec<session.MxClientEvent> = session.mx_drain_events(client, session.SC_MAX_QUEUED_OUTPUT_BYTES)
+    for ev in move evs {
+        match move ev {
+            .Ready { .. } => {},
+            .Reattached { .. } => {
+                st.awaiting_attach_state = true
+                st.force_full_render = true
+                st.has_unrendered = true
+            },
+            .Snapshot { pane_id, is_first, more, data } => {
+                let pti: u64 = match find_pane_term_idx(st, pane_id) {
+                    .Some(idx) => {
+                        if is_first {
+                            let (r, c): (u64, u64) = match find_pane_info_idx(st, pane_id) {
+                                .Some(ii) => (st.panes_info[ii].size.rows.to_u64(), st.panes_info[ii].size.cols.to_u64()),
+                                .None => (st.inner_rows.to_u64(), st.inner_cols.to_u64()),
+                            }
+                            st.pane_terms[idx] = make_pane_term(pane_id, r, c, false, st.outer_ws)
+                        }
+                        idx
+                    },
+                    .None => {
+                        let (r, c): (u64, u64) = match find_pane_info_idx(st, pane_id) {
+                            .Some(ii) => (st.panes_info[ii].size.rows.to_u64(), st.panes_info[ii].size.cols.to_u64()),
+                            .None => (st.inner_rows.to_u64(), st.inner_cols.to_u64()),
+                        }
+                        st.pane_terms.push(make_pane_term(pane_id, r, c, false, st.outer_ws))
+                        st.pane_terms.len() - 1u64
+                    },
+                }
+                if data.len() > 0u64 {
+                    st.pane_terms[pti].term.feed(data.view_of())
+                    st.pane_terms[pti].term.drain_events(mut st.vt_events)
+                    apply_pane_vt_events(mut st, pane_id, false, client)
+                }
+                if !more {
+                    st.pane_terms[pti].snap_done = true
+                    st.pane_terms[pti].force_redraw = true
+                    sync_pane_sizes(mut st, client)
+                }
+                st.has_unrendered = true
+            },
+            .Output { pane_id, data } => {
+                if find_pane_term_idx(st, pane_id) is .Some(pti) {
+                    st.pane_terms[pti].snap_done = true
+                    if data.len() > 0u64 {
+                        st.pane_terms[pti].term.feed(data.view_of())
+                        st.pane_terms[pti].term.drain_events(mut st.vt_events)
+                        apply_pane_vt_events(mut st, pane_id, true, client)
+                        st.has_unrendered = true
+                    }
+                }
+            },
+            .HostMsg(msg) => {
+                match move msg {
+                    .SessionState(state) => {
+                        apply_session_state(mut st, move state, client)
+                    },
+                    .PaneMeta { pane_id, title, folder } => {
+                        if find_pane_info_idx(st, pane_id) is .Some(ii) {
+                            if !title.is_empty() {
+                                st.panes_info[ii].title = title.clone()
+                            }
+                            if !folder.is_empty() {
+                                st.panes_info[ii].cwd = folder.clone()
+                            }
+                            st.status_dirty = true
+                            st.has_unrendered = true
+                        }
+                        if !title.is_empty() {
+                            maybe_update_outer_title(mut st, pane_id, title)
+                        }
+                    },
+                    .Exited { pane_id, .. } => {
+                        session.mx_push_cmd(client, .AckExit { pane_id })
+                    },
+                    .SessionDetached { session_id, reason } => {
+                        if st.session_id == 0u64 || session_id == st.session_id {
+                            st.exit_reason = match reason {
+                                .TakenOver => .Detached,
+                                .Closed => .Closed,
+                            }
+                            st.running = false
+                        }
+                    },
+                    .SwitchRequested { from_session_id, target_session_id } => {
+                        if target_session_id == 0u64 {
+                            set_notice(mut st, "session picker coming soon", now_ns)
+                        } else if target_session_id != st.session_id && from_session_id == st.session_id {
+                            let old_sid: u64 = st.session_id
+                            let dreq: u64 = alloc_req(mut st)
+                            let areq: u64 = alloc_req(mut st)
+                            st.pending_switch_from = .Some(old_sid)
+                            st.pending_attach_req = areq
+                            st.awaiting_attach_state = true
+                            session.mx_push_cmd(client, .DetachSession {
+                                request_id: dreq,
+                                session_id: old_sid,
+                                switching: true,
+                            })
+                            session.mx_push_cmd(client, .AttachSession {
+                                request_id: areq,
+                                session_id: target_session_id,
+                            })
+                        }
+                    },
+                    .Failed { request_id, code, message } => {
+                        if st.pending_attach_req != 0u64 && request_id == st.pending_attach_req {
+                            st.pending_attach_req = 0u64
+                            if st.pending_switch_from is .Some(prev_sid) {
+                                st.pending_switch_from = .None
+                                let back_req: u64 = alloc_req(mut st)
+                                st.pending_attach_req = back_req
+                                st.awaiting_attach_state = true
+                                session.mx_push_cmd(client, .AttachSession {
+                                    request_id: back_req,
+                                    session_id: prev_sid,
+                                })
+                                set_notice(mut st, if message.is_empty() { "switch failed" } else { message }, now_ns)
+                            } else {
+                                st.fail_error = .Some(CmdFail {
+                                    code: if code is .NotFound { EXIT_NOT_FOUND } else { EXIT_ERROR },
+                                    message: if message.is_empty() { "attach failed" } else { message },
+                                })
+                                st.running = false
+                            }
+                        } else if !message.is_empty() {
+                            set_notice(mut st, message, now_ns)
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            .SessionGone { session_id } => {
+                if st.session_id == 0u64 || session_id == st.session_id {
+                    st.exit_reason = .Closed
+                    st.running = false
+                }
+            },
+            .HostDied | .HostRestarted { .. } | .Fallback { .. } => {
+                st.exit_reason = .HostGone
+                st.running = false
+            },
+        }
+    }
+}
+
+priv fn handle_prefix_action(
+    mut st: ScreenState,
+    action: BmuxAction,
+    client: view session.MxClientHandle,
+    outer_reports_releases: bool,
+    now_ns: u64,
+) needs { pipe.Sys, std.sys.Env, std.sys.Fs } {
+    if st.session_id == 0u64 && !(action is .Detach) && !(action is .ShowHelp) {
+        return
+    }
+    match action {
+        .Detach => {
+            if st.session_id != 0u64 {
+                let rid: u64 = alloc_req(mut st)
+                session.mx_push_cmd(client, .DetachSession {
+                    request_id: rid,
+                    session_id: st.session_id,
+                    switching: false,
+                })
+            }
+            st.exit_reason = .Detached
+            st.running = false
+        },
+        .NewTab => {
+            let rid: u64 = alloc_req(mut st)
+            let folder: str = focused_pane_folder(st)
+            session.mx_push_cmd(client, .NewTab(session.MxNewTabReq {
+                request_id: rid,
+                session_id: st.session_id,
+                expected_rev: 0u64,
+                title: .None,
+                folder,
+                program: "",
+                args: Vec.new<str>(),
+                env: capture_spawn_env(),
+                size: session.SpTermSize { rows: st.inner_rows, cols: st.inner_cols },
+            }))
+        },
+        .NextTab => {
+            let n: u64 = st.tabs.len()
+            if n > 1u64 {
+                if active_tab_idx(st) is .Some(cur) {
+                    let next_tid: u64 = st.tabs[(cur + 1u64) % n].tab_id
+                    push_layout_op(mut st, client, move .SelectTab { tab_id: next_tid })
+                }
+            }
+        },
+        .PrevTab => {
+            let n: u64 = st.tabs.len()
+            if n > 1u64 {
+                if active_tab_idx(st) is .Some(cur) {
+                    let prev_tid: u64 = st.tabs[(cur + n - 1u64) % n].tab_id
+                    push_layout_op(mut st, client, move .SelectTab { tab_id: prev_tid })
+                }
+            }
+        },
+        .SelectTab(num) => {
+            let idx: u64 = if num > 0u8 { (num - 1u8).to_u64() } else { 0u64 }
+            if idx < st.tabs.len() {
+                let tid: u64 = st.tabs[idx].tab_id
+                if tid != st.active_tab {
+                    push_layout_op(mut st, client, move .SelectTab { tab_id: tid })
+                }
+            }
+        },
+        .SplitVertical | .SplitHorizontal => {
+            if focused_pane_id(st) is .Some(target_pane_id) {
+                let dir: session.SplitDir = if action is .SplitHorizontal { .Horizontal } else { .Vertical }
+                let parent_rect: CellRect = focused_pane_rect(st) ?? CellRect {
+                    x: 0u64, y: 0u64, w: st.inner_cols.to_u64(), h: st.inner_rows.to_u64(),
+                }
+                let child_size: session.SpTermSize = compute_split_child_size(parent_rect, dir)
+                let rid: u64 = alloc_req(mut st)
+                let folder: str = focused_pane_folder(st)
+                session.mx_push_cmd(client, .SplitPane(session.MxSplitPaneReq {
+                    request_id: rid,
+                    session_id: st.session_id,
+                    expected_rev: 0u64,
+                    target_pane_id,
+                    dir,
+                    ratio: 0.5f32,
+                    folder,
+                    program: "",
+                    args: Vec.new<str>(),
+                    env: capture_spawn_env(),
+                    size: child_size,
+                }))
+            }
+        },
+        .FocusPane(dir) => {
+            if focused_pane_id(st) is .Some(fpid) {
+                if find_neighbor_pane(st.layout, fpid, dir) is .Some(next_pid) {
+                    push_layout_op(mut st, client, move .FocusPane { pane_id: next_pid })
+                }
+            }
+        },
+        .ResizePane(dir) => {
+            if active_tab_idx(st) is .Some(ti) {
+                if find_resize_split(st.tabs[ti], dir, SCREEN_RESIZE_STEP) is .Some((split_id, ratio)) {
+                    push_layout_op(mut st, client, move .ResizeSplit { split_id, ratio })
+                }
+            }
+        },
+        .ToggleZoom => {
+            if st.active_tab != 0u64 {
+                push_layout_op(mut st, client, move .ToggleZoom { tab_id: st.active_tab })
+            }
+        },
+        .ClosePane => {
+            if focused_pane_id(st) is .Some(pane_id) {
+                push_layout_op(mut st, client, move .ClosePane { pane_id })
+            }
+        },
+        .CloseTab => {
+            if st.active_tab != 0u64 {
+                push_layout_op(mut st, client, move .CloseTab { tab_id: st.active_tab })
+            }
+        },
+        .RenameTab => {
+            if active_tab_idx(st) is .Some(ti) {
+                let cur_title: str = match st.tabs[ti].title {
+                    .Some(t) => t.clone(),
+                    .None => "",
+                }
+                st.prompt = .RenameTab { tab_id: st.tabs[ti].tab_id, buf: cur_title }
+                st.status_dirty = true
+                st.has_unrendered = true
+            }
+        },
+        .RenameSession => {
+            st.prompt = .RenameSession { buf: st.session_name.clone() }
+            st.status_dirty = true
+            st.has_unrendered = true
+        },
+        .SendPrefix => {
+            if focused_pane_id(st) is .Some(fpid) {
+                if find_pane_term_idx(st, fpid) is .Some(pti) {
+                    if st.pane_terms[pti].term.viewport_offset() > 0u64 {
+                        st.pane_terms[pti].term.scroll(.Bottom)
+                        st.has_unrendered = true
+                    }
+                    let modes: vt.Modes = st.pane_terms[pti].term.modes
+                    let kitty: vt.KittyFlags = st.pane_terms[pti].term.kitty_flags()
+                    st.tx_scratch.clear()
+                    encode_terminal_key(
+                        'b', terminal.MOD_CTRL, terminal.KEY_PRESS, 'b', .None,
+                        modes, kitty,
+                        outer_reports_releases, mut st.tx_scratch,
+                    )
+                    push_pane_input(client, fpid, st.tx_scratch.view_of())
+                }
+            }
+        },
+        .ShowHelp => {
+            st.help_open = !st.help_open
+            st.force_full_render = true
+            st.has_unrendered = true
+        },
+        .OpenPicker => {
+            set_notice(mut st, "session picker coming soon", now_ns)
+        },
+    }
+}
+
+priv fn pop_last_scalar(s: str) -> str {
+    if s.is_empty() {
+        return ""
+    }
+    let cut: u64 = s.floor_char_boundary(s.len() - 1u64)
+    s[0u64..cut].clone()
+}
+
+priv fn handle_prompt_key(
+    mut st: ScreenState,
+    code: u32,
+    mods: u8,
+    kind: u8,
+    key: u32,
+    client: view session.MxClientHandle,
+) needs { pipe.Sys } {
+    if kind == terminal.KEY_RELEASE || is_modifier_pua(code) || is_modifier_pua(key) {
+        return
+    }
+    if code == terminal.KEY_ESCAPE || (mods == terminal.MOD_CTRL && (code == 'c' || key == 'c')) {
+        st.prompt = .None
+        st.status_dirty = true
+        st.has_unrendered = true
+        return
+    }
+    if code == terminal.KEY_ENTER {
+        let cur: PromptMode = std.mem.replace(mut st.prompt, .None)
+        match move cur {
+            .RenameTab { tab_id, buf } => {
+                let trimmed: str = buf.trim()
+                let title: Option<str> = if trimmed.is_empty() { .None } else { .Some(trimmed) }
+                push_layout_op(mut st, client, move .RenameTab { tab_id, title })
+            },
+            .RenameSession { buf } => {
+                let trimmed: str = buf.trim()
+                if !trimmed.is_empty() && trimmed != st.session_name {
+                    let rid: u64 = alloc_req(mut st)
+                    session.mx_push_cmd(client, .RenameSession {
+                        request_id: rid,
+                        session_id: st.session_id,
+                        name: trimmed,
+                    })
+                }
+            },
+            .None => {},
+        }
+        st.status_dirty = true
+        st.has_unrendered = true
+        return
+    }
+    if code == terminal.KEY_BACKSPACE || (mods == terminal.MOD_CTRL && (code == 'h' || key == 'h')) {
+        match st.prompt {
+            .RenameTab { tab_id, buf } => {
+                st.prompt = .RenameTab { tab_id, buf: pop_last_scalar(buf) }
+            },
+            .RenameSession { buf } => {
+                st.prompt = .RenameSession { buf: pop_last_scalar(buf) }
+            },
+            .None => {},
+        }
+        st.status_dirty = true
+        st.has_unrendered = true
+        return
+    }
+    if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) == 0u8 && is_printable_scalar(code) {
+        let ch: str = std.text.from_scalar(code)
+        match st.prompt {
+            .RenameTab { tab_id, buf } => {
+                let next: str = buf.clone()
+                next.push(ch)
+                st.prompt = .RenameTab { tab_id, buf: next }
+            },
+            .RenameSession { buf } => {
+                let next: str = buf.clone()
+                next.push(ch)
+                st.prompt = .RenameSession { buf: next }
+            },
+            .None => {},
+        }
+        st.status_dirty = true
+        st.has_unrendered = true
+    }
+}
+
+priv fn handle_mouse_event(
+    mut st: ScreenState,
+    kind: u8,
+    button: u8,
+    col: u32,
+    row: u32,
+    mods: u8,
+    sub_x: u8,
+    sub_y: u8,
+    form: terminal.InputForm,
+    client: view session.MxClientHandle,
+) needs { pipe.Sys } {
+    let c64: u64 = col.to_u64()
+    let r64: u64 = row.to_u64()
+
+    if st.help_open {
+        if kind == terminal.MOUSE_PRESS {
+            st.help_open = false
+            st.force_full_render = true
+            st.has_unrendered = true
+        }
+        return
+    }
+
+    // Active separator drag takes priority until release.
+    if st.drag is .Some(d) {
+        if kind == terminal.MOUSE_RELEASE {
+            let final_ratio: f32 = divider_ratio_at(d.divider, c64, r64)
+            st.drag = .None
+            if std.f32.abs(final_ratio - d.last_ratio) >= 0.005f32 {
+                push_layout_op(mut st, client, move .ResizeSplit { split_id: d.divider.split_id, ratio: final_ratio })
+            }
+            return
+        }
+        if kind == terminal.MOUSE_DRAG || kind == terminal.MOUSE_MOVE {
+            let next_ratio: f32 = divider_ratio_at(d.divider, c64, r64)
+            if std.f32.abs(next_ratio - d.last_ratio) >= 0.01f32 {
+                st.drag = .Some(ActiveDrag { last_ratio: next_ratio, ..d })
+                push_layout_op(mut st, client, move .ResizeSplit { split_id: d.divider.split_id, ratio: next_ratio })
+            }
+            return
+        }
+        return
+    }
+
+    // Click on bottom status row switches tabs.
+    if r64 >= st.inner_rows.to_u64() {
+        if kind == terminal.MOUSE_PRESS && button == 0u8 {
+            if hit_test_status_tab(st.status_bar.tab_hits.view_of(), c64) is .Some(tab_id) {
+                if tab_id != st.active_tab {
+                    push_layout_op(mut st, client, move .SelectTab { tab_id })
+                }
+            }
+        }
+        return
+    }
+
+    // Left click on a separator starts a resize drag.
+    if kind == terminal.MOUSE_PRESS && button == 0u8 {
+        if hit_test_divider(st.layout, c64, r64) is .Some(div) {
+            let init_ratio: f32 = divider_ratio_at(div, c64, r64)
+            st.drag = .Some(ActiveDrag { divider: div, last_ratio: init_ratio })
+            return
+        }
+    }
+
+    // Mouse inside a pane: focus on press, forward when the pane asked for mouse, else scroll wheel.
+    let .Some(hit) = hit_test_pane(st.layout, c64, r64) else { return }
+    let target_pid: u64 = hit.pane_id
+    let local_col: u64 = c64 - hit.rect.x
+    let local_row: u64 = r64 - hit.rect.y
+
+    if kind == terminal.MOUSE_PRESS {
+        if focused_pane_id(st) != .Some(target_pid) {
+            push_layout_op(mut st, client, move .FocusPane { pane_id: target_pid })
+        }
+    }
+
+    let .Some(pti) = find_pane_term_idx(st, target_pid) else { return }
+    let modes: vt.Modes = st.pane_terms[pti].term.modes
+    let is_wheel: bool = kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN
+    // Full-screen programs that ignore the mouse (less, man) get the wheel as arrow keys.
+    if !(modes.mouse_tracking is .None) || (is_wheel && modes.screen is .Alternate) {
+        st.tx_scratch.clear()
+        encode_pane_mouse(kind, button, local_col, local_row, mods, sub_x, sub_y, form, modes, mut st.tx_scratch)
+        push_pane_input(client, target_pid, st.tx_scratch.view_of())
+        return
+    }
+    if kind == terminal.MOUSE_SCROLL_UP {
+        st.pane_terms[pti].term.scroll(.Delta(SCREEN_WHEEL_LINES))
+        st.pane_terms[pti].force_redraw = true
+        st.has_unrendered = true
+    } else if kind == terminal.MOUSE_SCROLL_DOWN {
+        st.pane_terms[pti].term.scroll(.Delta(0i64 - SCREEN_WHEEL_LINES))
+        st.pane_terms[pti].force_redraw = true
+        st.has_unrendered = true
+    }
+}
+
+priv fn sync_outer_resize(
+    mut st: ScreenState,
+    ws: terminal.Winsize,
+    screen: terminal.Screen,
+    client: view session.MxClientHandle,
+) needs { pipe.Sys } {
+    st.outer_ws = ws
+    if screen.cols == st.outer_cols && screen.rows == st.outer_rows {
+        return
+    }
+    st.outer_cols = screen.cols
+    st.outer_rows = screen.rows
+    let (ic, ir): (u16, u16) = screen_inner_dims(screen.cols, screen.rows)
+    st.inner_cols = ic
+    st.inner_rows = ir
+    recompute_active_layout(mut st)
+    sync_pane_sizes(mut st, client)
+    st.force_full_render = true
+    st.status_dirty = true
+    st.has_unrendered = true
+}
+
+priv fn drain_outer_events(
+    mut st: ScreenState,
+    host: terminal.Host,
+    mut screen: terminal.Screen,
+    in_buf: [u8],
+    is_report: bool,
+    now_ns: u64,
+    client: view session.MxClientHandle,
+) needs { pipe.Sys, std.sys.Env, std.sys.Fs } {
+    if is_report { screen.keys_from_host(host) } else { screen.keys_from_start() }
+    let first: bool = true
+    loop {
+        let slice: [u8] = if first { in_buf } else { b"" }
+        first = false
+        let ev: terminal.Event = screen.read_event_at(slice, now_ns)
+        if ev is terminal.Event.None { break }
+        if !st.running { break }
+        match ev {
+            .Resize { .. } => {
+                sync_outer_resize(mut st, terminal.winsize_cells(screen.cols, screen.rows), screen, client)
+            },
+            .Key { code, mods, kind, key, us_key } => {
+                st.last_input_ns = now_ns
+                if !st.notice.is_empty() && kind != terminal.KEY_RELEASE {
+                    st.notice = ""
+                    st.notice_until_ns = 0u64
+                    st.status_dirty = true
+                    st.has_unrendered = true
+                }
+                if !(st.prompt is .None) {
+                    handle_prompt_key(mut st, code, mods, kind, key, client)
+                    continue
+                }
+                if st.help_open {
+                    if kind != terminal.KEY_RELEASE && !is_modifier_pua(code) && !is_modifier_pua(key) {
+                        st.help_open = false
+                        st.force_full_render = true
+                        st.has_unrendered = true
+                    }
+                    continue
+                }
+                if st.prefix.active {
+                    if kind == terminal.KEY_RELEASE || is_modifier_pua(code) || is_modifier_pua(key) {
+                        continue
+                    }
+                    st.prefix.active = false
+                    st.status_dirty = true
+                    st.has_unrendered = true
+                    if lookup_prefix_binding(st.bindings.view_of(), code, mods, key) is .Some(action) {
+                        handle_prefix_action(mut st, action, client, screen.keys.form.kitty_active, now_ns)
+                    }
+                    continue
+                }
+                if is_prefix_trigger(code, mods, kind, key) {
+                    st.prefix.active = true
+                    st.status_dirty = true
+                    st.has_unrendered = true
+                    continue
+                }
+                if focused_pane_id(st) is .Some(fpid) {
+                    if find_pane_term_idx(st, fpid) is .Some(pti) {
+                        if kind != terminal.KEY_RELEASE && st.pane_terms[pti].term.viewport_offset() > 0u64 {
+                            st.pane_terms[pti].term.scroll(.Bottom)
+                            st.pane_terms[pti].force_redraw = true
+                            st.has_unrendered = true
+                        }
+                        let modes: vt.Modes = st.pane_terms[pti].term.modes
+                        let kitty: vt.KittyFlags = st.pane_terms[pti].term.kitty_flags()
+                        st.tx_scratch.clear()
+                        encode_terminal_key(
+                            code, mods, kind, key, us_key,
+                            modes, kitty,
+                            screen.keys.form.kitty_active, mut st.tx_scratch,
+                        )
+                        push_pane_input(client, fpid, st.tx_scratch.view_of())
+                    }
+                }
+            },
+            .Paste { span } => {
+                st.last_input_ns = now_ns
+                if !(st.prompt is .None) {
+                    let off: u64 = span.off.to_u64()
+                    let len: u64 = span.len.to_u64()
+                    if off <= screen.rx.len() && len <= screen.rx.len() - off && len > 0u64 {
+                        let pasted: str = std.text.from_utf8_lossy(screen.rx.view_of()[off..(off + len)])
+                        match st.prompt {
+                            .RenameTab { tab_id, buf } => {
+                                let next: str = buf.clone()
+                                next.push(pasted)
+                                st.prompt = .RenameTab { tab_id, buf: next }
+                            },
+                            .RenameSession { buf } => {
+                                let next: str = buf.clone()
+                                next.push(pasted)
+                                st.prompt = .RenameSession { buf: next }
+                            },
+                            .None => {},
+                        }
+                        st.status_dirty = true
+                        st.has_unrendered = true
+                    }
+                    continue
+                }
+                if focused_pane_id(st) is .Some(fpid) {
+                    if find_pane_term_idx(st, fpid) is .Some(pti) {
+                        if st.pane_terms[pti].term.viewport_offset() > 0u64 {
+                            st.pane_terms[pti].term.scroll(.Bottom)
+                            st.pane_terms[pti].force_redraw = true
+                            st.has_unrendered = true
+                        }
+                        let bp: bool = st.pane_terms[pti].term.modes.bracketed_paste
+                        st.tx_scratch.clear()
+                        encode_paste_span(screen.rx.view_of(), span, bp, mut st.tx_scratch)
+                        push_pane_input(client, fpid, st.tx_scratch.view_of())
+                    }
+                }
+            },
+            .Mouse { kind, button, col, row, mods, sub_x, sub_y } => {
+                handle_mouse_event(mut st, kind, button, col, row, mods, sub_x, sub_y, screen.keys.form, client)
+            },
+            .Focus { gained } => {
+                if focused_pane_id(st) is .Some(fpid) {
+                    if find_pane_term_idx(st, fpid) is .Some(pti) {
+                        let modes: vt.Modes = st.pane_terms[pti].term.modes
+                        st.tx_scratch.clear()
+                        vt.encode_focus_into(gained, modes, mut st.tx_scratch)
+                        push_pane_input(client, fpid, st.tx_scratch.view_of())
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn present_screen_frame(
+    mut st: ScreenState,
+    mut host: terminal.Host,
+    mut screen: terminal.Screen,
+) -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    if st.has_unrendered {
+        let fpid_opt: Option<u64> = focused_pane_id(st)
+        let fpid: u64 = fpid_opt ?? 0u64
+        if st.force_full_render {
+            let clear_sty: terminal.Style = terminal.Style {
+                fg: terminal.Color.Default,
+                bg: terminal.Color.Default,
+                attr: terminal.ATTR_NONE,
+            }
+            terminal.clear_rect(
+                mut screen.grid,
+                terminal.rect(0u64, 0u64, st.outer_cols.to_u64(), st.inner_rows.to_u64()),
+                clear_sty,
+            )
+            terminal.hide_cursor(mut screen.grid)
+        }
+
+        let pi: u64 = 0u64
+        while pi < st.layout.panes.len() {
+            let pr: PaneCellRect = st.layout.panes[pi]
+            let is_focused: bool = pr.pane_id == fpid
+            if find_pane_term_idx(st, pr.pane_id) is .Some(pti) {
+                let term_screen: vt.ActiveScreen = st.pane_terms[pti].term.modes.screen
+                let term_rev: bool = st.pane_terms[pti].term.modes.reverse_video
+                let term_scroll: u64 = st.pane_terms[pti].term.viewport_offset()
+                let force: bool = st.force_full_render
+                    || st.pane_terms[pti].force_redraw
+                    || term_screen != st.pane_terms[pti].prev_screen
+                    || term_rev != st.pane_terms[pti].prev_reverse_video
+                    || term_scroll != st.pane_terms[pti].prev_scroll_offset
+                render_vt_in_rect(
+                    st.pane_terms[pti].term,
+                    pr.rect,
+                    is_focused && (st.prompt is .None) && !st.help_open,
+                    mut screen.grid,
+                    force,
+                    mut st.render_scratch,
+                )
+                st.pane_terms[pti].term.clear_dirty()
+                st.pane_terms[pti].prev_screen = term_screen
+                st.pane_terms[pti].prev_reverse_video = term_rev
+                st.pane_terms[pti].prev_scroll_offset = term_scroll
+                st.pane_terms[pti].force_redraw = false
+            }
+            pi += 1u64
+        }
+
+        render_dividers(st.layout, fpid, st.inner_cols.to_u64(), st.inner_rows.to_u64(), mut screen.grid)
+
+        if st.help_open {
+            let lines: Vec<str> = help_overlay_lines(st.bindings.view_of())
+            render_help_overlay(lines.view_of(), st.inner_cols.to_u64(), st.inner_rows.to_u64(), mut screen.grid)
+        }
+
+        if st.status_dirty || st.force_full_render {
+            let (plabel, ptext): (str, str) = match st.prompt {
+                .RenameTab { buf, .. } => ("rename tab", buf.clone()),
+                .RenameSession { buf } => ("rename session", buf.clone()),
+                .None => ("", ""),
+            }
+            st.status_bar = build_status_bar(
+                st.session_name,
+                st.tabs.view_of(),
+                st.active_tab,
+                st.panes_info.view_of(),
+                st.prefix.active,
+                st.notice,
+                plabel,
+                ptext,
+                st.outer_cols.to_u64(),
+            )
+            render_status_row(st.status_bar, st.outer_rows.to_u64(), mut screen.grid)
+            st.status_dirty = false
+        }
+
+        st.force_full_render = false
+        st.has_unrendered = false
+        st.rev += 1u64
+    }
+
+    // Work around a WezTerm + pkg/terminal bug: REP reaching bottom-right scrolls WezTerm up 1 row.
+    if std.os.target() is .Windows {
+        screen.enc.rep = false
+    }
+    let frame_bytes: u64 = screen.present(st.rev)
+    if !host.show(mut screen, frame_bytes) {
+        return false
+    }
+
+    let want_shape: terminal.CursorShape = if !(st.prompt is .None) {
+        .Bar
+    } else if focused_pane_id(st) is .Some(fpid) {
+        match find_pane_term_idx(st, fpid) {
+            .Some(pti) => {
+                let cur: vt.Cursor = st.pane_terms[pti].term.cursor()
+                vt_cursor_shape_to_terminal(cur.shape, cur.blink)
+            },
+            .None => .Block,
+        }
+    } else {
+        .Block
+    }
+    if want_shape != st.prev_cursor_shape {
+        st.prev_cursor_shape = want_shape
+        if !host.set_cursor_shape(want_shape) {
+            return false
+        }
+    }
+    if st.title_buf.len() > 0u64 {
+        let ok: bool = host.write(st.title_buf.view_of())
+        st.title_buf.clear()
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// The attached session this shell runs in, when `$BMUX_PANE` names one.
+priv fn enclosing_session(
+    mut client: session.MxRpcClient,
+    from_pane_id: u64,
+    sessions: [session.MxSessionSummary],
+) -> Option<session.MxSessionSummary> needs { pipe.Sys, std.sys.Clock } {
+    let .Ok(states) = inspect_sessions(mut client, sessions) else { return .None }
+    let .Ok(pane) = find_pane(states.view_of(), "${from_pane_id}") else { return .None }
+    let i: u64 = 0u64
+    while i < sessions.len() {
+        if sessions[i].session_id == pane.session_id && sessions[i].attached {
+            return .Some(sessions[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Handles `bmux` started inside an attached Bloodterm or `bmux` pane by switching the outer one.
+/// `.Ok(false)` means we are not inside one, so the caller attaches on screen.
+priv fn switch_from_inside(
+    mode: AttachMode,
+    pipe_flag: Option<str>,
+) -> Result<bool, CmdFail> needs { pipe.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(raw_pane) = std.sys.Env.var("BMUX_PANE") else { return .Ok(false) }
+    let .Some(from_pane_id) = parse_u64_strict(raw_pane.trim()) else { return .Ok(false) }
+    let client: session.MxRpcClient = match move open_client(pipe_flag, false) {
+        .Ok(c) => move c,
+        .Err(_) => { return .Ok(false) },
+    }
+    defer session.MxRpcClient.close(move client)
+    let sessions: Vec<session.MxSessionSummary> = fetch_sessions(mut client)?
+    let .Some(current) = enclosing_session(mut client, from_pane_id, sessions.view_of()) else { return .Ok(false) }
+
+    let target_session_id: u64 = match mode {
+        .Auto => {
+            return .Err(CmdFail { code: EXIT_ERROR, message: "already inside session '${current.name}'" })
+        },
+        .Named(name) => match find_session(sessions.view_of(), name) {
+            .Ok(s) => s.session_id,
+            .Err(_) => { return .Err(CmdFail { code: EXIT_NOT_FOUND, message: not_found_attach_message(name) }) },
+        },
+        .CreateNew { name, dir, program, args, auto_restore } => {
+            let rid: u64 = client.alloc_req_id()
+            let reply: session.MxHostMsg = ask(mut client, rid, .CreateSession(session.MxCreateSessionReq {
+                request_id: rid,
+                name: clone_opt_str(name),
+                folder: start_folder(dir),
+                program: program.clone(),
+                args: args.clone(),
+                env: capture_spawn_env(),
+                size: session.SpTermSize { rows: CMD_DEFAULT_ROWS, cols: CMD_DEFAULT_COLS },
+                attach: false,
+                auto_restore,
+            }))?
+            let .SessionCreated { session_id, .. } = move reply else { return .Err(unexpected_reply()) }
+            session_id
+        },
+    }
+    let rid: u64 = client.alloc_req_id()
+    let _ = ask(mut client, rid, .RequestSwitch { request_id: rid, from_pane_id, target_session_id })?
+    .Ok(true)
+}
+
+priv enum StartupWaitOutcome {
+    Ready(Vec<session.MxSessionSummary>),
+    Fallback(str),
+    TimedOut,
+}
+
+priv fn wait_worker_ready(
+    client: view session.MxClientHandle,
+    wch: terminal.WakeChannel,
+) -> StartupWaitOutcome needs { pipe.Sys, terminal.TermWakeCtlSys, std.os.Libc, std.sys.Clock } {
+    let deadline: u64 = std.sys.Clock.now().saturating_add(SCREEN_CONNECT_WAIT_NS)
+    loop {
+        let evs: Vec<session.MxClientEvent> = session.mx_drain_events(client, session.SC_MAX_QUEUED_OUTPUT_BYTES)
+        for ev in move evs {
+            match move ev {
+                .Ready { sessions, .. } => { return .Ready(move sessions) },
+                .Fallback { notice } => { return .Fallback(notice) },
+                _ => {},
+            }
+        }
+        let now: u64 = std.sys.Clock.now()
+        if now >= deadline {
+            return .TimedOut
+        }
+        let rem: u64 = deadline - now
+        let slice: i64 = if rem > 50_000_000u64 { 50_000_000i64 } else { rem.to_i64() }
+        let _ = wch.wait(-1i32, -1i32, slice)
+    }
+}
+
+priv fn run_screen_loop(
+    mut st: ScreenState,
+    mut host: terminal.Host,
+    mut screen: terminal.Screen,
+    mut wch: terminal.WakeChannel,
+    client: view session.MxClientHandle,
+) needs {
+    pipe.Sys, terminal.HostSys, terminal.TermWakeCtlSys,
+    std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs,
+} {
+    let in_buf: [u8; 4096] = [0u8; 4096]
+    let _ = present_screen_frame(mut st, mut host, mut screen)
+
+    while st.running {
+        let now: u64 = host.now()
+        if st.notice_until_ns != 0u64 && now >= st.notice_until_ns {
+            st.notice = ""
+            st.notice_until_ns = 0u64
+            st.status_dirty = true
+            st.has_unrendered = true
+        }
+        handle_worker_events(mut st, client, now)
+        if !st.running { break }
+
+        if st.has_unrendered {
+            if !present_screen_frame(mut st, mut host, mut screen) {
+                st.exit_reason = .OuterEof
+                break
+            }
+        } else if !host.show(mut screen, 0u64) {
+            st.exit_reason = .OuterEof
+            break
+        }
+
+        let dl: u64 = screen.wait_deadline(st.notice_until_ns)
+        host.sync_input_deadline(screen.esc_due)
+        let wait_ns: i64 = if dl == 0u64 {
+            -1i64
+        } else {
+            let cur: u64 = host.now()
+            if cur >= dl { 0i64 } else { (dl - cur).to_i64() }
+        }
+        let ready: i32 = wch.wait_host(mut host, -1i32, wait_ns)
+        if ready < 0i32 {
+            st.exit_reason = .OuterEof
+            break
+        }
+        let now_after: u64 = host.now()
+        if (ready & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED)) != 0i32 {
+            let ws: terminal.Winsize = host.size()
+            screen.fit(ws.ws_col, ws.ws_row)
+            sync_outer_resize(mut st, ws, screen, client)
+        }
+        if (ready & terminal.WAIT_INPUT) != 0i32 {
+            let got: i64 = host.read(if now_after == 0u64 { 1u64 } else { now_after }, mut in_buf)
+            if got < 0i64 && got != terminal.HOST_READ_SHORT_BUF {
+                st.exit_reason = .OuterEof
+                break
+            }
+            if got > 0i64 {
+                drain_outer_events(
+                    mut st, host, mut screen,
+                    in_buf[0u64..got.to_u64()], host.last_read_was_report(),
+                    now_after, client,
+                )
+            }
+        } else if screen.esc_due != 0u64 && now_after >= screen.esc_due {
+            drain_outer_events(mut st, host, mut screen, b"", false, now_after, client)
+        }
+    }
+}
+
+/// Runs interactive `bmux` attach/create on screen (or switches the outer session when `$BMUX_PANE` is set).
+pub fn run_attach(
+    mode: AttachMode,
+    pipe_flag: Option<str>,
+) -> u8 needs {
+    pipe.Sys, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    std.os.Libc, std.os.ExitCleanup, std.sys.Clock, std.sys.Env, std.sys.Fs,
+    std.sys.Process, std.sys.Stdio, std.tasks.Tasks,
+} {
+    match switch_from_inside(mode, pipe_flag) {
+        .Ok(true) => { return EXIT_OK },
+        .Ok(false) => {},
+        .Err(f) => {
+            std.sys.Stdio.eprintln("bmux: ${f.message}")
+            return f.code
+        },
+    }
+
+    let pipe_name: str = match resolve_pipe_override(pipe_flag, std.sys.Env.var("BMUX_PIPE")) {
+        .Some(p) => p,
+        .None => {
+            let pipe_res: Result<str, pipe.Error> = try {
+                .Ok(session.mx_default_pipe_name()?)
+            } catch {
+                err => .Err(err),
+            }
+            match pipe_res {
+                .Ok(p) => p,
+                .Err(err) => {
+                    let f: CmdFail = rpc_fail(.Pipe(err), false)
+                    std.sys.Stdio.eprintln("bmux: ${f.message}")
+                    return f.code
+                },
+            }
+        },
+    }
+
+    let is_named: bool = mode is .Named(_)
+    let exe_path: str = if is_named {
+        ""
+    } else {
+        try { std.sys.Process.self_path()? } catch { _ => "" }
+    }
+
+    let wake_res: Result<pipe.WakeEvent, pipe.Error> = try {
+        .Ok(pipe.WakeEvent.new()?)
+    } catch {
+        err => .Err(err),
+    }
+    let wake_ev: pipe.WakeEvent = match move wake_res {
+        .Ok(w) => move w,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("bmux: failed to create wake event: ${std.text.show(err)}")
+            return EXIT_ERROR
+        },
+    }
+    let wake_h: u64 = wake_ev.raw_handle()
+
+    let wch: terminal.WakeChannel = terminal.WakeChannel.open()
+    if !wch.is_open() {
+        let code: i32 = wch.status()
+        terminal.WakeChannel.close(move wch)
+        pipe.WakeEvent.close(move wake_ev)
+        std.sys.Stdio.eprintln("bmux: failed to open wake channel (status $code)")
+        return EXIT_ERROR
+    }
+    let waker: terminal.Waker = wch.waker()
+    let shared: std.sync.Shared<std.sync.Mutex<Vec<session.MxClientShared>>> = session.mx_new_shared()
+    let cfg: session.MxClientConfig = session.MxClientConfig {
+        connect: session.MxConnectConfig {
+            pipe_name: pipe_name.clone(),
+            client_kind: .Tui,
+            exe_path,
+            connect_budget_ns: if is_named { 0u64 } else { 3_000_000_000u64 },
+        },
+    }
+    let parent_tid: u64 = std.perf.thread_id()
+    let exit_code: u8 = EXIT_OK
+    let exit_msg: str = ""
+    let err_msg: str = ""
+
+    scope {
+        let worker_task = fork {
+            provide { BmuxTermWake(waker) } {
+                session.mx_worker_main(parent_tid, cfg, wake_h, shared.share())
+            }
+        }
+        let client: session.MxClientHandle = session.MxClientHandle { shared: shared.share(), wake_handle: wake_h }
+        session.mx_set_hosts(client, [1u64])
+
+        match wait_worker_ready(client, wch) {
+            .Fallback(notice) => {
+                if mode is .Named(target) {
+                    err_msg = not_found_attach_message(target)
+                    exit_code = EXIT_NOT_FOUND
+                } else {
+                    err_msg = notice
+                    exit_code = EXIT_ERROR
+                }
+            },
+            .TimedOut => {
+                err_msg = "timed out connecting to session host"
+                exit_code = EXIT_ERROR
+            },
+            .Ready(sessions) => {
+                let plan: AttachPlan = plan_attach(mode, sessions.view_of())
+                match plan {
+                    .NotFound { name } => {
+                        err_msg = not_found_attach_message(name)
+                        exit_code = EXIT_NOT_FOUND
+                    },
+                    .Attach { .. } | .CreateNew => {
+                        let host: terminal.Host = terminal.Host.open()
+                        if !host.is_tty() {
+                            let _ = terminal.Host.close(move host)
+                            err_msg = "not running in a terminal (use 'bmux new -d' to start a session in the background)"
+                            exit_code = EXIT_ERROR
+                        } else {
+                            let ws: terminal.Winsize = host.size()
+                            let caps: terminal.Caps = terminal.caps_from_env()
+                            // Windows ConPTY always supports 24-bit truecolor even when TERM/COLORTERM/WT_SESSION are unset.
+                            if (std.os.target() is .Windows) && caps.color != terminal.ColorDepth.Mono && !caps.in_screen {
+                                caps.color = terminal.ColorDepth.Truecolor
+                            }
+                            let screen: terminal.Screen = terminal.Screen.from_caps(caps, ui.tokens.Theme.Dark, ws.ws_col, ws.ws_row)
+                            let (ic, ir): (u16, u16) = screen_inner_dims(screen.cols, screen.rows)
+                            let st: ScreenState = ScreenState {
+                                bindings: default_prefix_bindings(),
+                                outer_cols: screen.cols,
+                                outer_rows: screen.rows,
+                                inner_cols: ic,
+                                inner_rows: ir,
+                                outer_ws: ws,
+                            }
+                            let rid: u64 = alloc_req(mut st)
+                            st.pending_attach_req = rid
+                            st.awaiting_attach_state = true
+                            match plan {
+                                .Attach { session_id } => {
+                                    session.mx_push_cmd(client, .AttachSession { request_id: rid, session_id })
+                                },
+                                .CreateNew => {
+                                    let (cname, cdir, cprog, cargs, crestore): (Option<str>, Option<str>, str, Vec<str>, bool) = match mode {
+                                        .CreateNew { name, dir, program, args, auto_restore } => {
+                                            (clone_opt_str(name), clone_opt_str(dir), program.clone(), args.clone(), auto_restore)
+                                        },
+                                        _ => (.None, .None, "", Vec.new<str>(), true),
+                                    }
+                                    session.mx_push_cmd(client, .CreateSession(session.MxCreateSessionReq {
+                                        request_id: rid,
+                                        name: cname,
+                                        folder: start_folder(cdir),
+                                        program: cprog,
+                                        args: cargs,
+                                        env: capture_spawn_env(),
+                                        size: session.SpTermSize { rows: ir, cols: ic },
+                                        attach: true,
+                                        auto_restore: crestore,
+                                    }))
+                                },
+                                .NotFound { .. } => {},
+                            }
+
+                            run_screen_loop(mut st, mut host, mut screen, mut wch, client)
+                            let _ = terminal.Host.close(move host)
+
+                            if st.fail_error is .Some(f) {
+                                err_msg = f.message
+                                exit_code = f.code
+                            } else {
+                                let msg: str = format_exit_message(st.exit_reason, st.session_name)
+                                if st.exit_reason is .HostGone {
+                                    err_msg = msg
+                                    exit_code = EXIT_ERROR
+                                } else {
+                                    exit_msg = msg
+                                    exit_code = EXIT_OK
+                                }
+                            }
+                        }
+                    },
+                }
+            },
+        }
+
+        session.mx_release_handle(move client)
+        session.mx_signal_shutdown(shared, wake_h)
+        std.tasks.Task.join_ok(move worker_task)
+    }
+
+    session.mx_release_shared(move shared)
+    terminal.WakeChannel.close(move wch)
+    pipe.WakeEvent.close(move wake_ev)
+
+    if !err_msg.is_empty() {
+        std.sys.Stdio.eprintln("bmux: $err_msg")
+    } else if !exit_msg.is_empty() {
+        write_stdout("${exit_msg}\n")
+    }
+    exit_code
+}

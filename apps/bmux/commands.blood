@@ -23,6 +23,7 @@ priv const CMD_WAIT_FOREVER_NS: u64 = 1_000_000_000_000_000u64
 @derive(Copy, Eq, Show)
 pub enum CmdHelpTopic {
     Main,
+    Attach,
     New,
     Split,
     Send,
@@ -30,6 +31,12 @@ pub enum CmdHelpTopic {
     List,
     Kill,
     Detach,
+}
+
+@derive(Eq, Show)
+pub struct AttachCmd {
+    pub name: Option<str> = .None,
+    pub pipe_name: Option<str> = .None,
 }
 
 @derive(Eq, Show)
@@ -117,6 +124,7 @@ pub struct DetachCmd {
 @derive(Eq, Show)
 pub enum BmuxCommand {
     Help(CmdHelpTopic),
+    Attach(AttachCmd),
     New(NewCmd),
     Split(SplitCmd),
     Send(SendCmd),
@@ -156,8 +164,9 @@ pub struct PaneRow {
 /// Returns short main help or per-command help text.
 pub fn cmd_help_text(topic: CmdHelpTopic) -> str {
     match topic {
-        .Main => "usage: bmux [--pipe <name>] <command> [options]\n       bmux [--cmd <program> [args...]]\n       bmux --session-host [--session-pipe <name>]\n\ncommands:\n  new     create a detached session (-d)\n  split   split a pane (top/bottom by default, -h for side-by-side)\n  send    send text, keys, or stdin to a pane\n  read    read pane text or wait for exit, command, or idle\n  list    list sessions or panes\n  kill    close a pane, session, or all sessions\n  detach  detach the active client from a session\n\nrun 'bmux <command> --help' for command options.\n",
-        .New => "usage: bmux new [name] -d [-c <dir>] [--cols N] [--rows N] [--json] [--pipe <name>] [-- cmd...]\n\nCreate a new session in the background host (starts the host if needed).\n  -d               create detached (required until attach is ready)\n  -c <dir>         starting directory (resolved from current directory)\n  --cols N         terminal width (1..4096, default 100)\n  --rows N         terminal height (1..4096, default 30)\n  --json           print JSON {\"session_id\",\"name\",\"tab_id\",\"pane_id\"}\n  --pipe <name>    connect to a specific host pipe\n  -- cmd...        run a program instead of the default shell\n",
+        .Main => "usage: bmux [--pipe <name>] [attach [name]]\n       bmux [--pipe <name>] <command> [options]\n       bmux [--pipe <name>] --cmd <program> [args...]\n       bmux --session-host [--session-pipe <name>]\n\ncommands:\n  attach  attach to a session on screen (or switch inside bmux/Bloodterm)\n  new     create a new session (attached by default, -d for detached)\n  split   split a pane (top/bottom by default, -h for side-by-side)\n  send    send text, keys, or stdin to a pane\n  read    read pane text or wait for exit, command, or idle\n  list    list sessions or panes\n  kill    close a pane, session, or all sessions\n  detach  detach the active client from a session\n\nrun 'bmux <command> --help' for command options.\n",
+        .Attach => "usage: bmux [attach] [name] [--pipe <name>]\n\nAttach to a session on screen (starts the host if needed).\n  name             session to attach (takes over if open elsewhere)\n  --pipe <name>    connect to a specific host pipe\n\nWithout a name, opens the most recently active unattached session or creates one.\n",
+        .New => "usage: bmux new [name] [-d] [-c <dir>] [--cols N] [--rows N] [--json] [--pipe <name>] [-- cmd...]\n\nCreate a new session in the background host (starts the host if needed).\n  -d               create detached instead of attaching on screen\n  -c <dir>         starting directory (resolved from current directory)\n  --cols N         terminal width for -d (1..4096, default 100)\n  --rows N         terminal height for -d (1..4096, default 30)\n  --json           print JSON {\"session_id\",\"name\",\"tab_id\",\"pane_id\"} (requires -d)\n  --pipe <name>    connect to a specific host pipe\n  -- cmd...        run a program instead of the default shell\n",
         .Split => "usage: bmux split [-t <target>] [-h|--right|-v|--down] [-c <dir>] [-p <10..90>] [--json] [--pipe <name>] [-- cmd...]\n\nSplit a pane (defaults to top/bottom, like tmux).\n  -t <target>      target pane (<id>, %<id>, <session>, <session>:<tab>; default $$BMUX_PANE)\n  -v, --down       split top and bottom (default)\n  -h, --right      split left and right\n  -c <dir>         starting directory (resolved from current directory)\n  -p <10..90>      new pane size in percent (default 50)\n  --json           print JSON {\"session_id\",\"tab_id\",\"pane_id\"}\n  --pipe <name>    connect to a specific host pipe\n  -- cmd...        run a program instead of the default shell\n",
         .Send => "usage: bmux send [-t <target>] [-e|--enter] [--key <name>] [--json] [--pipe <name>] [<text | ->]\n\nSend UTF-8 bytes, named keys, or stdin to a pane.\n  -t <target>      target pane (default $$BMUX_PANE)\n  -e, --enter      append carriage return (\\r)\n  --key <name>     Enter, C-c, C-d, C-z, Esc, Tab, BSpace, Up, Down, Left, Right\n  -                read bytes from stdin (4 MiB limit; also used if text omitted on a pipe)\n  --json           print JSON {\"pane_id\",\"bytes\"}\n  --pipe <name>    connect to a specific host pipe\n",
         .Read => "usage: bmux read [-t <target>] [-n <lines>] [--scrollback] [--vt] [--wait-exit|--wait-command|--wait-idle <ms>] [--timeout <ms>] [--json] [--pipe <name>]\n\nRead text from a pane, optionally waiting for it to finish.\n  -t <target>      target pane (default $$BMUX_PANE)\n  -n <lines>       return last N lines across scrollback and screen\n  --scrollback     return full retained scrollback and screen\n  --vt             return raw VT stream instead of plain text\n  --wait-exit      wait until the pane exits\n  --wait-command   wait for the last command mark (OSC 133)\n  --wait-idle <ms> wait until the pane is quiet for <ms> milliseconds\n  --timeout <ms>   exit 4 if the wait exceeds <ms> milliseconds\n  --json           print JSON {\"pane_id\",\"state\",\"exit_code\",\"alt_screen\",\"text\"}\n  --pipe <name>    connect to a specific host pipe\n",
@@ -332,10 +341,37 @@ priv fn parse_new_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxComma
         }
         i += 1u64
     }
-    if !cmd.detached {
-        return .Err("attach is not ready yet, use -d")
+    if !cmd.detached && cmd.json {
+        return .Err("--json requires -d")
     }
     .Ok(.New(cmd))
+}
+
+priv fn parse_attach_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxCommand, str> {
+    let cmd: AttachCmd = AttachCmd { pipe_name: clone_opt_str(initial_pipe) }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let arg: str = raw[i]
+        let (flag, inline_val) = split_long_opt(arg)
+        if flag == "--help" || flag == "-h" {
+            reject_inline_value(flag, inline_val)?
+            return .Ok(.Help(.Attach))
+        } else if flag == "--pipe" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            cmd.pipe_name = .Some(parse_pipe_value(v)?)
+        } else if arg.starts_with("-") {
+            return .Err("unknown option for 'attach': $arg")
+        } else if cmd.name is .None {
+            if arg.trim().is_empty() {
+                return .Err("session name must not be empty")
+            }
+            cmd.name = .Some(arg.clone())
+        } else {
+            return .Err("unexpected extra argument for 'attach': $arg")
+        }
+        i += 1u64
+    }
+    .Ok(.Attach(cmd))
 }
 
 priv fn parse_split_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxCommand, str> {
@@ -653,9 +689,9 @@ priv fn parse_detach_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxCo
     .Ok(.Detach(cmd))
 }
 
-/// Parses a `bmux` scripting subcommand (`new`, `split`, `send`, `read`, `list`, `kill`, `detach`),
+/// Parses a `bmux` subcommand (`attach`, `new`, `split`, `send`, `read`, `list`, `kill`, `detach`),
 /// with optional leading `--pipe <name>`. Returns `.Ok(.None)` for plain `bmux`, `--cmd`, `--`,
-/// `--session-host`, and `-h`/`--help` so `parse_cli` keeps its existing handling for them.
+/// `--session-host`, and `-h`/`--help` so `parse_cli` handles them.
 pub fn parse_subcommand(raw: [str]) -> Result<Option<BmuxCommand>, str> {
     if raw.len() == 0u64 {
         return .Ok(.None)
@@ -668,12 +704,14 @@ pub fn parse_subcommand(raw: [str]) -> Result<Option<BmuxCommand>, str> {
         leading_pipe = .Some(parse_pipe_value(v)?)
         idx += 1u64
         if idx >= raw.len() {
-            return .Err("--pipe requires a command (new, split, send, read, list, kill, detach)")
+            return .Ok(.Some(.Attach(AttachCmd { name: .None, pipe_name: leading_pipe })))
         }
     }
     let head: str = raw[idx]
     let rest: [str] = raw[idx + 1u64..raw.len()]
-    if head == "new" {
+    if head == "attach" {
+        return .Ok(.Some(parse_attach_cmd(rest, leading_pipe)?))
+    } else if head == "new" {
         return .Ok(.Some(parse_new_cmd(rest, leading_pipe)?))
     } else if head == "split" {
         return .Ok(.Some(parse_split_cmd(rest, leading_pipe)?))
@@ -687,10 +725,10 @@ pub fn parse_subcommand(raw: [str]) -> Result<Option<BmuxCommand>, str> {
         return .Ok(.Some(parse_kill_cmd(rest, leading_pipe)?))
     } else if head == "detach" {
         return .Ok(.Some(parse_detach_cmd(rest, leading_pipe)?))
-    } else if head == "attach" {
-        return .Err("attach is not ready yet")
     } else if head == "pick" {
         return .Err("pick is not ready yet")
+    } else if head == "--cmd" || head == "--" {
+        return .Ok(.None)
     } else if leading_pipe is .Some(_) {
         return .Err("unknown command after --pipe: $head")
     }
@@ -1590,6 +1628,7 @@ pub fn run_bmux_command(
 ) -> u8 needs { pipe.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let done: Result<str, CmdFail> = match cmd {
         .Help(topic) => .Ok(cmd_help_text(topic)),
+        .Attach(_) => .Err(CmdFail { code: EXIT_ERROR, message: "internal error: attach must run via run_attach" }),
         .New(c) => run_new(c),
         .Split(c) => run_split(c),
         .Send(c) => run_send(c),

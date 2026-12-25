@@ -1,5 +1,5 @@
 /// Translates `vt.Terminal` cells, styles, wide glyphs, graphemes, and cursor state into a
-/// `terminal.Grid` plus a bottom-row status bar.
+/// sub-rectangle of `terminal.Grid`.
 namespace bmux
 
 /// Maps a `vt.Color` to a `terminal.Color`, keeping ANSI 0..15 as `Color.Ansi` so the outer
@@ -75,20 +75,25 @@ priv fn intern_grapheme_scalars(mut pool: terminal.GraphemePool, scalars: [u32],
     terminal.pool_intern(mut pool, s)
 }
 
-/// Renders one live row `r` from `page` at `cell_off` into `g` at row `r`, updating `g.next_a`
-/// and `g.next_b` in place and marking row `r` damaged iff any cell changed.
-priv fn render_page_row(
+/// Renders one row from `page` at `cell_off` into `g` at `(dst_x..dst_x+dst_w, dst_y)` and marks
+/// row `dst_y` damaged iff any cell changed.
+priv fn render_page_row_at(
     page: vt.Page,
     cell_off: u64,
     src_cols: u64,
-    r: u64,
+    dst_x: u64,
+    dst_y: u64,
+    dst_w: u64,
     reverse_video: bool,
     mut g: terminal.Grid,
     mut scratch: std.bytes.Bytes,
 ) {
-    let dst_cols: u64 = g.cols
-    let cols: u64 = if src_cols < dst_cols { src_cols } else { dst_cols }
-    let dst_base: u64 = r * dst_cols
+    if dst_y >= g.rows || dst_x >= g.cols || dst_w == 0u64 {
+        return
+    }
+    let avail_w: u64 = std.num.min<u64>(dst_w, g.cols - dst_x)
+    let cols: u64 = std.num.min<u64>(src_cols, avail_w)
+    let dst_base: u64 = dst_y * g.cols + dst_x
     let rev_bits: u64 = if reverse_video { ui.tokens.ATTR_REVERSE.to_u64() << ui.tokens.CELL_ATTR_SHIFT } else { 0u64 }
     let blank_a: u64 = if reverse_video { ui.tokens.cell_a(32u64, rev_bits, 1u64) } else { terminal.BLANK_A }
     let blank_b: u64 = terminal.BLANK_B
@@ -169,7 +174,7 @@ priv fn render_page_row(
             continue
         }
 
-        let gl: u32 = if wb == vt.WIDE_HEAD || wb == vt.WIDE_TAIL || st.has_attr(vt.ATTR_HIDDEN) {
+        let gl: u32 = if wb == vt.WIDE_PRIMARY || wb == vt.WIDE_HEAD || wb == vt.WIDE_TAIL || st.has_attr(vt.ATTR_HIDDEN) {
             32u32
         } else {
             let tb: u64 = cell.tag_bits()
@@ -190,7 +195,7 @@ priv fn render_page_row(
         c += 1u64
     }
 
-    while c < dst_cols {
+    while c < avail_w {
         let idx: u64 = dst_base + c
         diff = diff | (g.next_a.get(idx) ^ terminal.BLANK_A) | (g.next_b.get(idx) ^ terminal.BLANK_B)
         g.next_a.set(idx, terminal.BLANK_A)
@@ -199,72 +204,115 @@ priv fn render_page_row(
     }
 
     if diff != 0u64 {
-        terminal.mark_row_damaged(mut g, r)
+        terminal.mark_row_damaged(mut g, dst_y)
     }
 }
 
-priv fn render_screen_to_grid(
+priv fn clear_pane_row_at(dst_x: u64, dst_y: u64, dst_w: u64, mut g: terminal.Grid) {
+    if dst_y >= g.rows || dst_x >= g.cols || dst_w == 0u64 {
+        return
+    }
+    let avail_w: u64 = std.num.min<u64>(dst_w, g.cols - dst_x)
+    let dst_base: u64 = dst_y * g.cols + dst_x
+    let diff: u64 = 0u64
+    let c: u64 = 0u64
+    while c < avail_w {
+        let idx: u64 = dst_base + c
+        diff = diff | (g.next_a.get(idx) ^ terminal.BLANK_A) | (g.next_b.get(idx) ^ terminal.BLANK_B)
+        g.next_a.set(idx, terminal.BLANK_A)
+        g.next_b.set(idx, terminal.BLANK_B)
+        c += 1u64
+    }
+    if diff != 0u64 {
+        terminal.mark_row_damaged(mut g, dst_y)
+    }
+}
+
+priv fn render_screen_in_rect(
     s: vt.Screen,
+    rect: CellRect,
+    is_focused: bool,
+    scroll_offset: u64,
+    scrollback_len: u64,
     reverse_video: bool,
     cursor_mode_visible: bool,
     mut g: terminal.Grid,
-    inner_rows: u64,
     force_all: bool,
     mut scratch: std.bytes.Bytes,
 ) {
-    let rows: u64 = std.num.min<u64>(inner_rows, std.num.min<u64>(s.rows, g.rows))
-    let cols: u64 = std.num.min<u64>(s.cols, g.cols)
+    if rect.w == 0u64 || rect.h == 0u64 || rect.x >= g.cols || rect.y >= g.rows {
+        return
+    }
+    let avail_h: u64 = std.num.min<u64>(rect.h, g.rows - rect.y)
+    let avail_w: u64 = std.num.min<u64>(rect.w, g.cols - rect.x)
+    let src_rows: u64 = std.num.min<u64>(avail_h, s.rows)
     let r: u64 = 0u64
-    while r < rows {
+    while r < src_rows {
         if force_all || s.is_dirty(r) {
             let abs_r: u64 = s.viewport_abs_row(r)
             let loc: vt.RowLoc = s.pages.locate(abs_r)
             let pid: u64 = loc.page_id.to_u64()
             if !s.pages.pages[pid].is_cold() {
-                render_page_row(s.pages.pages[pid], loc.cell_off, s.cols, r, reverse_video, mut g, mut scratch)
+                render_page_row_at(s.pages.pages[pid], loc.cell_off, s.cols, rect.x, rect.y + r, avail_w, reverse_video, mut g, mut scratch)
             }
         }
         r += 1u64
     }
-    let cur: vt.Cursor = s.cursor
-    let vis: bool = cur.visible && cursor_mode_visible && cur.row < rows && cur.col < cols
-    if vis {
-        terminal.set_cursor(mut g, cur.col, cur.row, true)
-    } else {
-        terminal.hide_cursor(mut g)
+    while r < avail_h {
+        if force_all {
+            clear_pane_row_at(rect.x, rect.y + r, avail_w, mut g)
+        }
+        r += 1u64
+    }
+
+    if scroll_offset > 0u64 && avail_w >= 4u64 {
+        let badge: str = "[${scroll_offset}/${scrollback_len}]"
+        let bw: u64 = badge.len()
+        if bw <= avail_w {
+            let sty: terminal.Style = terminal.Style {
+                fg: terminal.Color.Default,
+                bg: terminal.Color.Default,
+                attr: terminal.ATTR_REVERSE,
+            }
+            let _ = terminal.put_str_clipped(mut g, rect.x + avail_w - bw, rect.y, bw, badge, sty)
+        }
+    }
+
+    if is_focused {
+        let cur: vt.Cursor = s.cursor
+        let vis: bool = scroll_offset == 0u64
+            && cur.visible
+            && cursor_mode_visible
+            && cur.row < avail_h
+            && cur.col < avail_w
+        if vis {
+            terminal.set_cursor(mut g, rect.x + cur.col, rect.y + cur.row, true)
+        } else {
+            terminal.hide_cursor(mut g)
+        }
     }
 }
 
-/// Copies the active screen of `t` (`primary` or `alt`) into rows `0..inner_rows` of `g` and
-/// updates `g`'s cursor position and visibility. When `force_all` is `false`, only `vt`-dirty
-/// rows are scanned.
-pub fn render_vt_to_grid(
+/// Copies the active screen of `t` (`primary` or `alt`) into `rect` of `g`.
+/// Updates `g`'s cursor only when `is_focused` is `true` and the pane is not scrolled up.
+pub fn render_vt_in_rect(
     t: vt.Terminal,
+    rect: CellRect,
+    is_focused: bool,
     mut g: terminal.Grid,
-    inner_rows: u64,
     force_all: bool,
     mut scratch: std.bytes.Bytes,
 ) {
     let rev: bool = t.modes.reverse_video
     let cvis: bool = t.modes.cursor_visible
     match t.modes.screen {
-        .Primary => render_screen_to_grid(t.primary, rev, cvis, mut g, inner_rows, force_all, mut scratch),
-        .Alternate => render_screen_to_grid(t.alt, rev, cvis, mut g, inner_rows, force_all, mut scratch),
+        .Primary => render_screen_in_rect(
+            t.primary, rect, is_focused, t.primary.scroll_offset, t.primary.scrollback_len(),
+            rev, cvis, mut g, force_all, mut scratch,
+        ),
+        .Alternate => render_screen_in_rect(
+            t.alt, rect, is_focused, 0u64, 0u64,
+            rev, cvis, mut g, force_all, mut scratch,
+        ),
     }
-}
-
-/// Paints the one-line bottom status bar on row `outer_rows - 1` when `outer_rows > 1`.
-pub fn render_status_bar(mut g: terminal.Grid, outer_rows: u64, prefix_active: bool) {
-    if outer_rows <= 1u64 || g.rows < outer_rows || g.cols == 0u64 {
-        return
-    }
-    let row: u64 = outer_rows - 1u64
-    let sty: terminal.Style = terminal.Style {
-        fg: terminal.Color.Default,
-        bg: terminal.Color.Default,
-        attr: terminal.ATTR_REVERSE,
-    }
-    terminal.clear_rect(mut g, terminal.rect(0u64, row, g.cols, 1u64), sty)
-    let label: str = if prefix_active { "bmux [C-b]" } else { "bmux" }
-    let _ = terminal.put_str_clipped(mut g, 0u64, row, g.cols, label, sty)
 }
