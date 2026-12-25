@@ -44,24 +44,6 @@ priv struct BtConfigStore {
     empty_once: bool = false,
 }
 
-priv fn cio_is_sep(b: u8) -> bool {
-    b == '/' || b == '\\'
-}
-
-priv fn cio_join_rel(base: str, rel: str, sep: u8) -> str {
-    let end: u64 = base.len()
-    while end > 0u64 && cio_is_sep(base.byte(end - 1u64)) {
-        end -= 1u64
-    }
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end + 1u64 + rel.len())
-    if end > 0u64 {
-        out.push_str(base[0u64..end])
-    }
-    out.push_byte(sep)
-    out.push_str(rel)
-    out.into_str_lossy()
-}
-
 priv fn cio_clone_status(status: BtConfigStatus) -> BtConfigStatus {
     match status {
         .Default => .Default,
@@ -223,15 +205,15 @@ priv fn cfg_clone(cfg: BtConfig) -> BtConfig {
 /// or `HOME`. `APPDATA` comes first because Git Bash also sets `HOME`.
 priv fn cio_default_config_path() -> Option<str> needs { std.sys.Env } {
     if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
-        return .Some(cio_join_rel(xdg, "bloodterm/config.toml", '/'))
+        return .Some(session.join_rel(xdg, "bloodterm/config.toml", '/'))
     }
     if std.os.target() is .Windows {
         if std.sys.Env.var_non_empty("APPDATA") is .Some(appdata) {
-            return .Some(cio_join_rel(appdata, "bloodterm\\config.toml", '\\'))
+            return .Some(session.join_rel(appdata, "bloodterm\\config.toml", '\\'))
         }
     }
     if std.sys.Env.var_non_empty("HOME") is .Some(home) {
-        return .Some(cio_join_rel(home, ".config/bloodterm/config.toml", '/'))
+        return .Some(session.join_rel(home, ".config/bloodterm/config.toml", '/'))
     }
     .None
 }
@@ -240,20 +222,20 @@ priv fn cio_default_config_path() -> Option<str> needs { std.sys.Env } {
 priv fn cio_ghostty_config_path() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if std.os.target() is .MacOs {
         if std.sys.Env.var_non_empty("HOME") is .Some(home) {
-            let mac_path: str = cio_join_rel(home, "Library/Application Support/com.mitchellh.ghostty/config", '/')
+            let mac_path: str = session.join_rel(home, "Library/Application Support/com.mitchellh.ghostty/config", '/')
             if cio_path_exists(mac_path) {
                 return .Some(mac_path)
             }
         }
     }
     if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(xdg) {
-        let xdg_path: str = cio_join_rel(xdg, "ghostty/config", '/')
+        let xdg_path: str = session.join_rel(xdg, "ghostty/config", '/')
         if cio_path_exists(xdg_path) {
             return .Some(xdg_path)
         }
     }
     if std.sys.Env.var_non_empty("HOME") is .Some(home) {
-        let home_path: str = cio_join_rel(home, ".config/ghostty/config", '/')
+        let home_path: str = session.join_rel(home, ".config/ghostty/config", '/')
         if cio_path_exists(home_path) {
             return .Some(home_path)
         }

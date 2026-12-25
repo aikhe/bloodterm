@@ -1,6 +1,6 @@
-/// Focused unit and end-to-end tests for `session_host.blood`, plus a small test client
+/// Focused unit and end-to-end tests for `host.blood`, plus a small test client
 /// (`ShTestClient`) kept strictly in the `.Test` batch (never shipped in `bloodterm.main`).
-namespace bloodterm
+namespace session
 
 // ---------------------------------------------------------------------------
 // Small test client (not shipped in bloodterm.main)

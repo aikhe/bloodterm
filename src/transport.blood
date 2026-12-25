@@ -195,181 +195,6 @@ priv fn dm_ceil_u32(v: f32) -> u32 {
     if f.to_f32() < v { f + 1u32 } else { f }
 }
 
-priv fn bt_hex_val(b: u8) -> i32 {
-    if b >= '0' && b <= '9' {
-        (b - '0').to_i32()
-    } else if b >= 'a' && b <= 'f' {
-        10i32 + (b - 'a').to_i32()
-    } else if b >= 'A' && b <= 'F' {
-        10i32 + (b - 'A').to_i32()
-    } else {
-        -1i32
-    }
-}
-
-/// Returns the local machine hostname for matching OSC 7 `file://host/...` URIs, checking the
-/// OS hostname first and then `HOST`, `HOSTNAME`, and `COMPUTERNAME`.
-priv fn bt_local_hostname() -> str needs { std.sys.Env } {
-    let sys_name: str = try {
-        std.sys.Env.hostname()?
-    } catch {
-        std.sys.IoError { .. } => "",
-    }
-    if sys_name.len() > 0u64 {
-        return sys_name
-    }
-    if std.sys.Env.var("HOST") is .Some(v) && v.len() > 0u64 {
-        return v
-    }
-    if std.sys.Env.var("HOSTNAME") is .Some(v) && v.len() > 0u64 {
-        return v
-    }
-    if std.sys.Env.var("COMPUTERNAME") is .Some(v) && v.len() > 0u64 {
-        return v
-    }
-    ""
-}
-
-/// Decodes a raw OSC 7 `file://host/path` URI or OSC 9;9 local directory payload into a safe
-/// local directory path (rejecting empty values, remote hosts, NUL/control bytes, invalid percent
-/// escapes, and invalid UTF-8).
-priv fn bt_decode_osc7_cwd(raw: str, is_windows: bool, local_host: str) -> Option<str> {
-    let raw_len: u64 = raw.len()
-    if raw_len == 0u64 || raw_len > 4096u64 {
-        return .None
-    }
-    let scan: u64 = 0u64
-    while scan < raw_len {
-        let b: u8 = raw.byte(scan)
-        if b < 0x20u8 || b == 0x7Fu8 {
-            return .None
-        }
-        scan += 1u64
-    }
-    let lo: u64 = 0u64
-    let hi: u64 = raw_len
-    while lo < hi && raw.byte(lo) == 0x20u8 {
-        lo += 1u64
-    }
-    while hi > lo && raw.byte(hi - 1u64) == 0x20u8 {
-        hi -= 1u64
-    }
-    if lo >= hi {
-        return .None
-    }
-    let trimmed: str = raw[lo..hi].clone()
-    let decoded: str = if trimmed.starts_with("file://") {
-        let tlen: u64 = trimmed.len()
-        if tlen < 7u64 {
-            return .None
-        }
-        let slash: u64 = std.text.find_byte_in(trimmed, 7u64, tlen, '/')
-        if slash >= tlen {
-            return .None
-        }
-        let host: str = trimmed[7u64..slash].clone()
-        let host_ok: bool = host.is_empty()
-            || std.text.eq_ignore_ascii_case(host, "localhost")
-            || (local_host.len() > 0u64 && std.text.eq_ignore_ascii_case(host, local_host))
-        if !host_ok {
-            return .None
-        }
-        let path_part: str = trimmed[slash..tlen].clone()
-        let n: u64 = path_part.len()
-        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
-        let i: u64 = 0u64
-        while i < n {
-            let b: u8 = path_part.byte(i)
-            if b == '%' {
-                if i + 2u64 >= n {
-                    return .None
-                }
-                let h: i32 = bt_hex_val(path_part.byte(i + 1u64))
-                let l: i32 = bt_hex_val(path_part.byte(i + 2u64))
-                if h < 0i32 || l < 0i32 {
-                    return .None
-                }
-                let dec: u8 = ((h * 16i32) + l).to_u8()
-                if dec < 0x20u8 || dec == 0x7Fu8 {
-                    return .None
-                }
-                out.push_byte(dec)
-                i += 3u64
-            } else {
-                out.push_byte(b)
-                i += 1u64
-            }
-        }
-        let utf8_res: Option<str> = try {
-            .Some(std.bytes.to_str(out.view_of())?)
-        } catch {
-            std.Malformed { .. } => .None,
-        }
-        let .Some(s) = utf8_res else { return .None }
-        s
-    } else {
-        trimmed
-    }
-    let norm: str = dm_normalize_reveal_path(decoded, is_windows)
-    if norm.is_empty() {
-        .None
-    } else {
-        .Some(norm)
-    }
-}
-
-/// Returns a compact display name for a working directory (e.g. `~/code/app` -> `app`, `~` -> `~`).
-priv fn bt_short_cwd(path: str, home: str) -> str {
-    if path.is_empty() {
-        return ""
-    }
-    let end: u64 = path.len()
-    while end > 1u64 && (path.byte(end - 1u64) == '/' || path.byte(end - 1u64) == '\\') {
-        end -= 1u64
-    }
-    let clean: str = path[0u64..end]
-    if home.len() > 0u64 {
-        let hend: u64 = home.len()
-        while hend > 1u64 && (home.byte(hend - 1u64) == '/' || home.byte(hend - 1u64) == '\\') {
-            hend -= 1u64
-        }
-        if clean == home[0u64..hend] {
-            return "~"
-        }
-    }
-    let i: u64 = clean.len()
-    while i > 0u64 {
-        let b: u8 = clean.byte(i - 1u64)
-        if b == '/' || b == '\\' {
-            if i == clean.len() {
-                return "/"
-            }
-            return clean[i..clean.len()].clone()
-        }
-        i -= 1u64
-    }
-    clean.clone()
-}
-
-priv fn bt_detect_shell_kind(shell: str) -> Option<ui.terminal.ShellKind> {
-    let base: str = dm_shell_basename(shell)
-    if std.text.eq_ignore_ascii_case(base, "zsh") {
-        .Some(.Zsh)
-    } else if std.text.eq_ignore_ascii_case(base, "bash") || std.text.eq_ignore_ascii_case(base, "bash.exe") {
-        .Some(.Bash)
-    } else if std.text.eq_ignore_ascii_case(base, "fish") {
-        .Some(.Fish)
-    } else if std.text.eq_ignore_ascii_case(base, "pwsh") || std.text.eq_ignore_ascii_case(base, "powershell")
-        || std.text.eq_ignore_ascii_case(base, "pwsh.exe") || std.text.eq_ignore_ascii_case(base, "powershell.exe")
-    {
-        .Some(.PowerShell)
-    } else if std.text.eq_ignore_ascii_case(base, "cmd") || std.text.eq_ignore_ascii_case(base, "cmd.exe") {
-        .Some(.Cmd)
-    } else {
-        .None
-    }
-}
-
 priv fn bt_strip_trailing_slashes(s: str) -> str {
     let end: u64 = s.len()
     while end > 1u64 && s.byte(end - 1u64) == '/' {
@@ -393,155 +218,6 @@ priv fn bt_colon_list_contains(list: str, item: str) -> bool {
     }
 }
 
-priv fn bt_bytes_eq_str(bytes: std.bytes.Bytes, s: str) -> bool {
-    let n: u64 = s.len()
-    if bytes.len() != n {
-        return false
-    }
-    let i: u64 = 0u64
-    while i < n {
-        if bytes.byte(i) != s.byte(i) {
-            return false
-        }
-        i += 1u64
-    }
-    true
-}
-
-priv fn bt_write_str_file(path: str, content: str) -> bool needs { std.sys.Fs, std.sys.Process } {
-    let same: bool = try {
-        let existing: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(path, content.len() + 1u64)?
-        bt_bytes_eq_str(existing, content)
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if same {
-        return true
-    }
-    let pid: u64 = std.sys.Process.pid().to_u64()
-    let tmp_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len() + 26u64)
-    tmp_buf.push_str(path)
-    tmp_buf.push_str(".tmp.")
-    tmp_buf.push_u64(pid)
-    let tmp: str = tmp_buf.into_str_lossy()
-    let wrote: bool = try {
-        std.sys.write_text(tmp, content)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !wrote {
-        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { _ => false }
-        return false
-    }
-    let renamed: bool = try {
-        std.sys.Fs.rename(tmp, path)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !renamed {
-        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { _ => false }
-        return false
-    }
-    true
-}
-
-@derive(Eq, Show)
-priv enum BtShellHook {
-    None,
-    BashRc(str),
-    PowerShellHook,
-}
-
-/// Returns the PowerShell script that emits OSC 133 command marks and OSC 9;9 folder updates.
-/// Used instead of the upstream script, which errors on Windows PowerShell 5.1 and misreports exit
-/// codes. Wraps `PSConsoleHostReadLine` rather than the Enter key: hooking the key makes PSReadLine
-/// initialize before the first prompt, which costs about 150 ms.
-priv fn bt_powershell_integration_script() -> str {
-    r##"# Blood terminal shell integration (PowerShell)
-if ($null -ne $ExecutionContext.SessionState.PSVariable.Get('__BLOOD_TERM_INTEGRATION')) { return }
-$script:__BLOOD_TERM_INTEGRATION = $true
-$script:__blood_term_cmd_ran = $false
-$script:__blood_term_esc = [char]27
-$script:__blood_term_bel = [char]7
-$script:__blood_term_last_err = if ($global:Error.Count -gt 0) { $global:Error[0] } else { $null }
-
-$btOrigPrompt = $ExecutionContext.InvokeCommand.GetCommand('prompt', 'Function')
-$script:__blood_term_orig_prompt = if ($null -ne $btOrigPrompt) { $btOrigPrompt.ScriptBlock } else { $null }
-
-$btReadLine = $ExecutionContext.InvokeCommand.GetCommand('PSConsoleHostReadLine', 'Function')
-if ($null -ne $btReadLine) {
-    $script:__blood_term_orig_readline = $btReadLine.ScriptBlock
-    function global:PSConsoleHostReadLine {
-        $btLine = & $script:__blood_term_orig_readline
-        if (-not [string]::IsNullOrWhiteSpace($btLine)) {
-            $script:__blood_term_cmd_ran = $true
-            $Host.UI.Write("$($script:__blood_term_esc)]133;C$($script:__blood_term_bel)")
-        }
-        $btLine
-    }
-}
-
-function global:prompt {
-    $btOk = $?
-    $btCode = $ExecutionContext.SessionState.PSVariable.GetValue('LASTEXITCODE', $null)
-    $btErr = if ($global:Error.Count -gt 0) { $global:Error[0] } else { $null }
-    $btNewErr = ($null -ne $btErr) -and (-not [object]::ReferenceEquals($btErr, $script:__blood_term_last_err))
-    $script:__blood_term_last_err = $btErr
-    $btExit = if ($btOk) { 0 } elseif (-not $btNewErr -and $null -ne $btCode -and $btCode -ne 0) { $btCode } else { 1 }
-    $esc = $script:__blood_term_esc
-    $bel = $script:__blood_term_bel
-    $pre = ""
-    if ($script:__blood_term_cmd_ran) {
-        $pre += "${esc}]133;D;${btExit}${bel}"
-        $script:__blood_term_cmd_ran = $false
-    }
-    if ($PWD.Provider.Name -eq "FileSystem") {
-        $pre += "${esc}]9;9;$($PWD.ProviderPath)${bel}"
-    }
-    $pre += "${esc}]133;A${bel}"
-    $Host.UI.Write($pre)
-    $body = if ($null -ne $script:__blood_term_orig_prompt) {
-        if ($null -ne $btCode) { $global:LASTEXITCODE = $btCode }
-        & $script:__blood_term_orig_prompt
-    } else {
-        "PS $($PWD.ProviderPath)> "
-    }
-    $bodyText = if ($null -eq $body) { "" } else { -join $body }
-    "${bodyText}${esc}]133;B${bel}"
-}
-"##
-}
-
-/// Returns the `-Command` snippet that evaluates the staged PowerShell script from
-/// `BLOODTERM_PS_HOOK` in memory so integration works under `Restricted` policy without relaxing
-/// execution policy for later scripts or embedding user paths in command-line syntax.
-priv fn bt_powershell_init_command() -> str {
-    r##"& { $p = $env:BLOODTERM_PS_HOOK; [Environment]::SetEnvironmentVariable('BLOODTERM_PS_HOOK', $null); if ($p -and [IO.File]::Exists($p)) { try { & ([scriptblock]::Create([IO.File]::ReadAllText($p, [Text.Encoding]::UTF8))) } catch {} } }"##
-}
-
-/// Resolves the staging root for shell-integration scripts on the requested platform.
-priv fn bt_shell_integration_root_for(is_windows: bool, is_macos: bool) -> Option<str> needs { std.sys.Env } {
-    if is_windows {
-        if std.sys.Env.var_non_empty("LOCALAPPDATA") is .Some(local_app_data) {
-            return .Some(cio_join_rel(local_app_data, "bloodterm\\shell-integration", '\\'))
-        }
-        return .None
-    }
-    if std.sys.Env.var("HOME") is .Some(home) && home.len() > 0u64 {
-        if is_macos {
-            return .Some(std.text.concat(home, "/Library/Caches/bloodterm/shell-integration"))
-        }
-        return .Some(std.text.concat(home, "/.cache/bloodterm/shell-integration"))
-    }
-    .None
-}
-
-priv fn bt_shell_integration_root() -> Option<str> needs { std.sys.Env } {
-    bt_shell_integration_root_for(std.os.target() is .Windows, std.os.target_os() == 1u8)
-}
-
 /// Stages shell integration scripts for PowerShell (Windows) and Zsh/Bash/Fish (macOS/Linux) when
 /// enabled and returns extra env pairs plus the shell hook kind. Always sets `TERM_PROGRAM` and
 /// `TERM_PROGRAM_VERSION`.
@@ -552,25 +228,21 @@ priv fn bt_prepare_shell_env_for(
     login_shell: bool,
     is_windows: bool,
     is_macos: bool,
-) -> (Vec<(str, str)>, BtShellHook) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> (Vec<(str, str)>, session.ShellHook) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let env: Vec<(str, str)> = [
         ("TERM_PROGRAM", "Bloodterm"),
-        ("TERM_PROGRAM_VERSION", VERSION_TRIPLE),
+        ("TERM_PROGRAM_VERSION", session.VERSION_TRIPLE),
     ]
     if !enable_integration || command.len() > 0u64 {
         return (move env, .None)
     }
-    let .Some(kind) = bt_detect_shell_kind(shell) else { return (move env, .None) }
-    let .Some(root) = bt_shell_integration_root_for(is_windows, is_macos) else { return (move env, .None) }
+    let .Some(kind) = session.detect_shell_kind(shell) else { return (move env, .None) }
+    let .Some(root) = session.shell_integration_root_for(is_windows, is_macos) else { return (move env, .None) }
     if is_windows {
         if !(kind is .PowerShell) {
             return (move env, .None)
         }
-        let pdir: str = cio_join_rel(root, "powershell", '\\')
-        let made: bool = try { std.sys.Fs.make_dir_all(pdir)?; true } catch { _ => false }
-        if !made { return (move env, .None) }
-        let hook_path: str = cio_join_rel(pdir, "integration.ps1", '\\')
-        if bt_write_str_file(hook_path, bt_powershell_integration_script()) {
+        if session.stage_powershell_hook(root) is .Some(hook_path) {
             env.push(("BLOODTERM_PS_HOOK", hook_path))
             return (move env, .PowerShellHook)
         }
@@ -608,11 +280,11 @@ unset BLOODTERM_ORIG_ZDOTDIR
 [[ -n "$__bt_user" && "$__bt_user" != "$__bt_self" && -r "$__bt_user/.zlogin" ]] && source "$__bt_user/.zlogin"
 unset __bt_self __bt_user
 "##
-            let ok: bool = bt_write_str_file(hook_path, hook)
-                && bt_write_str_file(std.text.concat(zdir, "/.zshenv"), zshenv)
-                && bt_write_str_file(std.text.concat(zdir, "/.zprofile"), zprofile)
-                && bt_write_str_file(std.text.concat(zdir, "/.zshrc"), zshrc)
-                && bt_write_str_file(std.text.concat(zdir, "/.zlogin"), zlogin)
+            let ok: bool = session.write_str_file(hook_path, hook)
+                && session.write_str_file(std.text.concat(zdir, "/.zshenv"), zshenv)
+                && session.write_str_file(std.text.concat(zdir, "/.zprofile"), zprofile)
+                && session.write_str_file(std.text.concat(zdir, "/.zshrc"), zshrc)
+                && session.write_str_file(std.text.concat(zdir, "/.zlogin"), zlogin)
             if ok {
                 if std.sys.Env.var("ZDOTDIR") is .Some(orig)
                     && orig.len() > 0u64
@@ -644,8 +316,8 @@ fi
 [ -n "${BLOODTERM_BASH_HOOK:-}" ] && [ -r "$BLOODTERM_BASH_HOOK" ] && . "$BLOODTERM_BASH_HOOK"
 unset BLOODTERM_LOGIN BLOODTERM_BASH_HOOK
 "##
-            if bt_write_str_file(hook_path, ui.terminal.shell_integration_script(.Bash))
-                && bt_write_str_file(rc_path, rc)
+            if session.write_str_file(hook_path, ui.terminal.shell_integration_script(.Bash))
+                && session.write_str_file(rc_path, rc)
             {
                 let login_val: str = if login_shell { "1" } else { "" }
                 env.push(("BLOODTERM_LOGIN", login_val))
@@ -661,7 +333,7 @@ unset BLOODTERM_LOGIN BLOODTERM_BASH_HOOK
             let made: bool = try { std.sys.Fs.make_dir_all(vdir)?; true } catch { _ => false }
             if !made { return (move env, .None) }
             let hook_path: str = std.text.concat(vdir, "/bloodterm-shell-integration.fish")
-            if bt_write_str_file(hook_path, ui.terminal.shell_integration_script(.Fish)) {
+            if session.write_str_file(hook_path, ui.terminal.shell_integration_script(.Fish)) {
                 let prev: str = match std.sys.Env.var("XDG_DATA_DIRS") {
                     .Some(v) => if v.len() > 0u64 { v } else { "/usr/local/share:/usr/share" },
                     .None => "/usr/local/share:/usr/share",
@@ -681,7 +353,7 @@ priv fn bt_prepare_shell_env(
     command: str,
     enable_integration: bool,
     login_shell: bool,
-) -> (Vec<(str, str)>, BtShellHook) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> (Vec<(str, str)>, session.ShellHook) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     bt_prepare_shell_env_for(
         shell,
         command,
@@ -690,33 +362,6 @@ priv fn bt_prepare_shell_env(
         std.os.target() is .Windows,
         std.os.target_os() == 1u8,
     )
-}
-
-/// Applies interactive shell-integration or login switches to `shell_cmd` without touching `--cmd`
-/// invocations.
-priv fn bt_apply_shell_integration_args(
-    mut shell_cmd: std.sys.Command,
-    shell: str,
-    command: str,
-    is_win: bool,
-    login_shell: bool,
-    hook: BtShellHook,
-) {
-    if !command.is_empty() {
-        return
-    }
-    if is_win {
-        if hook is .PowerShellHook {
-            shell_cmd.args = ["-NoLogo", "-NoExit", "-Command", bt_powershell_init_command()]
-        }
-        return
-    }
-    let kind: Option<ui.terminal.ShellKind> = bt_detect_shell_kind(shell)
-    if hook is .BashRc(rc_path) {
-        shell_cmd.args = ["--rcfile", rc_path.clone(), "-i"]
-    } else if login_shell && ((kind is .Some(.Zsh)) || (kind is .Some(.Bash)) || (kind is .Some(.Fish))) {
-        shell_cmd.args = ["-l", "-i"]
-    }
 }
 
 priv fn dm_open_transport(mode: DmMode, move auth_header: Option<str>, size: vt.GridSize, mut pane: ui.terminal.PaneState, now_ns: u64, mut actions: Vec<ui.terminal.PaneAction>) -> Option<DmTransport>
@@ -750,11 +395,11 @@ priv fn dm_open_transport_in(
         .Local { command } => {
             dm_zeroize_auth(move auth_header)
             let is_win: bool = std.os.target() is .Windows
-            let shell: str = dm_resolve_local_shell(shell_setting, command, is_win)
-            let shell_cmd: std.sys.Command = dm_local_shell_command(shell, command, is_win)
+            let shell: str = session.resolve_local_shell(shell_setting, command, is_win)
+            let shell_cmd: std.sys.Command = session.local_shell_command(shell, command, is_win)
             let (extra_env, hook) = bt_prepare_shell_env(shell, command, enable_shell_integration, login_shell)
             for i in 0u64..env.len() { extra_env.push((env[i].name.clone(), env[i].value.clone())) }
-            bt_apply_shell_integration_args(mut shell_cmd, shell, command, is_win, login_shell, hook)
+            session.apply_shell_integration_args(mut shell_cmd, shell, command, is_win, login_shell, hook)
             let spawn_res: Option<ui.terminal.LocalSession> = try {
                 .Some(ui.terminal.LocalSession.spawn_with_env(
                     shell_cmd.program,

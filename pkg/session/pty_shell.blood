@@ -1,0 +1,339 @@
+/// Non-blocking local PTY shell wrapper (`PtyShell`) with bounded 4 MiB outbound write queue,
+/// matching `ui.terminal.LocalSession` behavior without depending on `ui` or `http`.
+namespace session
+
+/// Maximum buffered outbound bytes kept per `PtyShell` before `enqueue_write` fails `WouldBlock`.
+priv const TX_QUEUE_CAP_BYTES: u64 = 4_194_304u64
+priv const PTY_WRITE_CHUNK_BYTES: u64 = 65_536u64
+priv const PTY_READ_BUF_BYTES: u64 = 65_536u64
+
+/// Bounded FIFO byte buffer with amortized O(1) prefix compaction for non-blocking PTY writes.
+priv struct TxQueue {
+    buf: std.bytes.Bytes,
+    off: u64,
+    cap: u64,
+}
+
+priv fn TxQueue.new() -> TxQueue {
+    TxQueue.with_cap(TX_QUEUE_CAP_BYTES)
+}
+
+priv fn TxQueue.with_cap(cap: u64) -> TxQueue {
+    TxQueue { buf: std.bytes.Bytes.new(), off: 0u64, cap }
+}
+
+priv fn TxQueue.pending_len(q: TxQueue) -> u64 {
+    let len: u64 = q.buf.len()
+    if q.off >= len { 0u64 } else { len - q.off }
+}
+
+priv fn TxQueue.is_empty(q: TxQueue) -> bool {
+    q.pending_len() == 0u64
+}
+
+priv fn TxQueue.pending_view(q: TxQueue) -> [u8] {
+    let len: u64 = q.buf.len()
+    let view: [u8] = q.buf.view_of()
+    if q.off >= len { view[0u64..0u64] } else { view[q.off..len] }
+}
+
+priv fn tx_compact_now(mut q: TxQueue) {
+    let len: u64 = q.buf.len()
+    if q.off == 0u64 { return }
+    if q.off >= len {
+        q.buf.clear()
+        q.off = 0u64
+        return
+    }
+    let rem: u64 = len - q.off
+    q.buf.copy_within(0u64, q.off, rem)
+    q.buf.truncate(rem)
+    q.off = 0u64
+}
+
+/// Appends `data` if `pending_len() + data.len <= cap`, returning `false` without mutation on overflow.
+priv fn TxQueue.enqueue(mut q: TxQueue, data: [u8]) -> bool {
+    let pending: u64 = q.pending_len()
+    if pending > q.cap || data.len > q.cap - pending {
+        return false
+    }
+    if data.len == 0u64 {
+        return true
+    }
+    let total_len: u64 = q.buf.len()
+    if q.off > 0u64 && (q.off >= pending || total_len > q.cap || data.len > q.cap - total_len) {
+        tx_compact_now(mut q)
+    }
+    q.buf.push_bytes(data)
+    true
+}
+
+/// Advances the read cursor by up to `n` bytes, compacting when drained or at least half consumed.
+priv fn TxQueue.consume(mut q: TxQueue, n: u64) {
+    let pending: u64 = q.pending_len()
+    let take: u64 = if n >= pending { pending } else { n }
+    q.off += take
+    let len: u64 = q.buf.len()
+    if q.off >= len || (len - q.off) <= q.off {
+        tx_compact_now(mut q)
+    }
+}
+
+/// Result of one non-blocking read poll from a `PtyShell`.
+@derive(Copy, Eq, Hash, Show)
+pub enum PollRead {
+    Ready(u64),
+    Pending,
+    Eof,
+}
+
+priv fn pty_clamp_u16(v: u64, min_val: u16) -> u16 {
+    if v <= min_val.to_u64() { min_val }
+    else if v >= 65_535u64 { 65_535u16 }
+    else { v.to_u16() }
+}
+
+priv fn pty_win_size(size: vt.GridSize, pixels: Option<vt.PixelSize>) -> pty.WinSize {
+    let (xp, yp) = match pixels {
+        .Some(px) => (pty_clamp_u16(px.width.to_u64(), 0u16), pty_clamp_u16(px.height.to_u64(), 0u16)),
+        .None => (0u16, 0u16),
+    }
+    pty.WinSize {
+        rows: pty_clamp_u16(size.rows, 1u16),
+        cols: pty_clamp_u16(size.cols, 1u16),
+        xpixel: xp,
+        ypixel: yp,
+    }
+}
+
+/// Owning linear wrapper around `pty.Pty` with non-blocking POSIX reads (`O_NONBLOCK` + reusable
+/// 64 KiB scratch buffer) and a bounded 4 MiB outbound write queue.
+pub struct PtyShell {
+    priv handle: pty.Pty,
+    priv tx: TxQueue,
+    priv eof: bool,
+    priv read_scratch: buf<u8>,
+    priv read_scratch_len: u64,
+}
+
+/// Spawns `program` with `args` in a new PTY sized `size`, overlaying `extra_env` on top of the
+/// inherited environment and default `TERM`/`COLORTERM` entries (later duplicates win).
+pub fn PtyShell.spawn_with_env(
+    program: str,
+    args: [str],
+    cwd: str,
+    size: vt.GridSize,
+    extra_env: [(str, str)],
+    raw_win_args: Option<str> = .None,
+) -> PtyShell needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let overlay: Vec<(str, str)> = [
+        ("TERM", "xterm-256color"),
+        ("COLORTERM", "truecolor"),
+    ]
+    for pair in extra_env {
+        overlay.push((pair.0.clone(), pair.1.clone()))
+    }
+    let options: pty.SpawnOptions = pty.SpawnOptions {
+        cwd: cwd.clone(),
+        env: pty.EnvPolicy.Overlay(move overlay),
+        size: pty_win_size(size, .None),
+        raw_win_args: raw_win_args.clone(),
+    }
+    let handle: pty.Pty = pty.Pty.spawn(program, args, options)?
+    if std.os.target_os() < 2u8 {
+        if handle.wait_handle().as_raw_fd() is .Some(fd) {
+            if fd >= 0i32 {
+                let nb_err: Option<std.sys.IoError> = try {
+                    std.os.fcntl_nonblocking(fd, true)?
+                    .None
+                } catch {
+                    std.os.Errno { code } => .Some(std.sys.io_of(code, program)),
+                }
+                if nb_err is .Some(err) {
+                    let _ = handle.kill_and_close()
+                    fail err
+                }
+            }
+        }
+    }
+    PtyShell {
+        handle: move handle,
+        tx: TxQueue.new(),
+        eof: false,
+        read_scratch: std.buf.filled<u8>(0u64, 0u8),
+        read_scratch_len: 0u64,
+    }
+}
+
+/// Polls once without blocking, appending up to 64 KiB of available bytes into `out`.
+pub fn PtyShell.poll_read(
+    mut shell: PtyShell,
+    mut out: std.bytes.Bytes,
+) -> PollRead needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    if shell.eof || shell.handle.is_eof() {
+        shell.eof = true
+        return PollRead.Eof
+    }
+    if std.os.target_os() < 2u8 {
+        if shell.handle.wait_handle().as_raw_fd() is .Some(fd) {
+            if fd < 0i32 {
+                shell.eof = true
+                return PollRead.Eof
+            }
+            if shell.read_scratch_len == 0u64 {
+                shell.read_scratch = std.buf.filled<u8>(PTY_READ_BUF_BYTES, 0u8)
+                shell.read_scratch_len = PTY_READ_BUF_BYTES
+            }
+            let cap: u64 = shell.read_scratch_len
+            loop {
+                let res: Result<u64, i32> = try {
+                    let raw_n: i64 = {
+                        let dst: [u8] = std.buf.slice_mut<u8>(mut shell.read_scratch, 0u64, cap)
+                        std.os.Libc.read(fd, mut dst)?
+                    }
+                    .Ok(if raw_n <= 0i64 { 0u64 } else { raw_n.to_u64() })
+                } catch {
+                    std.os.Errno { code } => .Err(code),
+                }
+                match res {
+                    .Ok(n) => {
+                        if n == 0u64 {
+                            shell.eof = true
+                            return PollRead.Eof
+                        }
+                        let view: [u8] = std.buf.slice<u8>(shell.read_scratch, 0u64, n)
+                        out.push_bytes(view)
+                        return PollRead.Ready(n)
+                    }
+                    .Err(code) => {
+                        if code == std.os.EINTR {
+                            continue
+                        } else if code == std.os.EAGAIN {
+                            return PollRead.Pending
+                        } else if code == std.os.EIO {
+                            shell.eof = true
+                            return PollRead.Eof
+                        } else {
+                            fail std.sys.io_of(code, "pty")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    try {
+        let count: u64 = shell.handle.read_within(mut out, std.time.millis(0i64))?
+        if count == 0u64 {
+            shell.eof = true
+            PollRead.Eof
+        } else {
+            PollRead.Ready(count)
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if (kind is std.sys.IoKind.TimedOut) || (kind is std.sys.IoKind.WouldBlock) {
+                PollRead.Pending
+            } else {
+                fail std.sys.IoError { kind, path }
+            }
+        }
+    }
+}
+
+/// True while outbound bytes are waiting to drain to the PTY master.
+pub fn PtyShell.has_pending_tx(shell: PtyShell) -> bool {
+    !shell.tx.is_empty()
+}
+
+/// Discards any queued outbound bytes (used after an unrecoverable PTY write error or EOF).
+pub fn PtyShell.clear_tx(mut shell: PtyShell) {
+    shell.tx = TxQueue.new()
+}
+
+/// Appends `data` to the bounded 4 MiB outbound queue, failing `WouldBlock` without mutating on overflow.
+pub fn PtyShell.enqueue_write(mut shell: PtyShell, data: [u8]) fails { std.sys.IoError } {
+    if !shell.tx.enqueue(data) {
+        fail std.sys.io(std.sys.IoKind.WouldBlock, "pty")
+    }
+}
+
+priv fn pty_commit_write_some(
+    mut tx: TxQueue,
+    chunk_len: u64,
+    move res: Result<u64, std.sys.IoError>,
+) -> (u64, bool) fails { std.sys.IoError } {
+    match move res {
+        .Ok(wrote) => {
+            if wrote == 0u64 {
+                return (0u64, false)
+            }
+            let consumed: u64 = if wrote > chunk_len { chunk_len } else { wrote }
+            tx.consume(consumed)
+            (consumed, consumed == chunk_len)
+        }
+        .Err(err) => {
+            if err.kind is std.sys.IoKind.WouldBlock {
+                (0u64, false)
+            } else {
+                fail move err
+            }
+        }
+    }
+}
+
+/// Drains queued outbound bytes in chunks up to 64 KiB without blocking, leaving any remainder queued.
+pub fn PtyShell.flush_tx(mut shell: PtyShell) -> u64 needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let written_total: u64 = 0u64
+    while !shell.tx.is_empty() {
+        let pending_len: u64 = shell.tx.pending_len()
+        let chunk_len: u64 = if pending_len > PTY_WRITE_CHUNK_BYTES { PTY_WRITE_CHUNK_BYTES } else { pending_len }
+        let res: Result<u64, std.sys.IoError> = {
+            let chunk: [u8] = shell.tx.pending_view()[0u64..chunk_len]
+            try {
+                .Ok(shell.handle.write_some(chunk)?)
+            } catch {
+                std.sys.IoError { kind, path } => .Err(std.sys.IoError { kind, path }),
+            }
+        }
+        let (consumed, keep_going): (u64, bool) = pty_commit_write_some(mut shell.tx, chunk_len, move res)?
+        written_total += consumed
+        if !keep_going {
+            break
+        }
+    }
+    written_total
+}
+
+/// Enqueues `bytes` (bounded to 4 MiB) and immediately attempts a non-blocking flush.
+pub fn PtyShell.send(mut shell: PtyShell, bytes: [u8]) -> u64 needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    if bytes.len > 0u64 {
+        shell.enqueue_write(bytes)?
+    }
+    shell.flush_tx()?
+}
+
+/// Resizes the PTY window.
+pub fn PtyShell.resize(shell: PtyShell, size: vt.GridSize, pixels: Option<vt.PixelSize>) needs { pty.PtySys } fails { std.sys.IoError } {
+    shell.handle.resize(pty_win_size(size, pixels))?
+}
+
+/// Checks whether the child process has exited without blocking.
+pub fn PtyShell.try_wait(mut shell: PtyShell) -> Option<pty.ExitStatus> needs { pty.PtySys } {
+    shell.handle.try_wait()
+}
+
+/// Queries the PTY slave line-discipline canonical + echo mode (`Unknown` after EOF or on Windows).
+pub fn PtyShell.line_mode(shell: PtyShell) -> pty.LineMode needs { pty.PtySys } {
+    if shell.eof { return pty.LineMode.Unknown }
+    shell.handle.line_mode()
+}
+
+/// Closes the PTY gracefully and returns the child's exit status.
+pub fn PtyShell.close(move shell: PtyShell) -> pty.ExitStatus needs { pty.PtySys, std.os.Libc } {
+    shell.handle.close()
+}
+
+/// Kills the child process group if still running, closes the PTY, and returns its exit status.
+pub fn PtyShell.kill_and_close(move shell: PtyShell) -> pty.ExitStatus needs { pty.PtySys, std.os.Libc } {
+    shell.handle.kill_and_close()
+}

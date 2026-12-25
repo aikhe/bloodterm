@@ -3,7 +3,6 @@
 /// the GUI host loop.
 namespace bloodterm
 
-priv const VERSION_TRIPLE: str = "0.1.0"
 priv const VERSION: str = "bloodterm 0.1.0"
 
 priv const dm_DEFAULT_COLS: u64 = 100u64
@@ -315,21 +314,6 @@ priv fn dm_allows_local_reveal(args: DmArgs) -> bool {
     !(args.mode is DmMode.Remote { .. })
 }
 
-/// Strips the single leading `/` produced by OSC 7 `file:///C:/...` CWDs on Windows
-/// (`/[A-Za-z]:[/\\]...`), leaving POSIX paths (including `/C:/...`) and all other paths unchanged.
-priv fn dm_normalize_reveal_path(path: str, is_windows: bool) -> str {
-    let has_win_uri_drive: bool = is_windows
-        && path.len() >= 4u64
-        && path.byte(0u64) == '/'
-        && std.text.is_ascii_alpha(path.byte(1u64))
-        && path.byte(2u64) == ':'
-        && (path.byte(3u64) == '/' || path.byte(3u64) == '\\')
-    if has_win_uri_drive {
-        return path[1u64..path.len()].clone()
-    }
-    path.clone()
-}
-
 priv const dm_DEFAULT_TITLE: str = "Bloodterm"
 priv const dm_MAC_TITLEBAR_PT: f32 = 32.0
 priv const dm_MAC_TITLEBAR_FX: i32 = 512i32
@@ -494,90 +478,4 @@ priv fn bt_next_shell(current: str) -> str needs { std.sys.Env, std.sys.Fs } {
     let next: str = order[(at + 1u64) % order.len()]
     if next == "pwsh.exe" && std.sys.which_for(.Windows, next, .BinaryOnly) is .None { return "" }
     next.clone()
-}
-
-/// Picks the shell for a new pane: the `shell` setting (a path, or a program on `PATH`), then a
-/// fully-qualified `SHELL`, then Windows PowerShell or `/bin/sh`. A setting that cannot be found is
-/// skipped, so a typo never leaves bloodterm unable to open. On Windows a one-off `command` runs in
-/// cmd by default, because Windows PowerShell does not understand `&&`.
-priv fn dm_resolve_local_shell(setting: str, command: str, is_windows: bool) -> str needs { std.sys.Env, std.sys.Fs } {
-    let flavor: std.path.PathFlavor = if is_windows {
-        std.path.PathFlavor.Windows
-    } else {
-        std.path.PathFlavor.Posix
-    }
-    let wanted: str = std.text.trim(setting)
-    if std.sys.which_for(flavor, wanted, .BinaryOnly) is .Some(found) {
-        return found
-    }
-    if std.sys.Env.var("SHELL") is .Some(sv)
-        && std.text.trim_view(sv).len() > 0u64
-        && (!is_windows || std.path.is_fully_qualified_win(sv))
-    {
-        return sv
-    }
-    if !is_windows || command.len() > 0u64 {
-        return std.sys.shell_command_for(flavor, "").program
-    }
-    let root: str = match std.sys.Env.var("SystemRoot") {
-        .Some(r) => if std.path.is_fully_qualified_win(r) { r } else { "C:\\Windows" },
-        .None => "C:\\Windows",
-    }
-    std.path.join_in(flavor, root, "System32\\WindowsPowerShell\\v1.0\\powershell.exe")
-}
-
-/// Checks if a shell is set in the config but isn't on this computer, so another one starts instead.
-priv fn dm_shell_is_missing(setting: str, is_windows: bool) -> bool needs { std.sys.Env, std.sys.Fs } {
-    let flavor = if is_windows { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
-    let wanted = std.text.trim(setting)
-    !wanted.is_empty() && std.sys.which_for(flavor, wanted, .BinaryOnly) is .None
-}
-
-priv fn dm_shell_basename(shell: str) -> str {
-    let i: u64 = shell.len()
-    while i > 0u64 {
-        let b: u8 = shell.byte(i - 1u64)
-        if b == '/' || b == '\\' {
-            return shell[i..shell.len()].clone()
-        }
-        i -= 1u64
-    }
-    shell.clone()
-}
-
-/// Builds the shell command for a local PTY launch (`--cmd` when `command` is non-empty, else
-/// interactive). `cmd`/`cmd.exe` on Windows uses `std.sys.Command.win_shell` (`/d /s /c "..."`
-/// via `raw_win_args` so MSVCRT quoting does not mangle quotes or trailing backslashes) and omits
-/// `-i` when interactive. PowerShell (`powershell`/`pwsh`, with or without `.exe`) uses
-/// `-NoLogo -Command` / `-NoLogo` (PowerShell rejects `-i`), and POSIX shells (including Git Bash)
-/// keep `-c` / `-i` with normal argv quoting.
-priv fn dm_local_shell_command(shell: str, command: str, is_windows: bool) -> std.sys.Command {
-    let base: str = dm_shell_basename(shell)
-    let is_cmd: bool = is_windows
-        && (std.text.eq_ignore_ascii_case(base, "cmd")
-            || std.text.eq_ignore_ascii_case(base, "cmd.exe"))
-    if is_cmd {
-        return if command.len() > 0u64 {
-            std.sys.Command.win_shell(shell, command)
-        } else {
-            std.sys.command(shell)
-        }
-    }
-    let cmd: std.sys.Command = std.sys.command(shell)
-    let is_ps: bool = std.text.eq_ignore_ascii_case(base, "powershell")
-        || std.text.eq_ignore_ascii_case(base, "powershell.exe")
-        || std.text.eq_ignore_ascii_case(base, "pwsh")
-        || std.text.eq_ignore_ascii_case(base, "pwsh.exe")
-    if is_ps {
-        cmd.args = if command.len() > 0u64 {
-            ["-NoLogo", "-Command", command.clone()]
-        } else {
-            ["-NoLogo"]
-        }
-    } else if command.len() > 0u64 {
-        cmd.args = ["-c", command.clone()]
-    } else {
-        cmd.args = ["-i"]
-    }
-    cmd
 }

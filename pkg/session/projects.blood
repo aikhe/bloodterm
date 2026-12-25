@@ -1,9 +1,9 @@
 /// Finds the Git repositories offered in the search box.
-namespace bloodterm
+namespace session
 
-priv struct BtProject {
-    path: str,
-    branch: str,
+pub struct BtProject {
+    pub path: str,
+    pub branch: str,
 }
 
 /// Returns the branch checked out in `dir`, `""` when it is on no branch, or `.None` when `dir` is not
@@ -47,7 +47,7 @@ priv fn pj_root(cwd: str) -> Option<str> needs { std.sys.Fs } {
 }
 
 /// Turns a folder from the config file into a full path. `~` is the home folder.
-priv fn pj_folder(setting: str, home: str) -> str {
+pub fn pj_folder(setting: str, home: str) -> str {
     let folder = setting.trim()
     if folder == "~" { return home.clone() }
     if folder.starts_with("~/") || folder.starts_with("~\\") { return pj_join(home, folder[2u64..folder.len()].clone()) }
@@ -55,7 +55,7 @@ priv fn pj_folder(setting: str, home: str) -> str {
 }
 
 /// Lists the repositories in the `projects` folder and those beside the repositories in `cwds`.
-priv fn pj_find(cwds: [str], projects: str, home: str) -> Vec<BtProject> needs { std.sys.Fs } {
+pub fn pj_find(cwds: [str], projects: str, home: str) -> Vec<BtProject> needs { std.sys.Fs } {
     let folders = Vec.new<str>()
     if !projects.trim().is_empty() { folders.push(pj_folder(projects, home)) }
     for cwd in cwds {

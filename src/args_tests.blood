@@ -341,21 +341,21 @@ test "dm_allows_local_reveal and dm_normalize_reveal_path follow startup localit
     // `--ws` stays false for the session lifetime, independent of transport state after disconnect.
     assert !dm_allows_local_reveal(dm_parse_args(["--ws", "wss://example.com/api/pty/p1/connect"]))
 
-    assert dm_normalize_reveal_path("/C:/work/src/main.c", true) == "C:/work/src/main.c"
-    assert dm_normalize_reveal_path("/d:\\a\\b", true) == "d:\\a\\b"
-    assert dm_normalize_reveal_path("/C:", true) == "/C:"
-    assert dm_normalize_reveal_path("/1:/bad", true) == "/1:/bad"
-    assert dm_normalize_reveal_path("/usr/bin/x", true) == "/usr/bin/x"
-    assert dm_normalize_reveal_path("C:\\work", true) == "C:\\work"
-    assert dm_normalize_reveal_path("/C:/work/src/main.c", false) == "/C:/work/src/main.c"
+    assert session.normalize_reveal_path("/C:/work/src/main.c", true) == "C:/work/src/main.c"
+    assert session.normalize_reveal_path("/d:\\a\\b", true) == "d:\\a\\b"
+    assert session.normalize_reveal_path("/C:", true) == "/C:"
+    assert session.normalize_reveal_path("/1:/bad", true) == "/1:/bad"
+    assert session.normalize_reveal_path("/usr/bin/x", true) == "/usr/bin/x"
+    assert session.normalize_reveal_path("C:\\work", true) == "C:\\work"
+    assert session.normalize_reveal_path("/C:/work/src/main.c", false) == "/C:/work/src/main.c"
 
     // Scanner-to-host flow: `ui.terminal.detect_link_at` resolves relative paths against an OSC 7 Windows CWD.
     let hit: Option<ui.terminal.DetectedLink> = ui.terminal.detect_link_at("src/main.c:12", "file:///C:/work", 0u64)
     if hit is .Some(link) {
         match link.target {
             ui.terminal.LinkTarget.File { path, .. } => {
-                assert dm_normalize_reveal_path(path, true) == "C:/work/src/main.c"
-                assert dm_normalize_reveal_path(path, false) == "/C:/work/src/main.c"
+                assert session.normalize_reveal_path(path, true) == "C:/work/src/main.c"
+                assert session.normalize_reveal_path(path, false) == "/C:/work/src/main.c"
             }
             _ => assert false,
         }
@@ -442,7 +442,7 @@ priv layer DmtShellEnv(vars: Vec<(str, str)>): std.sys.Env {
     fn hostname() -> str fails { std.sys.IoError } { "test-host" }
 }
 priv fn dmt_shell_with(vars: Vec<(str, str)>, is_windows: bool, command: str = "", setting: str = "") -> str needs { std.sys.Fs } {
-    provide { DmtShellEnv(vars.clone()) } { dm_resolve_local_shell(setting, command, is_windows) }
+    provide { DmtShellEnv(vars.clone()) } { session.resolve_local_shell(setting, command, is_windows) }
 }
 
 test "dm_resolve_local_shell defaults to PowerShell on Windows and /bin/sh elsewhere" {
@@ -483,37 +483,37 @@ test "dm_resolve_local_shell prefers the shell setting and skips one that is mis
         assert std.text.eq_ignore_ascii_case(dmt_shell_with(vars.clone(), true, "", " cmd.exe "), cmd)
         assert dmt_shell_with(vars.clone(), true, "", "no-such-shell") == "C:\\bash.exe"
         provide { DmtShellEnv(vars) } {
-            assert dm_shell_is_missing("no-such-shell", true)
-            assert !dm_shell_is_missing("cmd.exe", true) && !dm_shell_is_missing(" ", true)
+            assert session.shell_is_missing("no-such-shell", true)
+            assert !session.shell_is_missing("cmd.exe", true) && !session.shell_is_missing(" ", true)
         }
     }
 }
 
 test "dm_local_shell_command selects cmd raw_win_args, PowerShell, and POSIX switches" {
     // cmd.exe / cmd on Windows
-    let cmd_i: std.sys.Command = dm_local_shell_command("C:\\Windows\\System32\\cmd.exe", "", true)
+    let cmd_i: std.sys.Command = session.local_shell_command("C:\\Windows\\System32\\cmd.exe", "", true)
     assert cmd_i.args == [] && cmd_i.raw_win_args is .None
 
-    let cmd_c: std.sys.Command = dm_local_shell_command("CMD.EXE", "echo \"hello world\" && dir \"C:\\Program Files\\\" && dir C:\\Windows\\", true)
+    let cmd_c: std.sys.Command = session.local_shell_command("CMD.EXE", "echo \"hello world\" && dir \"C:\\Program Files\\\" && dir C:\\Windows\\", true)
     assert cmd_c.args == ["/d", "/s", "/c", "echo \"hello world\" && dir \"C:\\Program Files\\\" && dir C:\\Windows\\"]
     assert cmd_c.raw_win_args == .Some("/d /s /c \"echo \"hello world\" && dir \"C:\\Program Files\\\" && dir C:\\Windows\\\"")
     assert std.sys.win_command_line_for(cmd_c) == "CMD.EXE /d /s /c \"echo \"hello world\" && dir \"C:\\Program Files\\\" && dir C:\\Windows\\\""
 
-    let cmd_slash: std.sys.Command = dm_local_shell_command("C:/Windows/System32/cmd", "dir \"C:\\Program Files\"", true)
+    let cmd_slash: std.sys.Command = session.local_shell_command("C:/Windows/System32/cmd", "dir \"C:\\Program Files\"", true)
     assert cmd_slash.raw_win_args == .Some("/d /s /c \"dir \"C:\\Program Files\"\"")
     // Non-Windows literal "cmd" stays POSIX
-    let posix_cmd_i: std.sys.Command = dm_local_shell_command("/usr/local/bin/cmd", "", false)
-    let posix_cmd_c: std.sys.Command = dm_local_shell_command("/usr/local/bin/cmd", "hi", false)
+    let posix_cmd_i: std.sys.Command = session.local_shell_command("/usr/local/bin/cmd", "", false)
+    let posix_cmd_c: std.sys.Command = session.local_shell_command("/usr/local/bin/cmd", "hi", false)
     assert posix_cmd_i.args == ["-i"] && posix_cmd_i.raw_win_args is .None
     assert posix_cmd_c.args == ["-c", "hi"] && posix_cmd_c.raw_win_args is .None
 
     // PowerShell / pwsh (Windows and POSIX) keep normal argv quoting
-    let ps_i: std.sys.Command = dm_local_shell_command("powershell.exe", "", true)
-    let ps_c: std.sys.Command = dm_local_shell_command("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\PowerShell.EXE", "Write-Output ok", true)
-    let pwsh_i: std.sys.Command = dm_local_shell_command("pwsh.exe", "", true)
-    let pwsh_c: std.sys.Command = dm_local_shell_command("pwsh", "1+1", true)
-    let pwsh_pi: std.sys.Command = dm_local_shell_command("/usr/bin/pwsh", "", false)
-    let pwsh_pc: std.sys.Command = dm_local_shell_command("/usr/bin/pwsh", "1+1", false)
+    let ps_i: std.sys.Command = session.local_shell_command("powershell.exe", "", true)
+    let ps_c: std.sys.Command = session.local_shell_command("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\PowerShell.EXE", "Write-Output ok", true)
+    let pwsh_i: std.sys.Command = session.local_shell_command("pwsh.exe", "", true)
+    let pwsh_c: std.sys.Command = session.local_shell_command("pwsh", "1+1", true)
+    let pwsh_pi: std.sys.Command = session.local_shell_command("/usr/bin/pwsh", "", false)
+    let pwsh_pc: std.sys.Command = session.local_shell_command("/usr/bin/pwsh", "1+1", false)
     assert ps_i.args == ["-NoLogo"] && ps_i.raw_win_args is .None
     assert ps_c.args == ["-NoLogo", "-Command", "Write-Output ok"] && ps_c.raw_win_args is .None
     assert pwsh_i.args == ["-NoLogo"] && pwsh_i.raw_win_args is .None
@@ -522,10 +522,10 @@ test "dm_local_shell_command selects cmd raw_win_args, PowerShell, and POSIX swi
     assert pwsh_pc.args == ["-NoLogo", "-Command", "1+1"] && pwsh_pc.raw_win_args is .None
 
     // POSIX shells (including Git Bash on Windows) keep normal argv quoting
-    let sh_i: std.sys.Command = dm_local_shell_command("/bin/sh", "", false)
-    let zsh_c: std.sys.Command = dm_local_shell_command("/bin/zsh", "echo hi", false)
-    let gb_i: std.sys.Command = dm_local_shell_command("C:\\Program Files\\Git\\bin\\bash.exe", "", true)
-    let gb_c: std.sys.Command = dm_local_shell_command("C:\\Program Files\\Git\\bin\\bash.exe", "echo hi", true)
+    let sh_i: std.sys.Command = session.local_shell_command("/bin/sh", "", false)
+    let zsh_c: std.sys.Command = session.local_shell_command("/bin/zsh", "echo hi", false)
+    let gb_i: std.sys.Command = session.local_shell_command("C:\\Program Files\\Git\\bin\\bash.exe", "", true)
+    let gb_c: std.sys.Command = session.local_shell_command("C:\\Program Files\\Git\\bin\\bash.exe", "echo hi", true)
     assert sh_i.args == ["-i"] && sh_i.raw_win_args is .None
     assert zsh_c.args == ["-c", "echo hi"] && zsh_c.raw_win_args is .None
     assert gb_i.args == ["-i"] && gb_i.raw_win_args is .None
@@ -557,5 +557,5 @@ test "dm_parse_args handles version, dark/light override, config, dir, headless-
     assert dm_parse_args(["--dir"]).error is .Some(_)
     assert dm_parse_args(["--headless-mode"]).error is .Some(_)
     assert dm_parse_args(["--headless-mode", "nope"]).error is .Some(_)
-    assert VERSION_TRIPLE == "0.1.0" && VERSION == "bloodterm 0.1.0"
+    assert session.VERSION_TRIPLE == "0.1.0" && VERSION == "bloodterm 0.1.0"
 }

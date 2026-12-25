@@ -1,5 +1,5 @@
 /// Binary wire protocol (typed messages, framing, chunking, and incremental decoder)
-/// for `bloodterm`'s background session host (`namespace bloodterm`).
+/// for the background session host (`namespace session`).
 ///
 /// Frame wire layout (every multi-byte integer is little-endian):
 /// - Bytes `0..4`: `payload_len: u32` — payload byte length ONLY (does NOT include
@@ -12,45 +12,45 @@
 /// (4 MiB + 13 bytes = 4,194,317 bytes, large enough for one 4 MiB `Input` frame), so
 /// `payload_len <= SP_MAX_PAYLOAD_LEN` (4,194,312 bytes). Host `Output` and `Snapshot` pieces
 /// remain capped within `SP_MAX_HOST_FRAME_LEN` (1 MiB).
-namespace bloodterm
+namespace session
 
 pub const SP_PROTOCOL_VERSION: u32 = 1u32
 pub const SP_HEADER_LEN: u64 = 5u64
 pub const SP_MAX_HOST_FRAME_LEN: u64 = 1_048_576u64
-pub const SP_MAX_INPUT_CHUNK: u64 = 4_194_304u64
-pub const SP_MAX_FRAME_LEN: u64 = SP_HEADER_LEN + 8u64 + SP_MAX_INPUT_CHUNK
-pub const SP_MAX_PAYLOAD_LEN: u64 = SP_MAX_FRAME_LEN - SP_HEADER_LEN
-pub const SP_MAX_DATA_CHUNK: u64 = SP_MAX_HOST_FRAME_LEN - SP_HEADER_LEN - 8u64
-pub const SP_MAX_SNAPSHOT_CHUNK: u64 = SP_MAX_HOST_FRAME_LEN - SP_HEADER_LEN - 9u64
+priv const SP_MAX_INPUT_CHUNK: u64 = 4_194_304u64
+priv const SP_MAX_FRAME_LEN: u64 = SP_HEADER_LEN + 8u64 + SP_MAX_INPUT_CHUNK
+priv const SP_MAX_PAYLOAD_LEN: u64 = SP_MAX_FRAME_LEN - SP_HEADER_LEN
+priv const SP_MAX_DATA_CHUNK: u64 = SP_MAX_HOST_FRAME_LEN - SP_HEADER_LEN - 8u64
+priv const SP_MAX_SNAPSHOT_CHUNK: u64 = SP_MAX_HOST_FRAME_LEN - SP_HEADER_LEN - 9u64
 
-pub const SP_MAX_ARGS: u64 = 1024u64
-pub const SP_MAX_ENV_VARS: u64 = 1024u64
-pub const SP_MAX_SESSIONS: u64 = 1024u64
-pub const SP_MAX_ROWS: u16 = 4096u16
-pub const SP_MAX_COLS: u16 = 4096u16
+priv const SP_MAX_ARGS: u64 = 1024u64
+priv const SP_MAX_ENV_VARS: u64 = 1024u64
+priv const SP_MAX_SESSIONS: u64 = 1024u64
+priv const SP_MAX_ROWS: u16 = 4096u16
+priv const SP_MAX_COLS: u16 = 4096u16
 
 // Window -> Host message type tags.
-pub const SP_TAG_HELLO: u8 = 0x01u8
-pub const SP_TAG_LIST: u8 = 0x02u8
-pub const SP_TAG_SPAWN: u8 = 0x03u8
-pub const SP_TAG_ATTACH: u8 = 0x04u8
-pub const SP_TAG_DETACH: u8 = 0x05u8
-pub const SP_TAG_INPUT: u8 = 0x06u8
-pub const SP_TAG_RESIZE: u8 = 0x07u8
-pub const SP_TAG_CLOSE: u8 = 0x08u8
-pub const SP_TAG_ACK_EXIT: u8 = 0x09u8
-pub const SP_TAG_SET_LAYOUT: u8 = 0x0Au8
+priv const SP_TAG_HELLO: u8 = 0x01u8
+priv const SP_TAG_LIST: u8 = 0x02u8
+priv const SP_TAG_SPAWN: u8 = 0x03u8
+priv const SP_TAG_ATTACH: u8 = 0x04u8
+priv const SP_TAG_DETACH: u8 = 0x05u8
+priv const SP_TAG_INPUT: u8 = 0x06u8
+priv const SP_TAG_RESIZE: u8 = 0x07u8
+priv const SP_TAG_CLOSE: u8 = 0x08u8
+priv const SP_TAG_ACK_EXIT: u8 = 0x09u8
+priv const SP_TAG_SET_LAYOUT: u8 = 0x0Au8
 
 // Host -> Window message type tags.
-pub const SP_TAG_WELCOME: u8 = 0x81u8
-pub const SP_TAG_SESSIONS: u8 = 0x82u8
-pub const SP_TAG_SPAWNED: u8 = 0x83u8
-pub const SP_TAG_FAILED: u8 = 0x84u8
-pub const SP_TAG_SNAPSHOT: u8 = 0x85u8
-pub const SP_TAG_OUTPUT: u8 = 0x86u8
-pub const SP_TAG_PASSWORD: u8 = 0x87u8
-pub const SP_TAG_EXITED: u8 = 0x88u8
-pub const SP_TAG_DETACHED: u8 = 0x89u8
+priv const SP_TAG_WELCOME: u8 = 0x81u8
+priv const SP_TAG_SESSIONS: u8 = 0x82u8
+priv const SP_TAG_SPAWNED: u8 = 0x83u8
+priv const SP_TAG_FAILED: u8 = 0x84u8
+priv const SP_TAG_SNAPSHOT: u8 = 0x85u8
+priv const SP_TAG_OUTPUT: u8 = 0x86u8
+priv const SP_TAG_PASSWORD: u8 = 0x87u8
+priv const SP_TAG_EXITED: u8 = 0x88u8
+priv const SP_TAG_DETACHED: u8 = 0x89u8
 
 /// Terminal grid dimensions plus optional pixel dimensions (`0` means unspecified).
 @derive(Copy, Eq, Hash, Show)
@@ -175,7 +175,7 @@ pub fn sp_decoder_new() -> SpDecoder {
 }
 
 /// Returns the number of unread bytes currently buffered in `dec`.
-pub fn sp_decoder_buffered(dec: SpDecoder) -> u64 {
+priv fn sp_decoder_buffered(dec: SpDecoder) -> u64 {
     dec.buf.len() - dec.read_pos
 }
 
@@ -196,8 +196,20 @@ pub fn sp_decoder_push(mut dec: SpDecoder, chunk: [u8]) {
 }
 
 /// Returns true when `size` has valid terminal grid dimensions (`1..=4096`).
-pub fn sp_valid_size(size: SpTermSize) -> bool {
+priv fn sp_valid_size(size: SpTermSize) -> bool {
     size.rows >= 1u16 && size.rows <= SP_MAX_ROWS && size.cols >= 1u16 && size.cols <= SP_MAX_COLS
+}
+
+/// Finds the index of `session_id` in `sessions`, if present.
+pub fn sp_find_session_idx(sessions: [SpSessionInfo], session_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < sessions.len() {
+        if sessions[i].id == session_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
 }
 
 priv fn sp_fail_code_to_u8(code: SpFailCode) -> u8 {
@@ -309,19 +321,19 @@ priv fn sp_encode_stream_chunks(tag: u8, session_id: u64, data: [u8], max_chunk:
 
 /// Encodes raw shell output bytes into one or more `Output` frames (<= 1 MiB each) directly into
 /// `out`, avoiding intermediate copies on the typing latency path.
-pub fn sp_encode_output_chunks(session_id: u64, data: [u8], mut out: std.bytes.Bytes) {
+priv fn sp_encode_output_chunks(session_id: u64, data: [u8], mut out: std.bytes.Bytes) {
     sp_encode_stream_chunks(SP_TAG_OUTPUT, session_id, data, SP_MAX_DATA_CHUNK, mut out)
 }
 
 /// Encodes raw client input bytes into one or more `Input` frames (up to 4 MiB each so any paste
 /// that fits the shell's 4 MiB queue travels as one atomic message) directly into `out`.
-pub fn sp_encode_input_chunks(session_id: u64, data: [u8], mut out: std.bytes.Bytes) {
+priv fn sp_encode_input_chunks(session_id: u64, data: [u8], mut out: std.bytes.Bytes) {
     sp_encode_stream_chunks(SP_TAG_INPUT, session_id, data, SP_MAX_INPUT_CHUNK, mut out)
 }
 
 /// Encodes raw snapshot bytes into one or more `Snapshot` frames directly into `out`,
 /// setting `more = true` on all non-final chunks and `final_more` on the final chunk.
-pub fn sp_encode_snapshot_chunks_with_more(session_id: u64, data: [u8], final_more: bool, mut out: std.bytes.Bytes) {
+priv fn sp_encode_snapshot_chunks_with_more(session_id: u64, data: [u8], final_more: bool, mut out: std.bytes.Bytes) {
     let total: u64 = data.len()
     if total == 0u64 {
         out.reserve(SP_HEADER_LEN + 9u64)
@@ -349,7 +361,7 @@ pub fn sp_encode_snapshot_chunks_with_more(session_id: u64, data: [u8], final_mo
 }
 
 /// Encodes a complete snapshot byte stream into one or more `Snapshot` frames (`more = false` on last).
-pub fn sp_encode_snapshot_chunks(session_id: u64, data: [u8], mut out: std.bytes.Bytes) {
+priv fn sp_encode_snapshot_chunks(session_id: u64, data: [u8], mut out: std.bytes.Bytes) {
     sp_encode_snapshot_chunks_with_more(session_id, data, false, mut out)
 }
 

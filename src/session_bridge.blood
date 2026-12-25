@@ -1,0 +1,748 @@
+/// Bloodterm-specific session bridge: `ScWake` layer over `DmHostPostSys`, versioned window
+/// layout serialization/restore over `LyWorkspace`/`SplitDir`, `PaneAction` snapshot filtering,
+/// and per-tab pane rect computation (`namespace bloodterm`).
+namespace bloodterm
+
+/// Wakes Bloodterm's UI loop via `blood_ui_post_event` when background host events arrive.
+priv layer BtSessionWake: session.ScWake needs { DmHostPostSys } {
+    fn wake(handle: u64) -> bool {
+        dm_wake_ui(handle)
+    }
+}
+
+priv const SC_LAYOUT_VERSION: u16 = 1u16
+priv const SC_MAX_LAYOUT_WINDOWS: u64 = 64u64
+priv const SC_MAX_LAYOUT_BYTES: u64 = session.SP_MAX_HOST_FRAME_LEN - session.SP_HEADER_LEN - 8u64
+
+/// One node in a serialized tab split tree (flat arena rooted at `tab.root`).
+@derive(Eq, Show)
+priv enum ScLayoutNode {
+    Leaf { session_id: u64, title: str, folder: str },
+    Split { dir: SplitDir, ratio: f32, first: u64, second: u64 },
+}
+
+/// Serialized tab metadata and split tree.
+@derive(Eq, Show)
+priv struct ScLayoutTab {
+    title: Option<str>,
+    focused_session_id: u64,
+    zoomed_session_id: Option<u64>,
+    root: u64,
+    nodes: Vec<ScLayoutNode>,
+}
+
+/// Serialized window containing one or more tabs.
+@derive(Eq, Show)
+priv struct ScLayoutWindow {
+    active_tab: u64,
+    tabs: Vec<ScLayoutTab>,
+}
+
+/// Top-level versioned layout saved in the host's opaque `SetLayout` blob.
+@derive(Eq, Show)
+priv struct ScLayout {
+    active_window: u64,
+    windows: Vec<ScLayoutWindow>,
+}
+
+/// Fatal layout decode errors; any error causes restore to ignore the saved layout and still
+/// open every unattached session.
+@derive(Copy, Eq, Hash, Show)
+priv enum ScLayoutError {
+    Empty,
+    BadMagic,
+    UnsupportedVersion { version: u16 },
+    Truncated,
+    TrailingBytes,
+    InvalidTag { raw: u8 },
+    InvalidUtf8,
+    InvalidRatio,
+    LimitExceeded,
+    DuplicateSession { session_id: u64 },
+}
+
+/// Result of reconciling a saved layout against the host's live `Sessions` list.
+@derive(Eq, Show)
+priv struct ScRestorePlan {
+    restore_windows: Vec<ScLayoutWindow>,
+    preserved_windows: Vec<ScLayoutWindow>,
+    active_window: u64,
+    layout_ignored: bool,
+}
+
+priv fn sc_push_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn sc_read_u8(mut r: std.bytes.Reader) -> Result<u8, ScLayoutError> {
+    match r.u8() {
+        .Some(v) => .Ok(v),
+        .None => .Err(.Truncated),
+    }
+}
+
+priv fn sc_read_u16(mut r: std.bytes.Reader) -> Result<u16, ScLayoutError> {
+    match r.u16_le() {
+        .Some(v) => .Ok(v),
+        .None => .Err(.Truncated),
+    }
+}
+
+priv fn sc_read_u32(mut r: std.bytes.Reader) -> Result<u32, ScLayoutError> {
+    match r.u32_le() {
+        .Some(v) => .Ok(v),
+        .None => .Err(.Truncated),
+    }
+}
+
+priv fn sc_read_u64(mut r: std.bytes.Reader) -> Result<u64, ScLayoutError> {
+    match r.u64_le() {
+        .Some(v) => .Ok(v),
+        .None => .Err(.Truncated),
+    }
+}
+
+priv fn sc_read_str(mut r: std.bytes.Reader) -> Result<str, ScLayoutError> {
+    let n: u64 = sc_read_u32(mut r)?.to_u64()
+    if n > r.remaining() {
+        return .Err(.Truncated)
+    }
+    let .Some(sl) = r.take(n) else {
+        return .Err(.Truncated)
+    }
+    try {
+        .Ok(std.bytes.to_str(sl)?)
+    } catch {
+        std.Malformed { .. } => .Err(.InvalidUtf8),
+    }
+}
+
+priv fn sc_u64_contains(xs: [u64], target: u64) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == target {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn sc_encode_node(
+    nodes: [ScLayoutNode],
+    idx: u64,
+    depth: u64,
+    mut leaves: u64,
+    mut out: std.bytes.Bytes,
+) -> Result<(), ScLayoutError> {
+    if depth > CH_MAX_SPLIT_DEPTH || idx >= nodes.len() {
+        return .Err(.LimitExceeded)
+    }
+    match nodes[idx] {
+        .Leaf { session_id, title, folder } => {
+            if leaves >= LY_MAX_PANES_PER_TAB {
+                return .Err(.LimitExceeded)
+            }
+            leaves += 1u64
+            out.push_byte(0u8)
+            out.push_u64_le(session_id)
+            sc_push_str(mut out, title)
+            sc_push_str(mut out, folder)
+            if out.len() > SC_MAX_LAYOUT_BYTES {
+                return .Err(.LimitExceeded)
+            }
+            .Ok(())
+        },
+        .Split { dir, ratio, first, second } => {
+            let clamped: f32 = ly_clamp_ratio(ratio)
+            out.push_byte(1u8)
+            out.push_byte(match dir { .Horizontal => 0u8, .Vertical => 1u8 })
+            out.push_u32_le(clamped.to_bits())
+            sc_encode_node(nodes, first, depth + 1u64, mut leaves, mut out)?
+            sc_encode_node(nodes, second, depth + 1u64, mut leaves, mut out)?
+            .Ok(())
+        },
+    }
+}
+
+/// Encodes `layout` into a compact versioned binary payload fitting within one `SetLayout` frame.
+priv fn sc_encode_layout(layout: ScLayout) -> Result<Vec<u8>, ScLayoutError> {
+    if layout.windows.len() > SC_MAX_LAYOUT_WINDOWS {
+        return .Err(.LimitExceeded)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    out.push_bytes(b"BTLY")
+    out.push_u16_le(SC_LAYOUT_VERSION)
+    out.push_u32_le(layout.active_window.to_u32())
+    out.push_u32_le(layout.windows.len().to_u32())
+    let wi: u64 = 0u64
+    while wi < layout.windows.len() {
+        let win: ScLayoutWindow = layout.windows[wi]
+        if win.tabs.len() > LY_MAX_TABS {
+            return .Err(.LimitExceeded)
+        }
+        out.push_u32_le(win.active_tab.to_u32())
+        out.push_u32_le(win.tabs.len().to_u32())
+        let ti: u64 = 0u64
+        while ti < win.tabs.len() {
+            let tab: ScLayoutTab = win.tabs[ti]
+            match tab.title {
+                .Some(t) => {
+                    out.push_byte(1u8)
+                    sc_push_str(mut out, t)
+                },
+                .None => {
+                    out.push_byte(0u8)
+                },
+            }
+            out.push_u64_le(tab.focused_session_id)
+            match tab.zoomed_session_id {
+                .Some(z) => {
+                    out.push_byte(1u8)
+                    out.push_u64_le(z)
+                },
+                .None => {
+                    out.push_byte(0u8)
+                },
+            }
+            let leaves: u64 = 0u64
+            sc_encode_node(tab.nodes.view_of(), tab.root, 0u64, mut leaves, mut out)?
+            if out.len() > SC_MAX_LAYOUT_BYTES {
+                return .Err(.LimitExceeded)
+            }
+            ti += 1u64
+        }
+        wi += 1u64
+    }
+    .Ok(out.into_vec())
+}
+
+priv fn sc_decode_node(
+    mut r: std.bytes.Reader,
+    mut nodes: Vec<ScLayoutNode>,
+    depth: u64,
+    mut leaves: u64,
+    mut seen_ids: Vec<u64>,
+) -> Result<u64, ScLayoutError> {
+    if depth > CH_MAX_SPLIT_DEPTH {
+        return .Err(.LimitExceeded)
+    }
+    let tag: u8 = sc_read_u8(mut r)?
+    if tag == 0u8 {
+        if leaves >= LY_MAX_PANES_PER_TAB {
+            return .Err(.LimitExceeded)
+        }
+        leaves += 1u64
+        let session_id: u64 = sc_read_u64(mut r)?
+        if session_id == 0u64 {
+            return .Err(.InvalidTag { raw: 0u8 })
+        }
+        if sc_u64_contains(seen_ids.view_of(), session_id) {
+            return .Err(.DuplicateSession { session_id })
+        }
+        seen_ids.push(session_id)
+        let title: str = sc_read_str(mut r)?
+        let folder: str = sc_read_str(mut r)?
+        let idx: u64 = nodes.len()
+        nodes.push(.Leaf { session_id, title, folder })
+        .Ok(idx)
+    } else if tag == 1u8 {
+        let dir_raw: u8 = sc_read_u8(mut r)?
+        let dir: SplitDir = if dir_raw == 0u8 {
+            .Horizontal
+        } else if dir_raw == 1u8 {
+            .Vertical
+        } else {
+            return .Err(.InvalidTag { raw: dir_raw })
+        }
+        let ratio_bits: u32 = sc_read_u32(mut r)?
+        let ratio: f32 = std.f32.from_bits(ratio_bits)
+        if !std.f32.is_finite(ratio) {
+            return .Err(.InvalidRatio)
+        }
+        let clamped: f32 = ly_clamp_ratio(ratio)
+        let idx: u64 = nodes.len()
+        nodes.push(.Split { dir, ratio: clamped, first: 0u64, second: 0u64 })
+        let first: u64 = sc_decode_node(mut r, mut nodes, depth + 1u64, mut leaves, mut seen_ids)?
+        let second: u64 = sc_decode_node(mut r, mut nodes, depth + 1u64, mut leaves, mut seen_ids)?
+        nodes[idx] = .Split { dir, ratio: clamped, first, second }
+        .Ok(idx)
+    } else {
+        .Err(.InvalidTag { raw: tag })
+    }
+}
+
+/// Decodes and validates a versioned layout payload.
+priv fn sc_decode_layout(bytes: [u8]) -> Result<ScLayout, ScLayoutError> {
+    if bytes.len() == 0u64 {
+        return .Err(.Empty)
+    }
+    if bytes.len() > SC_MAX_LAYOUT_BYTES {
+        return .Err(.LimitExceeded)
+    }
+    let r: std.bytes.Reader = std.bytes.Reader.new(bytes)
+    let .Some(magic) = r.take(4u64) else {
+        return .Err(.Truncated)
+    }
+    if !std.bytes.eq(magic, b"BTLY") {
+        return .Err(.BadMagic)
+    }
+    let version: u16 = sc_read_u16(mut r)?
+    if version != SC_LAYOUT_VERSION {
+        return .Err(.UnsupportedVersion { version })
+    }
+    let active_window: u64 = sc_read_u32(mut r)?.to_u64()
+    let win_count: u64 = sc_read_u32(mut r)?.to_u64()
+    if win_count > SC_MAX_LAYOUT_WINDOWS {
+        return .Err(.LimitExceeded)
+    }
+    let seen_ids: Vec<u64> = Vec.new<u64>()
+    let windows: Vec<ScLayoutWindow> = Vec.with_capacity<ScLayoutWindow>(win_count)
+    let wi: u64 = 0u64
+    while wi < win_count {
+        let active_tab: u64 = sc_read_u32(mut r)?.to_u64()
+        let tab_count: u64 = sc_read_u32(mut r)?.to_u64()
+        if tab_count > LY_MAX_TABS {
+            return .Err(.LimitExceeded)
+        }
+        let tabs: Vec<ScLayoutTab> = Vec.with_capacity<ScLayoutTab>(tab_count)
+        let ti: u64 = 0u64
+        while ti < tab_count {
+            let has_title: u8 = sc_read_u8(mut r)?
+            let title: Option<str> = if has_title == 0u8 {
+                .None
+            } else if has_title == 1u8 {
+                .Some(sc_read_str(mut r)?)
+            } else {
+                return .Err(.InvalidTag { raw: has_title })
+            }
+            let focused_session_id: u64 = sc_read_u64(mut r)?
+            let has_zoomed: u8 = sc_read_u8(mut r)?
+            let zoomed_session_id: Option<u64> = if has_zoomed == 0u8 {
+                .None
+            } else if has_zoomed == 1u8 {
+                .Some(sc_read_u64(mut r)?)
+            } else {
+                return .Err(.InvalidTag { raw: has_zoomed })
+            }
+            let nodes: Vec<ScLayoutNode> = Vec.new<ScLayoutNode>()
+            let leaves: u64 = 0u64
+            let root: u64 = sc_decode_node(mut r, mut nodes, 0u64, mut leaves, mut seen_ids)?
+            tabs.push(ScLayoutTab { title, focused_session_id, zoomed_session_id, root, nodes })
+            ti += 1u64
+        }
+        let eff_active_tab: u64 = if tabs.len() == 0u64 {
+            0u64
+        } else if active_tab >= tabs.len() {
+            tabs.len() - 1u64
+        } else {
+            active_tab
+        }
+        windows.push(ScLayoutWindow { active_tab: eff_active_tab, tabs })
+        wi += 1u64
+    }
+    if r.remaining() != 0u64 {
+        return .Err(.TrailingBytes)
+    }
+    let eff_active_win: u64 = if windows.len() == 0u64 {
+        0u64
+    } else if active_window >= windows.len() {
+        windows.len() - 1u64
+    } else {
+        active_window
+    }
+    .Ok(ScLayout { active_window: eff_active_win, windows })
+}
+
+priv fn sc_prune_node_for_mode(
+    src: [ScLayoutNode],
+    idx: u64,
+    sessions: [session.SpSessionInfo],
+    want_attached: bool,
+    mut claimed: Vec<u64>,
+    mut dst: Vec<ScLayoutNode>,
+    mut kept_ids: Vec<u64>,
+) -> Option<u64> {
+    if idx >= src.len() {
+        return .None
+    }
+    match src[idx] {
+        .Leaf { session_id, title, folder } => {
+            let .Some(si) = session.sp_find_session_idx(sessions, session_id) else {
+                return .None
+            }
+            if sessions[si].attached != want_attached || sc_u64_contains(claimed.view_of(), session_id) {
+                return .None
+            }
+            claimed.push(session_id)
+            kept_ids.push(session_id)
+            let eff_title: str = if !sessions[si].title.is_empty() {
+                sessions[si].title.clone()
+            } else {
+                title.clone()
+            }
+            let eff_folder: str = if !sessions[si].folder.is_empty() {
+                sessions[si].folder.clone()
+            } else {
+                folder.clone()
+            }
+            let out_idx: u64 = dst.len()
+            dst.push(.Leaf { session_id, title: eff_title, folder: eff_folder })
+            .Some(out_idx)
+        },
+        .Split { dir, ratio, first, second } => {
+            let f_opt: Option<u64> = sc_prune_node_for_mode(
+                src, first, sessions, want_attached, mut claimed, mut dst, mut kept_ids,
+            )
+            let s_opt: Option<u64> = sc_prune_node_for_mode(
+                src, second, sessions, want_attached, mut claimed, mut dst, mut kept_ids,
+            )
+            match (f_opt, s_opt) {
+                (.Some(fi), .Some(si)) => {
+                    let out_idx: u64 = dst.len()
+                    dst.push(.Split { dir, ratio: ly_clamp_ratio(ratio), first: fi, second: si })
+                    .Some(out_idx)
+                },
+                (.Some(fi), .None) => .Some(fi),
+                (.None, .Some(si)) => .Some(si),
+                (.None, .None) => .None,
+            }
+        },
+    }
+}
+
+priv fn sc_prune_window(
+    win: ScLayoutWindow,
+    sessions: [session.SpSessionInfo],
+    want_attached: bool,
+    mut claimed: Vec<u64>,
+) -> Option<ScLayoutWindow> {
+    let tabs: Vec<ScLayoutTab> = Vec.new<ScLayoutTab>()
+    let new_active_tab: u64 = 0u64
+    let found_active: bool = false
+    let ti: u64 = 0u64
+    while ti < win.tabs.len() {
+        let src_tab: ScLayoutTab = win.tabs[ti]
+        let dst_nodes: Vec<ScLayoutNode> = Vec.new<ScLayoutNode>()
+        let kept_ids: Vec<u64> = Vec.new<u64>()
+        if sc_prune_node_for_mode(
+            src_tab.nodes.view_of(),
+            src_tab.root,
+            sessions,
+            want_attached,
+            mut claimed,
+            mut dst_nodes,
+            mut kept_ids,
+        ) is .Some(new_root) {
+            let focused_id: u64 = if sc_u64_contains(kept_ids.view_of(), src_tab.focused_session_id) {
+                src_tab.focused_session_id
+            } else {
+                kept_ids[0u64]
+            }
+            let zoomed_id: Option<u64> = match src_tab.zoomed_session_id {
+                .Some(zid) => {
+                    if kept_ids.len() > 1u64 && sc_u64_contains(kept_ids.view_of(), zid) {
+                        .Some(zid)
+                    } else {
+                        .None
+                    }
+                },
+                .None => .None,
+            }
+            let title_copy: Option<str> = match src_tab.title {
+                .Some(t) => .Some(t.clone()),
+                .None => .None,
+            }
+            if ti == win.active_tab {
+                new_active_tab = tabs.len()
+                found_active = true
+            }
+            tabs.push(ScLayoutTab {
+                title: title_copy,
+                focused_session_id: focused_id,
+                zoomed_session_id: zoomed_id,
+                root: new_root,
+                nodes: dst_nodes,
+            })
+        }
+        ti += 1u64
+    }
+    if tabs.len() == 0u64 {
+        return .None
+    }
+    let eff_active: u64 = if found_active {
+        new_active_tab
+    } else if win.active_tab < tabs.len() {
+        win.active_tab
+    } else {
+        tabs.len() - 1u64
+    }
+    .Some(ScLayoutWindow { active_tab: eff_active, tabs })
+}
+
+priv fn sc_make_extra_tab(info: session.SpSessionInfo) -> ScLayoutTab {
+    let nodes: Vec<ScLayoutNode> = Vec.with_capacity<ScLayoutNode>(1u64)
+    nodes.push(.Leaf {
+        session_id: info.id,
+        title: info.title.clone(),
+        folder: info.folder.clone(),
+    })
+    ScLayoutTab {
+        title: .None,
+        focused_session_id: info.id,
+        zoomed_session_id: .None,
+        root: 0u64,
+        nodes,
+    }
+}
+
+/// Reconciles `layout_bytes` against live `sessions`, keeping foreign attached windows intact
+/// and appending any unattached session missing from the saved layout.
+priv fn sc_plan_restore(layout_bytes: [u8], sessions: [session.SpSessionInfo]) -> ScRestorePlan {
+    let decoded_res: Result<ScLayout, ScLayoutError> = sc_decode_layout(layout_bytes)
+    let layout_ignored: bool = match decoded_res {
+        .Ok(_) => false,
+        .Err(.Empty) => false,
+        .Err(_) => true,
+    }
+    let decoded: ScLayout = match move decoded_res {
+        .Ok(lay) => move lay,
+        .Err(_) => ScLayout { active_window: 0u64, windows: Vec.new<ScLayoutWindow>() },
+    }
+
+    let claimed_unattached: Vec<u64> = Vec.new<u64>()
+    let claimed_attached: Vec<u64> = Vec.new<u64>()
+    let restore_windows: Vec<ScLayoutWindow> = Vec.new<ScLayoutWindow>()
+    let preserved_windows: Vec<ScLayoutWindow> = Vec.new<ScLayoutWindow>()
+    let active_window: u64 = 0u64
+    let found_active_win: bool = false
+
+    let wi: u64 = 0u64
+    while wi < decoded.windows.len() {
+        if sc_prune_window(decoded.windows[wi], sessions, false, mut claimed_unattached) is .Some(rw) {
+            if wi == decoded.active_window {
+                active_window = restore_windows.len()
+                found_active_win = true
+            }
+            restore_windows.push(move rw)
+        } else if sc_prune_window(decoded.windows[wi], sessions, true, mut claimed_attached) is .Some(pw) {
+            preserved_windows.push(move pw)
+        }
+        wi += 1u64
+    }
+
+    let extras: Vec<ScLayoutTab> = Vec.new<ScLayoutTab>()
+    let si: u64 = 0u64
+    while si < sessions.len() {
+        if !sessions[si].attached && !sc_u64_contains(claimed_unattached.view_of(), sessions[si].id) {
+            claimed_unattached.push(sessions[si].id)
+            extras.push(sc_make_extra_tab(sessions[si]))
+        }
+        si += 1u64
+    }
+    if extras.len() > 0u64 {
+        if restore_windows.len() == 0u64 {
+            restore_windows.push(ScLayoutWindow { active_tab: 0u64, tabs: move extras })
+            active_window = 0u64
+        } else {
+            for tab in move extras {
+                if restore_windows[0u64].tabs.len() < LY_MAX_TABS {
+                    restore_windows[0u64].tabs.push(move tab)
+                }
+            }
+        }
+    }
+
+    let eff_active_win: u64 = if restore_windows.len() == 0u64 {
+        0u64
+    } else if found_active_win {
+        active_window
+    } else {
+        0u64
+    }
+    ScRestorePlan {
+        restore_windows,
+        preserved_windows,
+        active_window: eff_active_win,
+        layout_ignored,
+    }
+}
+
+priv fn sc_clone_layout_node(n: ScLayoutNode) -> ScLayoutNode {
+    match n {
+        .Leaf { session_id, title, folder } => .Leaf {
+            session_id,
+            title: title.clone(),
+            folder: folder.clone(),
+        },
+        .Split { dir, ratio, first, second } => .Split { dir, ratio, first, second },
+    }
+}
+
+/// Deep-clones a `ScLayoutWindow` for retaining foreign/detached window layouts across saves.
+priv fn sc_clone_layout_window(w: ScLayoutWindow) -> ScLayoutWindow {
+    let tabs: Vec<ScLayoutTab> = Vec.with_capacity<ScLayoutTab>(w.tabs.len())
+    let ti: u64 = 0u64
+    while ti < w.tabs.len() {
+        let src: ScLayoutTab = w.tabs[ti]
+        let nodes: Vec<ScLayoutNode> = Vec.with_capacity<ScLayoutNode>(src.nodes.len())
+        let ni: u64 = 0u64
+        while ni < src.nodes.len() {
+            nodes.push(sc_clone_layout_node(src.nodes[ni]))
+            ni += 1u64
+        }
+        let title_copy: Option<str> = match src.title {
+            .Some(t) => .Some(t.clone()),
+            .None => .None,
+        }
+        tabs.push(ScLayoutTab {
+            title: title_copy,
+            focused_session_id: src.focused_session_id,
+            zoomed_session_id: src.zoomed_session_id,
+            root: src.root,
+            nodes,
+        })
+        ti += 1u64
+    }
+    ScLayoutWindow { active_tab: w.active_tab, tabs }
+}
+
+priv fn sc_collect_window_session_ids(w: ScLayoutWindow, mut out: Vec<u64>) {
+    let ti: u64 = 0u64
+    while ti < w.tabs.len() {
+        let ni: u64 = 0u64
+        while ni < w.tabs[ti].nodes.len() {
+            if w.tabs[ti].nodes[ni] is .Leaf { session_id, .. } {
+                if session_id != 0u64 {
+                    out.push(session_id)
+                }
+            }
+            ni += 1u64
+        }
+        ti += 1u64
+    }
+}
+
+priv fn sc_window_overlaps_ids(w: ScLayoutWindow, ids: [u64]) -> bool {
+    let ti: u64 = 0u64
+    while ti < w.tabs.len() {
+        let ni: u64 = 0u64
+        while ni < w.tabs[ti].nodes.len() {
+            if w.tabs[ti].nodes[ni] is .Leaf { session_id, .. } {
+                if sc_u64_contains(ids, session_id) {
+                    return true
+                }
+            }
+            ni += 1u64
+        }
+        ti += 1u64
+    }
+    false
+}
+
+/// Combines this process's live windows with `preserved_windows` without duplicating session IDs.
+priv fn sc_merge_layout_for_save(
+    own_windows: [ScLayoutWindow],
+    active_own_window: u64,
+    preserved_windows: [ScLayoutWindow],
+) -> ScLayout {
+    let own_ids: Vec<u64> = Vec.new<u64>()
+    let windows: Vec<ScLayoutWindow> = Vec.with_capacity<ScLayoutWindow>(own_windows.len() + preserved_windows.len())
+    let i: u64 = 0u64
+    while i < own_windows.len() && windows.len() < SC_MAX_LAYOUT_WINDOWS {
+        if own_windows[i].tabs.len() > 0u64 {
+            sc_collect_window_session_ids(own_windows[i], mut own_ids)
+            windows.push(sc_clone_layout_window(own_windows[i]))
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < preserved_windows.len() && windows.len() < SC_MAX_LAYOUT_WINDOWS {
+        if preserved_windows[j].tabs.len() > 0u64 && !sc_window_overlaps_ids(preserved_windows[j], own_ids.view_of()) {
+            sc_collect_window_session_ids(preserved_windows[j], mut own_ids)
+            windows.push(sc_clone_layout_window(preserved_windows[j]))
+        }
+        j += 1u64
+    }
+    let eff_active: u64 = if windows.len() == 0u64 {
+        0u64
+    } else if active_own_window < windows.len() {
+        active_own_window
+    } else {
+        0u64
+    }
+    ScLayout { active_window: eff_active, windows }
+}
+
+/// Drops external side-effect actions produced while replaying a `Snapshot`, retaining only safe
+/// metadata updates (`TitleChanged` and `CwdChanged`).
+priv fn sc_filter_snapshot_actions(mut actions: Vec<ui.terminal.PaneAction>) {
+    if actions.len() == 0u64 {
+        return
+    }
+    let orig: Vec<ui.terminal.PaneAction> = std.mem.replace(mut actions, Vec.new<ui.terminal.PaneAction>())
+    for act in move orig {
+        match move act {
+            .TitleChanged(t) => actions.push(.TitleChanged(move t)),
+            .CwdChanged(c) => actions.push(.CwdChanged(move c)),
+            .SendBytes(_)
+            | .ResizePty { .. }
+            | .CopyText(_)
+            | .OpenLink(_)
+            | .RequestPaste
+            | .Bell
+            | .OscExt(_)
+            | .TmuxControl(_) => {},
+        }
+    }
+}
+
+/// Computes pane rectangles for any tab `tab` (including background tabs) inside `bounds`.
+priv fn sc_tab_pane_rects(tab: LyTab, bounds: LyRect, divider_px: f32) -> Vec<LyPaneRect> {
+    let panes: Vec<LyPaneRect> = Vec.new<LyPaneRect>()
+    let safe_bounds: LyRect = ly_sanitize_rect(bounds)
+    let div_px: f32 = if std.f32.is_finite(divider_px) && divider_px > 0.0f32 { divider_px } else { 0.0f32 }
+    if tab.zoomed is .Some(z_pane) {
+        if ly_find_pane_in_tab(tab, z_pane) is .Some(_) {
+            panes.push(LyPaneRect { pane: z_pane, rect: safe_bounds })
+            return panes
+        }
+    }
+    let n: u64 = tab.nodes.len()
+    if n == 0u64 || tab.root >= n {
+        return panes
+    }
+    let visited: Vec<bool> = Vec.filled<bool>(n, false)
+    let stack: Vec<LyLayoutFrame> = Vec.with_capacity<LyLayoutFrame>(n)
+    stack.push(LyLayoutFrame { node_idx: tab.root, rect: safe_bounds })
+    while stack.try_pop() is .Some(frame) {
+        if frame.node_idx >= n || visited[frame.node_idx] {
+            continue
+        }
+        visited[frame.node_idx] = true
+        let r: LyRect = frame.rect
+        match tab.nodes[frame.node_idx] {
+            .Leaf { pane } => panes.push(LyPaneRect { pane, rect: r }),
+            .Split { dir, ratio, first, second, .. } => {
+                match dir {
+                    .Horizontal => {
+                        let sp: LySpanSplit = ly_split_span(r.w, ratio, div_px)
+                        let r1: LyRect = LyRect { x: r.x, y: r.y, w: sp.first_len, h: r.h }
+                        let r2: LyRect = LyRect { x: r.x + sp.first_len + sp.div_len, y: r.y, w: sp.second_len, h: r.h }
+                        stack.push(LyLayoutFrame { node_idx: second, rect: r2 })
+                        stack.push(LyLayoutFrame { node_idx: first, rect: r1 })
+                    },
+                    .Vertical => {
+                        let sp: LySpanSplit = ly_split_span(r.h, ratio, div_px)
+                        let r1: LyRect = LyRect { x: r.x, y: r.y, w: r.w, h: sp.first_len }
+                        let r2: LyRect = LyRect { x: r.x, y: r.y + sp.first_len + sp.div_len, w: r.w, h: sp.second_len }
+                        stack.push(LyLayoutFrame { node_idx: second, rect: r2 })
+                        stack.push(LyLayoutFrame { node_idx: first, rect: r1 })
+                    },
+                }
+            },
+        }
+    }
+    panes
+}

@@ -1,7 +1,7 @@
-/// Focused tests for `session_proto.blood`: round-trip of every client and host message,
+/// Focused tests for `proto.blood`: round-trip of every client and host message,
 /// frame header length semantics, 1-byte-at-a-time streaming decode, malformed frames,
 /// and exact 1 MiB boundary + automatic multi-frame splitting.
-namespace bloodterm
+namespace session
 
 priv fn spt_bytes(xs: [u8]) -> Vec<u8> {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(xs.len())

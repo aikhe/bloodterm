@@ -1,0 +1,495 @@
+/// Shell resolution, launch arguments, PowerShell integration staging, and OSC 7/9;9 CWD decoding
+/// shared by the session host and terminal clients (`namespace session`).
+namespace session
+
+pub const VERSION_TRIPLE: str = "0.1.0"
+
+/// Known interactive shell families for shell-integration detection and launch flags.
+@derive(Copy, Eq, Hash, Show)
+pub enum ShellKind {
+    Zsh,
+    Bash,
+    Fish,
+    PowerShell,
+    Cmd,
+}
+
+/// Shell integration hook staged for an interactive shell launch.
+@derive(Eq, Show)
+pub enum ShellHook {
+    None,
+    BashRc(str),
+    PowerShellHook,
+}
+
+priv fn is_sep(b: u8) -> bool {
+    b == '/' || b == '\\'
+}
+
+/// Joins `base` and `rel` with `sep`, stripping trailing path separators from `base`.
+pub fn join_rel(base: str, rel: str, sep: u8) -> str {
+    let end: u64 = base.len()
+    while end > 0u64 && is_sep(base.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end + 1u64 + rel.len())
+    if end > 0u64 {
+        out.push_str(base[0u64..end])
+    }
+    out.push_byte(sep)
+    out.push_str(rel)
+    out.into_str_lossy()
+}
+
+/// Strips the single leading `/` produced by OSC 7 `file:///C:/...` CWDs on Windows
+/// (`/[A-Za-z]:[/\\]...`), leaving POSIX paths and all other paths unchanged.
+pub fn normalize_reveal_path(path: str, is_windows: bool) -> str {
+    let has_win_uri_drive: bool = is_windows
+        && path.len() >= 4u64
+        && path.byte(0u64) == '/'
+        && std.text.is_ascii_alpha(path.byte(1u64))
+        && path.byte(2u64) == ':'
+        && (path.byte(3u64) == '/' || path.byte(3u64) == '\\')
+    if has_win_uri_drive {
+        return path[1u64..path.len()].clone()
+    }
+    path.clone()
+}
+
+/// Picks the shell for a new pane: the `setting` (path or program on `PATH`), then a
+/// fully-qualified `SHELL`, then Windows PowerShell or `/bin/sh`. On Windows a one-off
+/// `command` runs in cmd by default because Windows PowerShell does not understand `&&`.
+pub fn resolve_local_shell(setting: str, command: str, is_windows: bool) -> str needs { std.sys.Env, std.sys.Fs } {
+    let flavor: std.path.PathFlavor = if is_windows {
+        std.path.PathFlavor.Windows
+    } else {
+        std.path.PathFlavor.Posix
+    }
+    let wanted: str = std.text.trim(setting)
+    if std.sys.which_for(flavor, wanted, .BinaryOnly) is .Some(found) {
+        return found
+    }
+    if std.sys.Env.var("SHELL") is .Some(sv)
+        && std.text.trim_view(sv).len() > 0u64
+        && (!is_windows || std.path.is_fully_qualified_win(sv))
+    {
+        return sv
+    }
+    if !is_windows || command.len() > 0u64 {
+        return std.sys.shell_command_for(flavor, "").program
+    }
+    let root: str = match std.sys.Env.var("SystemRoot") {
+        .Some(r) => if std.path.is_fully_qualified_win(r) { r } else { "C:\\Windows" },
+        .None => "C:\\Windows",
+    }
+    std.path.join_in(flavor, root, "System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+}
+
+/// Reports whether a configured shell cannot be found so another shell will be started instead.
+pub fn shell_is_missing(setting: str, is_windows: bool) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let flavor = if is_windows { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
+    let wanted = std.text.trim(setting)
+    !wanted.is_empty() && std.sys.which_for(flavor, wanted, .BinaryOnly) is .None
+}
+
+/// Returns the filename component of `shell` after the last `/` or `\`.
+priv fn shell_basename(shell: str) -> str {
+    let i: u64 = shell.len()
+    while i > 0u64 {
+        let b: u8 = shell.byte(i - 1u64)
+        if b == '/' || b == '\\' {
+            return shell[i..shell.len()].clone()
+        }
+        i -= 1u64
+    }
+    shell.clone()
+}
+
+/// Builds the shell command for a local PTY launch (`--cmd` when `command` is non-empty, else interactive).
+pub fn local_shell_command(shell: str, command: str, is_windows: bool) -> std.sys.Command {
+    let base: str = shell_basename(shell)
+    let is_cmd: bool = is_windows
+        && (std.text.eq_ignore_ascii_case(base, "cmd")
+            || std.text.eq_ignore_ascii_case(base, "cmd.exe"))
+    if is_cmd {
+        return if command.len() > 0u64 {
+            std.sys.Command.win_shell(shell, command)
+        } else {
+            std.sys.command(shell)
+        }
+    }
+    let cmd: std.sys.Command = std.sys.command(shell)
+    let is_ps: bool = std.text.eq_ignore_ascii_case(base, "powershell")
+        || std.text.eq_ignore_ascii_case(base, "powershell.exe")
+        || std.text.eq_ignore_ascii_case(base, "pwsh")
+        || std.text.eq_ignore_ascii_case(base, "pwsh.exe")
+    if is_ps {
+        cmd.args = if command.len() > 0u64 {
+            ["-NoLogo", "-Command", command.clone()]
+        } else {
+            ["-NoLogo"]
+        }
+    } else if command.len() > 0u64 {
+        cmd.args = ["-c", command.clone()]
+    } else {
+        cmd.args = ["-i"]
+    }
+    cmd
+}
+
+priv fn hex_val(b: u8) -> i32 {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_i32()
+    } else if b >= 'a' && b <= 'f' {
+        10i32 + (b - 'a').to_i32()
+    } else if b >= 'A' && b <= 'F' {
+        10i32 + (b - 'A').to_i32()
+    } else {
+        -1i32
+    }
+}
+
+/// Returns the local machine hostname for matching OSC 7 `file://host/...` URIs.
+pub fn local_hostname() -> str needs { std.sys.Env } {
+    let sys_name: str = try {
+        std.sys.Env.hostname()?
+    } catch {
+        std.sys.IoError { .. } => "",
+    }
+    if sys_name.len() > 0u64 {
+        return sys_name
+    }
+    if std.sys.Env.var("HOST") is .Some(v) && v.len() > 0u64 {
+        return v
+    }
+    if std.sys.Env.var("HOSTNAME") is .Some(v) && v.len() > 0u64 {
+        return v
+    }
+    if std.sys.Env.var("COMPUTERNAME") is .Some(v) && v.len() > 0u64 {
+        return v
+    }
+    ""
+}
+
+/// Decodes a raw OSC 7 `file://host/path` URI or OSC 9;9 local directory payload into a safe local path.
+pub fn decode_osc7_cwd(raw: str, is_windows: bool, local_host: str) -> Option<str> {
+    let raw_len: u64 = raw.len()
+    if raw_len == 0u64 || raw_len > 4096u64 {
+        return .None
+    }
+    let scan: u64 = 0u64
+    while scan < raw_len {
+        let b: u8 = raw.byte(scan)
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return .None
+        }
+        scan += 1u64
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = raw_len
+    while lo < hi && raw.byte(lo) == 0x20u8 {
+        lo += 1u64
+    }
+    while hi > lo && raw.byte(hi - 1u64) == 0x20u8 {
+        hi -= 1u64
+    }
+    if lo >= hi {
+        return .None
+    }
+    let trimmed: str = raw[lo..hi].clone()
+    let decoded: str = if trimmed.starts_with("file://") {
+        let tlen: u64 = trimmed.len()
+        if tlen < 7u64 {
+            return .None
+        }
+        let slash: u64 = std.text.find_byte_in(trimmed, 7u64, tlen, '/')
+        if slash >= tlen {
+            return .None
+        }
+        let host: str = trimmed[7u64..slash].clone()
+        let host_ok: bool = host.is_empty()
+            || std.text.eq_ignore_ascii_case(host, "localhost")
+            || (local_host.len() > 0u64 && std.text.eq_ignore_ascii_case(host, local_host))
+        if !host_ok {
+            return .None
+        }
+        let path_part: str = trimmed[slash..tlen].clone()
+        let n: u64 = path_part.len()
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+        let i: u64 = 0u64
+        while i < n {
+            let b: u8 = path_part.byte(i)
+            if b == '%' {
+                if i + 2u64 >= n {
+                    return .None
+                }
+                let h: i32 = hex_val(path_part.byte(i + 1u64))
+                let l: i32 = hex_val(path_part.byte(i + 2u64))
+                if h < 0i32 || l < 0i32 {
+                    return .None
+                }
+                let dec: u8 = ((h * 16i32) + l).to_u8()
+                if dec < 0x20u8 || dec == 0x7Fu8 {
+                    return .None
+                }
+                out.push_byte(dec)
+                i += 3u64
+            } else {
+                out.push_byte(b)
+                i += 1u64
+            }
+        }
+        let utf8_res: Option<str> = try {
+            .Some(std.bytes.to_str(out.view_of())?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        let .Some(s) = utf8_res else { return .None }
+        s
+    } else {
+        trimmed
+    }
+    let norm: str = normalize_reveal_path(decoded, is_windows)
+    if norm.is_empty() {
+        .None
+    } else {
+        .Some(norm)
+    }
+}
+
+/// Returns a compact display name for a working directory (e.g. `~/code/app` -> `app`, `~` -> `~`).
+pub fn short_cwd(path: str, home: str) -> str {
+    if path.is_empty() {
+        return ""
+    }
+    let end: u64 = path.len()
+    while end > 1u64 && (path.byte(end - 1u64) == '/' || path.byte(end - 1u64) == '\\') {
+        end -= 1u64
+    }
+    let clean: str = path[0u64..end]
+    if home.len() > 0u64 {
+        let hend: u64 = home.len()
+        while hend > 1u64 && (home.byte(hend - 1u64) == '/' || home.byte(hend - 1u64) == '\\') {
+            hend -= 1u64
+        }
+        if clean == home[0u64..hend] {
+            return "~"
+        }
+    }
+    let i: u64 = clean.len()
+    while i > 0u64 {
+        let b: u8 = clean.byte(i - 1u64)
+        if b == '/' || b == '\\' {
+            if i == clean.len() {
+                return "/"
+            }
+            return clean[i..clean.len()].clone()
+        }
+        i -= 1u64
+    }
+    clean.clone()
+}
+
+/// Classifies a shell executable path into a known `ShellKind`.
+pub fn detect_shell_kind(shell: str) -> Option<ShellKind> {
+    let base: str = shell_basename(shell)
+    if std.text.eq_ignore_ascii_case(base, "zsh") {
+        .Some(.Zsh)
+    } else if std.text.eq_ignore_ascii_case(base, "bash") || std.text.eq_ignore_ascii_case(base, "bash.exe") {
+        .Some(.Bash)
+    } else if std.text.eq_ignore_ascii_case(base, "fish") {
+        .Some(.Fish)
+    } else if std.text.eq_ignore_ascii_case(base, "pwsh") || std.text.eq_ignore_ascii_case(base, "powershell")
+        || std.text.eq_ignore_ascii_case(base, "pwsh.exe") || std.text.eq_ignore_ascii_case(base, "powershell.exe")
+    {
+        .Some(.PowerShell)
+    } else if std.text.eq_ignore_ascii_case(base, "cmd") || std.text.eq_ignore_ascii_case(base, "cmd.exe") {
+        .Some(.Cmd)
+    } else {
+        .None
+    }
+}
+
+priv fn bytes_eq_str(bytes: std.bytes.Bytes, s: str) -> bool {
+    let n: u64 = s.len()
+    if bytes.len() != n {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if bytes.byte(i) != s.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Atomically writes `content` to `path` only if the existing file differs.
+pub fn write_str_file(path: str, content: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let same: bool = try {
+        let existing: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(path, content.len() + 1u64)?
+        bytes_eq_str(existing, content)
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if same {
+        return true
+    }
+    let pid: u64 = std.sys.Process.pid().to_u64()
+    let tmp_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len() + 26u64)
+    tmp_buf.push_str(path)
+    tmp_buf.push_str(".tmp.")
+    tmp_buf.push_u64(pid)
+    let tmp: str = tmp_buf.into_str_lossy()
+    let wrote: bool = try {
+        std.sys.write_text(tmp, content)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote {
+        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { _ => false }
+        return false
+    }
+    let renamed: bool = try {
+        std.sys.Fs.rename(tmp, path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !renamed {
+        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { _ => false }
+        return false
+    }
+    true
+}
+
+/// Returns the PowerShell script that emits OSC 133 command marks and OSC 9;9 folder updates.
+/// Used instead of the upstream script, which errors on Windows PowerShell 5.1 and misreports exit
+/// codes. Wraps `PSConsoleHostReadLine` rather than the Enter key: hooking the key makes PSReadLine
+/// initialize before the first prompt, which costs about 150 ms.
+priv fn powershell_integration_script() -> str {
+    r##"# Blood terminal shell integration (PowerShell)
+if ($null -ne $ExecutionContext.SessionState.PSVariable.Get('__BLOOD_TERM_INTEGRATION')) { return }
+$script:__BLOOD_TERM_INTEGRATION = $true
+$script:__blood_term_cmd_ran = $false
+$script:__blood_term_esc = [char]27
+$script:__blood_term_bel = [char]7
+$script:__blood_term_last_err = if ($global:Error.Count -gt 0) { $global:Error[0] } else { $null }
+
+$btOrigPrompt = $ExecutionContext.InvokeCommand.GetCommand('prompt', 'Function')
+$script:__blood_term_orig_prompt = if ($null -ne $btOrigPrompt) { $btOrigPrompt.ScriptBlock } else { $null }
+
+$btReadLine = $ExecutionContext.InvokeCommand.GetCommand('PSConsoleHostReadLine', 'Function')
+if ($null -ne $btReadLine) {
+    $script:__blood_term_orig_readline = $btReadLine.ScriptBlock
+    function global:PSConsoleHostReadLine {
+        $btLine = & $script:__blood_term_orig_readline
+        if (-not [string]::IsNullOrWhiteSpace($btLine)) {
+            $script:__blood_term_cmd_ran = $true
+            $Host.UI.Write("$($script:__blood_term_esc)]133;C$($script:__blood_term_bel)")
+        }
+        $btLine
+    }
+}
+
+function global:prompt {
+    $btOk = $?
+    $btCode = $ExecutionContext.SessionState.PSVariable.GetValue('LASTEXITCODE', $null)
+    $btErr = if ($global:Error.Count -gt 0) { $global:Error[0] } else { $null }
+    $btNewErr = ($null -ne $btErr) -and (-not [object]::ReferenceEquals($btErr, $script:__blood_term_last_err))
+    $script:__blood_term_last_err = $btErr
+    $btExit = if ($btOk) { 0 } elseif (-not $btNewErr -and $null -ne $btCode -and $btCode -ne 0) { $btCode } else { 1 }
+    $esc = $script:__blood_term_esc
+    $bel = $script:__blood_term_bel
+    $pre = ""
+    if ($script:__blood_term_cmd_ran) {
+        $pre += "${esc}]133;D;${btExit}${bel}"
+        $script:__blood_term_cmd_ran = $false
+    }
+    if ($PWD.Provider.Name -eq "FileSystem") {
+        $pre += "${esc}]9;9;$($PWD.ProviderPath)${bel}"
+    }
+    $pre += "${esc}]133;A${bel}"
+    $Host.UI.Write($pre)
+    $body = if ($null -ne $script:__blood_term_orig_prompt) {
+        if ($null -ne $btCode) { $global:LASTEXITCODE = $btCode }
+        & $script:__blood_term_orig_prompt
+    } else {
+        "PS $($PWD.ProviderPath)> "
+    }
+    $bodyText = if ($null -eq $body) { "" } else { -join $body }
+    "${bodyText}${esc}]133;B${bel}"
+}
+"##
+}
+
+/// Returns the `-Command` snippet that evaluates the staged PowerShell script from
+/// `BLOODTERM_PS_HOOK` in memory so integration works under `Restricted` policy without relaxing
+/// execution policy for later scripts or embedding user paths in command-line syntax.
+priv fn powershell_init_command() -> str {
+    r##"& { $p = $env:BLOODTERM_PS_HOOK; [Environment]::SetEnvironmentVariable('BLOODTERM_PS_HOOK', $null); if ($p -and [IO.File]::Exists($p)) { try { & ([scriptblock]::Create([IO.File]::ReadAllText($p, [Text.Encoding]::UTF8))) } catch {} } }"##
+}
+
+/// Resolves the staging root for shell-integration scripts on the requested platform.
+pub fn shell_integration_root_for(is_windows: bool, is_macos: bool) -> Option<str> needs { std.sys.Env } {
+    if is_windows {
+        if std.sys.Env.var_non_empty("LOCALAPPDATA") is .Some(local_app_data) {
+            return .Some(join_rel(local_app_data, "bloodterm\\shell-integration", '\\'))
+        }
+        return .None
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && home.len() > 0u64 {
+        if is_macos {
+            return .Some(std.text.concat(home, "/Library/Caches/bloodterm/shell-integration"))
+        }
+        return .Some(std.text.concat(home, "/.cache/bloodterm/shell-integration"))
+    }
+    .None
+}
+
+priv fn shell_integration_root() -> Option<str> needs { std.sys.Env } {
+    shell_integration_root_for(std.os.target() is .Windows, std.os.target_os() == 1u8)
+}
+
+/// Writes the PowerShell integration script under `root\powershell\integration.ps1` and returns its path.
+pub fn stage_powershell_hook(root: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let pdir: str = join_rel(root, "powershell", '\\')
+    let made: bool = try { std.sys.Fs.make_dir_all(pdir)?; true } catch { _ => false }
+    if !made {
+        return .None
+    }
+    let hook_path: str = join_rel(pdir, "integration.ps1", '\\')
+    if write_str_file(hook_path, powershell_integration_script()) {
+        .Some(hook_path)
+    } else {
+        .None
+    }
+}
+
+/// Applies interactive shell-integration or login switches to `shell_cmd` without touching `--cmd` invocations.
+pub fn apply_shell_integration_args(
+    mut shell_cmd: std.sys.Command,
+    shell: str,
+    command: str,
+    is_win: bool,
+    login_shell: bool,
+    hook: ShellHook,
+) {
+    if !command.is_empty() {
+        return
+    }
+    if is_win {
+        if hook is .PowerShellHook {
+            shell_cmd.args = ["-NoLogo", "-NoExit", "-Command", powershell_init_command()]
+        }
+        return
+    }
+    let kind: Option<ShellKind> = detect_shell_kind(shell)
+    if hook is .BashRc(rc_path) {
+        shell_cmd.args = ["--rcfile", rc_path.clone(), "-i"]
+    } else if login_shell && ((kind is .Some(.Zsh)) || (kind is .Some(.Bash)) || (kind is .Some(.Fish))) {
+        shell_cmd.args = ["-l", "-i"]
+    }
+}

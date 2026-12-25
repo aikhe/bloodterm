@@ -1,0 +1,448 @@
+/// Focused tests for `session_bridge.blood`: saved window layout codec, restore reconciliation,
+/// snapshot `PaneAction` filtering, and end-to-end snapshot side-effect suppression (`namespace bloodterm`).
+namespace bloodterm
+
+priv fn sbt_info(id: u64, folder: str, title: str, state: session.SpSessionState, attached: bool) -> session.SpSessionInfo {
+    session.SpSessionInfo {
+        id,
+        folder: folder.clone(),
+        title: title.clone(),
+        size: session.SpTermSize { rows: 24u16, cols: 80u16 },
+        state,
+        attached,
+    }
+}
+
+priv fn sbt_leaf_tab(sid: u64, title: str, folder: str, tab_title: Option<str>) -> ScLayoutTab {
+    let nodes: Vec<ScLayoutNode> = [.Leaf { session_id: sid, title: title.clone(), folder: folder.clone() }]
+    ScLayoutTab {
+        title: tab_title.clone(),
+        focused_session_id: sid,
+        zoomed_session_id: .None,
+        root: 0u64,
+        nodes,
+    }
+}
+
+priv fn sbt_split_tab(
+    dir: SplitDir,
+    ratio: f32,
+    sid1: u64,
+    sid2: u64,
+    focused: u64,
+    zoomed: Option<u64>,
+) -> ScLayoutTab {
+    let nodes: Vec<ScLayoutNode> = [
+        .Split { dir, ratio, first: 1u64, second: 2u64 },
+        .Leaf { session_id: sid1, title: "left", folder: "C:\\a" },
+        .Leaf { session_id: sid2, title: "right", folder: "C:\\b" },
+    ]
+    ScLayoutTab {
+        title: .Some("work"),
+        focused_session_id: focused,
+        zoomed_session_id: zoomed,
+        root: 0u64,
+        nodes,
+    }
+}
+
+priv fn sbt_count_tab_leaves(tab: ScLayoutTab) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < tab.nodes.len() {
+        if tab.nodes[i] is .Leaf { .. } {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+priv fn sbt_pane_all_text(pane: ui.terminal.PaneState) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sb: u64 = pane.term.scrollback_len()
+    let i: u64 = 0u64
+    while i < sb {
+        out.push_str(pane.term.scrollback_row_text(i))
+        out.push_byte('\n')
+        i += 1u64
+    }
+    let r: u64 = 0u64
+    while r < pane.term.rows() {
+        out.push_str(pane.term.row_text(r))
+        out.push_byte('\n')
+        r += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn sbt_unique_pipe(tag: str) -> str needs { std.sys.Process } {
+    let pid: u64 = std.sys.Process.pid().to_u64()
+    let seq: u64 = std.sync.next_unique_id()
+    let t: u64 = std.perf.now_ns() & 0xFFFF_FFFFu64
+    "\\\\.\\pipe\\bt-sb-test-${tag}-${pid}-${seq}-${t}"
+}
+
+priv fn sbt_accept_within(mut s: pipe.Server, timeout_ms: u64) -> pipe.Conn needs { pipe.Sys } fails { pipe.Error } {
+    let deadline: u64 = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    let w: pipe.WaitSet = pipe.WaitSet.new()
+    loop {
+        if s.try_accept()? is .Some(conn) {
+            break move conn
+        }
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline {
+            fail .Closed
+        }
+        w.clear()
+        w.add_server(s)
+        let _ = w.wait(std.time.nanos(deadline - now))?
+    }
+}
+
+priv fn sbt_wait_events(
+    h: view session.ScHandle,
+    max_cap: u64,
+    deadline_ns: u64,
+) -> Vec<session.ScEvent> needs { pipe.Sys, std.sys.Clock } {
+    loop {
+        let evs: Vec<session.ScEvent> = session.sc_drain_events(h, max_cap)
+        if evs.len() > 0u64 {
+            return evs
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            return Vec.new<session.ScEvent>()
+        }
+        std.sys.Clock.sleep(std.time.millis(2i64))
+    }
+}
+
+test "sc layout encode and decode round trip multi-window nested splits and metadata" {
+    let nested_nodes: Vec<ScLayoutNode> = [
+        .Split { dir: .Horizontal, ratio: 0.35, first: 1u64, second: 2u64 },
+        .Leaf { session_id: 10u64, title: "editor", folder: "C:\\code" },
+        .Split { dir: .Vertical, ratio: 0.72, first: 3u64, second: 4u64 },
+        .Leaf { session_id: 11u64, title: "tests", folder: "C:\\code\\tests" },
+        .Leaf { session_id: 12u64, title: "logs", folder: "C:\\logs" },
+    ]
+    let tab1: ScLayoutTab = ScLayoutTab {
+        title: .Some("main"),
+        focused_session_id: 11u64,
+        zoomed_session_id: .Some(11u64),
+        root: 0u64,
+        nodes: nested_nodes,
+    }
+    let tab2: ScLayoutTab = sbt_leaf_tab(13u64, "shell", "C:\\home", .None)
+    let win1: ScLayoutWindow = ScLayoutWindow { active_tab: 1u64, tabs: [tab1, tab2] }
+    let win2: ScLayoutWindow = ScLayoutWindow { active_tab: 0u64, tabs: [sbt_leaf_tab(20u64, "second", "D:\\tmp", .Some("win2"))] }
+    let orig: ScLayout = ScLayout { active_window: 1u64, windows: [win1, win2] }
+
+    let .Ok(encoded) = sc_encode_layout(orig) else { assert false; return }
+    let .Ok(decoded) = sc_decode_layout(encoded.view_of()) else { assert false; return }
+    assert decoded == orig
+}
+
+test "sc_decode_layout rejects empty, unknown version, damaged, trailing, NaN ratio, and duplicate sessions" {
+    let empty: [u8; 0] = []
+    assert sc_decode_layout(empty[0u64..0u64]) == .Err(.Empty)
+    assert sc_decode_layout(b"NOPE\x01\x00") == .Err(.BadMagic)
+
+    let lay: ScLayout = ScLayout {
+        active_window: 0u64,
+        windows: [ScLayoutWindow { active_tab: 0u64, tabs: [sbt_leaf_tab(1u64, "t", "C:\\", .None)] }],
+    }
+    let .Ok(valid) = sc_encode_layout(lay) else { assert false; return }
+
+    let v2: Vec<u8> = Vec.with_capacity<u8>(valid.len())
+    for b in valid.view_of() { v2.push(b) }
+    v2[4u64] = 2u8
+    v2[5u64] = 0u8
+    assert sc_decode_layout(v2.view_of()) == .Err(.UnsupportedVersion { version: 2u16 })
+
+    let cut: u64 = 1u64
+    while cut < valid.len() {
+        assert sc_decode_layout(valid.view_of()[0u64..cut]) is .Err(_)
+        cut += 1u64
+    }
+
+    let trailing: Vec<u8> = Vec.with_capacity<u8>(valid.len() + 1u64)
+    for b in valid.view_of() { trailing.push(b) }
+    trailing.push(0x99u8)
+    assert sc_decode_layout(trailing.view_of()) == .Err(.TrailingBytes)
+
+    let split_lay: ScLayout = ScLayout {
+        active_window: 0u64,
+        windows: [ScLayoutWindow { active_tab: 0u64, tabs: [sbt_split_tab(.Horizontal, 0.5, 1u64, 2u64, 1u64, .None)] }],
+    }
+    let .Ok(split_enc) = sc_encode_layout(split_lay) else { assert false; return }
+    let nan_buf: Vec<u8> = Vec.with_capacity<u8>(split_enc.len())
+    for b in split_enc.view_of() { nan_buf.push(b) }
+    let patched: bool = false
+    let k: u64 = 0u64
+    while k + 3u64 < nan_buf.len() {
+        if nan_buf[k] == 0x00u8 && nan_buf[k + 1u64] == 0x00u8 && nan_buf[k + 2u64] == 0x00u8 && nan_buf[k + 3u64] == 0x3Fu8 {
+            nan_buf[k + 2u64] = 0xC0u8
+            nan_buf[k + 3u64] = 0x7Fu8
+            patched = true
+            break
+        }
+        k += 1u64
+    }
+    assert patched
+    assert sc_decode_layout(nan_buf.view_of()) == .Err(.InvalidRatio)
+
+    let dup_lay: ScLayout = ScLayout {
+        active_window: 0u64,
+        windows: [ScLayoutWindow {
+            active_tab: 0u64,
+            tabs: [sbt_leaf_tab(5u64, "a", "", .None), sbt_leaf_tab(5u64, "b", "", .None)],
+        }],
+    }
+    let .Ok(dup_enc) = sc_encode_layout(dup_lay) else { assert false; return }
+    assert sc_decode_layout(dup_enc.view_of()) == .Err(.DuplicateSession { session_id: 5u64 })
+}
+
+test "sc_plan_restore reconciles missing, extra, exited, attached-elsewhere, and damaged layouts" {
+    let saved: ScLayout = ScLayout {
+        active_window: 0u64,
+        windows: [
+            ScLayoutWindow {
+                active_tab: 0u64,
+                tabs: [
+                    sbt_split_tab(.Horizontal, 0.4, 1u64, 2u64, 2u64, .None),
+                    sbt_leaf_tab(3u64, "dead", "C:\\dead", .None),
+                    sbt_leaf_tab(4u64, "done", "C:\\done", .Some("exited")),
+                ],
+            },
+            ScLayoutWindow {
+                active_tab: 0u64,
+                tabs: [sbt_leaf_tab(5u64, "other-proc", "C:\\other", .None)],
+            },
+        ],
+    }
+    let .Ok(bytes) = sc_encode_layout(saved) else { assert false; return }
+
+    let sessions: Vec<session.SpSessionInfo> = [
+        sbt_info(1u64, "C:\\live1", "pwsh1", .Running, false),
+        sbt_info(4u64, "C:\\live4", "", .Exited(7i32), false),
+        sbt_info(5u64, "C:\\other", "other", .Running, true),
+        sbt_info(6u64, "C:\\extra", "extra", .Running, false),
+    ]
+    let plan: ScRestorePlan = sc_plan_restore(bytes.view_of(), sessions.view_of())
+    assert !plan.layout_ignored
+    assert plan.restore_windows.len() == 1u64
+    assert plan.restore_windows[0u64].tabs.len() == 3u64
+    assert sbt_count_tab_leaves(plan.restore_windows[0u64].tabs[0u64]) == 1u64
+    assert plan.restore_windows[0u64].tabs[0u64].focused_session_id == 1u64
+    assert plan.restore_windows[0u64].tabs[1u64].focused_session_id == 4u64
+    assert plan.restore_windows[0u64].tabs[1u64].title == .Some("exited")
+    assert plan.restore_windows[0u64].tabs[2u64].focused_session_id == 6u64
+    assert plan.preserved_windows.len() == 1u64
+    assert plan.preserved_windows[0u64].tabs[0u64].focused_session_id == 5u64
+
+    let own_w: ScLayoutWindow = ScLayoutWindow { active_tab: 0u64, tabs: [sbt_leaf_tab(9u64, "mine", "", .None)] }
+    let merged: ScLayout = sc_merge_layout_for_save([own_w], 0u64, plan.preserved_windows.view_of())
+    assert merged.windows.len() == 2u64
+    assert merged.windows[0u64].tabs[0u64].focused_session_id == 9u64
+    assert merged.windows[1u64].tabs[0u64].focused_session_id == 5u64
+
+    let bad_plan: ScRestorePlan = sc_plan_restore(b"BTLY\xFF\x00corrupt", sessions.view_of())
+    assert bad_plan.layout_ignored
+    assert bad_plan.restore_windows.len() == 1u64
+    assert bad_plan.restore_windows[0u64].tabs.len() == 3u64
+    assert bad_plan.restore_windows[0u64].tabs[0u64].focused_session_id == 1u64
+    assert bad_plan.restore_windows[0u64].tabs[1u64].focused_session_id == 4u64
+    assert bad_plan.restore_windows[0u64].tabs[2u64].focused_session_id == 6u64
+}
+
+test "sc_filter_snapshot_actions drops all side effects and keeps title and cwd" {
+    let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    let reply: std.bytes.Bytes = std.bytes.Bytes.new()
+    reply.push_str("\x1b[1;1R")
+    actions.push(.SendBytes(move reply))
+    actions.push(.Bell)
+    actions.push(.CopyText("secret"))
+    actions.push(.OpenLink(.Url("https://example.com")))
+    actions.push(.RequestPaste)
+    actions.push(.ResizePty { size: vt.GridSize.new(24u64, 80u64), pixels: .None })
+    actions.push(.TitleChanged("my-title"))
+    actions.push(.CwdChanged("C:\\work"))
+    actions.push(.OscExt(.KittyNotification {
+        notification: dmt_notif(true, "n1", "title", false, "App", "Hello"),
+        term: .Bel,
+    }))
+
+    sc_filter_snapshot_actions(mut actions)
+    assert actions.len() == 2u64
+    assert actions[0u64] is .TitleChanged(_)
+    assert actions[1u64] is .CwdChanged(_)
+}
+
+test "sc e2e side effects suppressed during Snapshot and fire normally on first Output" {
+    if std.os.target_os() != 2u8 { return }
+    provide {
+        pipe.Sys,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        DmHostPostSys,
+        BtSessionWake,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let pipe_name: str = sbt_unique_pipe("sc-snap-suppress")
+        let server: pipe.Server = pipe.Server.listen(pipe_name)?
+        defer pipe.Server.close(move server)
+        let wake_ev: pipe.WakeEvent = pipe.WakeEvent.new()?
+        defer pipe.WakeEvent.close(move wake_ev)
+        let wake_h: u64 = wake_ev.raw_handle()
+        let sc_shared: std.sync.Shared<std.sync.Mutex<Vec<session.ScShared>>> = session.sc_new_shared()
+        defer session.sc_release_shared(move sc_shared)
+        let sc_cfg: session.ScConfig = session.ScConfig { pipe_name: pipe_name.clone(), exe_path: "" }
+        let parent_tid: u64 = std.perf.thread_id()
+
+        let pane: ui.terminal.PaneState = ui.terminal.PaneState.with_scrollback(24u64, 80u64, .Dark, 1000u64, .Other)
+        let snap_side_effects: u64 = 0u64
+        let snap_saw_title: bool = false
+        let snap_saw_cwd: bool = false
+        let out_saw_reply: bool = false
+        let out_saw_bell: bool = false
+        let out_saw_copy: bool = false
+        let out_saw_notif: bool = false
+        let accepted_ok: bool = false
+
+        scope {
+            let client_task = fork {
+                session.sc_worker_main(parent_tid, sc_cfg, wake_h, sc_shared.share())
+            }
+            let srv_opt: Option<pipe.Conn> = try { .Some(sbt_accept_within(mut server, 3000u64)?) } catch { _ => .None }
+            if move srv_opt is .Some(srv_conn) {
+                accepted_ok = true
+                let dec: session.SpDecoder = session.sp_decoder_new()
+                let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+                let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+                let ws: pipe.WaitSet = pipe.WaitSet.new()
+
+                let got_hello: bool = false
+                let hs_dl: u64 = std.sys.Clock.now().saturating_add(3_000_000_000u64)
+                while !got_hello && std.sys.Clock.now() < hs_dl {
+                    rx.clear()
+                    if (try { srv_conn.read(mut rx)? } catch { _ => .Empty }) is .Data(_) {
+                        session.sp_decoder_push(mut dec, rx.view_of())
+                        if session.sp_decoder_next_client(mut dec) is .Ok(.Some(.Hello { .. })) {
+                            got_hello = true
+                        }
+                    } else {
+                        ws.clear(); ws.add_conn(srv_conn)
+                        let _ = try { let _ = ws.wait(std.time.millis(20i64))?; true } catch { _ => false }
+                    }
+                }
+                assert got_hello
+                tx.clear()
+                assert session.sp_encode_host(.Welcome { version: session.SP_PROTOCOL_VERSION, layout: Vec.new<u8>() }, mut tx) is .Ok(_)
+                let _ = try { let _ = srv_conn.write(tx.view_of())?; srv_conn.flush()?; true } catch { _ => false }
+
+                let list_req: u64 = 0u64
+                while list_req == 0u64 && std.sys.Clock.now() < hs_dl {
+                    if session.sp_decoder_next_client(mut dec) is .Ok(.Some(.List { request_id })) {
+                        list_req = request_id
+                        break
+                    }
+                    rx.clear()
+                    if (try { srv_conn.read(mut rx)? } catch { _ => .Empty }) is .Data(_) {
+                        session.sp_decoder_push(mut dec, rx.view_of())
+                    } else {
+                        ws.clear(); ws.add_conn(srv_conn)
+                        let _ = try { let _ = ws.wait(std.time.millis(20i64))?; true } catch { _ => false }
+                    }
+                }
+                assert list_req != 0u64
+                tx.clear()
+                assert session.sp_encode_host(.Sessions {
+                    request_id: list_req,
+                    sessions: [sbt_info(42u64, "C:\\snapdir", "snaptitle", .Running, false)],
+                }, mut tx) is .Ok(_)
+                let _ = try { let _ = srv_conn.write(tx.view_of())?; srv_conn.flush()?; true } catch { _ => false }
+
+                let handle: session.ScHandle = session.ScHandle { shared: sc_shared.share(), wake_handle: wake_h }
+                let evs0: Vec<session.ScEvent> = sbt_wait_events(handle, session.SC_MAX_QUEUED_OUTPUT_BYTES, hs_dl)
+                assert evs0.len() > 0u64
+                session.sc_push_cmd(handle, .Attach { request_id: session.sc_alloc_req_id(), session_id: 42u64 })
+
+                let got_att: bool = false
+                while !got_att && std.sys.Clock.now() < hs_dl {
+                    if session.sp_decoder_next_client(mut dec) is .Ok(.Some(.Attach { session_id: 42u64, .. })) {
+                        got_att = true
+                        break
+                    }
+                    rx.clear()
+                    if (try { srv_conn.read(mut rx)? } catch { _ => .Empty }) is .Data(_) {
+                        session.sp_decoder_push(mut dec, rx.view_of())
+                    } else {
+                        ws.clear(); ws.add_conn(srv_conn)
+                        let _ = try { let _ = ws.wait(std.time.millis(20i64))?; true } catch { _ => false }
+                    }
+                }
+                assert got_att
+
+                let snap_payload: std.bytes.Bytes = std.bytes.Bytes.new()
+                snap_payload.push_str("\x1b]2;SnapTitle\x07\x1b]9;9;C:\\SnapCwd\x07\x1b[6n\x07\x1b]52;c;c25hcA==\x07\x1b]1337;Copy=:c25hcA==\x07\x1b]99;i=s1:d=1:p=title;SnapNotif\x07SNAP_OK")
+                let out_payload: std.bytes.Bytes = std.bytes.Bytes.new()
+                out_payload.push_str("\x1b[6n\x07\x1b]52;c;bGl2ZQ==\x07\x1b]1337;Copy=:bGl2ZQ==\x07\x1b]99;i=o1:d=1:p=title;LiveNotif\x07LIVE_OK")
+
+                tx.clear()
+                assert session.sp_encode_host(.Snapshot { session_id: 42u64, more: false, data: snap_payload.into_vec() }, mut tx) is .Ok(_)
+                assert session.sp_encode_host(.Output { session_id: 42u64, data: out_payload.into_vec() }, mut tx) is .Ok(_)
+                let _ = try { let _ = srv_conn.write(tx.view_of())?; srv_conn.flush()?; true } catch { _ => false }
+
+                let saw_snap: bool = false
+                let saw_out: bool = false
+                let drain_dl: u64 = std.sys.Clock.now().saturating_add(3_000_000_000u64)
+                while (!saw_snap || !saw_out) && std.sys.Clock.now() < drain_dl {
+                    let evs_d: Vec<session.ScEvent> = sbt_wait_events(handle, session.SC_MAX_QUEUED_OUTPUT_BYTES, drain_dl)
+                    for ev in move evs_d {
+                        match move ev {
+                            .Snapshot { session_id: 42u64, data, .. } => {
+                                saw_snap = true
+                                let acts: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+                                pane.feed_deferred(data.view_of(), std.sys.Clock.now(), mut acts)
+                                sc_filter_snapshot_actions(mut acts)
+                                for a in acts {
+                                    match a {
+                                        .TitleChanged(t) => if t == "SnapTitle" { snap_saw_title = true },
+                                        .CwdChanged(c) => if c == "C:\\SnapCwd" { snap_saw_cwd = true },
+                                        _ => { snap_side_effects += 1u64 },
+                                    }
+                                }
+                            },
+                            .Output { session_id: 42u64, data } => {
+                                saw_out = true
+                                let acts: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+                                pane.feed_deferred(data.view_of(), std.sys.Clock.now(), mut acts)
+                                for a in acts {
+                                    match a {
+                                        .SendBytes(_) => { out_saw_reply = true },
+                                        .Bell => { out_saw_bell = true },
+                                        .CopyText(_) => { out_saw_copy = true },
+                                        .OscExt(_) => { out_saw_notif = true },
+                                        _ => {},
+                                    }
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+                session.sc_release_handle(move handle)
+                pipe.Conn.close(move srv_conn)
+            }
+            session.sc_signal_shutdown(sc_shared, wake_h)
+            std.tasks.Task.join_ok(move client_task)
+        }
+
+        assert accepted_ok
+        assert snap_side_effects == 0u64
+        assert snap_saw_title && snap_saw_cwd
+        assert out_saw_reply && out_saw_bell && out_saw_copy && out_saw_notif
+        let txt: str = sbt_pane_all_text(pane)
+        assert txt.contains("SNAP_OK") && txt.contains("LIVE_OK")
+    }
+}

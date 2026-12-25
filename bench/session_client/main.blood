@@ -1,14 +1,14 @@
-/// Standalone test & measurement client (`bloodterm.sh_client_main`, separate `.Leaf` batch —
+/// Standalone test & measurement client (`session_client.main`, separate workspace member —
 /// never shipped in `bloodterm.main`). Exercises `pipe.spawn_detached`, the acceptance check,
 /// round-trip typing delay, output throughput, idle CPU/memory sessions, and stalled-client flood.
 namespace session_client
 
 priv struct ScClient {
     conn: pipe.Conn,
-    dec: bloodterm.SpDecoder,
+    dec: session.SpDecoder,
     rx_buf: std.bytes.Bytes,
     tx_buf: std.bytes.Bytes,
-    queued: Vec<bloodterm.SpHostMsg>,
+    queued: Vec<session.SpHostMsg>,
     closed: bool,
 }
 
@@ -24,7 +24,7 @@ priv fn sc_close(move c: ScClient) needs { pipe.Sys } {
     pipe.Conn.close(move conn)
 }
 
-priv fn sc_take_queued(mut c: ScClient, idx: u64) -> bloodterm.SpHostMsg {
+priv fn sc_take_queued(mut c: ScClient, idx: u64) -> session.SpHostMsg {
     let .Some(msg) = c.queued.try_remove(idx) else {
         return .Exited { session_id: 0u64, exit_code: 0i32 }
     }
@@ -61,19 +61,19 @@ priv fn sc_send_raw(mut c: ScClient, bytes: [u8], timeout_ms: u64) -> bool needs
     }
 }
 
-priv fn sc_send(mut c: ScClient, msg: bloodterm.SpClientMsg, timeout_ms: u64) -> bool needs { pipe.Sys } {
+priv fn sc_send(mut c: ScClient, msg: session.SpClientMsg, timeout_ms: u64) -> bool needs { pipe.Sys } {
     c.tx_buf.clear()
-    if bloodterm.sp_encode_client(msg, mut c.tx_buf) is .Err(_) { return false }
+    if session.sp_encode_client(msg, mut c.tx_buf) is .Err(_) { return false }
     let copy: std.bytes.Bytes = std.bytes.Bytes.with_capacity(c.tx_buf.len())
     copy.push_bytes(c.tx_buf.view_of())
     sc_send_raw(mut c, copy.view_of(), timeout_ms)
 }
 
-priv fn sc_recv_pipe(mut c: ScClient, timeout_ms: u64) -> Option<bloodterm.SpHostMsg> needs { pipe.Sys } {
+priv fn sc_recv_pipe(mut c: ScClient, timeout_ms: u64) -> Option<session.SpHostMsg> needs { pipe.Sys } {
     let deadline: u64 = std.perf.now_ns() + timeout_ms * 1_000_000u64
     let w: pipe.WaitSet = pipe.WaitSet.new()
     loop {
-        match bloodterm.sp_decoder_next_host(mut c.dec) {
+        match session.sp_decoder_next_host(mut c.dec) {
             .Ok(.Some(msg)) => { return .Some(move msg) },
             .Ok(.None) => {},
             .Err(_) => { c.closed = true; return .None },
@@ -87,7 +87,7 @@ priv fn sc_recv_pipe(mut c: ScClient, timeout_ms: u64) -> Option<bloodterm.SpHos
         }
         match r {
             .Ok(.Data(_)) => {
-                bloodterm.sp_decoder_push(mut c.dec, c.rx_buf.view_of())
+                session.sp_decoder_push(mut c.dec, c.rx_buf.view_of())
                 continue
             },
             .Ok(.Closed) | .Err(_) => { c.closed = true; return .None },
@@ -110,18 +110,18 @@ priv fn sc_connect(pipe_name: str, timeout_ms: u64) -> Option<ScClient> needs { 
     let .Ok(conn) = move conn_res else { return .None }
     let c: ScClient = ScClient {
         conn: move conn,
-        dec: bloodterm.sp_decoder_new(),
+        dec: session.sp_decoder_new(),
         rx_buf: std.bytes.Bytes.with_capacity(65_536u64),
         tx_buf: std.bytes.Bytes.with_capacity(4096u64),
-        queued: Vec.new<bloodterm.SpHostMsg>(),
+        queued: Vec.new<session.SpHostMsg>(),
         closed: false,
     }
-    if !sc_send(mut c, .Hello { version: bloodterm.SP_PROTOCOL_VERSION }, timeout_ms) {
+    if !sc_send(mut c, .Hello { version: session.SP_PROTOCOL_VERSION }, timeout_ms) {
         sc_close(move c)
         return .None
     }
     match sc_recv_pipe(mut c, timeout_ms) {
-        .Some(.Welcome { version, .. }) if version == bloodterm.SP_PROTOCOL_VERSION => .Some(move c),
+        .Some(.Welcome { version, .. }) if version == session.SP_PROTOCOL_VERSION => .Some(move c),
         _ => { sc_close(move c); .None },
     }
 }
@@ -131,15 +131,15 @@ priv fn sc_spawn(
     request_id: u64,
     program: str,
     args: Vec<str>,
-    size: bloodterm.SpTermSize,
+    size: session.SpTermSize,
     timeout_ms: u64,
 ) -> Option<u64> needs { pipe.Sys } {
-    if !sc_send(mut c, .Spawn(bloodterm.SpSpawnReq {
+    if !sc_send(mut c, .Spawn(session.SpSpawnReq {
         request_id,
         program: program.clone(),
         args: args.clone(),
         folder: "",
-        env: Vec.new<bloodterm.SpEnvVar>(),
+        env: Vec.new<session.SpEnvVar>(),
         size,
     }), timeout_ms) { return .None }
     let deadline: u64 = std.perf.now_ns() + timeout_ms * 1_000_000u64
@@ -155,7 +155,7 @@ priv fn sc_spawn(
     }
 }
 
-priv fn sc_list(mut c: ScClient, request_id: u64, timeout_ms: u64) -> Option<Vec<bloodterm.SpSessionInfo>> needs { pipe.Sys } {
+priv fn sc_list(mut c: ScClient, request_id: u64, timeout_ms: u64) -> Option<Vec<session.SpSessionInfo>> needs { pipe.Sys } {
     if !sc_send(mut c, .List { request_id }, timeout_ms) { return .None }
     let deadline: u64 = std.perf.now_ns() + timeout_ms * 1_000_000u64
     loop {
@@ -302,7 +302,7 @@ priv fn sc_cmd_accept_client1(pipe_name: str, ready_file: str, count: u64) -> u8
         r"Write-Output ('SHELLPID=' + $PID); 1..",
         std.text.concat(std.text.show(count), r" | ForEach-Object { Write-Output ('ACC_' + $_.ToString('D4')); Start-Sleep -Milliseconds 20 }; exit 7"),
     )
-    let sz: bloodterm.SpTermSize = bloodterm.SpTermSize { rows: 24u16, cols: 80u16 }
+    let sz: session.SpTermSize = session.SpTermSize { rows: 24u16, cols: 80u16 }
     let .Some(sid) = sc_spawn(mut c, 1u64, "powershell.exe", ["-NoLogo", "-NoProfile", "-Command", ps_cmd], sz, 10000u64) else {
         sc_println("spawn failed")
         return 1u8
@@ -361,7 +361,7 @@ priv fn sc_cmd_accept_client2(pipe_name: str, sid: u64, expected_pid: str, count
     let dl: u64 = std.perf.now_ns() + 30_000_000_000u64
     while std.perf.now_ns() < dl {
         let rem_ms: u64 = (dl - std.perf.now_ns()) / 1_000_000u64 + 1u64
-        let msg_opt: Option<bloodterm.SpHostMsg> = if c.queued.len() > 0u64 {
+        let msg_opt: Option<session.SpHostMsg> = if c.queued.len() > 0u64 {
             .Some(sc_take_queued(mut c, 0u64))
         } else {
             sc_recv_pipe(mut c, if rem_ms > 2000u64 { 2000u64 } else { rem_ms })
@@ -418,13 +418,13 @@ priv fn sc_bench_rtt_direct(samples: u64, spacing_ms: u64) -> Vec<u64>
     needs { pty.PtySys, std.os.Libc, std.sys.Clock }
 {
     let rtts: Vec<u64> = Vec.with_capacity<u64>(samples)
-    let local_res: Result<ui.terminal.LocalSession, std.sys.IoError> = try {
-        .Ok(ui.terminal.LocalSession.spawn_with_env("cmd.exe", [], "", vt.GridSize.new(24u64, 80u64), [], .None)?)
+    let local_res: Result<session.PtyShell, std.sys.IoError> = try {
+        .Ok(session.PtyShell.spawn_with_env("cmd.exe", [], "", vt.GridSize.new(24u64, 80u64), [], .None)?)
     } catch {
         err => .Err(err),
     }
     let .Ok(local) = move local_res else { return rtts }
-    defer { let _ = ui.terminal.LocalSession.kill_and_close(move local) }
+    defer { let _ = session.PtyShell.kill_and_close(move local) }
 
     // Wait for initial cmd.exe prompt.
     let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
@@ -432,7 +432,7 @@ priv fn sc_bench_rtt_direct(samples: u64, spacing_ms: u64) -> Vec<u64>
     let acc: std.bytes.Bytes = std.bytes.Bytes.new()
     while std.perf.now_ns() < boot_dl {
         rx.clear()
-        let st: ui.terminal.PollRead = try { local.poll_read(mut rx)? } catch { _ => .Eof }
+        let st: session.PollRead = try { local.poll_read(mut rx)? } catch { _ => .Eof }
         if st is .Ready(_) {
             acc.push_bytes(rx.view_of())
             if std.text.from_utf8_lossy(acc.view_of()).contains(">") { break }
@@ -444,7 +444,7 @@ priv fn sc_bench_rtt_direct(samples: u64, spacing_ms: u64) -> Vec<u64>
     // Drain any stray boot bytes.
     loop {
         rx.clear()
-        let st: ui.terminal.PollRead = try { local.poll_read(mut rx)? } catch { _ => .Eof }
+        let st: session.PollRead = try { local.poll_read(mut rx)? } catch { _ => .Eof }
         if !(st is .Ready(_)) { break }
     }
 
@@ -461,7 +461,7 @@ priv fn sc_bench_rtt_direct(samples: u64, spacing_ms: u64) -> Vec<u64>
         let got_ns: u64 = 0u64
         while std.perf.now_ns() < dl {
             rx.clear()
-            let st: ui.terminal.PollRead = try { local.poll_read(mut rx)? } catch { _ => .Eof }
+            let st: session.PollRead = try { local.poll_read(mut rx)? } catch { _ => .Eof }
             if st is .Ready(n) && n > 0u64 {
                 let v: [u8] = rx.view_of()
                 let found: bool = false
@@ -488,7 +488,7 @@ priv fn sc_bench_rtt_direct(samples: u64, spacing_ms: u64) -> Vec<u64>
             std.sys.Clock.sleep(std.time.millis(20i64))
             loop {
                 rx.clear()
-                let st2: ui.terminal.PollRead = try { local.poll_read(mut rx)? } catch { _ => .Eof }
+                let st2: session.PollRead = try { local.poll_read(mut rx)? } catch { _ => .Eof }
                 if !(st2 is .Ready(_)) { break }
             }
         }
@@ -504,7 +504,7 @@ priv fn sc_bench_rtt_host(pipe_name: str, samples: u64, spacing_ms: u64) -> Vec<
     let rtts: Vec<u64> = Vec.with_capacity<u64>(samples)
     let .Some(c) = sc_connect(pipe_name, 5000u64) else { return rtts }
     defer sc_close(move c)
-    let sz: bloodterm.SpTermSize = bloodterm.SpTermSize { rows: 24u16, cols: 80u16 }
+    let sz: session.SpTermSize = session.SpTermSize { rows: 24u16, cols: 80u16 }
     let .Some(sid) = sc_spawn(mut c, 1u64, "cmd.exe", [], sz, 10000u64) else { return rtts }
     let term: vt.Terminal = vt.Terminal.with_config(vt.Config {
         size: vt.GridSize.new(24u64, 80u64),
@@ -596,8 +596,8 @@ priv fn sc_cmd_bench_throughput(pipe_name: str) -> u8
     let ps_cmd: str = r##"$line = ('A' * 98) + "`r`n"; $chunk = $line * 500; for ($i = 0; $i -lt 80; $i++) { [Console]::Write($chunk) }; exit 0"##
 
     // 1. Direct LocalSession
-    let local_res: Result<ui.terminal.LocalSession, std.sys.IoError> = try {
-        .Ok(ui.terminal.LocalSession.spawn_with_env(
+    let local_res: Result<session.PtyShell, std.sys.IoError> = try {
+        .Ok(session.PtyShell.spawn_with_env(
             "powershell.exe",
             ["-NoLogo", "-NoProfile", "-Command", ps_cmd.clone()],
             "",
@@ -616,7 +616,7 @@ priv fn sc_cmd_bench_throughput(pipe_name: str) -> u8
         let dl: u64 = std.perf.now_ns() + 30_000_000_000u64
         while std.perf.now_ns() < dl {
             rx.clear()
-            let st: ui.terminal.PollRead = try { local.poll_read(mut rx)? } catch { _ => .Eof }
+            let st: session.PollRead = try { local.poll_read(mut rx)? } catch { _ => .Eof }
             match st {
                 .Ready(n) => {
                     if first_ns == 0u64 { first_ns = std.perf.now_ns() }
@@ -629,14 +629,14 @@ priv fn sc_cmd_bench_throughput(pipe_name: str) -> u8
                 },
             }
         }
-        let _ = ui.terminal.LocalSession.close(move local)
+        let _ = session.PtyShell.close(move local)
     }
 
     // 2. Through session host
     let host_bytes: u64 = 0u64
     let host_ns: u64 = 0u64
     if sc_connect(pipe_name, 5000u64) is .Some(c) {
-        let sz: bloodterm.SpTermSize = bloodterm.SpTermSize { rows: 24u16, cols: 120u16 }
+        let sz: session.SpTermSize = session.SpTermSize { rows: 24u16, cols: 120u16 }
         if sc_spawn(mut c, 1u64, "powershell.exe", ["-NoLogo", "-NoProfile", "-Command", ps_cmd], sz, 10000u64) is .Some(sid) {
             let term: vt.Terminal = vt.Terminal.with_config(vt.Config {
                 size: vt.GridSize.new(24u64, 120u64),
@@ -676,7 +676,7 @@ priv fn sc_cmd_hold_sessions(pipe_name: str, count: u64, duration_ms: u64) -> u8
     let .Some(c) = sc_connect(pipe_name, 5000u64) else { sc_println("connect failed"); return 1u8 }
     defer sc_close(move c)
     let sids: Vec<u64> = Vec.new<u64>()
-    let sz: bloodterm.SpTermSize = bloodterm.SpTermSize { rows: 24u16, cols: 80u16 }
+    let sz: session.SpTermSize = session.SpTermSize { rows: 24u16, cols: 80u16 }
     let i: u64 = 0u64
     while i < count {
         if sc_spawn(mut c, i + 1u64, "cmd.exe", [], sz, 10000u64) is .Some(sid) {
@@ -703,7 +703,7 @@ priv fn sc_cmd_stall_flood(pipe_name: str, hold_ms: u64) -> u8
     let .Some(c) = sc_connect(pipe_name, 5000u64) else { sc_println("connect failed"); return 1u8 }
     defer sc_close(move c)
     let ps_cmd: str = r##"$line = ('Z' * 118) + "`r`n"; $chunk = $line * 500; for ($i = 0; $i -lt 300; $i++) { [Console]::Write($chunk) }; [Console]::WriteLine('STALL_FLOOD_DONE'); exit 0"##
-    let sz: bloodterm.SpTermSize = bloodterm.SpTermSize { rows: 24u16, cols: 120u16 }
+    let sz: session.SpTermSize = session.SpTermSize { rows: 24u16, cols: 120u16 }
     let .Some(sid) = sc_spawn(mut c, 1u64, "powershell.exe", ["-NoLogo", "-NoProfile", "-Command", ps_cmd], sz, 10000u64) else {
         sc_println("spawn failed")
         return 1u8

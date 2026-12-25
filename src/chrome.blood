@@ -283,7 +283,7 @@ priv fn ch_path_title(title: str) -> Option<str> {
     let at: u64 = if title.starts_with("Administrator: ") { 15u64 } else { 0u64 }
     let is_drive: bool = title.len() > at + 2u64 && title.byte(at + 1u64) == ':' && title.byte(at + 2u64) == '\\'
     if !is_drive && !title.starts_with("MINGW") && !title.starts_with("MSYS") { return .None }
-    let name = bt_short_cwd(title, "")
+    let name = session.short_cwd(title, "")
     .Some(if name.ends_with(".exe") { name[0u64..name.len() - 4u64].clone() } else { name })
 }
 
@@ -299,7 +299,7 @@ priv fn bt_tab_label(m: BtWinModel, tab: LyTab, idx: u64) -> str {
         if !title.is_empty() && title != dm_DEFAULT_TITLE && path_name is .None {
             return ch_truncate_utf8(title, CH_TAB_LABEL_CHARS)
         }
-        let cwd = ch_sanitize_title(bt_short_cwd(m.panes[pi].cwd, m.home))
+        let cwd = ch_sanitize_title(session.short_cwd(m.panes[pi].cwd, m.home))
         if !cwd.is_empty() { return ch_truncate_utf8(cwd, CH_TAB_LABEL_CHARS) }
         if path_name is .Some(name) { return ch_truncate_utf8(name, CH_TAB_LABEL_CHARS) }
     }
@@ -1148,7 +1148,7 @@ priv fn ch_hotkey_label(raw: str, platform: ui.terminal.HostPlatform) -> str {
 
 /// Names the shell without its folder and `.exe`.
 priv fn ch_shell_label(shell: str, platform: ui.terminal.HostPlatform) -> str {
-    let name = bt_short_cwd(shell.trim(), "")
+    let name = session.short_cwd(shell.trim(), "")
     let bare = if name.len() > 4u64 && name[name.len() - 4u64..name.len()].eq_ignore_ascii_case(".exe") { name[0u64..name.len() - 4u64].clone() } else { name }
     if !bare.is_empty() { return bare }
     if platform is ui.terminal.HostPlatform.MacOs { "Login shell" } else { "Default" }

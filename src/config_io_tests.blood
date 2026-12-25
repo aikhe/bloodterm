@@ -27,7 +27,7 @@ priv fn ciot_temp_dir(tag: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.
         rel.push_u64(pid)
         rel.push_byte('-')
         rel.push_u64(seq)
-        let dir: str = cio_join_rel(base, rel.into_str_lossy(), '/')
+        let dir: str = session.join_rel(base, rel.into_str_lossy(), '/')
         let created: bool = try {
             std.sys.Fs.create_dir_mode(dir, 448u32)?
             true
@@ -72,7 +72,7 @@ priv fn ciot_hop_name(i: u64) -> str {
 }
 
 priv fn ciot_hop_path(dir: str, i: u64) -> str {
-    cio_join_rel(dir, ciot_hop_name(i), '/')
+    session.join_rel(dir, ciot_hop_name(i), '/')
 }
 
 priv layer CiotEnv(vars: Vec<(str, str)>): std.sys.Env {
@@ -170,8 +170,8 @@ test "cio_default_config_path and cio_ghostty_config_path follow platform preced
         }
         assert from_appdata == want_appdata
 
-        let xdg_dir: str = cio_join_rel(dir, "xdg", '/')
-        let home_dir: str = cio_join_rel(dir, "home", '/')
+        let xdg_dir: str = session.join_rel(dir, "xdg", '/')
+        let home_dir: str = session.join_rel(dir, "home", '/')
         let probe_none: Option<str> = provide {
             CiotEnv([("XDG_CONFIG_HOME", xdg_dir.clone()), ("HOME", home_dir.clone())])
         } {
@@ -179,8 +179,8 @@ test "cio_default_config_path and cio_ghostty_config_path follow platform preced
         }
         assert (probe_none is .None)
 
-        let home_ghostty: str = cio_join_rel(home_dir, ".config/ghostty/config", '/')
-        std.sys.Fs.make_dir_all(cio_join_rel(home_dir, ".config/ghostty", '/'))?
+        let home_ghostty: str = session.join_rel(home_dir, ".config/ghostty/config", '/')
+        std.sys.Fs.make_dir_all(session.join_rel(home_dir, ".config/ghostty", '/'))?
         std.sys.write_text(home_ghostty, "font-size = 14\n")?
         let probe_home: Option<str> = provide {
             CiotEnv([("XDG_CONFIG_HOME", xdg_dir.clone()), ("HOME", home_dir.clone())])
@@ -189,8 +189,8 @@ test "cio_default_config_path and cio_ghostty_config_path follow platform preced
         }
         assert probe_home == .Some(home_ghostty)
 
-        let xdg_ghostty: str = cio_join_rel(xdg_dir, "ghostty/config", '/')
-        std.sys.Fs.make_dir_all(cio_join_rel(xdg_dir, "ghostty", '/'))?
+        let xdg_ghostty: str = session.join_rel(xdg_dir, "ghostty/config", '/')
+        std.sys.Fs.make_dir_all(session.join_rel(xdg_dir, "ghostty", '/'))?
         std.sys.write_text(xdg_ghostty, "font-size = 15\n")?
         let probe_xdg: Option<str> = provide {
             CiotEnv([("XDG_CONFIG_HOME", xdg_dir), ("HOME", home_dir)])
@@ -206,7 +206,7 @@ test "cio_load on missing and empty paths returns default and cio_poll_reload re
         let dir: str = ciot_temp_dir("load-missing")?
         defer { let _ = ciot_remove_tree(dir) }
 
-        let missing_path: str = cio_join_rel(dir, "absent/config.toml", '/')
+        let missing_path: str = session.join_rel(dir, "absent/config.toml", '/')
         let (cfg, store): (BtConfig, BtConfigStore) = cio_load(missing_path)
         assert cfg == cfg_default()
         assert store.path == missing_path
@@ -225,7 +225,7 @@ test "cio_load on missing and empty paths returns default and cio_poll_reload re
         assert (cio_write_atomic(mut empty_store, "font_size = 14.0\n", .Loaded) is .Err(_))
         assert empty_store.save_seq == 0u64
 
-        let big_path: str = cio_join_rel(dir, "oversized.toml", '/')
+        let big_path: str = session.join_rel(dir, "oversized.toml", '/')
         let big_bytes: Vec<u8> = Vec.filled<u8>(1_048_577u64, '#')
         std.sys.Fs.write(big_path, big_bytes)?
         let (big_cfg, big_store): (BtConfig, BtConfigStore) = cio_load(big_path)
@@ -242,8 +242,8 @@ test "cio_save_config creates nested dirs atomically with no leftover temp files
         let dir: str = ciot_temp_dir("save-atomic")?
         defer { let _ = ciot_remove_tree(dir) }
 
-        let nested_dir: str = cio_join_rel(dir, "nested/deep", '/')
-        let cfg_path: str = cio_join_rel(nested_dir, "config.toml", '/')
+        let nested_dir: str = session.join_rel(dir, "nested/deep", '/')
+        let cfg_path: str = session.join_rel(nested_dir, "config.toml", '/')
         let (cfg, store): (BtConfig, BtConfigStore) = cio_load(cfg_path)
         cfg.theme = "Gruvbox"
         cfg.font_size = 15.0
@@ -285,7 +285,7 @@ test "cio_save_field preserves comments on existing keys and refuses error confi
         let dir: str = ciot_temp_dir("save-field")?
         defer { let _ = ciot_remove_tree(dir) }
 
-        let cfg_path: str = cio_join_rel(dir, "config.toml", '/')
+        let cfg_path: str = session.join_rel(dir, "config.toml", '/')
         let initial: str = "# Keep this user comment\ntheme = \"Blood Dark\" # inline note\nfont_size = 13.0\n"
         std.sys.write_text(cfg_path, initial)?
 
@@ -319,7 +319,7 @@ test "cio_save_field preserves comments on existing keys and refuses error confi
         }
 
         // A missing (Default) config renders via `cfg_render_toml(cfg)`; an Error config is refused.
-        let fresh_path: str = cio_join_rel(dir, "fresh.toml", '/')
+        let fresh_path: str = session.join_rel(dir, "fresh.toml", '/')
         let (fresh_cfg, fresh_store): (BtConfig, BtConfigStore) = cio_load(fresh_path)
         fresh_cfg.font_size = 18.0
         match cio_save_field(mut fresh_store, fresh_cfg, "font_size", "18.0", false) {
@@ -329,7 +329,7 @@ test "cio_save_field preserves comments on existing keys and refuses error confi
         let (fresh_loaded, _): (BtConfig, BtConfigStore) = cio_load(fresh_path)
         assert fresh_loaded.font_size == 18.0
 
-        let bad_path: str = cio_join_rel(dir, "bad.toml", '/')
+        let bad_path: str = session.join_rel(dir, "bad.toml", '/')
         let bad_src: str = "font_size = [broken\n"
         std.sys.write_text(bad_path, bad_src)?
         let (bad_cfg, bad_store): (BtConfig, BtConfigStore) = cio_load(bad_path)
@@ -346,7 +346,7 @@ test "cio_save_field rejects external edits and preserves the disk file" {
         let dir: str = ciot_temp_dir("save-conflict")?
         defer { let _ = ciot_remove_tree(dir) }
 
-        let cfg_path: str = cio_join_rel(dir, "config.toml", '/')
+        let cfg_path: str = session.join_rel(dir, "config.toml", '/')
         std.sys.write_text(cfg_path, "theme = \"Blood Dark\"\nfont_size = 13.0\n")?
         let (cfg, store): (BtConfig, BtConfigStore) = cio_load(cfg_path)
         assert store.status == BtConfigStatus.Loaded
@@ -367,7 +367,7 @@ test "cio_poll_reload reloads external edits, retains last config on error, and 
         let dir: str = ciot_temp_dir("poll-reload")?
         defer { let _ = ciot_remove_tree(dir) }
 
-        let cfg_path: str = cio_join_rel(dir, "config.toml", '/')
+        let cfg_path: str = session.join_rel(dir, "config.toml", '/')
         std.sys.write_text(cfg_path, "theme = \"Blood Dark\"\nfont_size = 13.0\n")?
         let (active_cfg, store): (BtConfig, BtConfigStore) = cio_load(cfg_path)
         assert active_cfg.theme == "Blood Dark"
@@ -419,13 +419,13 @@ test "cio_import_ghostty reads Ghostty config and persists valid TOML" {
         let dir: str = ciot_temp_dir("import-ghostty")?
         defer { let _ = ciot_remove_tree(dir) }
 
-        let ghostty_dir: str = cio_join_rel(dir, "ghostty", '/')
+        let ghostty_dir: str = session.join_rel(dir, "ghostty", '/')
         std.sys.Fs.make_dir_all(ghostty_dir)?
-        let ghostty_path: str = cio_join_rel(ghostty_dir, "config", '/')
+        let ghostty_path: str = session.join_rel(ghostty_dir, "config", '/')
         let ghostty_src: str = "# Ghostty sample\ntheme = \"Catppuccin Mocha\"\nfont-family = \"JetBrains Mono\"\nfont-size = 14\nmacos-option-as-alt = true\nkeybind = shift+enter=text:\\x1b\\r\nunknown-ghostty-opt = yes\n"
         std.sys.write_text(ghostty_path, ghostty_src)?
 
-        let cfg_path: str = cio_join_rel(dir, "out/config.toml", '/')
+        let cfg_path: str = session.join_rel(dir, "out/config.toml", '/')
         let (_, store): (BtConfig, BtConfigStore) = cio_load(cfg_path)
         store.ghostty_path = .None
         assert (cio_import_ghostty(mut store, false) is .Err(_))
@@ -463,14 +463,14 @@ test "cio_import_ghostty requires allow_overwrite for existing config and writes
         let dir: str = ciot_temp_dir("import-overwrite")?
         defer { let _ = ciot_remove_tree(dir) }
 
-        let ghostty_dir: str = cio_join_rel(dir, "ghostty", '/')
+        let ghostty_dir: str = session.join_rel(dir, "ghostty", '/')
         std.sys.Fs.make_dir_all(ghostty_dir)?
-        let ghostty_path: str = cio_join_rel(ghostty_dir, "config", '/')
+        let ghostty_path: str = session.join_rel(ghostty_dir, "config", '/')
         std.sys.write_text(ghostty_path, "theme = \"Nord\"\nfont-size = 16\n")?
 
-        let cfg_dir: str = cio_join_rel(dir, "out", '/')
+        let cfg_dir: str = session.join_rel(dir, "out", '/')
         std.sys.Fs.make_dir_all(cfg_dir)?
-        let cfg_path: str = cio_join_rel(cfg_dir, "config.toml", '/')
+        let cfg_path: str = session.join_rel(cfg_dir, "config.toml", '/')
         let original: str = "# original user config\ntheme = \"Dracula\"\nfont_size = 12.0\n"
         std.sys.write_text(cfg_path, original)?
 
@@ -527,7 +527,7 @@ test "cio_poll_reload recovers from transient stat/read errors on unchanged stam
         let dir: str = ciot_temp_dir("transient-recover")?
         defer { let _ = ciot_remove_tree(dir) }
 
-        let p: str = cio_join_rel(dir, "config.toml", '/')
+        let p: str = session.join_rel(dir, "config.toml", '/')
         std.sys.write_text(p, "font_size = 15.0\n")?
         let (cfg, store): (BtConfig, BtConfigStore) = cio_load(p)
         assert cfg.font_size == 15.0 && store.status == BtConfigStatus.Loaded
@@ -538,7 +538,7 @@ test "cio_poll_reload recovers from transient stat/read errors on unchanged stam
         assert (r1 is .None) && store.status == BtConfigStatus.Loaded && !store.transient_err
 
         // Simulate transient startup stat failure when file does not exist.
-        let miss: str = cio_join_rel(dir, "missing.toml", '/')
+        let miss: str = session.join_rel(dir, "missing.toml", '/')
         let (_, mstore): (BtConfig, BtConfigStore) = cio_load(miss)
         mstore.status = BtConfigStatus.Error("transient stat")
         mstore.transient_err = true
@@ -552,7 +552,7 @@ test "cio_load and cio_poll_reload mark invalid UTF-8 and directories as non-tra
         let dir: str = ciot_temp_dir("nontransient")?
         defer { let _ = ciot_remove_tree(dir) }
 
-        let bad_utf8_path: str = cio_join_rel(dir, "bad_utf8.toml", '/')
+        let bad_utf8_path: str = session.join_rel(dir, "bad_utf8.toml", '/')
         let bad_bytes: Vec<u8> = Vec.with_capacity<u8>(3u64)
         bad_bytes.push(0xFFu8)
         bad_bytes.push(0xFEu8)
@@ -564,7 +564,7 @@ test "cio_load and cio_poll_reload mark invalid UTF-8 and directories as non-tra
         assert bad_utf8_store.stamp.exists
         assert !bad_utf8_store.transient_err
 
-        let as_dir_path: str = cio_join_rel(dir, "as_dir.toml", '/')
+        let as_dir_path: str = session.join_rel(dir, "as_dir.toml", '/')
         std.sys.Fs.make_dir_all(as_dir_path)?
         let (as_dir_cfg, as_dir_store): (BtConfig, BtConfigStore) = cio_load(as_dir_path)
         assert as_dir_cfg == cfg_default()
@@ -572,7 +572,7 @@ test "cio_load and cio_poll_reload mark invalid UTF-8 and directories as non-tra
         assert as_dir_store.stamp.exists
         assert !as_dir_store.transient_err
 
-        let cfg_path: str = cio_join_rel(dir, "cfg.toml", '/')
+        let cfg_path: str = session.join_rel(dir, "cfg.toml", '/')
         std.sys.write_text(cfg_path, "font_size = 13.0\n")?
         let (_, poll_store): (BtConfig, BtConfigStore) = cio_load(cfg_path)
         assert poll_store.status == BtConfigStatus.Loaded
@@ -604,7 +604,7 @@ test "cio_load and cio_poll_reload mark invalid UTF-8 and directories as non-tra
             .None => assert false,
         }
 
-        let del_bad: str = cio_join_rel(dir, "del_bad.toml", '/')
+        let del_bad: str = session.join_rel(dir, "del_bad.toml", '/')
         let del_bytes: Vec<u8> = Vec.with_capacity<u8>(3u64)
         del_bytes.push(0xFFu8)
         del_bytes.push(0xFEu8)
@@ -643,13 +643,13 @@ test "config_io follows symlinks for load, reload, conflict detection, save, and
         let dir: str = ciot_temp_dir("symlink")?
         defer { let _ = ciot_remove_tree(dir) }
 
-        let real_dir: str = cio_join_rel(dir, "real", '/')
-        let link_dir: str = cio_join_rel(dir, "link", '/')
+        let real_dir: str = session.join_rel(dir, "real", '/')
+        let link_dir: str = session.join_rel(dir, "link", '/')
         std.sys.Fs.make_dir_all(real_dir)?
         std.sys.Fs.make_dir_all(link_dir)?
 
-        let real_cfg: str = cio_join_rel(real_dir, "config.toml", '/')
-        let link_cfg: str = cio_join_rel(link_dir, "config.toml", '/')
+        let real_cfg: str = session.join_rel(real_dir, "config.toml", '/')
+        let link_cfg: str = session.join_rel(link_dir, "config.toml", '/')
         std.sys.write_text(real_cfg, "# dotfile comment\ntheme = \"Blood Dark\"\nfont_size = 13.0\n")?
         std.sys.Fs.symlink(real_cfg, link_cfg)?
         let (cfg, store): (BtConfig, BtConfigStore) = cio_load(link_cfg)
@@ -681,8 +681,8 @@ test "config_io follows symlinks for load, reload, conflict detection, save, and
         assert saved_text.contains("# dotfile comment")
         assert (cio_poll_reload(mut store) is .None)
 
-        let real_big: str = cio_join_rel(real_dir, "big.toml", '/')
-        let link_big: str = cio_join_rel(link_dir, "big.toml", '/')
+        let real_big: str = session.join_rel(real_dir, "big.toml", '/')
+        let link_big: str = session.join_rel(link_dir, "big.toml", '/')
         let big_bytes: Vec<u8> = Vec.filled<u8>(1_048_577u64, '#')
         std.sys.Fs.write(real_big, big_bytes)?
         std.sys.Fs.symlink(real_big, link_big)?
@@ -691,8 +691,8 @@ test "config_io follows symlinks for load, reload, conflict detection, save, and
         assert big_store.stamp.exists
         assert !big_store.transient_err
 
-        let real_created: str = cio_join_rel(real_dir, "created.toml", '/')
-        let link_dangling: str = cio_join_rel(link_dir, "dangling.toml", '/')
+        let real_created: str = session.join_rel(real_dir, "created.toml", '/')
+        let link_dangling: str = session.join_rel(link_dir, "dangling.toml", '/')
         std.sys.Fs.symlink(real_created, link_dangling)?
         let (dcfg, dstore): (BtConfig, BtConfigStore) = cio_load(link_dangling)
         assert dstore.status == BtConfigStatus.Default
@@ -708,14 +708,14 @@ test "config_io follows symlinks for load, reload, conflict detection, save, and
         let (loaded_dcfg, _): (BtConfig, BtConfigStore) = cio_load(link_dangling)
         assert loaded_dcfg.font_size == 20.0
 
-        let xdg_dir: str = cio_join_rel(dir, "xdg", '/')
-        let home_dir: str = cio_join_rel(dir, "home", '/')
-        let home_ghostty: str = cio_join_rel(home_dir, ".config/ghostty/config", '/')
-        std.sys.Fs.make_dir_all(cio_join_rel(home_dir, ".config/ghostty", '/'))?
+        let xdg_dir: str = session.join_rel(dir, "xdg", '/')
+        let home_dir: str = session.join_rel(dir, "home", '/')
+        let home_ghostty: str = session.join_rel(home_dir, ".config/ghostty/config", '/')
+        std.sys.Fs.make_dir_all(session.join_rel(home_dir, ".config/ghostty", '/'))?
         std.sys.write_text(home_ghostty, "font-size = 14\n")?
-        let xdg_ghostty: str = cio_join_rel(xdg_dir, "ghostty/config", '/')
-        std.sys.Fs.make_dir_all(cio_join_rel(xdg_dir, "ghostty", '/'))?
-        let ghostty_nope: str = cio_join_rel(real_dir, "nope", '/')
+        let xdg_ghostty: str = session.join_rel(xdg_dir, "ghostty/config", '/')
+        std.sys.Fs.make_dir_all(session.join_rel(xdg_dir, "ghostty", '/'))?
+        let ghostty_nope: str = session.join_rel(real_dir, "nope", '/')
         std.sys.Fs.symlink(ghostty_nope, xdg_ghostty)?
         let found: Option<str> = provide {
             CiotEnv([("XDG_CONFIG_HOME", xdg_dir.clone()), ("HOME", home_dir.clone())])
@@ -724,16 +724,16 @@ test "config_io follows symlinks for load, reload, conflict detection, save, and
         }
         assert found == .Some(home_ghostty.clone())
 
-        let miss_slash: str = cio_join_rel(real_dir, "missing_dir", '/')
-        let link_slash: str = cio_join_rel(link_dir, "slash.toml", '/')
+        let miss_slash: str = session.join_rel(real_dir, "missing_dir", '/')
+        let link_slash: str = session.join_rel(link_dir, "slash.toml", '/')
         std.sys.Fs.symlink(std.text.concat(miss_slash, "/"), link_slash)?
-        let miss_dot: str = cio_join_rel(real_dir, "missing_dot", '/')
-        let link_dot: str = cio_join_rel(link_dir, "dot.toml", '/')
+        let miss_dot: str = session.join_rel(real_dir, "missing_dot", '/')
+        let link_dot: str = session.join_rel(link_dir, "dot.toml", '/')
         std.sys.Fs.symlink(std.text.concat(miss_dot, "/."), link_dot)?
-        let miss_chain: str = cio_join_rel(real_dir, "missing_chain", '/')
-        let link_c2: str = cio_join_rel(link_dir, "chain_tail.toml", '/')
+        let miss_chain: str = session.join_rel(real_dir, "missing_chain", '/')
+        let link_c2: str = session.join_rel(link_dir, "chain_tail.toml", '/')
         std.sys.Fs.symlink(std.text.concat(miss_chain, "/"), link_c2)?
-        let link_c1: str = cio_join_rel(link_dir, "chain_head.toml", '/')
+        let link_c1: str = session.join_rel(link_dir, "chain_head.toml", '/')
         std.sys.Fs.symlink(link_c2, link_c1)?
         let dangling_links: Vec<str> = [link_slash, link_dot, link_c1]
         let dangling_missing: Vec<str> = [miss_slash, miss_dot, miss_chain]
@@ -750,8 +750,8 @@ test "config_io follows symlinks for load, reload, conflict detection, save, and
             di += 1u64
         }
 
-        let loop_a: str = cio_join_rel(link_dir, "loop_a.toml", '/')
-        let loop_b: str = cio_join_rel(link_dir, "loop_b.toml", '/')
+        let loop_a: str = session.join_rel(link_dir, "loop_a.toml", '/')
+        let loop_b: str = session.join_rel(link_dir, "loop_b.toml", '/')
         std.sys.Fs.symlink(loop_b, loop_a)?
         std.sys.Fs.symlink(loop_a, loop_b)?
         let (loop_cfg, loop_store): (BtConfig, BtConfigStore) = cio_load(loop_a)
@@ -762,8 +762,8 @@ test "config_io follows symlinks for load, reload, conflict detection, save, and
             .Ok(_) => assert false,
         }
 
-        let mid_link: str = cio_join_rel(link_dir, "mid.toml", '/')
-        let top_link: str = cio_join_rel(link_dir, "top.toml", '/')
+        let mid_link: str = session.join_rel(link_dir, "mid.toml", '/')
+        let top_link: str = session.join_rel(link_dir, "top.toml", '/')
         std.sys.Fs.symlink("../real/config.toml", mid_link)?
         std.sys.Fs.symlink("mid.toml", top_link)?
         let (top_cfg, top_store): (BtConfig, BtConfigStore) = cio_load(top_link)
@@ -789,9 +789,9 @@ test "config_io follows symlinks for load, reload, conflict detection, save, and
         assert dstore.status == BtConfigStatus.Default
         assert !dstore.stamp.exists
 
-        let self_bak: str = cio_join_rel(link_dir, "self.toml.bak", '/')
+        let self_bak: str = session.join_rel(link_dir, "self.toml.bak", '/')
         std.sys.write_text(self_bak, "# keep original\nfont_size = 12.0\n")?
-        let self_link: str = cio_join_rel(link_dir, "self.toml", '/')
+        let self_link: str = session.join_rel(link_dir, "self.toml", '/')
         std.sys.Fs.symlink(self_bak, self_link)?
         let (_, self_store): (BtConfig, BtConfigStore) = cio_load(self_link)
         self_store.ghostty_path = .Some(home_ghostty.clone())
@@ -801,8 +801,8 @@ test "config_io follows symlinks for load, reload, conflict detection, save, and
         }
         assert std.sys.Fs.read_text(self_bak)?.contains("# keep original")
 
-        let imp_real: str = cio_join_rel(real_dir, "imp_real.toml", '/')
-        let imp_link: str = cio_join_rel(link_dir, "imp_link.toml", '/')
+        let imp_real: str = session.join_rel(real_dir, "imp_real.toml", '/')
+        let imp_link: str = session.join_rel(link_dir, "imp_link.toml", '/')
         std.sys.write_text(imp_real, "font_size = 11.0\n")?
         std.sys.Fs.symlink(imp_real, imp_link)?
         let (_, imp_store): (BtConfig, BtConfigStore) = cio_load(imp_link)
@@ -817,9 +817,9 @@ test "config_io follows symlinks for load, reload, conflict detection, save, and
         assert std.sys.Fs.read_text(imp_real)?.contains("14")
 
         // Intermediate .bak symlink chain: config.toml -> chain.toml.bak -> chain_real.
-        let chain_real: str = cio_join_rel(real_dir, "chain.toml", '/')
-        let chain_bak: str = cio_join_rel(link_dir, "chain.toml.bak", '/')
-        let chain_link: str = cio_join_rel(link_dir, "chain.toml", '/')
+        let chain_real: str = session.join_rel(real_dir, "chain.toml", '/')
+        let chain_bak: str = session.join_rel(link_dir, "chain.toml.bak", '/')
+        let chain_link: str = session.join_rel(link_dir, "chain.toml", '/')
         std.sys.write_text(chain_real, "# keep chain\nfont_size = 12.0\n")?
         std.sys.Fs.symlink(chain_real, chain_bak)?
         std.sys.Fs.symlink("chain.toml.bak", chain_link)?
@@ -834,12 +834,12 @@ test "config_io follows symlinks for load, reload, conflict detection, save, and
         assert std.sys.Fs.read_text(chain_real)?.contains("# keep chain")
 
         // Intermediate directory .bak symlink: dirlink.toml -> dirlink.toml.bak/real.toml.
-        let dir_bak_target: str = cio_join_rel(real_dir, "bak_dir", '/')
+        let dir_bak_target: str = session.join_rel(real_dir, "bak_dir", '/')
         std.sys.Fs.make_dir_all(dir_bak_target)?
-        let dir_bak_cfg: str = cio_join_rel(dir_bak_target, "real.toml", '/')
+        let dir_bak_cfg: str = session.join_rel(dir_bak_target, "real.toml", '/')
         std.sys.write_text(dir_bak_cfg, "# keep dir\nfont_size = 12.0\n")?
-        let dir_bak: str = cio_join_rel(link_dir, "dirlink.toml.bak", '/')
-        let dir_link: str = cio_join_rel(link_dir, "dirlink.toml", '/')
+        let dir_bak: str = session.join_rel(link_dir, "dirlink.toml.bak", '/')
+        let dir_link: str = session.join_rel(link_dir, "dirlink.toml", '/')
         std.sys.Fs.symlink(dir_bak_target, dir_bak)?
         std.sys.Fs.symlink("dirlink.toml.bak/real.toml", dir_link)?
         let (_, dir_link_store): (BtConfig, BtConfigStore) = cio_load(dir_link)
@@ -852,10 +852,10 @@ test "config_io follows symlinks for load, reload, conflict detection, save, and
         assert std.sys.Fs.read_text(dir_bak_cfg)?.contains("# keep dir")
 
         // Indirect self-backup: ind.toml -> ind_mid.toml -> ind.toml.bak.
-        let ind_bak: str = cio_join_rel(link_dir, "ind.toml.bak", '/')
+        let ind_bak: str = session.join_rel(link_dir, "ind.toml.bak", '/')
         std.sys.write_text(ind_bak, "# keep ind\nfont_size = 12.0\n")?
-        let ind_mid: str = cio_join_rel(link_dir, "ind_mid.toml", '/')
-        let ind_link: str = cio_join_rel(link_dir, "ind.toml", '/')
+        let ind_mid: str = session.join_rel(link_dir, "ind_mid.toml", '/')
+        let ind_link: str = session.join_rel(link_dir, "ind.toml", '/')
         std.sys.Fs.symlink("ind.toml.bak", ind_mid)?
         std.sys.Fs.symlink("ind_mid.toml", ind_link)?
         let (_, ind_store): (BtConfig, BtConfigStore) = cio_load(ind_link)
@@ -870,15 +870,15 @@ test "config_io follows symlinks for load, reload, conflict detection, save, and
 
         // Trailing `..`, link1 -> link2/, direct trailing-slash path, and nested missing parent
         // under a dir-requiring symlink are all rejected without creating directories.
-        let dotdot_path: str = cio_join_rel(link_dir, "..", '/')
+        let dotdot_path: str = session.join_rel(link_dir, "..", '/')
         let (_, dotdot_store): (BtConfig, BtConfigStore) = cio_load(dotdot_path)
         match cio_write_atomic(mut dotdot_store, "font_size = 14.0\n", .Loaded) {
             .Err(_) => {},
             .Ok(_) => assert false,
         }
 
-        let link2_none: str = cio_join_rel(link_dir, "link2", '/')
-        let link1_slash: str = cio_join_rel(link_dir, "link1", '/')
+        let link2_none: str = session.join_rel(link_dir, "link2", '/')
+        let link1_slash: str = session.join_rel(link_dir, "link1", '/')
         std.sys.Fs.symlink("link2/", link1_slash)?
         let (_, link1_store): (BtConfig, BtConfigStore) = cio_load(link1_slash)
         match cio_write_atomic(mut link1_store, "font_size = 14.0\n", .Loaded) {
@@ -887,7 +887,7 @@ test "config_io follows symlinks for load, reload, conflict detection, save, and
         }
         assert !std.sys.Fs.exists(link2_none)?
 
-        let trailing_cfg: str = cio_join_rel(real_dir, "trailing.toml", '/')
+        let trailing_cfg: str = session.join_rel(real_dir, "trailing.toml", '/')
         let trailing_slash_path: str = std.text.concat(trailing_cfg, "/")
         let (_, trailing_store): (BtConfig, BtConfigStore) = cio_load(trailing_slash_path)
         match cio_write_atomic(mut trailing_store, "font_size = 14.0\n", .Loaded) {
@@ -896,9 +896,9 @@ test "config_io follows symlinks for load, reload, conflict detection, save, and
         }
         assert !std.sys.Fs.exists(trailing_cfg)?
 
-        let no_parent: str = cio_join_rel(dir, "no_parent", '/')
-        let nested_missing_target: str = cio_join_rel(no_parent, "missing_dir/", '/')
-        let nested_missing_link: str = cio_join_rel(link_dir, "nested_missing.toml", '/')
+        let no_parent: str = session.join_rel(dir, "no_parent", '/')
+        let nested_missing_target: str = session.join_rel(no_parent, "missing_dir/", '/')
+        let nested_missing_link: str = session.join_rel(link_dir, "nested_missing.toml", '/')
         std.sys.Fs.symlink(nested_missing_target, nested_missing_link)?
         let (_, nested_missing_store): (BtConfig, BtConfigStore) = cio_load(nested_missing_link)
         match cio_write_atomic(mut nested_missing_store, "font_size = 14.0\n", .Loaded) {
@@ -909,7 +909,7 @@ test "config_io follows symlinks for load, reload, conflict detection, save, and
 
         // Exact MAX_SYMLINKS chain succeeds; one more hop fails the write walk.
         let hop_dir: str = std.sys.Fs.resolve(real_dir)?
-        let hop_real: str = cio_join_rel(hop_dir, "real_hop.toml", '/')
+        let hop_real: str = session.join_rel(hop_dir, "real_hop.toml", '/')
         std.sys.write_text(hop_real, "font_size = 13.0\n")?
         let hi: u64 = 0u64
         while hi < std.path.MAX_SYMLINKS {
@@ -946,27 +946,27 @@ test "config_io follows symlinks for load, reload, conflict detection, save, and
         assert std.sys.Fs.read_text(hop_real)?.contains("15.0")
 
         // Non-directory intermediate (NotDir) and missing component before .. (NotFound).
-        let not_dir: str = cio_join_rel(dir, "not_dir", '/')
+        let not_dir: str = session.join_rel(dir, "not_dir", '/')
         std.sys.write_text(not_dir, "not a directory")?
-        let (_, not_dir_store): (BtConfig, BtConfigStore) = cio_load(cio_join_rel(not_dir, "config.toml", '/'))
+        let (_, not_dir_store): (BtConfig, BtConfigStore) = cio_load(session.join_rel(not_dir, "config.toml", '/'))
         match cio_write_atomic(mut not_dir_store, "font_size = 14.0\n", .Loaded) {
             .Err(_) => {},
             .Ok(_) => assert false,
         }
-        let (_, nf_store): (BtConfig, BtConfigStore) = cio_load(cio_join_rel(dir, "no_such/../config.toml", '/'))
+        let (_, nf_store): (BtConfig, BtConfigStore) = cio_load(session.join_rel(dir, "no_such/../config.toml", '/'))
         match cio_write_atomic(mut nf_store, "font_size = 14.0\n", .Loaded) {
             .Err(_) => {},
             .Ok(_) => assert false,
         }
 
         // Parent-dir .bak symlink alias: pbak/config.toml.bak -> pbak.
-        let sub: str = cio_join_rel(dir, "pbak", '/')
+        let sub: str = session.join_rel(dir, "pbak", '/')
         std.sys.Fs.make_dir_all(sub)?
-        let pbak_cfg: str = cio_join_rel(sub, "config.toml", '/')
+        let pbak_cfg: str = session.join_rel(sub, "config.toml", '/')
         std.sys.write_text(pbak_cfg, "# keep pbak\nfont_size = 12.0\n")?
-        let pbak_bak: str = cio_join_rel(sub, "config.toml.bak", '/')
+        let pbak_bak: str = session.join_rel(sub, "config.toml.bak", '/')
         std.sys.Fs.symlink(".", pbak_bak)?
-        let (_, pbak_store): (BtConfig, BtConfigStore) = cio_load(cio_join_rel(pbak_bak, "config.toml", '/'))
+        let (_, pbak_store): (BtConfig, BtConfigStore) = cio_load(session.join_rel(pbak_bak, "config.toml", '/'))
         pbak_store.ghostty_path = .Some(home_ghostty.clone())
         match cio_import_ghostty(mut pbak_store, true) {
             .Err(_) => {},
@@ -976,7 +976,7 @@ test "config_io follows symlinks for load, reload, conflict detection, save, and
         assert std.sys.Fs.read_text(pbak_cfg)?.contains("# keep pbak")
 
         // Distinct plain-file hardlink is safe because writes replace entries atomically.
-        let hl_cfg: str = cio_join_rel(real_dir, "hl.toml", '/')
+        let hl_cfg: str = session.join_rel(real_dir, "hl.toml", '/')
         let hl_bak: str = std.text.concat(hl_cfg, ".bak")
         let hl_orig: str = "# keep hardlink\nfont_size = 12.0\n"
         std.sys.write_text(hl_cfg, hl_orig)?
@@ -1007,7 +1007,7 @@ test "cio_poll_reload avoids default flash on brief delete-recreate and empty tr
         let dir: str = ciot_temp_dir("no-flash")?
         defer { let _ = ciot_remove_tree(dir) }
 
-        let cfg_path: str = cio_join_rel(dir, "config.toml", '/')
+        let cfg_path: str = session.join_rel(dir, "config.toml", '/')
         std.sys.write_text(cfg_path, "theme = \"Nord\"\nfont_size = 15.0\n")?
         let (cfg, store): (BtConfig, BtConfigStore) = cio_load(cfg_path)
         assert cfg.theme == "Nord" && cfg.font_size == 15.0

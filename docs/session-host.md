@@ -17,7 +17,7 @@ A named pipe, one per Windows user, privilege level and protocol version. The ho
 - Both sides check that the other process runs as the same user at the same privilege level before exchanging anything.
 - Reads and writes never block the window. A client that stops reading is disconnected once its queue is full; its shells keep running.
 
-`pkg/pipe` holds the Windows binding and knows nothing about terminals.
+`pkg/pipe` holds the Windows binding and knows nothing about terminals. `pkg/session` holds the wire protocol, session store, host loop, and client transport without depending on `ui`, `desktop`, or `http`.
 
 ## Messages
 

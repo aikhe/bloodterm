@@ -1,10 +1,10 @@
-/// Focused tests for `session_store.blood`: Snapshot + subsequent Output replay parity
+/// Focused tests for `store.blood`: Snapshot + subsequent Output replay parity
 /// against host `vt.Terminal` (plain text, colours, wide/combining chars, wrapped lines,
 /// scrollback, alternate screen + exit back to primary, modes/tabs/title/folder/palette/
 /// kitty/saved cursor, and attach at every byte offset of a mixed escape+UTF-8 stream),
 /// client takeover & detach, exit code exactly once across crashes, terminal queries
 /// attached/unattached/split across attach, and session close.
-namespace bloodterm
+namespace session
 
 priv fn sst_make_term(rows: u64, cols: u64, scrollback_lines: u64) -> vt.Terminal {
     let sb: vt.Scrollback = if scrollback_lines == 0u64 { .Disabled } else { .Lines(scrollback_lines) }

@@ -1,92 +1,32 @@
-/// Background session-host client, versioned window layout codec, restore reconciliation,
-/// reconnect policy, and non-blocking UI bridge for `bloodterm` (`namespace bloodterm`, prefix `sc_`).
+/// Background session-host client transport, reconnect policy, and non-blocking worker mailbox
+/// (`namespace session`, prefix `sc_`).
 ///
 /// The pipe connection lives exclusively on a dedicated background worker (`sc_worker_main`) that
-/// blocks on `pipe.WaitSet` (pipe overlapped events + a `pipe.WakeEvent` signaled by the UI thread)
-/// and wakes the UI window loop immediately via `dm_wake_ui` (`blood_ui_post_event`) when host
-/// messages arrive. The UI thread never blocks on pipe I/O.
-namespace bloodterm
+/// blocks on `pipe.WaitSet` (pipe overlapped events + a `pipe.WakeEvent` signaled by the caller)
+/// and wakes the caller loop via `ScWake` when host messages arrive.
+namespace session
 
-pub const SC_LAYOUT_VERSION: u16 = 1u16
-pub const SC_MAX_LAYOUT_WINDOWS: u64 = 64u64
-pub const SC_MAX_LAYOUT_BYTES: u64 = SP_MAX_HOST_FRAME_LEN - SP_HEADER_LEN - 8u64
-
-pub const SC_DEFAULT_CONNECT_BUDGET_NS: u64 = 3_000_000_000u64
-pub const SC_DEFAULT_HELLO_TIMEOUT_NS: u64 = 2_000_000_000u64
-pub const SC_DEFAULT_RECONNECT_BUDGET_NS: u64 = 4_000_000_000u64
-pub const SC_DEFAULT_SHUTDOWN_FLUSH_NS: u64 = 500_000_000u64
+priv const SC_DEFAULT_CONNECT_BUDGET_NS: u64 = 3_000_000_000u64
+priv const SC_DEFAULT_HELLO_TIMEOUT_NS: u64 = 2_000_000_000u64
+priv const SC_DEFAULT_RECONNECT_BUDGET_NS: u64 = 4_000_000_000u64
+priv const SC_DEFAULT_SHUTDOWN_FLUSH_NS: u64 = 500_000_000u64
 pub const SC_MAX_QUEUED_OUTPUT_BYTES: u64 = 2_097_152u64
-pub const SC_CLIENT_PIPE_WRITE_CAP: u64 = 5_242_880u64
-pub const SC_MAX_OUTBOUND_BYTES: u64 = 5_242_880u64
-pub const SC_MAX_EARLY_INPUT_BYTES: u64 = 65_536u64
+priv const SC_CLIENT_PIPE_WRITE_CAP: u64 = 5_242_880u64
+priv const SC_MAX_OUTBOUND_BYTES: u64 = 5_242_880u64
+priv const SC_MAX_EARLY_INPUT_BYTES: u64 = 65_536u64
 priv const SC_COALESCE_MAX_BYTES: u64 = 262_144u64
 priv const SC_MAX_READ_PER_TICK: u64 = 262_144u64
 priv const SC_CONNECT_SLICE_MS: i64 = 25i64
 priv const SC_INTERNAL_REQ_BASE: u64 = 0x8000_0000_0000_0000u64
 
-// ---------------------------------------------------------------------------
-// Versioned saved layout representation and binary codec
-// ---------------------------------------------------------------------------
-
-/// One node in a serialized tab split tree (flat arena rooted at `tab.root`).
-@derive(Eq, Show)
-pub enum ScLayoutNode {
-    Leaf { session_id: u64, title: str, folder: str },
-    Split { dir: SplitDir, ratio: f32, first: u64, second: u64 },
-}
-
-/// Serialized tab metadata and split tree.
-@derive(Eq, Show)
-pub struct ScLayoutTab {
-    pub title: Option<str>,
-    pub focused_session_id: u64,
-    pub zoomed_session_id: Option<u64>,
-    pub root: u64,
-    pub nodes: Vec<ScLayoutNode>,
-}
-
-/// Serialized window containing one or more tabs.
-@derive(Eq, Show)
-pub struct ScLayoutWindow {
-    pub active_tab: u64,
-    pub tabs: Vec<ScLayoutTab>,
-}
-
-/// Top-level versioned layout saved in the host's opaque `SetLayout` blob.
-@derive(Eq, Show)
-pub struct ScLayout {
-    pub active_window: u64,
-    pub windows: Vec<ScLayoutWindow>,
-}
-
-/// Fatal layout decode errors; any error causes restore to ignore the saved layout and still
-/// open every unattached session.
-@derive(Copy, Eq, Hash, Show)
-pub enum ScLayoutError {
-    Empty,
-    BadMagic,
-    UnsupportedVersion { version: u16 },
-    Truncated,
-    TrailingBytes,
-    InvalidTag { raw: u8 },
-    InvalidUtf8,
-    InvalidRatio,
-    LimitExceeded,
-    DuplicateSession { session_id: u64 },
-}
-
-/// Result of reconciling a saved layout against the host's live `Sessions` list.
-@derive(Eq, Show)
-pub struct ScRestorePlan {
-    pub restore_windows: Vec<ScLayoutWindow>,
-    pub preserved_windows: Vec<ScLayoutWindow>,
-    pub active_window: u64,
-    pub layout_ignored: bool,
+/// Wakes a registered client event loop when host events arrive.
+pub shareable service ScWake {
+    fn wake(handle: u64) -> bool
 }
 
 /// Action taken after an unexpected pipe disconnect.
 @derive(Eq, Show)
-pub enum ScReconnectDecision {
+priv enum ScReconnectDecision {
     Reattach { reattach_ids: Vec<u64>, taken_over_ids: Vec<u64>, gone_ids: Vec<u64> },
     HostDiedRestart,
     HostDiedFallback,
@@ -96,169 +36,32 @@ pub enum ScReconnectDecision {
 /// In-flight `Spawn` remembered across disconnects so panes never wait forever and lost replies
 /// never start a duplicate shell.
 @derive(Eq, Show)
-pub struct ScInFlightSpawn {
-    pub request_id: u64,
-    pub req: SpSpawnReq,
-    pub auto_attach: bool,
-    pub cancelled: bool,
+priv struct ScInFlightSpawn {
+    request_id: u64,
+    req: SpSpawnReq,
+    auto_attach: bool,
+    cancelled: bool,
 }
 
 /// Durable control state preserved across unexpected pipe disconnects (`Input` is never stored).
 @derive(Eq, Show)
-pub struct ScDurableState {
-    pub closes: Vec<(u64, u64)>,
-    pub acks: Vec<u64>,
-    pub latest_layout: Option<(u64, Vec<u8>)>,
-    pub spawns: Vec<ScInFlightSpawn>,
-    pub known_session_ids: Vec<u64>,
+priv struct ScDurableState {
+    closes: Vec<(u64, u64)>,
+    acks: Vec<u64>,
+    latest_layout: Option<(u64, Vec<u8>)>,
+    spawns: Vec<ScInFlightSpawn>,
+    known_session_ids: Vec<u64>,
 }
 
-/// Actions replayed to the host and UI after reconnecting to the same host process.
+/// Actions replayed to the host and caller after reconnecting to the same host process.
 @derive(Eq, Show)
-pub struct ScReconnectReplay {
-    pub replay_closes: Vec<(u64, u64)>,
-    pub replay_acks: Vec<u64>,
-    pub replay_layout: Option<(u64, Vec<u8>)>,
-    pub adopted_spawns: Vec<(u64, u64, bool)>,
-    pub close_orphan_ids: Vec<u64>,
-    pub resend_spawns: Vec<ScInFlightSpawn>,
-}
-
-priv fn sc_push_str(mut out: std.bytes.Bytes, s: str) {
-    out.push_u32_le(s.len().to_u32())
-    out.push_str(s)
-}
-
-priv fn sc_read_u8(mut r: std.bytes.Reader) -> Result<u8, ScLayoutError> {
-    match r.u8() {
-        .Some(v) => .Ok(v),
-        .None => .Err(.Truncated),
-    }
-}
-
-priv fn sc_read_u16(mut r: std.bytes.Reader) -> Result<u16, ScLayoutError> {
-    match r.u16_le() {
-        .Some(v) => .Ok(v),
-        .None => .Err(.Truncated),
-    }
-}
-
-priv fn sc_read_u32(mut r: std.bytes.Reader) -> Result<u32, ScLayoutError> {
-    match r.u32_le() {
-        .Some(v) => .Ok(v),
-        .None => .Err(.Truncated),
-    }
-}
-
-priv fn sc_read_u64(mut r: std.bytes.Reader) -> Result<u64, ScLayoutError> {
-    match r.u64_le() {
-        .Some(v) => .Ok(v),
-        .None => .Err(.Truncated),
-    }
-}
-
-priv fn sc_read_str(mut r: std.bytes.Reader) -> Result<str, ScLayoutError> {
-    let n: u64 = sc_read_u32(mut r)?.to_u64()
-    if n > r.remaining() {
-        return .Err(.Truncated)
-    }
-    let .Some(sl) = r.take(n) else {
-        return .Err(.Truncated)
-    }
-    try {
-        .Ok(std.bytes.to_str(sl)?)
-    } catch {
-        std.Malformed { .. } => .Err(.InvalidUtf8),
-    }
-}
-
-priv fn sc_encode_node(
-    nodes: [ScLayoutNode],
-    idx: u64,
-    depth: u64,
-    mut leaves: u64,
-    mut out: std.bytes.Bytes,
-) -> Result<(), ScLayoutError> {
-    if depth > CH_MAX_SPLIT_DEPTH || idx >= nodes.len() {
-        return .Err(.LimitExceeded)
-    }
-    match nodes[idx] {
-        .Leaf { session_id, title, folder } => {
-            if leaves >= LY_MAX_PANES_PER_TAB {
-                return .Err(.LimitExceeded)
-            }
-            leaves += 1u64
-            out.push_byte(0u8)
-            out.push_u64_le(session_id)
-            sc_push_str(mut out, title)
-            sc_push_str(mut out, folder)
-            if out.len() > SC_MAX_LAYOUT_BYTES {
-                return .Err(.LimitExceeded)
-            }
-            .Ok(())
-        },
-        .Split { dir, ratio, first, second } => {
-            let clamped: f32 = ly_clamp_ratio(ratio)
-            out.push_byte(1u8)
-            out.push_byte(match dir { .Horizontal => 0u8, .Vertical => 1u8 })
-            out.push_u32_le(clamped.to_bits())
-            sc_encode_node(nodes, first, depth + 1u64, mut leaves, mut out)?
-            sc_encode_node(nodes, second, depth + 1u64, mut leaves, mut out)?
-            .Ok(())
-        },
-    }
-}
-
-/// Encodes `layout` into a compact versioned binary payload fitting within one `SetLayout` frame.
-pub fn sc_encode_layout(layout: ScLayout) -> Result<Vec<u8>, ScLayoutError> {
-    if layout.windows.len() > SC_MAX_LAYOUT_WINDOWS {
-        return .Err(.LimitExceeded)
-    }
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
-    out.push_bytes(b"BTLY")
-    out.push_u16_le(SC_LAYOUT_VERSION)
-    out.push_u32_le(layout.active_window.to_u32())
-    out.push_u32_le(layout.windows.len().to_u32())
-    let wi: u64 = 0u64
-    while wi < layout.windows.len() {
-        let win: ScLayoutWindow = layout.windows[wi]
-        if win.tabs.len() > LY_MAX_TABS {
-            return .Err(.LimitExceeded)
-        }
-        out.push_u32_le(win.active_tab.to_u32())
-        out.push_u32_le(win.tabs.len().to_u32())
-        let ti: u64 = 0u64
-        while ti < win.tabs.len() {
-            let tab: ScLayoutTab = win.tabs[ti]
-            match tab.title {
-                .Some(t) => {
-                    out.push_byte(1u8)
-                    sc_push_str(mut out, t)
-                },
-                .None => {
-                    out.push_byte(0u8)
-                },
-            }
-            out.push_u64_le(tab.focused_session_id)
-            match tab.zoomed_session_id {
-                .Some(z) => {
-                    out.push_byte(1u8)
-                    out.push_u64_le(z)
-                },
-                .None => {
-                    out.push_byte(0u8)
-                },
-            }
-            let leaves: u64 = 0u64
-            sc_encode_node(tab.nodes.view_of(), tab.root, 0u64, mut leaves, mut out)?
-            if out.len() > SC_MAX_LAYOUT_BYTES {
-                return .Err(.LimitExceeded)
-            }
-            ti += 1u64
-        }
-        wi += 1u64
-    }
-    .Ok(out.into_vec())
+priv struct ScReconnectReplay {
+    replay_closes: Vec<(u64, u64)>,
+    replay_acks: Vec<u64>,
+    replay_layout: Option<(u64, Vec<u8>)>,
+    adopted_spawns: Vec<(u64, u64, bool)>,
+    close_orphan_ids: Vec<u64>,
+    resend_spawns: Vec<ScInFlightSpawn>,
 }
 
 priv fn sc_u64_contains(xs: [u64], target: u64) -> bool {
@@ -272,491 +75,8 @@ priv fn sc_u64_contains(xs: [u64], target: u64) -> bool {
     false
 }
 
-priv fn sc_decode_node(
-    mut r: std.bytes.Reader,
-    mut nodes: Vec<ScLayoutNode>,
-    depth: u64,
-    mut leaves: u64,
-    mut seen_ids: Vec<u64>,
-) -> Result<u64, ScLayoutError> {
-    if depth > CH_MAX_SPLIT_DEPTH {
-        return .Err(.LimitExceeded)
-    }
-    let tag: u8 = sc_read_u8(mut r)?
-    if tag == 0u8 {
-        if leaves >= LY_MAX_PANES_PER_TAB {
-            return .Err(.LimitExceeded)
-        }
-        leaves += 1u64
-        let session_id: u64 = sc_read_u64(mut r)?
-        if session_id == 0u64 {
-            return .Err(.InvalidTag { raw: 0u8 })
-        }
-        if sc_u64_contains(seen_ids.view_of(), session_id) {
-            return .Err(.DuplicateSession { session_id })
-        }
-        seen_ids.push(session_id)
-        let title: str = sc_read_str(mut r)?
-        let folder: str = sc_read_str(mut r)?
-        let idx: u64 = nodes.len()
-        nodes.push(.Leaf { session_id, title, folder })
-        .Ok(idx)
-    } else if tag == 1u8 {
-        let dir_raw: u8 = sc_read_u8(mut r)?
-        let dir: SplitDir = if dir_raw == 0u8 {
-            .Horizontal
-        } else if dir_raw == 1u8 {
-            .Vertical
-        } else {
-            return .Err(.InvalidTag { raw: dir_raw })
-        }
-        let ratio_bits: u32 = sc_read_u32(mut r)?
-        let ratio: f32 = std.f32.from_bits(ratio_bits)
-        if !std.f32.is_finite(ratio) {
-            return .Err(.InvalidRatio)
-        }
-        let clamped: f32 = ly_clamp_ratio(ratio)
-        let idx: u64 = nodes.len()
-        nodes.push(.Split { dir, ratio: clamped, first: 0u64, second: 0u64 })
-        let first: u64 = sc_decode_node(mut r, mut nodes, depth + 1u64, mut leaves, mut seen_ids)?
-        let second: u64 = sc_decode_node(mut r, mut nodes, depth + 1u64, mut leaves, mut seen_ids)?
-        nodes[idx] = .Split { dir, ratio: clamped, first, second }
-        .Ok(idx)
-    } else {
-        .Err(.InvalidTag { raw: tag })
-    }
-}
-
-/// Decodes and validates a versioned layout payload, rejecting unknown versions, corruption,
-/// excessive depth/counts, non-finite split ratios, trailing bytes, and duplicate session IDs.
-pub fn sc_decode_layout(bytes: [u8]) -> Result<ScLayout, ScLayoutError> {
-    if bytes.len() == 0u64 {
-        return .Err(.Empty)
-    }
-    if bytes.len() > SC_MAX_LAYOUT_BYTES {
-        return .Err(.LimitExceeded)
-    }
-    let r: std.bytes.Reader = std.bytes.Reader.new(bytes)
-    let .Some(magic) = r.take(4u64) else {
-        return .Err(.Truncated)
-    }
-    if !std.bytes.eq(magic, b"BTLY") {
-        return .Err(.BadMagic)
-    }
-    let version: u16 = sc_read_u16(mut r)?
-    if version != SC_LAYOUT_VERSION {
-        return .Err(.UnsupportedVersion { version })
-    }
-    let active_window: u64 = sc_read_u32(mut r)?.to_u64()
-    let win_count: u64 = sc_read_u32(mut r)?.to_u64()
-    if win_count > SC_MAX_LAYOUT_WINDOWS {
-        return .Err(.LimitExceeded)
-    }
-    let seen_ids: Vec<u64> = Vec.new<u64>()
-    let windows: Vec<ScLayoutWindow> = Vec.with_capacity<ScLayoutWindow>(win_count)
-    let wi: u64 = 0u64
-    while wi < win_count {
-        let active_tab: u64 = sc_read_u32(mut r)?.to_u64()
-        let tab_count: u64 = sc_read_u32(mut r)?.to_u64()
-        if tab_count > LY_MAX_TABS {
-            return .Err(.LimitExceeded)
-        }
-        let tabs: Vec<ScLayoutTab> = Vec.with_capacity<ScLayoutTab>(tab_count)
-        let ti: u64 = 0u64
-        while ti < tab_count {
-            let has_title: u8 = sc_read_u8(mut r)?
-            let title: Option<str> = if has_title == 0u8 {
-                .None
-            } else if has_title == 1u8 {
-                .Some(sc_read_str(mut r)?)
-            } else {
-                return .Err(.InvalidTag { raw: has_title })
-            }
-            let focused_session_id: u64 = sc_read_u64(mut r)?
-            let has_zoomed: u8 = sc_read_u8(mut r)?
-            let zoomed_session_id: Option<u64> = if has_zoomed == 0u8 {
-                .None
-            } else if has_zoomed == 1u8 {
-                .Some(sc_read_u64(mut r)?)
-            } else {
-                return .Err(.InvalidTag { raw: has_zoomed })
-            }
-            let nodes: Vec<ScLayoutNode> = Vec.new<ScLayoutNode>()
-            let leaves: u64 = 0u64
-            let root: u64 = sc_decode_node(mut r, mut nodes, 0u64, mut leaves, mut seen_ids)?
-            tabs.push(ScLayoutTab { title, focused_session_id, zoomed_session_id, root, nodes })
-            ti += 1u64
-        }
-        let eff_active_tab: u64 = if tabs.len() == 0u64 {
-            0u64
-        } else if active_tab >= tabs.len() {
-            tabs.len() - 1u64
-        } else {
-            active_tab
-        }
-        windows.push(ScLayoutWindow { active_tab: eff_active_tab, tabs })
-        wi += 1u64
-    }
-    if r.remaining() != 0u64 {
-        return .Err(.TrailingBytes)
-    }
-    let eff_active_win: u64 = if windows.len() == 0u64 {
-        0u64
-    } else if active_window >= windows.len() {
-        windows.len() - 1u64
-    } else {
-        active_window
-    }
-    .Ok(ScLayout { active_window: eff_active_win, windows })
-}
-
 // ---------------------------------------------------------------------------
-// Pure restore matching, layout pruning, and multi-process layout sharing
-// ---------------------------------------------------------------------------
-
-priv fn sc_find_session_info_idx(sessions: [SpSessionInfo], session_id: u64) -> Option<u64> {
-    let i: u64 = 0u64
-    while i < sessions.len() {
-        if sessions[i].id == session_id {
-            return .Some(i)
-        }
-        i += 1u64
-    }
-    .None
-}
-
-priv fn sc_prune_node_for_mode(
-    src: [ScLayoutNode],
-    idx: u64,
-    sessions: [SpSessionInfo],
-    want_attached: bool,
-    mut claimed: Vec<u64>,
-    mut dst: Vec<ScLayoutNode>,
-    mut kept_ids: Vec<u64>,
-) -> Option<u64> {
-    if idx >= src.len() {
-        return .None
-    }
-    match src[idx] {
-        .Leaf { session_id, title, folder } => {
-            let .Some(si) = sc_find_session_info_idx(sessions, session_id) else {
-                return .None
-            }
-            if sessions[si].attached != want_attached || sc_u64_contains(claimed.view_of(), session_id) {
-                return .None
-            }
-            claimed.push(session_id)
-            kept_ids.push(session_id)
-            let eff_title: str = if !sessions[si].title.is_empty() {
-                sessions[si].title.clone()
-            } else {
-                title.clone()
-            }
-            let eff_folder: str = if !sessions[si].folder.is_empty() {
-                sessions[si].folder.clone()
-            } else {
-                folder.clone()
-            }
-            let out_idx: u64 = dst.len()
-            dst.push(.Leaf { session_id, title: eff_title, folder: eff_folder })
-            .Some(out_idx)
-        },
-        .Split { dir, ratio, first, second } => {
-            let f_opt: Option<u64> = sc_prune_node_for_mode(
-                src, first, sessions, want_attached, mut claimed, mut dst, mut kept_ids,
-            )
-            let s_opt: Option<u64> = sc_prune_node_for_mode(
-                src, second, sessions, want_attached, mut claimed, mut dst, mut kept_ids,
-            )
-            match (f_opt, s_opt) {
-                (.Some(fi), .Some(si)) => {
-                    let out_idx: u64 = dst.len()
-                    dst.push(.Split { dir, ratio: ly_clamp_ratio(ratio), first: fi, second: si })
-                    .Some(out_idx)
-                },
-                (.Some(fi), .None) => .Some(fi),
-                (.None, .Some(si)) => .Some(si),
-                (.None, .None) => .None,
-            }
-        },
-    }
-}
-
-priv fn sc_prune_window(
-    win: ScLayoutWindow,
-    sessions: [SpSessionInfo],
-    want_attached: bool,
-    mut claimed: Vec<u64>,
-) -> Option<ScLayoutWindow> {
-    let tabs: Vec<ScLayoutTab> = Vec.new<ScLayoutTab>()
-    let new_active_tab: u64 = 0u64
-    let found_active: bool = false
-    let ti: u64 = 0u64
-    while ti < win.tabs.len() {
-        let src_tab: ScLayoutTab = win.tabs[ti]
-        let dst_nodes: Vec<ScLayoutNode> = Vec.new<ScLayoutNode>()
-        let kept_ids: Vec<u64> = Vec.new<u64>()
-        if sc_prune_node_for_mode(
-            src_tab.nodes.view_of(),
-            src_tab.root,
-            sessions,
-            want_attached,
-            mut claimed,
-            mut dst_nodes,
-            mut kept_ids,
-        ) is .Some(new_root) {
-            let focused_id: u64 = if sc_u64_contains(kept_ids.view_of(), src_tab.focused_session_id) {
-                src_tab.focused_session_id
-            } else {
-                kept_ids[0u64]
-            }
-            let zoomed_id: Option<u64> = match src_tab.zoomed_session_id {
-                .Some(zid) => {
-                    if kept_ids.len() > 1u64 && sc_u64_contains(kept_ids.view_of(), zid) {
-                        .Some(zid)
-                    } else {
-                        .None
-                    }
-                },
-                .None => .None,
-            }
-            let title_copy: Option<str> = match src_tab.title {
-                .Some(t) => .Some(t.clone()),
-                .None => .None,
-            }
-            if ti == win.active_tab {
-                new_active_tab = tabs.len()
-                found_active = true
-            }
-            tabs.push(ScLayoutTab {
-                title: title_copy,
-                focused_session_id: focused_id,
-                zoomed_session_id: zoomed_id,
-                root: new_root,
-                nodes: dst_nodes,
-            })
-        }
-        ti += 1u64
-    }
-    if tabs.len() == 0u64 {
-        return .None
-    }
-    let eff_active: u64 = if found_active {
-        new_active_tab
-    } else if win.active_tab < tabs.len() {
-        win.active_tab
-    } else {
-        tabs.len() - 1u64
-    }
-    .Some(ScLayoutWindow { active_tab: eff_active, tabs })
-}
-
-priv fn sc_make_extra_tab(info: SpSessionInfo) -> ScLayoutTab {
-    let nodes: Vec<ScLayoutNode> = Vec.with_capacity<ScLayoutNode>(1u64)
-    nodes.push(.Leaf {
-        session_id: info.id,
-        title: info.title.clone(),
-        folder: info.folder.clone(),
-    })
-    ScLayoutTab {
-        title: .None,
-        focused_session_id: info.id,
-        zoomed_session_id: .None,
-        root: 0u64,
-        nodes,
-    }
-}
-
-/// Reconciles `layout_bytes` against live `sessions`.
-///
-/// - Attached sessions (`info.attached == true`) are never stolen; saved windows belonging purely
-///   to attached sessions are returned in `preserved_windows` so a second process does not wipe
-///   the first process's split layout when saving its own.
-/// - Damaged or unknown-version layouts are ignored (`layout_ignored = true`) while every
-///   unattached session still opens as a tab.
-/// - Sessions in the layout that no longer exist are pruned (collapsing splits cleanly).
-/// - Unattached sessions missing from the layout are appended as extra tabs so no shell ever
-///   becomes unreachable.
-pub fn sc_plan_restore(layout_bytes: [u8], sessions: [SpSessionInfo]) -> ScRestorePlan {
-    let decoded_res: Result<ScLayout, ScLayoutError> = sc_decode_layout(layout_bytes)
-    let layout_ignored: bool = match decoded_res {
-        .Ok(_) => false,
-        .Err(.Empty) => false,
-        .Err(_) => true,
-    }
-    let decoded: ScLayout = match move decoded_res {
-        .Ok(lay) => move lay,
-        .Err(_) => ScLayout { active_window: 0u64, windows: Vec.new<ScLayoutWindow>() },
-    }
-
-    let claimed_unattached: Vec<u64> = Vec.new<u64>()
-    let claimed_attached: Vec<u64> = Vec.new<u64>()
-    let restore_windows: Vec<ScLayoutWindow> = Vec.new<ScLayoutWindow>()
-    let preserved_windows: Vec<ScLayoutWindow> = Vec.new<ScLayoutWindow>()
-    let active_window: u64 = 0u64
-    let found_active_win: bool = false
-
-    let wi: u64 = 0u64
-    while wi < decoded.windows.len() {
-        if sc_prune_window(decoded.windows[wi], sessions, false, mut claimed_unattached) is .Some(rw) {
-            if wi == decoded.active_window {
-                active_window = restore_windows.len()
-                found_active_win = true
-            }
-            restore_windows.push(move rw)
-        } else if sc_prune_window(decoded.windows[wi], sessions, true, mut claimed_attached) is .Some(pw) {
-            preserved_windows.push(move pw)
-        }
-        wi += 1u64
-    }
-
-    // Append any unattached session missing from the layout as an extra tab.
-    let extras: Vec<ScLayoutTab> = Vec.new<ScLayoutTab>()
-    let si: u64 = 0u64
-    while si < sessions.len() {
-        if !sessions[si].attached && !sc_u64_contains(claimed_unattached.view_of(), sessions[si].id) {
-            claimed_unattached.push(sessions[si].id)
-            extras.push(sc_make_extra_tab(sessions[si]))
-        }
-        si += 1u64
-    }
-    if extras.len() > 0u64 {
-        if restore_windows.len() == 0u64 {
-            restore_windows.push(ScLayoutWindow { active_tab: 0u64, tabs: move extras })
-            active_window = 0u64
-        } else {
-            for tab in move extras {
-                if restore_windows[0u64].tabs.len() < LY_MAX_TABS {
-                    restore_windows[0u64].tabs.push(move tab)
-                }
-            }
-        }
-    }
-
-    let eff_active_win: u64 = if restore_windows.len() == 0u64 {
-        0u64
-    } else if found_active_win {
-        active_window
-    } else {
-        0u64
-    }
-    ScRestorePlan {
-        restore_windows,
-        preserved_windows,
-        active_window: eff_active_win,
-        layout_ignored,
-    }
-}
-
-priv fn sc_clone_layout_node(n: ScLayoutNode) -> ScLayoutNode {
-    match n {
-        .Leaf { session_id, title, folder } => .Leaf {
-            session_id,
-            title: title.clone(),
-            folder: folder.clone(),
-        },
-        .Split { dir, ratio, first, second } => .Split { dir, ratio, first, second },
-    }
-}
-
-/// Deep-clones a `ScLayoutWindow` for retaining foreign/detached window layouts across saves.
-pub fn sc_clone_layout_window(w: ScLayoutWindow) -> ScLayoutWindow {
-    let tabs: Vec<ScLayoutTab> = Vec.with_capacity<ScLayoutTab>(w.tabs.len())
-    let ti: u64 = 0u64
-    while ti < w.tabs.len() {
-        let src: ScLayoutTab = w.tabs[ti]
-        let nodes: Vec<ScLayoutNode> = Vec.with_capacity<ScLayoutNode>(src.nodes.len())
-        let ni: u64 = 0u64
-        while ni < src.nodes.len() {
-            nodes.push(sc_clone_layout_node(src.nodes[ni]))
-            ni += 1u64
-        }
-        let title_copy: Option<str> = match src.title {
-            .Some(t) => .Some(t.clone()),
-            .None => .None,
-        }
-        tabs.push(ScLayoutTab {
-            title: title_copy,
-            focused_session_id: src.focused_session_id,
-            zoomed_session_id: src.zoomed_session_id,
-            root: src.root,
-            nodes,
-        })
-        ti += 1u64
-    }
-    ScLayoutWindow { active_tab: w.active_tab, tabs }
-}
-
-priv fn sc_collect_window_session_ids(w: ScLayoutWindow, mut out: Vec<u64>) {
-    let ti: u64 = 0u64
-    while ti < w.tabs.len() {
-        let ni: u64 = 0u64
-        while ni < w.tabs[ti].nodes.len() {
-            if w.tabs[ti].nodes[ni] is .Leaf { session_id, .. } {
-                if session_id != 0u64 {
-                    out.push(session_id)
-                }
-            }
-            ni += 1u64
-        }
-        ti += 1u64
-    }
-}
-
-priv fn sc_window_overlaps_ids(w: ScLayoutWindow, ids: [u64]) -> bool {
-    let ti: u64 = 0u64
-    while ti < w.tabs.len() {
-        let ni: u64 = 0u64
-        while ni < w.tabs[ti].nodes.len() {
-            if w.tabs[ti].nodes[ni] is .Leaf { session_id, .. } {
-                if sc_u64_contains(ids, session_id) {
-                    return true
-                }
-            }
-            ni += 1u64
-        }
-        ti += 1u64
-    }
-    false
-}
-
-/// Combines this process's live windows with `preserved_windows` (skipping any preserved window
-/// whose session IDs overlap our own windows, and capping total windows to `SC_MAX_LAYOUT_WINDOWS`).
-pub fn sc_merge_layout_for_save(
-    own_windows: [ScLayoutWindow],
-    active_own_window: u64,
-    preserved_windows: [ScLayoutWindow],
-) -> ScLayout {
-    let own_ids: Vec<u64> = Vec.new<u64>()
-    let windows: Vec<ScLayoutWindow> = Vec.with_capacity<ScLayoutWindow>(own_windows.len() + preserved_windows.len())
-    let i: u64 = 0u64
-    while i < own_windows.len() && windows.len() < SC_MAX_LAYOUT_WINDOWS {
-        if own_windows[i].tabs.len() > 0u64 {
-            sc_collect_window_session_ids(own_windows[i], mut own_ids)
-            windows.push(sc_clone_layout_window(own_windows[i]))
-        }
-        i += 1u64
-    }
-    let j: u64 = 0u64
-    while j < preserved_windows.len() && windows.len() < SC_MAX_LAYOUT_WINDOWS {
-        if preserved_windows[j].tabs.len() > 0u64 && !sc_window_overlaps_ids(preserved_windows[j], own_ids.view_of()) {
-            sc_collect_window_session_ids(preserved_windows[j], mut own_ids)
-            windows.push(sc_clone_layout_window(preserved_windows[j]))
-        }
-        j += 1u64
-    }
-    let eff_active: u64 = if windows.len() == 0u64 {
-        0u64
-    } else if active_own_window < windows.len() {
-        active_own_window
-    } else {
-        0u64
-    }
-    ScLayout { active_window: eff_active, windows }
-}
-
-// ---------------------------------------------------------------------------
-// Pure reconnect decision, snapshot filter, paste guard, and geometry helpers
+// Pure reconnect decision and paste guard helpers
 // ---------------------------------------------------------------------------
 
 /// Decides how to recover after an unexpected pipe disconnect.
@@ -764,7 +84,7 @@ pub fn sc_merge_layout_for_save(
 /// Only reports host death when the pipe reconnects to a different server PID or fails after the
 /// full retry/spawn budget. Sessions attached by another window while disconnected are treated as
 /// taken over rather than stolen back.
-pub fn sc_decide_reconnect(
+priv fn sc_decide_reconnect(
     prev_server_pid: u32,
     connect_ok: bool,
     new_server_pid: u32,
@@ -787,7 +107,7 @@ pub fn sc_decide_reconnect(
     let i: u64 = 0u64
     while i < tracked_session_ids.len() {
         let sid: u64 = tracked_session_ids[i]
-        match sc_find_session_info_idx(live_sessions, sid) {
+        match sp_find_session_idx(live_sessions, sid) {
             .Some(idx) => {
                 if live_sessions[idx].attached {
                     taken_over_ids.push(sid)
@@ -805,7 +125,7 @@ pub fn sc_decide_reconnect(
 }
 
 /// Creates an empty `ScDurableState` for tracking control requests across reconnects.
-pub fn sc_durable_new() -> ScDurableState {
+priv fn sc_durable_new() -> ScDurableState {
     ScDurableState {
         closes: Vec.new<(u64, u64)>(),
         acks: Vec.new<u64>(),
@@ -816,7 +136,7 @@ pub fn sc_durable_new() -> ScDurableState {
 }
 
 /// Clears all durable request state when the host process has died.
-pub fn sc_durable_clear(mut d: ScDurableState) {
+priv fn sc_durable_clear(mut d: ScDurableState) {
     d.closes.clear()
     d.acks.clear()
     d.latest_layout = .None
@@ -826,7 +146,7 @@ pub fn sc_durable_clear(mut d: ScDurableState) {
 
 /// Records any durable control command (`Close`, `AckExit`, `SetLayout`, `Spawn`, `CancelSpawn`)
 /// so a pipe drop never loses it. Never records `Input`, `Resize`, `Attach`, or `Detach`.
-pub fn sc_durable_record_cmd(mut d: ScDurableState, cmd: ScCmd) {
+priv fn sc_durable_record_cmd(mut d: ScDurableState, cmd: ScCmd) {
     match cmd {
         .Close { request_id, session_id } => {
             let found: bool = false
@@ -883,7 +203,7 @@ pub fn sc_durable_record_cmd(mut d: ScDurableState, cmd: ScCmd) {
 }
 
 /// Removes a `session_id` from `d.closes` once confirmed closed.
-pub fn sc_durable_clear_close(mut d: ScDurableState, session_id: u64) {
+priv fn sc_durable_clear_close(mut d: ScDurableState, session_id: u64) {
     let i: u64 = 0u64
     while i < d.closes.len() {
         if d.closes[i].1 == session_id {
@@ -895,7 +215,7 @@ pub fn sc_durable_clear_close(mut d: ScDurableState, session_id: u64) {
 }
 
 /// Removes an in-flight spawn when `Spawned` or `Failed` completes it, returning it if found.
-pub fn sc_durable_take_spawn(mut d: ScDurableState, request_id: u64) -> Option<ScInFlightSpawn> {
+priv fn sc_durable_take_spawn(mut d: ScDurableState, request_id: u64) -> Option<ScInFlightSpawn> {
     let i: u64 = 0u64
     while i < d.spawns.len() {
         if d.spawns[i].request_id == request_id {
@@ -908,7 +228,7 @@ pub fn sc_durable_take_spawn(mut d: ScDurableState, request_id: u64) -> Option<S
 
 /// Records all session IDs observed on the host so newly spawned sessions whose reply was lost
 /// during a disconnect can be distinguished from pre-existing sessions.
-pub fn sc_durable_note_sessions(mut d: ScDurableState, sessions: [SpSessionInfo]) {
+priv fn sc_durable_note_sessions(mut d: ScDurableState, sessions: [SpSessionInfo]) {
     let i: u64 = 0u64
     while i < sessions.len() {
         sc_vec_add_unique(mut d.known_session_ids, sessions[i].id)
@@ -920,7 +240,7 @@ pub fn sc_durable_note_sessions(mut d: ScDurableState, sessions: [SpSessionInfo]
 /// reconnecting to the same host: replays unsent `Close`/`AckExit`/newest `SetLayout`, adopts any
 /// session whose `Spawned` reply was lost (or closes it if cancelled), and resends uncreated
 /// spawns without creating duplicates.
-pub fn sc_reconcile_durable_on_reconnect(
+priv fn sc_reconcile_durable_on_reconnect(
     mut d: ScDurableState,
     live_sessions: [SpSessionInfo],
     host_layout: [u8],
@@ -930,7 +250,7 @@ pub fn sc_reconcile_durable_on_reconnect(
     let ci: u64 = 0u64
     while ci < d.closes.len() {
         let (rid, sid): (u64, u64) = d.closes[ci]
-        if sc_find_session_info_idx(live_sessions, sid) is .Some(_) {
+        if sp_find_session_idx(live_sessions, sid) is .Some(_) {
             replay_closes.push((rid, sid))
             ci += 1u64
         } else {
@@ -942,7 +262,7 @@ pub fn sc_reconcile_durable_on_reconnect(
     let ai: u64 = 0u64
     while ai < d.acks.len() {
         let sid: u64 = d.acks[ai]
-        let still_exited: bool = match sc_find_session_info_idx(live_sessions, sid) {
+        let still_exited: bool = match sp_find_session_idx(live_sessions, sid) {
             .Some(idx) => live_sessions[idx].state is .Exited(_),
             .None => false,
         }
@@ -1002,7 +322,7 @@ pub fn sc_reconcile_durable_on_reconnect(
     while pi1 < prev_spawns.len() {
         let j: u64 = 0u64
         while j < candidate_ids.len() {
-            if sc_find_session_info_idx(live_sessions, candidate_ids[j]) is .Some(lidx) {
+            if sp_find_session_idx(live_sessions, candidate_ids[j]) is .Some(lidx) {
                 let info: SpSessionInfo = live_sessions[lidx]
                 if info.size.rows == prev_spawns[pi1].req.size.rows && info.size.cols == prev_spawns[pi1].req.size.cols {
                     if candidate_ids.try_remove(j) is .Some(sid) {
@@ -1089,32 +409,8 @@ pub fn sc_should_close_hosted_on_window_close(persist_sessions: bool) -> bool {
     !persist_sessions
 }
 
-/// Drops all external side-effect actions produced while replaying a `Snapshot`
-/// (query replies, bell, notifications, clipboard writes, link opening, paste requests),
-/// retaining only safe metadata updates (`TitleChanged` and `CwdChanged`).
-pub fn sc_filter_snapshot_actions(mut actions: Vec<ui.terminal.PaneAction>) {
-    if actions.len() == 0u64 {
-        return
-    }
-    let orig: Vec<ui.terminal.PaneAction> = std.mem.replace(mut actions, Vec.new<ui.terminal.PaneAction>())
-    for act in move orig {
-        match move act {
-            .TitleChanged(t) => actions.push(.TitleChanged(move t)),
-            .CwdChanged(c) => actions.push(.CwdChanged(move c)),
-            .SendBytes(_)
-            | .ResizePty { .. }
-            | .CopyText(_)
-            | .OpenLink(_)
-            | .RequestPaste
-            | .Bell
-            | .OscExt(_)
-            | .TmuxControl(_) => {},
-        }
-    }
-}
-
 /// Returns `true` when `data` is wrapped in bracketed paste markers (`ESC[200~` ... `ESC[201~`).
-pub fn sc_is_bracketed_paste(data: [u8]) -> bool {
+priv fn sc_is_bracketed_paste(data: [u8]) -> bool {
     let n: u64 = data.len()
     if n < 12u64 {
         return false
@@ -1130,62 +426,13 @@ pub fn sc_input_fits_hosted_queue(data: [u8], queued_bytes: u64) -> bool {
     if n == 0u64 {
         return true
     }
-    if n > SP_MAX_INPUT_CHUNK || n > ui.terminal.TX_QUEUE_CAP_BYTES {
+    if n > SP_MAX_INPUT_CHUNK || n > TX_QUEUE_CAP_BYTES {
         return false
     }
-    if queued_bytes > ui.terminal.TX_QUEUE_CAP_BYTES {
+    if queued_bytes > TX_QUEUE_CAP_BYTES {
         return false
     }
-    n <= ui.terminal.TX_QUEUE_CAP_BYTES - queued_bytes
-}
-
-/// Computes pane rectangles for any tab `tab` (including background tabs) inside `bounds`.
-priv fn sc_tab_pane_rects(tab: LyTab, bounds: LyRect, divider_px: f32) -> Vec<LyPaneRect> {
-    let panes: Vec<LyPaneRect> = Vec.new<LyPaneRect>()
-    let safe_bounds: LyRect = ly_sanitize_rect(bounds)
-    let div_px: f32 = if std.f32.is_finite(divider_px) && divider_px > 0.0f32 { divider_px } else { 0.0f32 }
-    if tab.zoomed is .Some(z_pane) {
-        if ly_find_pane_in_tab(tab, z_pane) is .Some(_) {
-            panes.push(LyPaneRect { pane: z_pane, rect: safe_bounds })
-            return panes
-        }
-    }
-    let n: u64 = tab.nodes.len()
-    if n == 0u64 || tab.root >= n {
-        return panes
-    }
-    let visited: Vec<bool> = Vec.filled<bool>(n, false)
-    let stack: Vec<LyLayoutFrame> = Vec.with_capacity<LyLayoutFrame>(n)
-    stack.push(LyLayoutFrame { node_idx: tab.root, rect: safe_bounds })
-    while stack.try_pop() is .Some(frame) {
-        if frame.node_idx >= n || visited[frame.node_idx] {
-            continue
-        }
-        visited[frame.node_idx] = true
-        let r: LyRect = frame.rect
-        match tab.nodes[frame.node_idx] {
-            .Leaf { pane } => panes.push(LyPaneRect { pane, rect: r }),
-            .Split { dir, ratio, first, second, .. } => {
-                match dir {
-                    .Horizontal => {
-                        let sp: LySpanSplit = ly_split_span(r.w, ratio, div_px)
-                        let r1: LyRect = LyRect { x: r.x, y: r.y, w: sp.first_len, h: r.h }
-                        let r2: LyRect = LyRect { x: r.x + sp.first_len + sp.div_len, y: r.y, w: sp.second_len, h: r.h }
-                        stack.push(LyLayoutFrame { node_idx: second, rect: r2 })
-                        stack.push(LyLayoutFrame { node_idx: first, rect: r1 })
-                    },
-                    .Vertical => {
-                        let sp: LySpanSplit = ly_split_span(r.h, ratio, div_px)
-                        let r1: LyRect = LyRect { x: r.x, y: r.y, w: r.w, h: sp.first_len }
-                        let r2: LyRect = LyRect { x: r.x, y: r.y + sp.first_len + sp.div_len, w: r.w, h: sp.second_len }
-                        stack.push(LyLayoutFrame { node_idx: second, rect: r2 })
-                        stack.push(LyLayoutFrame { node_idx: first, rect: r1 })
-                    },
-                }
-            },
-        }
-    }
-    panes
+    n <= TX_QUEUE_CAP_BYTES - queued_bytes
 }
 
 priv fn sc_is_filtered_env_key(key: str) -> bool {
@@ -1237,19 +484,8 @@ pub fn sc_spawn_folder(window_dir: str, folder: str) -> str {
     std.path.normalize_in(.Windows, std.path.join_in(.Windows, window_dir, folder))
 }
 
-/// Clones an environment vector for a `SpSpawnReq`.
-pub fn sc_clone_env(env: [SpEnvVar]) -> Vec<SpEnvVar> {
-    let out: Vec<SpEnvVar> = Vec.with_capacity<SpEnvVar>(env.len())
-    let i: u64 = 0u64
-    while i < env.len() {
-        out.push(SpEnvVar { key: env[i].key.clone(), value: env[i].value.clone() })
-        i += 1u64
-    }
-    out
-}
-
-/// Builds `(program, args)` for a hosted `Spawn` request matching `dm_local_shell_command` and
-/// `app.cfg.shell_integration`.
+/// Builds `(program, args)` for a hosted `Spawn` request matching `local_shell_command` and
+/// `enable_shell_integration`.
 pub fn sc_build_spawn_cmd(
     shell: str,
     command: str,
@@ -1257,14 +493,14 @@ pub fn sc_build_spawn_cmd(
     is_win: bool,
 ) -> (str, Vec<str>) {
     if !command.is_empty() {
-        let base: str = dm_shell_basename(shell)
+        let base: str = shell_basename(shell)
         let is_cmd: bool = is_win
             && (std.text.eq_ignore_ascii_case(base, "cmd")
                 || std.text.eq_ignore_ascii_case(base, "cmd.exe"))
         if is_cmd {
             return (shell.clone(), ["/d", "/s", "/c", command.clone()])
         }
-        let cmd: std.sys.Command = dm_local_shell_command(shell, command, is_win)
+        let cmd: std.sys.Command = local_shell_command(shell, command, is_win)
         return (cmd.program.clone(), move cmd.args)
     }
     if enable_shell_integration {
@@ -1272,7 +508,7 @@ pub fn sc_build_spawn_cmd(
     }
     // Disable host shell-integration auto-staging when shell_integration = false by passing the
     // explicit interactive shell argument (e.g. `-NoLogo` for PowerShell).
-    let cmd: std.sys.Command = dm_local_shell_command(shell, "", is_win)
+    let cmd: std.sys.Command = local_shell_command(shell, "", is_win)
     (cmd.program.clone(), move cmd.args)
 }
 
@@ -1579,7 +815,7 @@ priv fn sc_publish_events(
     mut batch: Vec<ScEvent>,
     added_output_bytes: u64,
     drop_output_for: [u64],
-) needs { DmHostPostSys } {
+) needs { ScWake } {
     if batch.len() == 0u64 && drop_output_for.len() == 0u64 {
         return
     }
@@ -1625,7 +861,7 @@ priv fn sc_publish_events(
     let woken: bool = false
     let hi: u64 = 0u64
     while hi < hosts_to_wake.len() {
-        if dm_wake_ui(hosts_to_wake[hi]) {
+        if ScWake.wake(hosts_to_wake[hi]) {
             woken = true
         }
         hi += 1u64
@@ -1640,7 +876,7 @@ priv fn sc_publish_events(
 priv fn sc_publish_one(
     shared: view std.sync.Shared<std.sync.Mutex<Vec<ScShared>>>,
     move ev: ScEvent,
-) needs { DmHostPostSys } {
+) needs { ScWake } {
     let batch: Vec<ScEvent> = Vec.with_capacity<ScEvent>(1u64)
     batch.push(move ev)
     let empty: [u64; 0] = []
@@ -2126,15 +1362,13 @@ priv fn sc_handle_host_msg(
 }
 
 /// Entry point for the background session-host client thread.
-///
-/// Mirrors `bt_mux_worker_main`'s inline-fork guard so running on the UI thread aborts cleanly
-/// with `inline_fallback = true`.
+/// Aborts cleanly with `inline_fallback = true` if `fork` ran inline on the caller thread.
 pub fn sc_worker_main(
     parent_tid: u64,
     cfg: ScConfig,
     wake_handle: u64,
     move shared: std.sync.Shared<std.sync.Mutex<Vec<ScShared>>>,
-) needs { pipe.Sys, DmHostPostSys, std.sys.Clock } {
+) needs { pipe.Sys, ScWake, std.sys.Clock } {
     defer sc_release_shared(move shared)
     if std.perf.thread_id() == parent_tid {
         std.sync.Shared.with_mutex<Vec<ScShared>, ()>(shared, |mut stb: Vec<ScShared>| {
@@ -2394,7 +1628,7 @@ pub fn sc_worker_main(
                     let ri: u64 = 0u64
                     while ri < reattach_ids.len() {
                         let sid: u64 = reattach_ids[ri]
-                        let sz: SpTermSize = match sc_find_session_info_idx(rec_sessions.view_of(), sid) {
+                        let sz: SpTermSize = match sp_find_session_idx(rec_sessions.view_of(), sid) {
                             .Some(si) => rec_sessions[si].size,
                             .None => SpTermSize { rows: 30u16, cols: 100u16 },
                         }

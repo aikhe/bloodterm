@@ -177,7 +177,7 @@ priv fn bt_insp_capture_ansi(pal: vt.Palette, fallback: [ui.terminal.Srgb; 16]) 
 /// authority verbatim.
 priv fn bt_insp_capture_cwd(raw_cwd: str, local_host: str) -> str {
     let is_windows: bool = std.os.target() is .Windows
-    match bt_decode_osc7_cwd(raw_cwd, is_windows, local_host) {
+    match session.decode_osc7_cwd(raw_cwd, is_windows, local_host) {
         .Some(path) => ch_sanitize_title(path),
         .None => ch_sanitize_title(raw_cwd),
     }

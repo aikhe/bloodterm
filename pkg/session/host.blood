@@ -1,68 +1,68 @@
-/// Background session host for `bloodterm` (`namespace bloodterm`, prefix `sh_`).
-/// Owns local PTY shells (`ui.terminal.LocalSession`) behind a private per-user, per-elevation
-/// Windows named pipe (`pkg/pipe`), feeds every output byte through `SsStore` (`session_store.blood`)
-/// once in order, streams arbitrarily large snapshots without unbounded memory, isolates bad or
-/// stalled clients, and exits cleanly once idle with no sessions and no clients.
-namespace bloodterm
+/// Background session host (`namespace session`, prefix `sh_`).
+/// Owns local PTY shells (`PtyShell`) behind a private per-user, per-elevation Windows named pipe
+/// (`pkg/pipe`), feeds every output byte through `SsStore` (`store.blood`) once in order, streams
+/// arbitrarily large snapshots without unbounded memory, isolates bad or stalled clients, and exits
+/// cleanly once idle with no sessions and no clients.
+namespace session
 
-pub const SH_EXIT_OK: u8 = 0u8
-pub const SH_EXIT_ERROR: u8 = 1u8
-pub const SH_EXIT_ALREADY_RUNNING: u8 = 3u8
+priv const SH_EXIT_OK: u8 = 0u8
+priv const SH_EXIT_ERROR: u8 = 1u8
+priv const SH_EXIT_ALREADY_RUNNING: u8 = 3u8
 
-pub const SH_DEFAULT_IDLE_TIMEOUT_NS: u64 = 10_000_000_000u64
-pub const SH_DEFAULT_HELLO_TIMEOUT_NS: u64 = 3_000_000_000u64
-pub const SH_DEFAULT_STALL_TIMEOUT_NS: u64 = 5_000_000_000u64
-pub const SH_CLOSE_FLUSH_TIMEOUT_NS: u64 = 500_000_000u64
+priv const SH_DEFAULT_IDLE_TIMEOUT_NS: u64 = 10_000_000_000u64
+priv const SH_DEFAULT_HELLO_TIMEOUT_NS: u64 = 3_000_000_000u64
+priv const SH_DEFAULT_STALL_TIMEOUT_NS: u64 = 5_000_000_000u64
+priv const SH_CLOSE_FLUSH_TIMEOUT_NS: u64 = 500_000_000u64
 
 /// Leaves room in Windows' 64-handle `WaitForMultipleObjects` limit for 1 accept event,
 /// up to 2 overlapped events per client, and 1 high-resolution waitable timer (`1 + 60 + 1 = 62`).
-pub const SH_MAX_CLIENTS: u64 = 30u64
-pub const SH_SNAPSHOT_PIECE: u64 = 262_144u64
-pub const SH_OUTPUT_PIECE: u64 = 65_536u64
-pub const SH_HELD_OUTPUT_CAP: u64 = 524_288u64
-pub const SH_CLIENT_WRITE_HIGH_WATER: u64 = 131_072u64
-pub const SH_MAX_PENDING_CONTROL: u64 = 64u64
-pub const SH_MAX_CLIENT_READ_PER_TICK: u64 = 262_144u64
-pub const SH_MAX_SHELL_READ_PER_TICK: u64 = 262_144u64
-pub const SH_MAX_SHELL_READS_PER_TICK: u64 = 8u64
+priv const SH_MAX_CLIENTS: u64 = 30u64
+priv const SH_SNAPSHOT_PIECE: u64 = 262_144u64
+priv const SH_OUTPUT_PIECE: u64 = 65_536u64
+priv const SH_HELD_OUTPUT_CAP: u64 = 524_288u64
+priv const SH_CLIENT_WRITE_HIGH_WATER: u64 = 131_072u64
+priv const SH_MAX_PENDING_CONTROL: u64 = 64u64
+priv const SH_MAX_CLIENT_READ_PER_TICK: u64 = 262_144u64
+priv const SH_MAX_SHELL_READ_PER_TICK: u64 = 262_144u64
+priv const SH_MAX_SHELL_READS_PER_TICK: u64 = 8u64
 
-pub const SH_FAST_WINDOW_NS: u64 = 100_000_000u64
-pub const SH_FAST_POLL_NS: u64 = 500_000u64
-pub const SH_IDLE_POLL_NS: u64 = 20_000_000u64
-pub const SH_DRAIN_POLL_NS: u64 = 5_000_000u64
-pub const SH_LISTEN_RETRY_NS: u64 = 100_000_000u64
-pub const SH_TX_BACKOFF_NS: u64 = 50_000_000u64
-pub const SH_LINE_MODE_CHECK_NS: u64 = 50_000_000u64
+priv const SH_FAST_WINDOW_NS: u64 = 100_000_000u64
+priv const SH_FAST_POLL_NS: u64 = 500_000u64
+priv const SH_IDLE_POLL_NS: u64 = 20_000_000u64
+priv const SH_DRAIN_POLL_NS: u64 = 5_000_000u64
+priv const SH_LISTEN_RETRY_NS: u64 = 100_000_000u64
+priv const SH_TX_BACKOFF_NS: u64 = 50_000_000u64
+priv const SH_LINE_MODE_CHECK_NS: u64 = 50_000_000u64
 priv const SH_MAX_WAIT_NS: u64 = 1_000_000_000u64
 
 /// Tunable host parameters (defaults match production; tests override timeouts and caps).
 @derive(Copy)
-pub struct ShConfig {
-    pub scrollback_lines: u64 = SS_DEFAULT_SCROLLBACK_LINES,
-    pub idle_timeout_ns: u64 = SH_DEFAULT_IDLE_TIMEOUT_NS,
-    pub hello_timeout_ns: u64 = SH_DEFAULT_HELLO_TIMEOUT_NS,
-    pub stall_timeout_ns: u64 = SH_DEFAULT_STALL_TIMEOUT_NS,
-    pub client_write_cap: u64 = pipe.DEFAULT_WRITE_CAP,
-    pub held_output_cap: u64 = SH_HELD_OUTPUT_CAP,
-    pub fast_poll_ns: u64 = SH_FAST_POLL_NS,
-    pub idle_poll_ns: u64 = SH_IDLE_POLL_NS,
-    pub chdir_safe: bool = false,
+priv struct ShConfig {
+    scrollback_lines: u64 = SS_DEFAULT_SCROLLBACK_LINES,
+    idle_timeout_ns: u64 = SH_DEFAULT_IDLE_TIMEOUT_NS,
+    hello_timeout_ns: u64 = SH_DEFAULT_HELLO_TIMEOUT_NS,
+    stall_timeout_ns: u64 = SH_DEFAULT_STALL_TIMEOUT_NS,
+    client_write_cap: u64 = pipe.DEFAULT_WRITE_CAP,
+    held_output_cap: u64 = SH_HELD_OUTPUT_CAP,
+    fast_poll_ns: u64 = SH_FAST_POLL_NS,
+    idle_poll_ns: u64 = SH_IDLE_POLL_NS,
+    chdir_safe: bool = false,
 }
 
 /// Environment snapshot captured once at startup so the host loop never reads process-global
 /// environment variables while running.
-pub struct ShEnv {
-    pub default_shell: str,
-    pub integration_root: Option<str>,
-    pub safe_cwd: str,
-    pub local_host: str,
+priv struct ShEnv {
+    default_shell: str,
+    integration_root: Option<str>,
+    safe_cwd: str,
+    local_host: str,
 }
 
 /// Captures default shell, shell-integration staging root, safe working directory, and local host.
-pub fn sh_capture_env() -> ShEnv needs { std.sys.Env, std.sys.Fs } {
+priv fn sh_capture_env() -> ShEnv needs { std.sys.Env, std.sys.Fs } {
     let is_win: bool = std.os.target() is .Windows
-    let default_shell: str = dm_resolve_local_shell("", "", is_win)
-    let integration_root: Option<str> = bt_shell_integration_root()
+    let default_shell: str = resolve_local_shell("", "", is_win)
+    let integration_root: Option<str> = shell_integration_root()
     let safe_cwd: str = if is_win {
         match std.sys.Env.var_non_empty("SystemRoot") {
             .Some(r) => r,
@@ -71,7 +71,7 @@ pub fn sh_capture_env() -> ShEnv needs { std.sys.Env, std.sys.Fs } {
     } else {
         "/"
     }
-    let local_host: str = bt_local_hostname()
+    let local_host: str = local_hostname()
     ShEnv { default_shell, integration_root, safe_cwd, local_host }
 }
 
@@ -80,7 +80,7 @@ pub fn sh_capture_env() -> ShEnv needs { std.sys.Env, std.sys.Fs } {
 // ---------------------------------------------------------------------------
 
 /// Converts a `pty.ExitStatus` to the wire `i32` exit code sent in `SpHostMsg.Exited`.
-pub fn sh_exit_status_to_i32(status: pty.ExitStatus) -> i32 {
+priv fn sh_exit_status_to_i32(status: pty.ExitStatus) -> i32 {
     match status {
         .Exited(code) => code.to_i32(),
         .Signaled(sig) => {
@@ -95,12 +95,12 @@ pub fn sh_exit_status_to_i32(status: pty.ExitStatus) -> i32 {
 }
 
 /// Returns `true` when `now_ns` has reached or passed `since_ns + budget_ns`.
-pub fn sh_is_timed_out(since_ns: u64, now_ns: u64, budget_ns: u64) -> bool {
+priv fn sh_is_timed_out(since_ns: u64, now_ns: u64, budget_ns: u64) -> bool {
     now_ns >= since_ns && (now_ns - since_ns) >= budget_ns
 }
 
 /// Clamps `cur_ns` down to the remaining time until `deadline_ns` (or `0` if already due).
-pub fn sh_clamp_wait_ns(cur_ns: u64, now_ns: u64, deadline_ns: u64) -> u64 {
+priv fn sh_clamp_wait_ns(cur_ns: u64, now_ns: u64, deadline_ns: u64) -> u64 {
     if now_ns >= deadline_ns {
         0u64
     } else {
@@ -111,7 +111,7 @@ pub fn sh_clamp_wait_ns(cur_ns: u64, now_ns: u64, deadline_ns: u64) -> u64 {
 
 /// Computes the maximum Snapshot payload piece size that always fits inside `client_cap`
 /// (including the 14-byte Snapshot frame header).
-pub fn sh_snapshot_piece_for_cap(client_cap: u64) -> u64 {
+priv fn sh_snapshot_piece_for_cap(client_cap: u64) -> u64 {
     let overhead: u64 = SP_HEADER_LEN + 9u64
     let half: u64 = client_cap / 2u64
     let max_fit: u64 = if client_cap > overhead { client_cap - overhead } else { 1u64 }
@@ -121,7 +121,7 @@ pub fn sh_snapshot_piece_for_cap(client_cap: u64) -> u64 {
 
 /// Computes the maximum Output payload piece size that always fits inside `client_cap`
 /// (including the 13-byte Output frame header).
-pub fn sh_output_piece_for_cap(client_cap: u64) -> u64 {
+priv fn sh_output_piece_for_cap(client_cap: u64) -> u64 {
     let overhead: u64 = SP_HEADER_LEN + 8u64
     let half: u64 = client_cap / 2u64
     let max_fit: u64 = if client_cap > overhead { client_cap - overhead } else { 1u64 }
@@ -130,7 +130,7 @@ pub fn sh_output_piece_for_cap(client_cap: u64) -> u64 {
 }
 
 /// Computes `(take_len, more)` for the next piece of a snapshot of `total_len` bytes at `off`.
-pub fn sh_next_snapshot_slice(total_len: u64, off: u64, max_piece: u64) -> (u64, bool) {
+priv fn sh_next_snapshot_slice(total_len: u64, off: u64, max_piece: u64) -> (u64, bool) {
     if off >= total_len {
         return (0u64, false)
     }
@@ -144,7 +144,7 @@ pub fn sh_next_snapshot_slice(total_len: u64, off: u64, max_piece: u64) -> (u64,
 /// Reports whether the host may read more bytes from a shell without breaching memory caps.
 /// Unattached shells are always read; attached shells pause once `held_out` hits `held_cap`
 /// (during snapshot replay or backpressure) or when the attached client's pipe queue is near full.
-pub fn sh_can_read_shell(
+priv fn sh_can_read_shell(
     attached: bool,
     snap_pending: bool,
     held_len: u64,
@@ -171,7 +171,7 @@ pub fn sh_can_read_shell(
 
 /// Updates a client's stall-detection timestamp based on whether outbound bytes remain pending
 /// and whether any bytes drained to the kernel pipe on this tick.
-pub fn sh_update_stall_clock(
+priv fn sh_update_stall_clock(
     stalled_since: Option<u64>,
     has_outbound: bool,
     made_progress: bool,
@@ -191,8 +191,8 @@ pub fn sh_update_stall_clock(
 
 /// Returns `true` when a `Spawn` request should stage shell integration hooks (empty program or
 /// known interactive shell started with no explicit arguments).
-pub fn sh_should_use_shell_integration(program: str, args_len: u64) -> bool {
-    program.is_empty() || (args_len == 0u64 && (bt_detect_shell_kind(program) is .Some(_)))
+priv fn sh_should_use_shell_integration(program: str, args_len: u64) -> bool {
+    program.is_empty() || (args_len == 0u64 && (detect_shell_kind(program) is .Some(_)))
 }
 
 // ---------------------------------------------------------------------------
@@ -217,7 +217,7 @@ priv struct ShClient {
 
 priv struct ShSession {
     id: u64,
-    pty: Option<ui.terminal.LocalSession>,
+    pty: Option<PtyShell>,
     draining: bool,
     exited: bool,
     exit_code: i32,
@@ -496,21 +496,10 @@ priv fn sh_close_client(move c: ShClient) needs { pipe.Sys } {
     pipe.Conn.close(move conn)
 }
 
-priv fn sh_put_pty(mut slot: Option<ui.terminal.LocalSession>, move local: ui.terminal.LocalSession) needs { pty.PtySys, std.os.Libc } {
-    let prev: Option<ui.terminal.LocalSession> = std.mem.replace(mut slot, .Some(move local))
+priv fn sh_put_pty(mut slot: Option<PtyShell>, move local: PtyShell) needs { pty.PtySys, std.os.Libc } {
+    let prev: Option<PtyShell> = std.mem.replace(mut slot, .Some(move local))
     if move prev is .Some(old) {
-        let _ = ui.terminal.LocalSession.kill_and_close(move old)
-    }
-}
-
-priv fn sh_close_session_pty(mut s: ShSession, kill: bool) needs { pty.PtySys, std.os.Libc } {
-    let pty_opt: Option<ui.terminal.LocalSession> = std.mem.replace(mut s.pty, .None)
-    if move pty_opt is .Some(local) {
-        if kill {
-            let _ = ui.terminal.LocalSession.kill_and_close(move local)
-        } else {
-            let _ = ui.terminal.LocalSession.close(move local)
-        }
+        let _ = PtyShell.kill_and_close(move old)
     }
 }
 
@@ -519,9 +508,9 @@ priv fn sh_remove_session_at(mut host: ShHost, sidx: u64, kill: bool) needs { pt
         let ShSession { pty, .. } = move removed
         if move pty is .Some(local) {
             if kill {
-                let _ = ui.terminal.LocalSession.kill_and_close(move local)
+                let _ = PtyShell.kill_and_close(move local)
             } else {
-                let _ = ui.terminal.LocalSession.close(move local)
+                let _ = PtyShell.close(move local)
             }
         }
     }
@@ -575,7 +564,7 @@ priv fn sh_client_has_pending_outbound(host: ShHost, client_idx: u64) -> bool {
 // ---------------------------------------------------------------------------
 
 priv fn sh_try_flush_pty_tx(mut s: ShSession, now_ns: u64) needs { pty.PtySys, std.os.Libc } {
-    let pty_opt: Option<ui.terminal.LocalSession> = std.mem.replace(mut s.pty, .None)
+    let pty_opt: Option<PtyShell> = std.mem.replace(mut s.pty, .None)
     let .Some(local) = move pty_opt else { return }
     if local.has_pending_tx() {
         let wrote: u64 = try {
@@ -603,7 +592,7 @@ priv fn sh_enqueue_pty_input(mut s: ShSession, data: [u8], now_ns: u64) needs { 
     if data.len() == 0u64 || s.draining || s.exited {
         return
     }
-    let pty_opt: Option<ui.terminal.LocalSession> = std.mem.replace(mut s.pty, .None)
+    let pty_opt: Option<PtyShell> = std.mem.replace(mut s.pty, .None)
     let .Some(local) = move pty_opt else { return }
     let _ = try {
         local.enqueue_write(data)?
@@ -629,7 +618,7 @@ priv fn sh_stage_shell_env(
     shell: str,
     integration_root: Option<str>,
     is_win: bool,
-) -> (Vec<(str, str)>, BtShellHook) needs { std.sys.Fs, std.sys.Process } {
+) -> (Vec<(str, str)>, ShellHook) needs { std.sys.Fs, std.sys.Process } {
     let env: Vec<(str, str)> = [
         ("TERM_PROGRAM", "Bloodterm"),
         ("TERM_PROGRAM_VERSION", VERSION_TRIPLE),
@@ -637,18 +626,12 @@ priv fn sh_stage_shell_env(
     if !is_win {
         return (move env, .None)
     }
-    let .Some(kind) = bt_detect_shell_kind(shell) else { return (move env, .None) }
+    let .Some(kind) = detect_shell_kind(shell) else { return (move env, .None) }
     if !(kind is .PowerShell) {
         return (move env, .None)
     }
     let .Some(root) = integration_root else { return (move env, .None) }
-    let pdir: str = cio_join_rel(root, "powershell", '\\')
-    let made: bool = try { std.sys.Fs.make_dir_all(pdir)?; true } catch { _ => false }
-    if !made {
-        return (move env, .None)
-    }
-    let hook_path: str = cio_join_rel(pdir, "integration.ps1", '\\')
-    if bt_write_str_file(hook_path, bt_powershell_integration_script()) {
+    if stage_powershell_hook(root) is .Some(hook_path) {
         env.push(("BLOODTERM_PS_HOOK", hook_path))
         return (move env, .PowerShellHook)
     }
@@ -692,16 +675,16 @@ priv fn sh_spawn_session(
         } else {
             req.program.clone()
         }
-        let shell_cmd: std.sys.Command = dm_local_shell_command(shell, "", is_win)
+        let shell_cmd: std.sys.Command = local_shell_command(shell, "", is_win)
         let (s_env, hook) = sh_stage_shell_env(shell, host.env.integration_root, is_win)
-        bt_apply_shell_integration_args(mut shell_cmd, shell, "", is_win, false, hook)
+        apply_shell_integration_args(mut shell_cmd, shell, "", is_win, false, hook)
         prog = shell_cmd.program.clone()
         args = move shell_cmd.args
         raw_win_args = shell_cmd.raw_win_args.clone()
         staged_env = move s_env
     } else {
         prog = req.program.clone()
-        let base: str = dm_shell_basename(prog)
+        let base: str = shell_basename(prog)
         let is_win_cmd_exec: bool = is_win
             && (std.text.eq_ignore_ascii_case(base, "cmd")
                 || std.text.eq_ignore_ascii_case(base, "cmd.exe"))
@@ -741,8 +724,8 @@ priv fn sh_spawn_session(
     }
 
     let grid_sz: vt.GridSize = vt.GridSize.new(req.size.rows.to_u64(), req.size.cols.to_u64())
-    let spawned: Result<ui.terminal.LocalSession, std.sys.IoError> = try {
-        .Ok(ui.terminal.LocalSession.spawn_with_env(
+    let spawned: Result<PtyShell, std.sys.IoError> = try {
+        .Ok(PtyShell.spawn_with_env(
             prog,
             args.view_of(),
             req.folder,
@@ -754,7 +737,7 @@ priv fn sh_spawn_session(
         err => .Err(err),
     }
 
-    let local: ui.terminal.LocalSession = match move spawned {
+    let local: PtyShell = match move spawned {
         .Ok(l) => move l,
         .Err(err) => {
             sh_send_control_to_idx(mut host, client_idx, .Failed {
@@ -770,7 +753,7 @@ priv fn sh_spawn_session(
     let sid: u64 = match created {
         .Ok(id) => id,
         .Err(_) => {
-            let _ = ui.terminal.LocalSession.kill_and_close(move local)
+            let _ = PtyShell.kill_and_close(move local)
             sh_send_control_to_idx(mut host, client_idx, .Failed {
                 request_id: req.request_id,
                 code: .Internal,
@@ -927,12 +910,12 @@ priv fn sh_flush_session_to_client(mut host: ShHost, sess_idx: u64) -> bool need
 // ---------------------------------------------------------------------------
 
 /// Normalizes a session's reported folder for `Sessions`: decodes `OSC 7` `file://host/path`
-/// URIs (matching `main.blood`'s `bt_decode_osc7_cwd`) and converts `/` to `\` on Windows.
-pub fn sh_normalize_session_folder(raw: str, is_win: bool, local_host: str) -> str {
+/// URIs and converts `/` to `\` on Windows.
+priv fn sh_normalize_session_folder(raw: str, is_win: bool, local_host: str) -> str {
     if !raw.starts_with("file://") {
         return raw.clone()
     }
-    let .Some(decoded) = bt_decode_osc7_cwd(raw, is_win, local_host) else {
+    let .Some(decoded) = decode_osc7_cwd(raw, is_win, local_host) else {
         return raw.clone()
     }
     if is_win {
@@ -1090,7 +1073,7 @@ priv fn sh_dispatch_client_msg(
                 .Err(_) => {},
                 .Ok(replies) => {
                     if sh_find_session_idx(host.sessions, session_id) is .Some(sidx) {
-                        let pty_opt: Option<ui.terminal.LocalSession> = std.mem.replace(mut host.sessions[sidx].pty, .None)
+                        let pty_opt: Option<PtyShell> = std.mem.replace(mut host.sessions[sidx].pty, .None)
                         if move pty_opt is .Some(local) {
                             if !host.sessions[sidx].draining {
                                 let grid: vt.GridSize = vt.GridSize.new(size.rows.to_u64(), size.cols.to_u64())
@@ -1304,7 +1287,7 @@ priv fn sh_poll_one_shell_read(mut host: ShHost, sidx: u64, now_ns: u64) -> bool
         return false
     }
 
-    let pty_opt: Option<ui.terminal.LocalSession> = std.mem.replace(mut host.sessions[sidx].pty, .None)
+    let pty_opt: Option<PtyShell> = std.mem.replace(mut host.sessions[sidx].pty, .None)
     let .Some(local) = move pty_opt else { return false }
 
     let reads: u64 = 0u64
@@ -1312,10 +1295,10 @@ priv fn sh_poll_one_shell_read(mut host: ShHost, sidx: u64, now_ns: u64) -> bool
     let hit_eof: bool = false
     host.pty_rx_scratch.clear()
     while reads < SH_MAX_SHELL_READS_PER_TICK && host.pty_rx_scratch.len() < SH_MAX_SHELL_READ_PER_TICK {
-        let status: ui.terminal.PollRead = try {
+        let status: PollRead = try {
             local.poll_read(mut host.pty_rx_scratch)?
         } catch {
-            _ => ui.terminal.PollRead.Eof,
+            _ => PollRead.Eof,
         }
         match status {
             .Ready(n) => {
@@ -1422,11 +1405,11 @@ priv fn sh_poll_shells(mut host: ShHost, now_ns: u64) -> bool needs { pipe.Sys, 
             }
         }
         if host.sessions[i].draining {
-            let pty_opt: Option<ui.terminal.LocalSession> = std.mem.replace(mut host.sessions[i].pty, .None)
+            let pty_opt: Option<PtyShell> = std.mem.replace(mut host.sessions[i].pty, .None)
             if move pty_opt is .Some(local) {
                 match local.try_wait() {
                     .Some(exit_status) => {
-                        let _ = ui.terminal.LocalSession.close(move local)
+                        let _ = PtyShell.close(move local)
                         let code: i32 = sh_exit_status_to_i32(exit_status)
                         host.sessions[i].draining = false
                         host.sessions[i].exited = true
@@ -1572,7 +1555,7 @@ priv fn sh_cleanup_host(move server: pipe.Server, move host: ShHost) needs { pip
     for s in move sessions {
         let ShSession { pty, .. } = move s
         if move pty is .Some(local) {
-            let _ = ui.terminal.LocalSession.kill_and_close(move local)
+            let _ = PtyShell.kill_and_close(move local)
         }
     }
 }
@@ -1592,7 +1575,7 @@ priv fn sh_release_stop(move stop: Option<std.sync.Shared<std.sync.Atomic<u32>>>
 
 /// Moves the host's working directory to a stable system folder (`safe_cwd` or `C:\`) so it
 /// never holds a directory lock on the folder it was launched from.
-pub fn sh_move_to_safe_cwd(safe_cwd: str) needs { pipe.Sys } {
+priv fn sh_move_to_safe_cwd(safe_cwd: str) needs { pipe.Sys } {
     if !(std.os.target() is .Windows) {
         return
     }
@@ -1605,7 +1588,7 @@ pub fn sh_move_to_safe_cwd(safe_cwd: str) needs { pipe.Sys } {
 /// Runs the session host event loop on `pipe_name` until idle exit or `stop` becomes non-zero.
 /// Returns `SH_EXIT_OK` (0) on clean exit, `SH_EXIT_ALREADY_RUNNING` (3) if `pipe_name` is
 /// already served by another host, or `SH_EXIT_ERROR` (1) on fatal startup failure.
-pub fn sh_run_host_stoppable(
+priv fn sh_run_host_stoppable(
     pipe_name: str,
     cfg: ShConfig,
     env: ShEnv,
@@ -1699,7 +1682,7 @@ pub fn sh_run_host_stoppable(
 }
 
 /// Runs the session host on `pipe_name` until idle exit.
-pub fn sh_run_host(
+priv fn sh_run_host(
     pipe_name: str,
     cfg: ShConfig,
     env: ShEnv,

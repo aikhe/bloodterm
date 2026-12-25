@@ -1,0 +1,32 @@
+/// Shared background session host, client transport, wire protocol, PTY shell wrapper,
+/// shell environment helpers, and project discovery (`namespace session`).
+/// Depends only on `pipe`, `pty`, and `vt` so headless CLI/TUI tools (`apps/bmux`) and GUI
+/// apps (`bloodterm`) can share one session host without pulling in `ui`, `desktop`, or `http`.
+Package {
+    name: "session"
+    src: "."
+    caps: [.Clock, .Env, .Fs, .Process]
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "pipe", source: .Path { path: "../pipe" }, allow_ffi: true }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+        Dep { name: "vt", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: []
+        windows: Link {
+            c_sources: ["console_win.c"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-Wall", "-Wextra"]
+        }
+    }
+    batches: [
+        Batch { name: "pty_shell", include: ["pkg/session/pty_shell.blood"] }
+        Batch { name: "shell_env", include: ["pkg/session/shell_env.blood"] }
+        Batch { name: "projects", include: ["pkg/session/projects.blood"] }
+        Batch { name: "proto", include: ["pkg/session/proto.blood"] }
+        Batch { name: "store", include: ["pkg/session/store.blood"] }
+        Batch { name: "host", include: ["pkg/session/host.blood"] }
+        Batch { name: "client", include: ["pkg/session/client.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/session/*_tests.blood"] }
+    ]
+}

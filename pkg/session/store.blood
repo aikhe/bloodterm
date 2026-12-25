@@ -1,5 +1,5 @@
-/// Pure in-memory session state and VT snapshot synthesis for `bloodterm`'s
-/// background session host (`namespace bloodterm`). No processes, pipes, threads, or I/O.
+/// Pure in-memory session state and VT snapshot synthesis for the
+/// background session host (`namespace session`). No processes, pipes, threads, or I/O.
 ///
 /// Snapshot synthesis wraps `vt.format_terminal_vt` with additional VT replay sequences
 /// to restore state `format_terminal_vt` omits:
@@ -11,57 +11,57 @@
 /// - window title, icon title, CWD (`OSC 0/1/2/7`), and dynamic palette overrides (`OSC 4/10/11/12`)
 /// - exact pending in-flight `vt.Parser` state (partial UTF-8 scalar or escape/CSI/OSC/DCS/APC
 ///   sequence) so an attach at any byte offset loses and duplicates zero bytes.
-namespace bloodterm
+namespace session
 
-pub const SS_DEFAULT_SCROLLBACK_LINES: u64 = 10_000u64
+priv const SS_DEFAULT_SCROLLBACK_LINES: u64 = 10_000u64
 
 /// Errors returned by session store operations.
 @derive(Copy, Eq, Hash, Show)
-pub enum SsError {
+priv enum SsError {
     NotFound,
     InvalidSize,
 }
 
 /// Result of feeding raw shell output bytes into one hosted session.
 @derive(Eq, Show)
-pub struct SsFeedResult {
+priv struct SsFeedResult {
     /// Attached client that should receive the raw bytes as `Output`, if any.
-    pub target_client: Option<u64>,
+    target_client: Option<u64>,
     /// Terminal query reply bytes to write back to the shell.
     /// Non-empty ONLY when `target_client is .None`.
-    pub replies: Vec<Vec<u8>>,
-    pub title_changed: bool,
-    pub folder_changed: bool,
+    replies: Vec<Vec<u8>>,
+    title_changed: bool,
+    folder_changed: bool,
 }
 
 /// Result of attaching a client to a hosted session.
 @derive(Eq, Show)
-pub struct SsAttachResult {
+priv struct SsAttachResult {
     /// Previously attached client that lost the session (when different from the new client).
-    pub displaced_client: Option<u64>,
+    displaced_client: Option<u64>,
     /// VT replay bytes that bring a fresh `vt.Terminal` into sync before subsequent `Output`.
-    pub snapshot: Vec<u8>,
+    snapshot: Vec<u8>,
     /// Current password-input hiding state for the session.
-    pub password_hidden: bool,
+    password_hidden: bool,
     /// Unacknowledged exit code if the session already exited before `AckExit`.
-    pub pending_exit: Option<i32>,
+    pending_exit: Option<i32>,
 }
 
 /// Per-session state owned by the session host.
-pub struct SsSession {
-    pub id: u64,
-    pub folder: str,
-    pub title: str,
-    pub size: SpTermSize,
-    pub status: SpSessionState,
-    pub exit_acked: bool,
-    pub password_hidden: bool,
-    pub attached_client: Option<u64>,
-    pub term: vt.Terminal,
+priv struct SsSession {
+    id: u64,
+    folder: str,
+    title: str,
+    size: SpTermSize,
+    status: SpSessionState,
+    exit_acked: bool,
+    password_hidden: bool,
+    attached_client: Option<u64>,
+    term: vt.Terminal,
 }
 
 /// Host session table and persisted window layout bytes.
-pub struct SsStore {
+priv struct SsStore {
     priv next_id: u64,
     priv scrollback_lines: u64,
     priv layout: Vec<u8>,
@@ -70,7 +70,7 @@ pub struct SsStore {
 
 /// Creates a new empty session store using `scrollback_lines` as the per-session history budget
 /// (`0` disables scrollback).
-pub fn ss_store_new(scrollback_lines: u64) -> SsStore {
+priv fn ss_store_new(scrollback_lines: u64) -> SsStore {
     SsStore {
         next_id: 1u64,
         scrollback_lines,
@@ -80,22 +80,22 @@ pub fn ss_store_new(scrollback_lines: u64) -> SsStore {
 }
 
 /// Returns the number of open sessions in `store`.
-pub fn ss_session_count(store: SsStore) -> u64 {
+priv fn ss_session_count(store: SsStore) -> u64 {
     store.sessions.len()
 }
 
 /// Returns the configured per-session scrollback line budget.
-pub fn ss_scrollback_lines(store: SsStore) -> u64 {
+priv fn ss_scrollback_lines(store: SsStore) -> u64 {
     store.scrollback_lines
 }
 
 /// Saves opaque window layout bytes (tabs/splits) for future `Welcome` replies.
-pub fn ss_set_layout(mut store: SsStore, move layout: Vec<u8>) {
+priv fn ss_set_layout(mut store: SsStore, move layout: Vec<u8>) {
     store.layout = move layout
 }
 
 /// Borrows the currently saved opaque window layout bytes.
-pub fn ss_layout(store: SsStore) -> [u8] {
+priv fn ss_layout(store: SsStore) -> [u8] {
     store.layout.view_of()
 }
 
@@ -119,7 +119,7 @@ priv fn ss_pixel_size(size: SpTermSize) -> Option<vt.PixelSize> {
 }
 
 /// Registers a new running session with its own `vt.Terminal` and returns its unique ID.
-pub fn ss_create_session(
+priv fn ss_create_session(
     mut store: SsStore,
     folder: str,
     title: str,
@@ -157,7 +157,7 @@ pub fn ss_create_session(
 }
 
 /// Returns summary info for every open session, in creation order.
-pub fn ss_list_sessions(store: SsStore) -> Vec<SpSessionInfo> {
+priv fn ss_list_sessions(store: SsStore) -> Vec<SpSessionInfo> {
     let n: u64 = store.sessions.len()
     let out: Vec<SpSessionInfo> = Vec.with_capacity<SpSessionInfo>(n)
     let i: u64 = 0u64
@@ -176,7 +176,7 @@ pub fn ss_list_sessions(store: SsStore) -> Vec<SpSessionInfo> {
 }
 
 /// Returns summary info for one session, or `.None` if not found.
-pub fn ss_session_info(store: SsStore, session_id: u64) -> Option<SpSessionInfo> {
+priv fn ss_session_info(store: SsStore, session_id: u64) -> Option<SpSessionInfo> {
     let .Some(idx) = ss_find_index(store, session_id) else {
         return .None
     }
@@ -191,7 +191,7 @@ pub fn ss_session_info(store: SsStore, session_id: u64) -> Option<SpSessionInfo>
 }
 
 /// Returns the client currently attached to `session_id`, if any.
-pub fn ss_attached_client(store: SsStore, session_id: u64) -> Option<u64> {
+priv fn ss_attached_client(store: SsStore, session_id: u64) -> Option<u64> {
     let .Some(idx) = ss_find_index(store, session_id) else {
         return .None
     }
@@ -199,7 +199,7 @@ pub fn ss_attached_client(store: SsStore, session_id: u64) -> Option<u64> {
 }
 
 /// Returns true when `session_id` has exited and its exit code has not yet been acknowledged.
-pub fn ss_has_unacked_exit(store: SsStore, session_id: u64) -> bool {
+priv fn ss_has_unacked_exit(store: SsStore, session_id: u64) -> bool {
     let .Some(idx) = ss_find_index(store, session_id) else {
         return false
     }
@@ -207,7 +207,7 @@ pub fn ss_has_unacked_exit(store: SsStore, session_id: u64) -> bool {
 }
 
 /// Borrows the host's `vt.Terminal` for `session_id` (read-only).
-pub fn ss_terminal_view(store: SsStore, session_id: u64) -> Option<view vt.Terminal> {
+priv fn ss_terminal_view(store: SsStore, session_id: u64) -> Option<view vt.Terminal> {
     let .Some(idx) = ss_find_index(store, session_id) else {
         return .None
     }
@@ -253,7 +253,7 @@ priv fn ss_format_selection_color_reply(cmd: u64, c: vt.Rgb, term: vt.OscTermina
 
 /// Feeds raw shell output bytes into `session_id`'s `vt.Terminal`, updates title/folder metadata,
 /// and returns query replies ONLY when nobody is attached to the session.
-pub fn ss_feed_output(mut store: SsStore, session_id: u64, data: [u8]) -> Result<SsFeedResult, SsError> {
+priv fn ss_feed_output(mut store: SsStore, session_id: u64, data: [u8]) -> Result<SsFeedResult, SsError> {
     let .Some(idx) = ss_find_index(store, session_id) else {
         return .Err(.NotFound)
     }
@@ -662,7 +662,7 @@ priv fn ss_emit_pending_parser(p: vt.Parser, mut out: std.bytes.Bytes) {
 /// Builds a complete replayable VT snapshot of `term` (with up to `max_scrollback_rows` of
 /// primary history), restoring primary-under-alternate, modes, tabs, palette overrides,
 /// titles, CWD, active hyperlink, active Kitty flags, and pending in-flight parser state.
-pub fn ss_build_snapshot(mut term: vt.Terminal, max_scrollback_rows: u64) -> Vec<u8> {
+priv fn ss_build_snapshot(mut term: vt.Terminal, max_scrollback_rows: u64) -> Vec<u8> {
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     ss_emit_palette_overrides(term.palette, mut out)
     ss_emit_titles_and_cwd(term.sink, mut out)
@@ -701,7 +701,7 @@ pub fn ss_build_snapshot(mut term: vt.Terminal, max_scrollback_rows: u64) -> Vec
 
 /// Attaches `client_id` to `session_id`, displacing any prior client and returning the full
 /// replay Snapshot plus any unacknowledged exit code.
-pub fn ss_attach(mut store: SsStore, session_id: u64, client_id: u64) -> Result<SsAttachResult, SsError> {
+priv fn ss_attach(mut store: SsStore, session_id: u64, client_id: u64) -> Result<SsAttachResult, SsError> {
     let .Some(idx) = ss_find_index(store, session_id) else {
         return .Err(.NotFound)
     }
@@ -730,7 +730,7 @@ pub fn ss_attach(mut store: SsStore, session_id: u64, client_id: u64) -> Result<
 
 /// Detaches `client_id` from `session_id` while keeping the session alive.
 /// Returns `true` if `client_id` was attached and is now detached.
-pub fn ss_detach(mut store: SsStore, session_id: u64, client_id: u64) -> Result<bool, SsError> {
+priv fn ss_detach(mut store: SsStore, session_id: u64, client_id: u64) -> Result<bool, SsError> {
     let .Some(idx) = ss_find_index(store, session_id) else {
         return .Err(.NotFound)
     }
@@ -743,7 +743,7 @@ pub fn ss_detach(mut store: SsStore, session_id: u64, client_id: u64) -> Result<
 
 /// Detaches `client_id` from every session it currently owns (e.g. when its pipe closes).
 /// Keeps all sessions alive and preserves any unacknowledged exit codes for the next client.
-pub fn ss_disconnect_client(mut store: SsStore, client_id: u64) -> Vec<u64> {
+priv fn ss_disconnect_client(mut store: SsStore, client_id: u64) -> Vec<u64> {
     let detached: Vec<u64> = Vec.new<u64>()
     let i: u64 = 0u64
     while i < store.sessions.len() {
@@ -758,7 +758,7 @@ pub fn ss_disconnect_client(mut store: SsStore, client_id: u64) -> Vec<u64> {
 
 /// Resizes `session_id`'s terminal grid and optional pixel dimensions.
 /// Returns any in-band resize reply bytes ONLY when nobody is attached.
-pub fn ss_resize(mut store: SsStore, session_id: u64, size: SpTermSize) -> Result<Vec<Vec<u8>>, SsError> {
+priv fn ss_resize(mut store: SsStore, session_id: u64, size: SpTermSize) -> Result<Vec<Vec<u8>>, SsError> {
     if !sp_valid_size(size) {
         return .Err(.InvalidSize)
     }
@@ -785,7 +785,7 @@ pub fn ss_resize(mut store: SsStore, session_id: u64, size: SpTermSize) -> Resul
 }
 
 /// Updates password-hiding state for `session_id`; returns the attached client to notify if changed.
-pub fn ss_set_password_hidden(mut store: SsStore, session_id: u64, hidden: bool) -> Result<Option<u64>, SsError> {
+priv fn ss_set_password_hidden(mut store: SsStore, session_id: u64, hidden: bool) -> Result<Option<u64>, SsError> {
     let .Some(idx) = ss_find_index(store, session_id) else {
         return .Err(.NotFound)
     }
@@ -799,7 +799,7 @@ pub fn ss_set_password_hidden(mut store: SsStore, session_id: u64, hidden: bool)
 /// Records that `session_id`'s shell has exited with `exit_code`.
 /// Returns the currently attached client (if any) that should receive `Exited` now;
 /// the exit code remains pending until `ss_ack_exit`.
-pub fn ss_mark_exited(mut store: SsStore, session_id: u64, exit_code: i32) -> Result<Option<u64>, SsError> {
+priv fn ss_mark_exited(mut store: SsStore, session_id: u64, exit_code: i32) -> Result<Option<u64>, SsError> {
     let .Some(idx) = ss_find_index(store, session_id) else {
         return .Err(.NotFound)
     }
@@ -813,7 +813,7 @@ pub fn ss_mark_exited(mut store: SsStore, session_id: u64, exit_code: i32) -> Re
 }
 
 /// Acknowledges that a client has shown `session_id`'s exit code so it will not be reported again.
-pub fn ss_ack_exit(mut store: SsStore, session_id: u64) -> Result<bool, SsError> {
+priv fn ss_ack_exit(mut store: SsStore, session_id: u64) -> Result<bool, SsError> {
     let .Some(idx) = ss_find_index(store, session_id) else {
         return .Err(.NotFound)
     }
@@ -826,7 +826,7 @@ pub fn ss_ack_exit(mut store: SsStore, session_id: u64) -> Result<bool, SsError>
 
 /// Closes `session_id`, freeing its `vt.Terminal` and scrollback state, and returns any previously
 /// attached client ID so the host can notify it.
-pub fn ss_close_session(mut store: SsStore, session_id: u64) -> Result<Option<u64>, SsError> {
+priv fn ss_close_session(mut store: SsStore, session_id: u64) -> Result<Option<u64>, SsError> {
     let .Some(idx) = ss_find_index(store, session_id) else {
         return .Err(.NotFound)
     }

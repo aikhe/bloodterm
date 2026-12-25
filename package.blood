@@ -9,6 +9,7 @@ Package {
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "desktop", source: .Path { path: "pkg/desktop" }, allow_ffi: true }
         Dep { name: "pipe", source: .Path { path: "pkg/pipe" }, allow_ffi: true }
+        Dep { name: "session", source: .Path { path: "pkg/session" }, caps: [.Clock, .Env, .Fs, .Process], allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }
         Dep { name: "vt", source: .Blood }
         Dep { name: "pty", source: .Blood, allow_ffi: true }
@@ -32,15 +33,11 @@ Package {
         Batch { name: "keymap", include: ["src/keymap.blood"] }
         Batch { name: "cli_cmds", include: ["src/cli_cmds.blood"] }
         Batch { name: "transport", include: ["src/transport.blood"] }
-        Batch { name: "projects", include: ["src/projects.blood"] }
         Batch { name: "chrome", include: ["src/chrome.blood"] }
         Batch { name: "shortcuts", include: ["src/shortcuts.blood"] }
         Batch { name: "inspector", include: ["src/inspector.blood"] }
         Batch { name: "worker", include: ["src/worker.blood"] }
-        Batch { name: "session_proto", include: ["src/session_proto.blood"] }
-        Batch { name: "session_store", include: ["src/session_store.blood"] }
-        Batch { name: "session_host", include: ["src/session_host.blood"] }
-        Batch { name: "session_client", include: ["src/session_client.blood"] }
+        Batch { name: "session_bridge", include: ["src/session_bridge.blood"] }
         Batch { name: "bloodterm", marks: [.Leaf], include: ["src/main.blood"] }
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["src/*_tests.blood"] }
     ]
