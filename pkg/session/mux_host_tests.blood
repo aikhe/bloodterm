@@ -277,7 +277,7 @@ test "mx host: reads wait for commands, exits and quiet" {
         let stop: std.sync.Shared<std.sync.Atomic<u32>> = std.sync.Shared.new_atomic<u32>(0u32)
         defer std.sync.Shared.release_atomic<u32>(move stop)
         let env: ShEnv = sh_capture_env()
-        let cfg: ShConfig = ShConfig { no_marks_quiet_ns: 700_000_000u64 }
+        let cfg: ShConfig = ShConfig { no_marks_quiet_ns: 700_000_000u64, marks_startup_ns: 3_000_000_000u64 }
         scope {
             let host_task = fork { mx_run_host_stoppable(pipe_name, false, cfg, env, .Some(stop.share())) }
             defer {

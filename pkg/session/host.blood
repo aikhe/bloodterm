@@ -14,6 +14,7 @@ priv const SH_DEFAULT_HELLO_TIMEOUT_NS: u64 = 3_000_000_000u64
 priv const SH_DEFAULT_STALL_TIMEOUT_NS: u64 = 5_000_000_000u64
 priv const SH_CLOSE_FLUSH_TIMEOUT_NS: u64 = 500_000_000u64
 priv const SH_DEFAULT_NO_MARKS_QUIET_NS: u64 = 2_000_000_000u64
+priv const SH_DEFAULT_MARKS_STARTUP_NS: u64 = 10_000_000_000u64
 
 /// Leaves room in Windows' 64-handle `WaitForMultipleObjects` limit for 1 accept event,
 /// up to 2 overlapped events per client, and 1 high-resolution waitable timer (`1 + 60 + 1 = 62`).
@@ -48,6 +49,7 @@ priv struct ShConfig {
     fast_poll_ns: u64 = SH_FAST_POLL_NS,
     idle_poll_ns: u64 = SH_IDLE_POLL_NS,
     no_marks_quiet_ns: u64 = SH_DEFAULT_NO_MARKS_QUIET_NS,
+    marks_startup_ns: u64 = SH_DEFAULT_MARKS_STARTUP_NS,
     chdir_safe: bool = false,
 }
 

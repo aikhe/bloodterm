@@ -1,0 +1,1611 @@
+/// CLI scripting commands (`new`, `split`, `send`, `read`, `list`, `kill`, `detach`) for `bmux`.
+/// Argument parsing, target resolution, key encoding, error mapping, and text/JSON formatting are
+/// pure functions separated from the RPC runner so they can be tested without a host.
+namespace bmux
+
+pub const EXIT_OK: u8 = 0u8
+pub const EXIT_ERROR: u8 = 1u8
+pub const EXIT_USAGE: u8 = 2u8
+pub const EXIT_NOT_FOUND: u8 = 3u8
+pub const EXIT_TIMEOUT: u8 = 4u8
+pub const EXIT_PERMISSION: u8 = 5u8
+
+pub const CMD_DEFAULT_COLS: u16 = 100u16
+pub const CMD_DEFAULT_ROWS: u16 = 30u16
+priv const CMD_MAX_DIM: u64 = 4096u64
+pub const CMD_MAX_STDIN_BYTES: u64 = 4_194_304u64
+priv const CMD_MAX_SEND_CHUNK: u64 = 4_194_296u64
+priv const CMD_RPC_TIMEOUT_NS: u64 = 10_000_000_000u64
+priv const CMD_BUSY_CONNECT_BUDGET_NS: u64 = 2_000_000_000u64
+priv const CMD_READ_GRACE_NS: u64 = 5_000_000_000u64
+priv const CMD_WAIT_FOREVER_NS: u64 = 1_000_000_000_000_000u64
+
+@derive(Copy, Eq, Show)
+pub enum CmdHelpTopic {
+    Main,
+    New,
+    Split,
+    Send,
+    Read,
+    List,
+    Kill,
+    Detach,
+}
+
+@derive(Eq, Show)
+pub struct NewCmd {
+    pub name: Option<str> = .None,
+    pub detached: bool = false,
+    pub dir: Option<str> = .None,
+    pub cols: u16 = CMD_DEFAULT_COLS,
+    pub rows: u16 = CMD_DEFAULT_ROWS,
+    pub json: bool = false,
+    pub pipe_name: Option<str> = .None,
+    pub program: str = "",
+    pub args: Vec<str> = Vec.new<str>(),
+}
+
+@derive(Eq, Show)
+pub struct SplitCmd {
+    pub target: Option<str> = .None,
+    pub dir: session.SplitDir = .Vertical,
+    pub dir_folder: Option<str> = .None,
+    pub percent: u64 = 50u64,
+    pub json: bool = false,
+    pub pipe_name: Option<str> = .None,
+    pub program: str = "",
+    pub args: Vec<str> = Vec.new<str>(),
+}
+
+@derive(Eq, Show)
+pub enum SendItem {
+    Text(str),
+    Key(Vec<u8>),
+    Stdin,
+}
+
+@derive(Eq, Show)
+pub struct SendCmd {
+    pub target: Option<str> = .None,
+    pub enter: bool = false,
+    pub json: bool = false,
+    pub pipe_name: Option<str> = .None,
+    pub items: Vec<SendItem> = Vec.new<SendItem>(),
+}
+
+@derive(Eq, Show)
+pub struct ReadCmd {
+    pub target: Option<str> = .None,
+    pub lines: u32 = 0u32,
+    pub scrollback: bool = false,
+    pub raw_vt: bool = false,
+    pub wait_mode: session.MxWaitMode = .None,
+    pub timeout_ms: u32 = 0u32,
+    pub json: bool = false,
+    pub pipe_name: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct ListCmd {
+    pub panes: bool = false,
+    pub session: Option<str> = .None,
+    pub json: bool = false,
+    pub pipe_name: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub enum KillMode {
+    Pane(Option<str>),
+    Session(str),
+    All,
+}
+
+@derive(Eq, Show)
+pub struct KillCmd {
+    pub mode: KillMode,
+    pub json: bool = false,
+    pub pipe_name: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub struct DetachCmd {
+    pub target: Option<str> = .None,
+    pub json: bool = false,
+    pub pipe_name: Option<str> = .None,
+}
+
+@derive(Eq, Show)
+pub enum BmuxCommand {
+    Help(CmdHelpTopic),
+    New(NewCmd),
+    Split(SplitCmd),
+    Send(SendCmd),
+    Read(ReadCmd),
+    List(ListCmd),
+    Kill(KillCmd),
+    Detach(DetachCmd),
+}
+
+/// Why a command stopped: its exit code and the message for the user.
+@derive(Eq, Show)
+pub struct CmdFail {
+    pub code: u8,
+    pub message: str,
+}
+
+@derive(Eq, Show)
+pub struct PaneRow {
+    pub pane_id: u64,
+    pub session_id: u64,
+    pub session_name: str,
+    pub tab_id: u64,
+    pub tab_index: u32,
+    pub in_active_tab: bool,
+    pub focused: bool,
+    pub state: session.SpSessionState,
+    pub cols: u16,
+    pub rows: u16,
+    pub cwd: str,
+    pub title: str,
+}
+
+// ---------------------------------------------------------------------------
+// Help text
+// ---------------------------------------------------------------------------
+
+/// Returns short main help or per-command help text.
+pub fn cmd_help_text(topic: CmdHelpTopic) -> str {
+    match topic {
+        .Main => "usage: bmux [--pipe <name>] <command> [options]\n       bmux [--cmd <program> [args...]]\n       bmux --session-host [--session-pipe <name>]\n\ncommands:\n  new     create a detached session (-d)\n  split   split a pane (top/bottom by default, -h for side-by-side)\n  send    send text, keys, or stdin to a pane\n  read    read pane text or wait for exit, command, or idle\n  list    list sessions or panes\n  kill    close a pane, session, or all sessions\n  detach  detach the active client from a session\n\nrun 'bmux <command> --help' for command options.\n",
+        .New => "usage: bmux new [name] -d [-c <dir>] [--cols N] [--rows N] [--json] [--pipe <name>] [-- cmd...]\n\nCreate a new session in the background host (starts the host if needed).\n  -d               create detached (required until attach is ready)\n  -c <dir>         starting directory (resolved from current directory)\n  --cols N         terminal width (1..4096, default 100)\n  --rows N         terminal height (1..4096, default 30)\n  --json           print JSON {\"session_id\",\"name\",\"tab_id\",\"pane_id\"}\n  --pipe <name>    connect to a specific host pipe\n  -- cmd...        run a program instead of the default shell\n",
+        .Split => "usage: bmux split [-t <target>] [-h|--right|-v|--down] [-c <dir>] [-p <10..90>] [--json] [--pipe <name>] [-- cmd...]\n\nSplit a pane (defaults to top/bottom, like tmux).\n  -t <target>      target pane (<id>, %<id>, <session>, <session>:<tab>; default $$BMUX_PANE)\n  -v, --down       split top and bottom (default)\n  -h, --right      split left and right\n  -c <dir>         starting directory (resolved from current directory)\n  -p <10..90>      new pane size in percent (default 50)\n  --json           print JSON {\"session_id\",\"tab_id\",\"pane_id\"}\n  --pipe <name>    connect to a specific host pipe\n  -- cmd...        run a program instead of the default shell\n",
+        .Send => "usage: bmux send [-t <target>] [-e|--enter] [--key <name>] [--json] [--pipe <name>] [<text | ->]\n\nSend UTF-8 bytes, named keys, or stdin to a pane.\n  -t <target>      target pane (default $$BMUX_PANE)\n  -e, --enter      append carriage return (\\r)\n  --key <name>     Enter, C-c, C-d, C-z, Esc, Tab, BSpace, Up, Down, Left, Right\n  -                read bytes from stdin (4 MiB limit; also used if text omitted on a pipe)\n  --json           print JSON {\"pane_id\",\"bytes\"}\n  --pipe <name>    connect to a specific host pipe\n",
+        .Read => "usage: bmux read [-t <target>] [-n <lines>] [--scrollback] [--vt] [--wait-exit|--wait-command|--wait-idle <ms>] [--timeout <ms>] [--json] [--pipe <name>]\n\nRead text from a pane, optionally waiting for it to finish.\n  -t <target>      target pane (default $$BMUX_PANE)\n  -n <lines>       return last N lines across scrollback and screen\n  --scrollback     return full retained scrollback and screen\n  --vt             return raw VT stream instead of plain text\n  --wait-exit      wait until the pane exits\n  --wait-command   wait for the last command mark (OSC 133)\n  --wait-idle <ms> wait until the pane is quiet for <ms> milliseconds\n  --timeout <ms>   exit 4 if the wait exceeds <ms> milliseconds\n  --json           print JSON {\"pane_id\",\"state\",\"exit_code\",\"alt_screen\",\"text\"}\n  --pipe <name>    connect to a specific host pipe\n",
+        .List => "usage: bmux list [--panes] [--session <name>] [--json] [--pipe <name>]\n\nList hosted sessions or panes (exits 0 with empty output when no host is running).\n  --panes          list panes instead of sessions\n  --session <name> filter to one session (by name or id)\n  --json           print a JSON array\n  --pipe <name>    connect to a specific host pipe\n",
+        .Kill => "usage: bmux kill [-t <target> | --session <name> | --all] [--json] [--pipe <name>]\n\nClose a pane, a session, or all sessions.\n  -t <target>      close a pane (default $$BMUX_PANE)\n  --session <name> kill a whole session (by name or id)\n  --all            kill all sessions\n  --json           print JSON {\"killed\":[...]}\n  --pipe <name>    connect to a specific host pipe\n",
+        .Detach => "usage: bmux detach [-t <session>] [--json] [--pipe <name>]\n\nDetach any client attached to a session while keeping its shells running.\n  -t <session>     target session by name or id (default $$BMUX_SESSION)\n  --json           print JSON {\"session_id\"}\n  --pipe <name>    connect to a specific host pipe\n",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure parsing helpers
+// ---------------------------------------------------------------------------
+
+priv fn parse_u64_strict(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        i += 1u64
+    }
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn parse_u64_range(val: str, flag: str, lo: u64, hi: u64) -> Result<u64, str> {
+    let .Some(n) = parse_u64_strict(val) else {
+        return .Err("invalid value for $flag: '$val' (expected integer $lo..$hi)")
+    }
+    if n < lo || n > hi {
+        return .Err("$flag must be between $lo and $hi, got $n")
+    }
+    .Ok(n)
+}
+
+/// Splits `--flag=value` into `(flag, .Some(value))`, or returns `(arg, .None)`.
+priv fn split_long_opt(arg: str) -> (str, Option<str>) {
+    if arg.starts_with("--") {
+        let eq: u64 = std.text.find_byte_in(arg, 2u64, arg.len(), '=')
+        if eq < arg.len() {
+            return (arg[0u64..eq].clone(), .Some(arg[eq + 1u64..arg.len()].clone()))
+        }
+    }
+    (arg.clone(), .None)
+}
+
+priv fn clone_opt_str(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+}
+
+/// Reads the value for `flag` either from an inline `=value` or from `raw[idx + 1]`.
+priv fn take_opt_value(
+    raw: [str],
+    mut idx: u64,
+    flag: str,
+    inline_val: Option<str>,
+) -> Result<str, str> {
+    if inline_val is .Some(v) {
+        return .Ok(v.clone())
+    }
+    if idx + 1u64 >= raw.len() {
+        return .Err("$flag requires a value")
+    }
+    idx += 1u64
+    .Ok(raw[idx].clone())
+}
+
+priv fn reject_inline_value(flag: str, inline_val: Option<str>) -> Result<(), str> {
+    if inline_val is .Some(_) {
+        return .Err("$flag does not take a value")
+    }
+    .Ok(())
+}
+
+priv fn parse_pipe_value(val: str) -> Result<str, str> {
+    if val.is_empty() {
+        return .Err("--pipe requires a non-empty pipe name")
+    }
+    .Ok(val.clone())
+}
+
+/// Maps a `--key <name>` argument (case-insensitive) to PTY wire bytes.
+pub fn parse_key_name(name: str) -> Option<Vec<u8>> {
+    if std.text.eq_ignore_ascii_case(name, "Enter") {
+        .Some([0x0Du8])
+    } else if std.text.eq_ignore_ascii_case(name, "C-c") {
+        .Some([0x03u8])
+    } else if std.text.eq_ignore_ascii_case(name, "C-d") {
+        .Some([0x04u8])
+    } else if std.text.eq_ignore_ascii_case(name, "C-z") {
+        .Some([0x1Au8])
+    } else if std.text.eq_ignore_ascii_case(name, "Esc") {
+        .Some([0x1Bu8])
+    } else if std.text.eq_ignore_ascii_case(name, "Tab") {
+        .Some([0x09u8])
+    } else if std.text.eq_ignore_ascii_case(name, "BSpace") {
+        .Some([0x7Fu8])
+    } else if std.text.eq_ignore_ascii_case(name, "Up") {
+        .Some([0x1Bu8, '[', 'A'])
+    } else if std.text.eq_ignore_ascii_case(name, "Down") {
+        .Some([0x1Bu8, '[', 'B'])
+    } else if std.text.eq_ignore_ascii_case(name, "Right") {
+        .Some([0x1Bu8, '[', 'C'])
+    } else if std.text.eq_ignore_ascii_case(name, "Left") {
+        .Some([0x1Bu8, '[', 'D'])
+    } else {
+        .None
+    }
+}
+
+priv fn parse_new_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxCommand, str> {
+    let cmd: NewCmd = NewCmd { pipe_name: clone_opt_str(initial_pipe) }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let arg: str = raw[i]
+        if arg == "--" {
+            if i + 1u64 >= raw.len() {
+                return .Err("expected a command after --")
+            }
+            cmd.program = raw[i + 1u64].clone()
+            let j: u64 = i + 2u64
+            while j < raw.len() {
+                cmd.args.push(raw[j].clone())
+                j += 1u64
+            }
+            break
+        }
+        let (flag, inline_val) = split_long_opt(arg)
+        if flag == "--help" || flag == "-h" {
+            reject_inline_value(flag, inline_val)?
+            return .Ok(.Help(.New))
+        } else if flag == "-d" {
+            cmd.detached = true
+        } else if flag == "-c" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            if v.is_empty() {
+                return .Err("-c requires a non-empty directory")
+            }
+            cmd.dir = .Some(v)
+        } else if flag == "--cols" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            cmd.cols = parse_u64_range(v, "--cols", 1u64, CMD_MAX_DIM)?.to_u16()
+        } else if flag == "--rows" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            cmd.rows = parse_u64_range(v, "--rows", 1u64, CMD_MAX_DIM)?.to_u16()
+        } else if flag == "--json" {
+            reject_inline_value(flag, inline_val)?
+            cmd.json = true
+        } else if flag == "--pipe" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            cmd.pipe_name = .Some(parse_pipe_value(v)?)
+        } else if arg.starts_with("-") {
+            return .Err("unknown option for 'new': $arg")
+        } else if cmd.name is .None {
+            if arg.trim().is_empty() {
+                return .Err("session name must not be empty")
+            }
+            cmd.name = .Some(arg.clone())
+        } else {
+            return .Err("unexpected extra argument for 'new': $arg")
+        }
+        i += 1u64
+    }
+    if !cmd.detached {
+        return .Err("attach is not ready yet, use -d")
+    }
+    .Ok(.New(cmd))
+}
+
+priv fn parse_split_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxCommand, str> {
+    let cmd: SplitCmd = SplitCmd { pipe_name: clone_opt_str(initial_pipe) }
+    let saw_h: bool = false
+    let saw_v: bool = false
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let arg: str = raw[i]
+        if arg == "--" {
+            if i + 1u64 >= raw.len() {
+                return .Err("expected a command after --")
+            }
+            cmd.program = raw[i + 1u64].clone()
+            let j: u64 = i + 2u64
+            while j < raw.len() {
+                cmd.args.push(raw[j].clone())
+                j += 1u64
+            }
+            break
+        }
+        let (flag, inline_val) = split_long_opt(arg)
+        if flag == "--help" {
+            reject_inline_value(flag, inline_val)?
+            return .Ok(.Help(.Split))
+        } else if flag == "-t" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            if v.trim().is_empty() {
+                return .Err("-t requires a non-empty target")
+            }
+            cmd.target = .Some(v)
+        } else if flag == "-h" || flag == "--right" {
+            reject_inline_value(flag, inline_val)?
+            if saw_v {
+                return .Err("cannot combine -h/--right with -v/--down")
+            }
+            saw_h = true
+            cmd.dir = .Horizontal
+        } else if flag == "-v" || flag == "--down" {
+            reject_inline_value(flag, inline_val)?
+            if saw_h {
+                return .Err("cannot combine -h/--right with -v/--down")
+            }
+            saw_v = true
+            cmd.dir = .Vertical
+        } else if flag == "-c" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            if v.is_empty() {
+                return .Err("-c requires a non-empty directory")
+            }
+            cmd.dir_folder = .Some(v)
+        } else if flag == "-p" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            cmd.percent = parse_u64_range(v, "-p", 10u64, 90u64)?
+        } else if flag == "--json" {
+            reject_inline_value(flag, inline_val)?
+            cmd.json = true
+        } else if flag == "--pipe" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            cmd.pipe_name = .Some(parse_pipe_value(v)?)
+        } else {
+            return .Err("unknown argument for 'split': $arg")
+        }
+        i += 1u64
+    }
+    .Ok(.Split(cmd))
+}
+
+priv fn parse_send_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxCommand, str> {
+    let cmd: SendCmd = SendCmd { pipe_name: clone_opt_str(initial_pipe) }
+    let saw_positional: bool = false
+    let after_dd: bool = false
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let arg: str = raw[i]
+        if !after_dd && arg == "--" {
+            after_dd = true
+            i += 1u64
+            continue
+        }
+        if !after_dd {
+            let (flag, inline_val) = split_long_opt(arg)
+            if flag == "--help" || flag == "-h" {
+                reject_inline_value(flag, inline_val)?
+                return .Ok(.Help(.Send))
+            } else if flag == "-t" {
+                let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+                if v.trim().is_empty() {
+                    return .Err("-t requires a non-empty target")
+                }
+                cmd.target = .Some(v)
+                i += 1u64
+                continue
+            } else if flag == "-e" || flag == "--enter" {
+                reject_inline_value(flag, inline_val)?
+                cmd.enter = true
+                i += 1u64
+                continue
+            } else if flag == "--key" {
+                let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+                let .Some(bytes) = parse_key_name(v) else {
+                    return .Err("unknown key '$v' (supported: Enter, C-c, C-d, C-z, Esc, Tab, BSpace, Up, Down, Left, Right)")
+                }
+                cmd.items.push(.Key(move bytes))
+                i += 1u64
+                continue
+            } else if flag == "--json" {
+                reject_inline_value(flag, inline_val)?
+                cmd.json = true
+                i += 1u64
+                continue
+            } else if flag == "--pipe" {
+                let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+                cmd.pipe_name = .Some(parse_pipe_value(v)?)
+                i += 1u64
+                continue
+            } else if arg != "-" && arg.starts_with("-") {
+                return .Err("unknown option for 'send': $arg")
+            }
+        }
+        if saw_positional {
+            return .Err("unexpected extra argument for 'send': $arg (quote text as one argument)")
+        }
+        saw_positional = true
+        if !after_dd && arg == "-" {
+            cmd.items.push(.Stdin)
+        } else {
+            cmd.items.push(.Text(arg.clone()))
+        }
+        i += 1u64
+    }
+    .Ok(.Send(cmd))
+}
+
+priv fn parse_read_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxCommand, str> {
+    let cmd: ReadCmd = ReadCmd { pipe_name: clone_opt_str(initial_pipe) }
+    let wait_set: bool = false
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let arg: str = raw[i]
+        let (flag, inline_val) = split_long_opt(arg)
+        if flag == "--help" || flag == "-h" {
+            reject_inline_value(flag, inline_val)?
+            return .Ok(.Help(.Read))
+        } else if flag == "-t" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            if v.trim().is_empty() {
+                return .Err("-t requires a non-empty target")
+            }
+            cmd.target = .Some(v)
+        } else if flag == "-n" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            cmd.lines = parse_u64_range(v, "-n", 1u64, std.u32.MAX.to_u64())?.to_u32()
+        } else if flag == "--scrollback" {
+            reject_inline_value(flag, inline_val)?
+            cmd.scrollback = true
+        } else if flag == "--vt" {
+            reject_inline_value(flag, inline_val)?
+            cmd.raw_vt = true
+        } else if flag == "--wait-exit" {
+            reject_inline_value(flag, inline_val)?
+            if wait_set {
+                return .Err("use only one of --wait-exit, --wait-command, or --wait-idle")
+            }
+            wait_set = true
+            cmd.wait_mode = .Exit
+        } else if flag == "--wait-command" {
+            reject_inline_value(flag, inline_val)?
+            if wait_set {
+                return .Err("use only one of --wait-exit, --wait-command, or --wait-idle")
+            }
+            wait_set = true
+            cmd.wait_mode = .Command
+        } else if flag == "--wait-idle" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            if wait_set {
+                return .Err("use only one of --wait-exit, --wait-command, or --wait-idle")
+            }
+            wait_set = true
+            let ms: u32 = parse_u64_range(v, "--wait-idle", 1u64, std.u32.MAX.to_u64())?.to_u32()
+            cmd.wait_mode = .Idle { ms }
+        } else if flag == "--timeout" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            cmd.timeout_ms = parse_u64_range(v, "--timeout", 1u64, std.u32.MAX.to_u64())?.to_u32()
+        } else if flag == "--json" {
+            reject_inline_value(flag, inline_val)?
+            cmd.json = true
+        } else if flag == "--pipe" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            cmd.pipe_name = .Some(parse_pipe_value(v)?)
+        } else {
+            return .Err("unknown argument for 'read': $arg")
+        }
+        i += 1u64
+    }
+    if cmd.lines > 0u32 && cmd.scrollback {
+        return .Err("cannot combine -n with --scrollback")
+    }
+    .Ok(.Read(cmd))
+}
+
+priv fn parse_list_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxCommand, str> {
+    let cmd: ListCmd = ListCmd { pipe_name: clone_opt_str(initial_pipe) }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let arg: str = raw[i]
+        let (flag, inline_val) = split_long_opt(arg)
+        if flag == "--help" || flag == "-h" {
+            reject_inline_value(flag, inline_val)?
+            return .Ok(.Help(.List))
+        } else if flag == "--panes" {
+            reject_inline_value(flag, inline_val)?
+            cmd.panes = true
+        } else if flag == "--session" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            if v.trim().is_empty() {
+                return .Err("--session requires a non-empty name or id")
+            }
+            cmd.session = .Some(v)
+        } else if flag == "--json" {
+            reject_inline_value(flag, inline_val)?
+            cmd.json = true
+        } else if flag == "--pipe" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            cmd.pipe_name = .Some(parse_pipe_value(v)?)
+        } else {
+            return .Err("unknown argument for 'list': $arg")
+        }
+        i += 1u64
+    }
+    .Ok(.List(cmd))
+}
+
+priv fn parse_kill_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxCommand, str> {
+    let target: Option<str> = .None
+    let session_arg: Option<str> = .None
+    let all: bool = false
+    let json: bool = false
+    let pipe_name: Option<str> = clone_opt_str(initial_pipe)
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let arg: str = raw[i]
+        let (flag, inline_val) = split_long_opt(arg)
+        if flag == "--help" || flag == "-h" {
+            reject_inline_value(flag, inline_val)?
+            return .Ok(.Help(.Kill))
+        } else if flag == "-t" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            if v.trim().is_empty() {
+                return .Err("-t requires a non-empty target")
+            }
+            target = .Some(v)
+        } else if flag == "--session" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            if v.trim().is_empty() {
+                return .Err("--session requires a non-empty name or id")
+            }
+            session_arg = .Some(v)
+        } else if flag == "--all" {
+            reject_inline_value(flag, inline_val)?
+            all = true
+        } else if flag == "--json" {
+            reject_inline_value(flag, inline_val)?
+            json = true
+        } else if flag == "--pipe" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            pipe_name = .Some(parse_pipe_value(v)?)
+        } else {
+            return .Err("unknown argument for 'kill': $arg")
+        }
+        i += 1u64
+    }
+    let modes: u64 = (if target is .Some(_) { 1u64 } else { 0u64 })
+        + (if session_arg is .Some(_) { 1u64 } else { 0u64 })
+        + (if all { 1u64 } else { 0u64 })
+    if modes > 1u64 {
+        return .Err("use only one of -t, --session, or --all")
+    }
+    let mode: KillMode = if all {
+        .All
+    } else if session_arg is .Some(sname) {
+        .Session(sname.clone())
+    } else {
+        .Pane(target)
+    }
+    .Ok(.Kill(KillCmd { mode, json, pipe_name }))
+}
+
+priv fn parse_detach_cmd(raw: [str], initial_pipe: Option<str>) -> Result<BmuxCommand, str> {
+    let cmd: DetachCmd = DetachCmd { pipe_name: clone_opt_str(initial_pipe) }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let arg: str = raw[i]
+        let (flag, inline_val) = split_long_opt(arg)
+        if flag == "--help" || flag == "-h" {
+            reject_inline_value(flag, inline_val)?
+            return .Ok(.Help(.Detach))
+        } else if flag == "-t" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            if v.trim().is_empty() {
+                return .Err("-t requires a non-empty session name or id")
+            }
+            cmd.target = .Some(v)
+        } else if flag == "--json" {
+            reject_inline_value(flag, inline_val)?
+            cmd.json = true
+        } else if flag == "--pipe" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            cmd.pipe_name = .Some(parse_pipe_value(v)?)
+        } else {
+            return .Err("unknown argument for 'detach': $arg")
+        }
+        i += 1u64
+    }
+    .Ok(.Detach(cmd))
+}
+
+/// Parses a `bmux` scripting subcommand (`new`, `split`, `send`, `read`, `list`, `kill`, `detach`),
+/// with optional leading `--pipe <name>`. Returns `.Ok(.None)` for plain `bmux`, `--cmd`, `--`,
+/// `--session-host`, and `-h`/`--help` so `parse_cli` keeps its existing handling for them.
+pub fn parse_subcommand(raw: [str]) -> Result<Option<BmuxCommand>, str> {
+    if raw.len() == 0u64 {
+        return .Ok(.None)
+    }
+    let idx: u64 = 0u64
+    let leading_pipe: Option<str> = .None
+    let (first_flag, first_inline) = split_long_opt(raw[0u64])
+    if first_flag == "--pipe" {
+        let v: str = take_opt_value(raw, mut idx, first_flag, first_inline)?
+        leading_pipe = .Some(parse_pipe_value(v)?)
+        idx += 1u64
+        if idx >= raw.len() {
+            return .Err("--pipe requires a command (new, split, send, read, list, kill, detach)")
+        }
+    }
+    let head: str = raw[idx]
+    let rest: [str] = raw[idx + 1u64..raw.len()]
+    if head == "new" {
+        return .Ok(.Some(parse_new_cmd(rest, leading_pipe)?))
+    } else if head == "split" {
+        return .Ok(.Some(parse_split_cmd(rest, leading_pipe)?))
+    } else if head == "send" {
+        return .Ok(.Some(parse_send_cmd(rest, leading_pipe)?))
+    } else if head == "read" {
+        return .Ok(.Some(parse_read_cmd(rest, leading_pipe)?))
+    } else if head == "list" {
+        return .Ok(.Some(parse_list_cmd(rest, leading_pipe)?))
+    } else if head == "kill" {
+        return .Ok(.Some(parse_kill_cmd(rest, leading_pipe)?))
+    } else if head == "detach" {
+        return .Ok(.Some(parse_detach_cmd(rest, leading_pipe)?))
+    } else if head == "attach" {
+        return .Err("attach is not ready yet")
+    } else if head == "pick" {
+        return .Err("pick is not ready yet")
+    } else if leading_pipe is .Some(_) {
+        return .Err("unknown command after --pipe: $head")
+    }
+    .Ok(.None)
+}
+
+// ---------------------------------------------------------------------------
+// Pure target, folder, ratio, pipe, payload, and error helpers
+// ---------------------------------------------------------------------------
+
+/// Chooses the pipe name from `--pipe` or `$BMUX_PIPE`; returns `.None` to use the default pipe.
+pub fn resolve_pipe_override(flag: Option<str>, env_pipe: Option<str>) -> Option<str> {
+    if flag is .Some(p) && !p.is_empty() {
+        return .Some(p.clone())
+    }
+    if env_pipe is .Some(p) && !p.is_empty() {
+        return .Some(p.clone())
+    }
+    .None
+}
+
+/// Strips a Windows verbatim prefix (`\\?\` or `\\?\UNC\`) so ConPTY/shells receive normal paths.
+pub fn strip_win_verbatim(path: str) -> str {
+    if path.starts_with("\\\\?\\UNC\\") {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len() - 6u64)
+        out.push_str("\\\\")
+        out.push_str(path[8u64..path.len()])
+        return out.into_str_lossy()
+    }
+    if path.starts_with("\\\\?\\") && path.len() >= 6u64 && path.byte(5u64) == ':' {
+        return path[4u64..path.len()].clone()
+    }
+    path.clone()
+}
+
+/// Resolves an optional `-c <dir>` against the caller's working directory `cwd`.
+pub fn resolve_folder_pure(dir: Option<str>, cwd: str, is_windows: bool) -> str {
+    let flavor: std.path.PathFlavor = if is_windows {
+        std.path.PathFlavor.Windows
+    } else {
+        std.path.PathFlavor.Posix
+    }
+    let clean_cwd: str = if is_windows { strip_win_verbatim(cwd) } else { cwd.clone() }
+    let .Some(raw_dir) = dir else {
+        return clean_cwd
+    }
+    let is_abs: bool = if is_windows {
+        std.path.is_fully_qualified_win(raw_dir)
+    } else {
+        std.path.is_abs_in(flavor, raw_dir)
+    }
+    let joined: str = if is_abs || clean_cwd.is_empty() {
+        raw_dir.clone()
+    } else {
+        std.path.join_in(flavor, clean_cwd, raw_dir)
+    }
+    let norm: str = std.path.normalize_in(flavor, joined)
+    if is_windows { strip_win_verbatim(norm) } else { norm }
+}
+
+/// Converts `-p <10..90>` (new pane percentage) into `SplitPane.ratio` (first pane share).
+pub fn split_ratio_from_percent(percent: u64) -> f32 {
+    let clamped: u64 = if percent < 10u64 { 10u64 } else if percent > 90u64 { 90u64 } else { percent }
+    (100u64 - clamped).to_f32() / 100.0f32
+}
+
+/// Picks the explicit `-t` target or falls back to the pane or session this shell runs in.
+pub fn select_target(explicit: Option<str>, env_val: Option<str>, env_name: str) -> Result<str, CmdFail> {
+    if explicit is .Some(t) {
+        return .Ok(t.trim())
+    }
+    if env_val is .Some(v) && !v.trim().is_empty() {
+        return .Ok(v.trim())
+    }
+    .Err(CmdFail { code: EXIT_USAGE, message: "missing target: pass -t <target> or set $env_name" })
+}
+
+/// Reads `<id>` or `%<id>` as a pane id. Returns `.None` for a session name.
+pub fn parse_pane_id(target: str) -> Result<Option<u64>, CmdFail> {
+    if !target.starts_with("%") {
+        return .Ok(parse_u64_strict(target))
+    }
+    match parse_u64_strict(target[1u64..target.len()]) {
+        .Some(id) => .Ok(.Some(id)),
+        .None => .Err(CmdFail { code: EXIT_USAGE, message: "invalid pane target '$target' (expected %<pane_id>)" }),
+    }
+}
+
+/// Finds the pane for `<id>`, `%<id>`, `<session>` (its focused pane) or `<session>:<tab>`,
+/// where tabs count from 1.
+pub fn find_pane(states: [session.MxSessionState], target: str) -> Result<PaneRow, CmdFail> {
+    let want_id: Option<u64> = parse_pane_id(target)?
+    let rows: Vec<PaneRow> = collect_pane_rows(states)
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let r: PaneRow = rows[i]
+        let hit: bool = match want_id {
+            .Some(id) => r.pane_id == id,
+            .None => r.focused
+                && ((r.in_active_tab && r.session_name == target) || "${r.session_name}:${r.tab_index}" == target),
+        }
+        if hit {
+            return .Ok(r.clone())
+        }
+        i += 1u64
+    }
+    .Err(CmdFail { code: EXIT_NOT_FOUND, message: "target '$target' not found" })
+}
+
+/// Finds a session by exact name, then by id (as in `$$BMUX_SESSION`).
+pub fn find_session(sessions: [session.MxSessionSummary], target: str) -> Result<session.MxSessionSummary, CmdFail> {
+    let i: u64 = 0u64
+    while i < sessions.len() {
+        if sessions[i].name == target {
+            return .Ok(sessions[i].clone())
+        }
+        i += 1u64
+    }
+    if parse_u64_strict(target) is .Some(id) {
+        let j: u64 = 0u64
+        while j < sessions.len() {
+            if sessions[j].session_id == id {
+                return .Ok(sessions[j].clone())
+            }
+            j += 1u64
+        }
+    }
+    .Err(CmdFail { code: EXIT_NOT_FOUND, message: "session '$target' not found" })
+}
+
+/// Builds the bytes for `bmux send`: the items in order (or stdin when there are none), then `--enter`.
+pub fn assemble_send_bytes(items: [SendItem], stdin_bytes: [u8], enter: bool) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if items.len() == 0u64 {
+        out.push_bytes(stdin_bytes)
+    }
+    let i: u64 = 0u64
+    while i < items.len() {
+        match items[i] {
+            .Text(t) => { out.push_str(t) },
+            .Key(k) => { out.push_bytes(k.view_of()) },
+            .Stdin => { out.push_bytes(stdin_bytes) },
+        }
+        i += 1u64
+    }
+    if enter {
+        out.push_byte(0x0Du8)
+    }
+    out.into_vec()
+}
+
+/// Turns a connection or host error into a message and its documented exit code.
+priv fn rpc_fail(err: session.MxRpcError, host_auto_start: bool) -> CmdFail {
+    CmdFail { code: map_rpc_error_exit(err, host_auto_start), message: format_rpc_error(err, host_auto_start) }
+}
+
+/// Maps an `MxRpcError` to its documented exit code (`1`..`5`).
+/// When `host_auto_start` is true (`bmux new`), `Pipe.NotFound` means starting the host failed (`1`);
+/// otherwise it means no host is running (`3`).
+pub fn map_rpc_error_exit(err: session.MxRpcError, host_auto_start: bool) -> u8 {
+    match err {
+        .Pipe(.NotFound) => if host_auto_start { EXIT_ERROR } else { EXIT_NOT_FOUND },
+        .Pipe(.PermissionDenied) | .Pipe(.PeerMismatch) => EXIT_PERMISSION,
+        .Pipe(.Invalid(_)) => EXIT_USAGE,
+        .HostFailed { code: .NotFound, .. } => EXIT_NOT_FOUND,
+        .HostFailed { code: .TimedOut, .. } | .TimedOut => EXIT_TIMEOUT,
+        _ => EXIT_ERROR,
+    }
+}
+
+/// Formats a plain user-facing message for an `MxRpcError`.
+pub fn format_rpc_error(err: session.MxRpcError, host_auto_start: bool) -> str {
+    match err {
+        .Pipe(.NotFound) => if host_auto_start {
+            "could not start or connect to session host"
+        } else {
+            "no session host running"
+        },
+        .Pipe(.PermissionDenied) | .Pipe(.PeerMismatch) => {
+            "permission or privilege mismatch connecting to session host (check elevated vs normal shell)"
+        },
+        .Pipe(.Invalid(msg)) => "invalid pipe name: $msg",
+        .Pipe(.AlreadyExists) => "session host pipe already exists",
+        .Pipe(.Unsupported) => "named-pipe session host is not supported on this platform",
+        .Pipe(.Busy) => "session host is busy; try again",
+        .Pipe(.Closed) => "connection to session host closed",
+        .Pipe(.BreakawayDenied) => "cannot detach session host from this job object",
+        .Pipe(.Os { detail, code }) => "pipe error ($detail, code $code)",
+        .HostFailed { message, .. } => if message.is_empty() { "host rejected request" } else { message.clone() },
+        .VersionMismatch { host_version } => "protocol version mismatch (host is v$host_version)",
+        .TimedOut => "timed out waiting for session host",
+        .Closed => "session host closed the connection",
+        .Cancelled => "operation cancelled",
+        .Proto(e) => "protocol error: ${std.text.show(e)}",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure text and JSON output formatting
+// ---------------------------------------------------------------------------
+
+priv fn push_json_key(mut out: std.bytes.Bytes, key: str, first: bool) {
+    if !first {
+        out.push_byte(',')
+    }
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+}
+
+priv fn push_json_bool(mut out: std.bytes.Bytes, v: bool) {
+    out.push_str(if v { "true" } else { "false" })
+}
+
+priv fn push_json_opt_i32(mut out: std.bytes.Bytes, v: Option<i32>) {
+    match v {
+        .Some(code) => { out.push_i64(code.to_i64()) },
+        .None => { out.push_str("null") },
+    }
+}
+
+priv fn client_kind_name(kind: session.MxClientKind) -> str {
+    match kind {
+        .Gui => "gui",
+        .Tui => "tui",
+        .Cli => "cli",
+    }
+}
+
+priv fn sanitize_tsv_field(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == '\t' || b == '\n' || b == '\r' {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+/// Formats `bmux new -d` output (`<session_id> <pane_id>` or JSON).
+pub fn format_new_output(session_id: u64, name: str, tab_id: u64, pane_id: u64, json: bool) -> str {
+    if !json {
+        return "${session_id} ${pane_id}\n"
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    out.push_byte('{')
+    push_json_key(mut out, "session_id", true)
+    out.push_u64(session_id)
+    push_json_key(mut out, "name", false)
+    std.json.push_str(mut out, name)
+    push_json_key(mut out, "tab_id", false)
+    out.push_u64(tab_id)
+    push_json_key(mut out, "pane_id", false)
+    out.push_u64(pane_id)
+    out.push_str("}\n")
+    out.into_str_lossy()
+}
+
+/// Formats `bmux split` output (`<pane_id>` or JSON).
+pub fn format_split_output(session_id: u64, tab_id: u64, pane_id: u64, json: bool) -> str {
+    if !json {
+        return "${pane_id}\n"
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+    out.push_byte('{')
+    push_json_key(mut out, "session_id", true)
+    out.push_u64(session_id)
+    push_json_key(mut out, "tab_id", false)
+    out.push_u64(tab_id)
+    push_json_key(mut out, "pane_id", false)
+    out.push_u64(pane_id)
+    out.push_str("}\n")
+    out.into_str_lossy()
+}
+
+/// Formats `bmux send` output (empty in text mode, JSON with `--json`).
+pub fn format_send_output(pane_id: u64, bytes_sent: u64, json: bool) -> str {
+    if !json {
+        return ""
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    out.push_byte('{')
+    push_json_key(mut out, "pane_id", true)
+    out.push_u64(pane_id)
+    push_json_key(mut out, "bytes", false)
+    out.push_u64(bytes_sent)
+    out.push_str("}\n")
+    out.into_str_lossy()
+}
+
+/// Formats `bmux read` output as plain UTF-8/VT text or JSON.
+pub fn format_read_output(reply: session.MxPaneTextReply, raw_vt: bool, json: bool) -> str {
+    let text: str = std.text.from_utf8_lossy(reply.data.view_of())
+    if !json {
+        if raw_vt || text.is_empty() || text.ends_with("\n") {
+            return text
+        }
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+        out.push_str(text)
+        out.push_byte('\n')
+        return out.into_str_lossy()
+    }
+    let (state_str, exit_code): (str, Option<i32>) = match reply.state {
+        .Running => ("running", reply.cmd_exit_code),
+        .Exited(code) => ("exited", match reply.cmd_exit_code { .Some(c) => .Some(c), .None => .Some(code) }),
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len() + 96u64)
+    out.push_byte('{')
+    push_json_key(mut out, "pane_id", true)
+    out.push_u64(reply.pane_id)
+    push_json_key(mut out, "state", false)
+    std.json.push_str(mut out, state_str)
+    push_json_key(mut out, "exit_code", false)
+    push_json_opt_i32(mut out, exit_code)
+    push_json_key(mut out, "alt_screen", false)
+    push_json_bool(mut out, reply.alt_screen)
+    push_json_key(mut out, "text", false)
+    std.json.push_str(mut out, text)
+    out.push_str("}\n")
+    out.into_str_lossy()
+}
+
+/// Formats `bmux list` session rows as TSV (`name\ttabs\tpanes\tattached\tfolder`) or JSON array.
+pub fn format_list_sessions_output(sessions: [session.MxSessionSummary], json: bool) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if !json {
+        let i: u64 = 0u64
+        while i < sessions.len() {
+            let s: session.MxSessionSummary = sessions[i]
+            let att: str = if s.attached {
+                match s.attached_kind {
+                    .Some(k) => client_kind_name(k),
+                    .None => "attached",
+                }
+            } else {
+                "detached"
+            }
+            out.push_str(sanitize_tsv_field(s.name))
+            out.push_byte('\t')
+            out.push_u64(s.tab_count.to_u64())
+            out.push_byte('\t')
+            out.push_u64(s.pane_count.to_u64())
+            out.push_byte('\t')
+            out.push_str(att)
+            out.push_byte('\t')
+            out.push_str(sanitize_tsv_field(s.folder))
+            out.push_byte('\n')
+            i += 1u64
+        }
+        return out.into_str_lossy()
+    }
+    out.push_byte('[')
+    let i: u64 = 0u64
+    while i < sessions.len() {
+        let s: session.MxSessionSummary = sessions[i]
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        out.push_byte('{')
+        push_json_key(mut out, "session_id", true)
+        out.push_u64(s.session_id)
+        push_json_key(mut out, "name", false)
+        std.json.push_str(mut out, s.name)
+        push_json_key(mut out, "tabs", false)
+        out.push_u64(s.tab_count.to_u64())
+        push_json_key(mut out, "panes", false)
+        out.push_u64(s.pane_count.to_u64())
+        push_json_key(mut out, "attached", false)
+        push_json_bool(mut out, s.attached)
+        push_json_key(mut out, "attached_kind", false)
+        match s.attached_kind {
+            .Some(k) => { std.json.push_str(mut out, client_kind_name(k)) },
+            .None => { out.push_str("null") },
+        }
+        push_json_key(mut out, "in_window", false)
+        push_json_bool(mut out, s.in_window)
+        push_json_key(mut out, "folder", false)
+        std.json.push_str(mut out, s.folder)
+        out.push_byte('}')
+        i += 1u64
+    }
+    out.push_str("]\n")
+    out.into_str_lossy()
+}
+
+priv fn collect_tab_leaf_ids(nodes: [session.LyNode], idx: u64, mut dst: Vec<u64>) {
+    if idx >= nodes.len() {
+        return
+    }
+    match nodes[idx] {
+        .Leaf { pane } => { dst.push(pane.raw) },
+        .Split { first, second, .. } => {
+            collect_tab_leaf_ids(nodes, first, mut dst)
+            collect_tab_leaf_ids(nodes, second, mut dst)
+        },
+    }
+}
+
+/// Flattens inspected session states into ordered `PaneRow` entries for `bmux list --panes`.
+pub fn collect_pane_rows(states: [session.MxSessionState]) -> Vec<PaneRow> {
+    let rows: Vec<PaneRow> = Vec.new<PaneRow>()
+    let si: u64 = 0u64
+    while si < states.len() {
+        let st: session.MxSessionState = states[si]
+        let ti: u64 = 0u64
+        while ti < st.tabs.len() {
+            let tab: session.MxTabState = st.tabs[ti]
+            let leaf_ids: Vec<u64> = Vec.new<u64>()
+            collect_tab_leaf_ids(tab.nodes.view_of(), tab.root, mut leaf_ids)
+            let li: u64 = 0u64
+            while li < leaf_ids.len() {
+                let pid: u64 = leaf_ids[li]
+                let pi: u64 = 0u64
+                while pi < st.panes.len() {
+                    if st.panes[pi].pane_id == pid {
+                        let p: session.MxPaneInfo = st.panes[pi]
+                        rows.push(PaneRow {
+                            pane_id: p.pane_id,
+                            session_id: st.session_id,
+                            session_name: st.name.clone(),
+                            tab_id: tab.tab_id,
+                            tab_index: (ti + 1u64).to_u32(),
+                            in_active_tab: tab.tab_id == st.active_tab,
+                            focused: tab.focused_pane == p.pane_id,
+                            state: p.state,
+                            cols: p.size.cols,
+                            rows: p.size.rows,
+                            cwd: p.cwd.clone(),
+                            title: p.title.clone(),
+                        })
+                        break
+                    }
+                    pi += 1u64
+                }
+                li += 1u64
+            }
+            ti += 1u64
+        }
+        si += 1u64
+    }
+    rows
+}
+
+/// Formats `bmux list --panes` rows as TSV or a JSON array.
+pub fn format_list_panes_output(rows: [PaneRow], json: bool) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if !json {
+        let i: u64 = 0u64
+        while i < rows.len() {
+            let r: PaneRow = rows[i]
+            out.push_u64(r.pane_id)
+            out.push_byte('\t')
+            out.push_str(sanitize_tsv_field(r.session_name))
+            out.push_byte('\t')
+            out.push_u64(r.tab_index.to_u64())
+            out.push_byte('\t')
+            match r.state {
+                .Running => { out.push_str("running") },
+                .Exited(code) => {
+                    out.push_str("exited(")
+                    out.push_i64(code.to_i64())
+                    out.push_byte(')')
+                },
+            }
+            out.push_byte('\t')
+            out.push_u64(r.cols.to_u64())
+            out.push_byte('x')
+            out.push_u64(r.rows.to_u64())
+            out.push_byte('\t')
+            out.push_str(sanitize_tsv_field(r.cwd))
+            out.push_byte('\t')
+            out.push_str(sanitize_tsv_field(r.title))
+            out.push_byte('\n')
+            i += 1u64
+        }
+        return out.into_str_lossy()
+    }
+    out.push_byte('[')
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let r: PaneRow = rows[i]
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        let (state_str, exit_code): (str, Option<i32>) = match r.state {
+            .Running => ("running", .None),
+            .Exited(code) => ("exited", .Some(code)),
+        }
+        out.push_byte('{')
+        push_json_key(mut out, "pane_id", true)
+        out.push_u64(r.pane_id)
+        push_json_key(mut out, "session_id", false)
+        out.push_u64(r.session_id)
+        push_json_key(mut out, "session_name", false)
+        std.json.push_str(mut out, r.session_name)
+        push_json_key(mut out, "tab_id", false)
+        out.push_u64(r.tab_id)
+        push_json_key(mut out, "tab_index", false)
+        out.push_u64(r.tab_index.to_u64())
+        push_json_key(mut out, "focused", false)
+        push_json_bool(mut out, r.focused)
+        push_json_key(mut out, "state", false)
+        std.json.push_str(mut out, state_str)
+        push_json_key(mut out, "exit_code", false)
+        push_json_opt_i32(mut out, exit_code)
+        push_json_key(mut out, "cols", false)
+        out.push_u64(r.cols.to_u64())
+        push_json_key(mut out, "rows", false)
+        out.push_u64(r.rows.to_u64())
+        push_json_key(mut out, "cwd", false)
+        std.json.push_str(mut out, r.cwd)
+        push_json_key(mut out, "title", false)
+        std.json.push_str(mut out, r.title)
+        out.push_byte('}')
+        i += 1u64
+    }
+    out.push_str("]\n")
+    out.into_str_lossy()
+}
+
+/// Formats `bmux kill` output (empty in text mode, `{"killed":[...]}` with `--json`).
+pub fn format_kill_output(killed: [u64], json: bool) -> str {
+    if !json {
+        return ""
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64 + killed.len() * 8u64)
+    out.push_str("{\"killed\":[")
+    let i: u64 = 0u64
+    while i < killed.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        out.push_u64(killed[i])
+        i += 1u64
+    }
+    out.push_str("]}\n")
+    out.into_str_lossy()
+}
+
+/// Formats `bmux detach` output (empty in text mode, `{"session_id":...}` with `--json`).
+pub fn format_detach_output(session_id: u64, json: bool) -> str {
+    if !json {
+        return ""
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40u64)
+    out.push_str("{\"session_id\":")
+    out.push_u64(session_id)
+    out.push_str("}\n")
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// Running commands against the host
+// ---------------------------------------------------------------------------
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Folder a new shell starts in: `-c`, or the caller's own folder, because the host runs elsewhere.
+priv fn start_folder(dir: Option<str>) -> str needs { std.sys.Fs } {
+    let cwd: str = try { std.sys.Fs.resolve(".")? } catch { _ => "" }
+    resolve_folder_pure(dir, cwd, std.os.target() is .Windows)
+}
+
+/// The caller's environment, with `TERM_PROGRAM=bmux` when no outer terminal has set one.
+priv fn capture_spawn_env() -> Vec<session.SpEnvVar> needs { std.sys.Env } {
+    let has_outer: bool = std.sys.Env.var("TERM_PROGRAM") is .Some(v) && !v.trim().is_empty()
+    session.mx_capture_client_env(if has_outer { .None } else { .Some("bmux") })
+}
+
+priv fn connect_once(
+    pipe_name: str,
+    exe_path: str,
+    budget_ns: u64,
+) -> Result<session.MxRpcClient, session.MxRpcError> needs { pipe.Sys, std.sys.Clock } {
+    try {
+        .Ok(session.MxRpcClient.connect(session.MxConnectConfig {
+            pipe_name: pipe_name.clone(),
+            client_kind: .Cli,
+            exe_path: exe_path.clone(),
+            connect_budget_ns: budget_ns,
+        })?)
+    } catch {
+        err => .Err(err),
+    }
+}
+
+/// Connects to the host on `--pipe`, `$$BMUX_PIPE` or the default pipe. Only `auto_start` starts one.
+priv fn open_client(
+    flag: Option<str>,
+    auto_start: bool,
+) -> Result<session.MxRpcClient, CmdFail> needs { pipe.Sys, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let pipe_name: str = match resolve_pipe_override(flag, std.sys.Env.var("BMUX_PIPE")) {
+        .Some(p) => p,
+        .None => try { session.mx_default_pipe_name()? } catch { err => { return .Err(rpc_fail(.Pipe(err), false)) } },
+    }
+    let exe_path: str = if auto_start {
+        try { std.sys.Process.self_path()? } catch { _ => "" }
+    } else {
+        ""
+    }
+    match move connect_once(pipe_name, exe_path, if auto_start { CMD_RPC_TIMEOUT_NS } else { 0u64 }) {
+        .Ok(c) => { return .Ok(move c) },
+        .Err(err) => if auto_start || !(err is .Pipe(.Busy)) { return .Err(rpc_fail(err, auto_start)) },
+    }
+    // A busy host is there, so give it a moment to accept.
+    match move connect_once(pipe_name, "", CMD_BUSY_CONNECT_BUDGET_NS) {
+        .Ok(c) => .Ok(move c),
+        .Err(err) => .Err(rpc_fail(err, false)),
+    }
+}
+
+/// Sends a request and waits for its reply.
+priv fn ask(
+    mut client: session.MxRpcClient,
+    request_id: u64,
+    msg: session.MxClientMsg,
+) -> Result<session.MxHostMsg, CmdFail> needs { pipe.Sys, std.sys.Clock } {
+    try {
+        .Ok(client.request(msg, request_id, CMD_RPC_TIMEOUT_NS)?)
+    } catch {
+        err => .Err(rpc_fail(err, false)),
+    }
+}
+
+priv fn unexpected_reply() -> CmdFail {
+    CmdFail { code: EXIT_ERROR, message: "unexpected reply from session host" }
+}
+
+priv fn fetch_sessions(
+    mut client: session.MxRpcClient,
+) -> Result<Vec<session.MxSessionSummary>, CmdFail> needs { pipe.Sys, std.sys.Clock } {
+    let rid: u64 = client.alloc_req_id()
+    let reply: session.MxHostMsg = ask(mut client, rid, .ListSessions { request_id: rid })?
+    let .SessionList { sessions, .. } = move reply else { return .Err(unexpected_reply()) }
+    .Ok(sessions)
+}
+
+priv fn inspect_session(
+    mut client: session.MxRpcClient,
+    session_id: u64,
+) -> Result<session.MxSessionState, CmdFail> needs { pipe.Sys, std.sys.Clock } {
+    let rid: u64 = client.alloc_req_id()
+    let reply: session.MxHostMsg = ask(mut client, rid, .InspectSession { request_id: rid, session_id })?
+    let .SessionState(state) = move reply else { return .Err(unexpected_reply()) }
+    .Ok(state)
+}
+
+/// Reads the tabs and panes of `sessions`, skipping any that closed in the meantime.
+priv fn inspect_sessions(
+    mut client: session.MxRpcClient,
+    sessions: [session.MxSessionSummary],
+) -> Result<Vec<session.MxSessionState>, CmdFail> needs { pipe.Sys, std.sys.Clock } {
+    let states: Vec<session.MxSessionState> = Vec.with_capacity<session.MxSessionState>(sessions.len())
+    let i: u64 = 0u64
+    while i < sessions.len() {
+        match move inspect_session(mut client, sessions[i].session_id) {
+            .Ok(st) => { states.push(move st) },
+            .Err(f) => if f.code != EXIT_NOT_FOUND { return .Err(f) },
+        }
+        i += 1u64
+    }
+    .Ok(states)
+}
+
+/// Finds the pane that `target` names together with its session and size.
+priv fn locate_pane(
+    mut client: session.MxRpcClient,
+    target: str,
+) -> Result<PaneRow, CmdFail> needs { pipe.Sys, std.sys.Clock } {
+    let sessions: Vec<session.MxSessionSummary> = fetch_sessions(mut client)?
+    let states: Vec<session.MxSessionState> = inspect_sessions(mut client, sessions.view_of())?
+    find_pane(states.view_of(), target)
+}
+
+/// Resolves `target` to a pane id. A number goes to the host as it is, so `read` can still return
+/// the result of a pane that has already closed.
+priv fn target_pane_id(
+    mut client: session.MxRpcClient,
+    target: str,
+) -> Result<u64, CmdFail> needs { pipe.Sys, std.sys.Clock } {
+    match parse_pane_id(target)? {
+        .Some(pane_id) => .Ok(pane_id),
+        .None => .Ok(locate_pane(mut client, target)?.pane_id),
+    }
+}
+
+priv fn read_stdin_bounded() -> Result<Vec<u8>, CmdFail> needs { std.sys.Stdio } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let got: u64 = try {
+            std.sys.Stdio.read_in_max(mut buf, 65_536u64)?
+        } catch {
+            err => { return .Err(CmdFail { code: EXIT_ERROR, message: "failed to read stdin: ${std.text.show(err)}" }) },
+        }
+        if got == 0u64 {
+            return .Ok(buf.into_vec())
+        }
+        if buf.len() > CMD_MAX_STDIN_BYTES {
+            return .Err(CmdFail { code: EXIT_USAGE, message: "stdin exceeds 4 MiB limit" })
+        }
+    }
+}
+
+priv fn run_new(cmd: NewCmd) -> Result<str, CmdFail> needs { pipe.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let client: session.MxRpcClient = open_client(cmd.pipe_name, true)?
+    defer session.MxRpcClient.close(move client)
+    let rid: u64 = client.alloc_req_id()
+    let reply: session.MxHostMsg = ask(mut client, rid, .CreateSession(session.MxCreateSessionReq {
+        request_id: rid,
+        name: clone_opt_str(cmd.name),
+        folder: start_folder(cmd.dir),
+        program: cmd.program.clone(),
+        args: cmd.args.clone(),
+        env: capture_spawn_env(),
+        size: session.SpTermSize { rows: cmd.rows, cols: cmd.cols },
+        attach: false,
+        auto_restore: cmd.program.is_empty(),
+    }))?
+    let .SessionCreated { session_id, tab_id, pane_id, .. } = move reply else { return .Err(unexpected_reply()) }
+    // The host may have picked or changed the name.
+    let name: str = if cmd.json { inspect_session(mut client, session_id)?.name } else { "" }
+    .Ok(format_new_output(session_id, name, tab_id, pane_id, cmd.json))
+}
+
+priv fn run_split(cmd: SplitCmd) -> Result<str, CmdFail> needs { pipe.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let target: str = select_target(cmd.target, std.sys.Env.var("BMUX_PANE"), "$$BMUX_PANE")?
+    let client: session.MxRpcClient = open_client(cmd.pipe_name, false)?
+    defer session.MxRpcClient.close(move client)
+    let pane: PaneRow = locate_pane(mut client, target)?
+    let rid: u64 = client.alloc_req_id()
+    let reply: session.MxHostMsg = ask(mut client, rid, .SplitPane(session.MxSplitPaneReq {
+        request_id: rid,
+        session_id: pane.session_id,
+        // The pane is named, so the split applies whatever else changed in the session.
+        expected_rev: 0u64,
+        target_pane_id: pane.pane_id,
+        dir: cmd.dir,
+        ratio: split_ratio_from_percent(cmd.percent),
+        folder: start_folder(cmd.dir_folder),
+        program: cmd.program.clone(),
+        args: cmd.args.clone(),
+        env: capture_spawn_env(),
+        size: session.SpTermSize { rows: pane.rows, cols: pane.cols },
+    }))?
+    let .PaneCreated { session_id, tab_id, pane_id, .. } = move reply else { return .Err(unexpected_reply()) }
+    .Ok(format_split_output(session_id, tab_id, pane_id, cmd.json))
+}
+
+priv fn run_send(cmd: SendCmd) -> Result<str, CmdFail> needs { pipe.Sys, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let target: str = select_target(cmd.target, std.sys.Env.var("BMUX_PANE"), "$$BMUX_PANE")?
+    let needs_stdin: bool = cmd.items.len() == 0u64 && !std.sys.Stdio.is_tty(0i32)
+    let i: u64 = 0u64
+    while i < cmd.items.len() {
+        if cmd.items[i] is .Stdin { needs_stdin = true }
+        i += 1u64
+    }
+    if cmd.items.len() == 0u64 && !needs_stdin && !cmd.enter {
+        return .Err(CmdFail { code: EXIT_USAGE, message: "nothing to send: pass text, --key, --enter, or pipe stdin" })
+    }
+    let stdin_data: Vec<u8> = if needs_stdin { read_stdin_bounded()? } else { Vec.new<u8>() }
+    let payload: Vec<u8> = assemble_send_bytes(cmd.items.view_of(), stdin_data.view_of(), cmd.enter)
+
+    let client: session.MxRpcClient = open_client(cmd.pipe_name, false)?
+    defer session.MxRpcClient.close(move client)
+    let pane_id: u64 = target_pane_id(mut client, target)?
+    let off: u64 = 0u64
+    loop {
+        let rem: u64 = payload.len() - off
+        let take: u64 = if rem > CMD_MAX_SEND_CHUNK { CMD_MAX_SEND_CHUNK } else { rem }
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(take)
+        chunk.push_bytes(payload[off..off + take])
+        let rid: u64 = client.alloc_req_id()
+        let _ = ask(mut client, rid, .SendInput { request_id: rid, pane_id, data: chunk.into_vec() })?
+        off += take
+        if off >= payload.len() { break }
+    }
+    .Ok(format_send_output(pane_id, payload.len(), cmd.json))
+}
+
+priv fn run_read(cmd: ReadCmd) -> Result<str, CmdFail> needs { pipe.Sys, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let target: str = select_target(cmd.target, std.sys.Env.var("BMUX_PANE"), "$$BMUX_PANE")?
+    let client: session.MxRpcClient = open_client(cmd.pipe_name, false)?
+    defer session.MxRpcClient.close(move client)
+    let pane_id: u64 = target_pane_id(mut client, target)?
+    // The host keeps the time; this only covers a host that stops answering.
+    let give_up_ns: u64 = if cmd.timeout_ms > 0u32 {
+        cmd.timeout_ms.to_u64() * 1_000_000u64 + CMD_READ_GRACE_NS
+    } else if cmd.wait_mode is .None {
+        CMD_RPC_TIMEOUT_NS
+    } else {
+        CMD_WAIT_FOREVER_NS
+    }
+    let rid: u64 = client.alloc_req_id()
+    let reply: session.MxPaneTextReply = try {
+        client.read_pane(session.MxReadPaneReq {
+            request_id: rid,
+            pane_id,
+            lines: cmd.lines,
+            scrollback: cmd.scrollback,
+            raw_vt: cmd.raw_vt,
+            wait_mode: cmd.wait_mode,
+            timeout_ms: cmd.timeout_ms,
+        }, give_up_ns)?
+    } catch {
+        err => { return .Err(rpc_fail(err, false)) },
+    }
+    .Ok(format_read_output(reply, cmd.raw_vt, cmd.json))
+}
+
+priv fn run_list(cmd: ListCmd) -> Result<str, CmdFail> needs { pipe.Sys, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let client: session.MxRpcClient = match move open_client(cmd.pipe_name, false) {
+        .Ok(c) => move c,
+        .Err(f) => {
+            // No host means nothing to list.
+            return if f.code == EXIT_NOT_FOUND { .Ok(if cmd.json { "[]\n" } else { "" }) } else { .Err(f) }
+        },
+    }
+    defer session.MxRpcClient.close(move client)
+    let sessions: Vec<session.MxSessionSummary> = fetch_sessions(mut client)?
+    if cmd.session is .Some(want) {
+        let only: session.MxSessionSummary = find_session(sessions.view_of(), want)?
+        sessions = [only]
+    }
+    if !cmd.panes {
+        return .Ok(format_list_sessions_output(sessions.view_of(), cmd.json))
+    }
+    let states: Vec<session.MxSessionState> = inspect_sessions(mut client, sessions.view_of())?
+    .Ok(format_list_panes_output(collect_pane_rows(states.view_of()).view_of(), cmd.json))
+}
+
+priv fn run_kill(cmd: KillCmd) -> Result<str, CmdFail> needs { pipe.Sys, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let target: str = match cmd.mode {
+        .Pane(explicit) => select_target(explicit, std.sys.Env.var("BMUX_PANE"), "$$BMUX_PANE")?,
+        .Session(name) => name.clone(),
+        .All => "",
+    }
+    let client: session.MxRpcClient = open_client(cmd.pipe_name, false)?
+    defer session.MxRpcClient.close(move client)
+
+    if cmd.mode is .Pane(_) {
+        let pane: PaneRow = locate_pane(mut client, target)?
+        let rid: u64 = client.alloc_req_id()
+        let _ = ask(mut client, rid, .LayoutOp {
+            request_id: rid,
+            session_id: pane.session_id,
+            expected_rev: 0u64,
+            op: .ClosePane { pane_id: pane.pane_id },
+        })?
+        return .Ok(format_kill_output([pane.pane_id], cmd.json))
+    }
+    let sessions: Vec<session.MxSessionSummary> = fetch_sessions(mut client)?
+    if cmd.mode is .Session(_) {
+        let only: session.MxSessionSummary = find_session(sessions.view_of(), target)?
+        sessions = [only]
+    }
+    let killed: Vec<u64> = Vec.with_capacity<u64>(sessions.len())
+    let i: u64 = 0u64
+    while i < sessions.len() {
+        let session_id: u64 = sessions[i].session_id
+        let rid: u64 = client.alloc_req_id()
+        match move ask(mut client, rid, .KillSession { request_id: rid, session_id }) {
+            .Ok(_) => { killed.push(session_id) },
+            // Already gone is what `--all` wants.
+            .Err(f) => if f.code != EXIT_NOT_FOUND || cmd.mode is .Session(_) { return .Err(f) },
+        }
+        i += 1u64
+    }
+    .Ok(format_kill_output(killed.view_of(), cmd.json))
+}
+
+priv fn run_detach(cmd: DetachCmd) -> Result<str, CmdFail> needs { pipe.Sys, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let target: str = select_target(cmd.target, std.sys.Env.var("BMUX_SESSION"), "$$BMUX_SESSION")?
+    let client: session.MxRpcClient = open_client(cmd.pipe_name, false)?
+    defer session.MxRpcClient.close(move client)
+    let sessions: Vec<session.MxSessionSummary> = fetch_sessions(mut client)?
+    let session_id: u64 = find_session(sessions.view_of(), target)?.session_id
+    let rid: u64 = client.alloc_req_id()
+    try {
+        client.send(.DetachSession { request_id: rid, session_id, switching: false }, CMD_RPC_TIMEOUT_NS)?
+    } catch {
+        err => { return .Err(rpc_fail(err, false)) },
+    }
+    // The host answers a detach only when it fails, so ask something else to know it has run.
+    let _ = inspect_session(mut client, session_id)?
+    .Ok(format_detach_output(session_id, cmd.json))
+}
+
+/// Runs a parsed `bmux` scripting command and returns its process exit code (`0`..`5`).
+pub fn run_bmux_command(
+    cmd: BmuxCommand,
+) -> u8 needs { pipe.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let done: Result<str, CmdFail> = match cmd {
+        .Help(topic) => .Ok(cmd_help_text(topic)),
+        .New(c) => run_new(c),
+        .Split(c) => run_split(c),
+        .Send(c) => run_send(c),
+        .Read(c) => run_read(c),
+        .List(c) => run_list(c),
+        .Kill(c) => run_kill(c),
+        .Detach(c) => run_detach(c),
+    }
+    match done {
+        .Ok(text) => {
+            write_stdout(text)
+            EXIT_OK
+        },
+        .Err(f) => {
+            std.sys.Stdio.eprintln("bmux: ${f.message}")
+            f.code
+        },
+    }
+}

@@ -182,6 +182,7 @@ priv struct MxPaneRecord {
     pane_id: u64,
     session_id: u64,
     created_by: MxClientKind,
+    started_ns: u64,
     last_output_ns: u64,
     last_send_ns: u64,
     exited_at_ns: Option<u64>,
@@ -358,6 +359,7 @@ priv fn mx_new_pane_record(pane_id: u64, session_id: u64, created_by: MxClientKi
         pane_id,
         session_id,
         created_by,
+        started_ns: now_ns,
         last_output_ns: now_ns,
         last_send_ns: 0u64,
         exited_at_ns: .None,
@@ -1717,6 +1719,16 @@ priv fn mx_pane_quiet_since_ns(store: MxStore, pane_id: u64) -> Option<u64> {
     let .Some(mi) = mx_find_pane_meta_idx(store, pane_id) else { return .None }
     let rec: MxPaneRecord = store.pane_meta[mi]
     .Some(if rec.last_send_ns > rec.last_output_ns { rec.last_send_ns } else { rec.last_output_ns })
+}
+
+/// When to stop hoping that a pane without prompt marks will print one. A shell that is still
+/// starting can be silent for seconds, so a new pane gets `startup_ns` whatever it does.
+priv fn mx_pane_marks_deadline_ns(store: MxStore, pane_id: u64, quiet_ns: u64, startup_ns: u64) -> Option<u64> {
+    let .Some(mi) = mx_find_pane_meta_idx(store, pane_id) else { return .None }
+    let .Some(quiet_since) = mx_pane_quiet_since_ns(store, pane_id) else { return .None }
+    let started: u64 = store.pane_meta[mi].started_ns.saturating_add(startup_ns)
+    let quiet: u64 = quiet_since.saturating_add(quiet_ns)
+    .Some(if started > quiet { started } else { quiet })
 }
 
 priv fn mx_pane_has_prompt_marks(store: MxStore, pane_id: u64) -> Option<bool> {

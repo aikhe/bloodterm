@@ -74,7 +74,7 @@ priv enum MxReadWaitKind {
     Exit,
     Idle { ms: u32 },
     CommandSeq { target_cmd_seq: u64 },
-    CommandAwaitMarks { quiet_grace_ns: u64 },
+    CommandAwaitMarks,
 }
 
 priv struct MxReadWaiter {
@@ -611,7 +611,7 @@ priv fn mx_resolve_read_waiters(
                     done = true
                 }
             },
-            .CommandAwaitMarks { quiet_grace_ns } => {
+            .CommandAwaitMarks => {
                 if mx_pane_has_prompt_marks(host.store, w.pane_id) == .Some(true) {
                     match mx_command_wait_state(mut host.store, w.pane_id, true) {
                         .Ok(.Ready { .. }) => {
@@ -635,8 +635,8 @@ priv fn mx_resolve_read_waiters(
                     mx_send_read_pane_reply(mut host, w.client_id, w.request_id, w.pane_id, w.lines, w.scrollback, w.raw_vt, now_ns)
                     resolved_any = true
                     done = true
-                } else if mx_pane_quiet_since_ns(host.store, w.pane_id) is .Some(last_ns)
-                    && sh_is_timed_out(last_ns, now_ns, quiet_grace_ns)
+                } else if mx_pane_marks_deadline_ns(host.store, w.pane_id, host.cfg.no_marks_quiet_ns, host.cfg.marks_startup_ns) is .Some(at_ns)
+                    && now_ns >= at_ns
                 {
                     let _ = host.read_waiters.try_remove(i)
                     mx_reply_failed(mut host, w.client_id, w.request_id, .InvalidRequest, "pane has no prompt marks; use --wait-idle")
@@ -1182,7 +1182,7 @@ priv fn mx_handle_read_pane(
         },
         .Exit => .Exit,
         .Idle { ms } => .Idle { ms },
-        .Command => .CommandAwaitMarks { quiet_grace_ns: host.cfg.no_marks_quiet_ns },
+        .Command => .CommandAwaitMarks,
     }
     if mx_count_client_waiters(host, cid) >= MX_MAX_READ_WAITERS_PER_CLIENT {
         mx_reply_failed(mut host, cid, req.request_id, .LimitReached, "too many pending reads")
@@ -1302,13 +1302,24 @@ priv fn mx_dispatch_client_msg(
             }
         },
         .DetachSession { request_id, session_id, switching } => {
-            match mx_detach_session(mut host.store, session_id, cid, switching, now_ns) {
+            let target_cid: u64 = if host.clients[client_idx].kind is .Cli {
+                mx_session_attached_client(host.store, session_id) ?? cid
+            } else {
+                cid
+            }
+            match mx_detach_session(mut host.store, session_id, target_cid, switching, now_ns) {
                 .Err(err) => {
                     mx_reply_store_error(mut host, cid, request_id, err)
                 },
                 .Ok(was_attached) => {
                     if was_attached {
                         mx_clear_session_delivery(mut host, session_id)
+                        if target_cid != cid {
+                            mx_send_control_to_id(mut host, target_cid, .SessionDetached {
+                                session_id,
+                                reason: .TakenOver,
+                            })
+                        }
                     }
                 },
             }
@@ -1764,9 +1775,9 @@ priv fn mx_compute_wait_ns(host: MxHost, now_ns: u64, has_stop_flag: bool) -> u6
                     wait_ns = sh_clamp_wait_ns(wait_ns, now_ns, last_ns.saturating_add(ms.to_u64() * 1_000_000u64))
                 }
             },
-            .CommandAwaitMarks { quiet_grace_ns } => {
-                if mx_pane_quiet_since_ns(host.store, w.pane_id) is .Some(last_ns) {
-                    wait_ns = sh_clamp_wait_ns(wait_ns, now_ns, last_ns.saturating_add(quiet_grace_ns))
+            .CommandAwaitMarks => {
+                if mx_pane_marks_deadline_ns(host.store, w.pane_id, host.cfg.no_marks_quiet_ns, host.cfg.marks_startup_ns) is .Some(at_ns) {
+                    wait_ns = sh_clamp_wait_ns(wait_ns, now_ns, at_ns)
                 }
             },
             .Exit | .CommandSeq { .. } => {},
@@ -1912,5 +1923,10 @@ pub fn mx_run_cli(
         },
     }
     let env: ShEnv = sh_capture_env()
+    if std.os.target() is .Windows {
+        // Git Bash sets SHELL. Every window shares this host, so its default shell must not depend
+        // on where it was started from.
+        env.default_shell = windows_powershell_path()
+    }
     mx_run_host_stoppable(pipe_name, is_default, ShConfig { chdir_safe: true }, env, .None)
 }

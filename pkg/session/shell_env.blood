@@ -78,11 +78,16 @@ pub fn resolve_local_shell(setting: str, command: str, is_windows: bool) -> str 
     if !is_windows || command.len() > 0u64 {
         return std.sys.shell_command_for(flavor, "").program
     }
+    windows_powershell_path()
+}
+
+/// Path of the Windows PowerShell that comes with Windows.
+pub fn windows_powershell_path() -> str needs { std.sys.Env } {
     let root: str = match std.sys.Env.var("SystemRoot") {
         .Some(r) => if std.path.is_fully_qualified_win(r) { r } else { "C:\\Windows" },
         .None => "C:\\Windows",
     }
-    std.path.join_in(flavor, root, "System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+    std.path.join_in(std.path.PathFlavor.Windows, root, "System32\\WindowsPowerShell\\v1.0\\powershell.exe")
 }
 
 /// Reports whether a configured shell cannot be found so another shell will be started instead.

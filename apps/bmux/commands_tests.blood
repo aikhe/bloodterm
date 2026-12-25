@@ -1,0 +1,401 @@
+/// Focused unit tests for `bmux` scripting commands (`commands.blood`):
+/// argument parsing, target resolution, key names, folder/pipe resolution, text and JSON output
+/// formatting (quotes, backslashes, control characters, non-ASCII), and exit code mapping.
+namespace bmux
+
+priv fn make_test_states() -> Vec<session.MxSessionState> {
+    let tab1: session.MxTabState = session.MxTabState {
+        tab_id: 10u64,
+        title: .Some("code"),
+        focused_pane: 102u64,
+        zoomed_pane: .None,
+        root: 0u64,
+        nodes: [
+            .Split {
+                id: session.SplitId { raw: 1u64 },
+                dir: .Vertical,
+                ratio: 0.5f32,
+                first: 1u64,
+                second: 2u64,
+            },
+            .Leaf { pane: session.PaneId { raw: 101u64 } },
+            .Leaf { pane: session.PaneId { raw: 102u64 } },
+        ],
+    }
+    let tab2: session.MxTabState = session.MxTabState {
+        tab_id: 11u64,
+        title: .Some("logs"),
+        focused_pane: 103u64,
+        zoomed_pane: .None,
+        root: 0u64,
+        nodes: [.Leaf { pane: session.PaneId { raw: 103u64 } }],
+    }
+    let s1: session.MxSessionState = session.MxSessionState {
+        request_id: 1u64,
+        session_id: 1u64,
+        revision: 7u64,
+        name: "work",
+        folder: "C:\\work\\app",
+        active_tab: 10u64,
+        tabs: [tab1, tab2],
+        panes: [
+            session.MxPaneInfo {
+                pane_id: 101u64,
+                cwd: "C:\\work\\app",
+                title: "pwsh",
+                size: session.SpTermSize { rows: 30u16, cols: 100u16 },
+                state: .Running,
+                exit_acked: false,
+                password_hidden: false,
+                last_output_ns: 0u64,
+                cmd_seq: 0u64,
+            },
+            session.MxPaneInfo {
+                pane_id: 102u64,
+                cwd: "C:\\work\\app\\src",
+                title: "tests",
+                size: session.SpTermSize { rows: 15u16, cols: 100u16 },
+                state: .Exited(3i32),
+                exit_acked: false,
+                password_hidden: false,
+                last_output_ns: 0u64,
+                cmd_seq: 2u64,
+            },
+            session.MxPaneInfo {
+                pane_id: 103u64,
+                cwd: "C:\\work\\logs",
+                title: "tail",
+                size: session.SpTermSize { rows: 30u16, cols: 100u16 },
+                state: .Running,
+                exit_acked: false,
+                password_hidden: false,
+                last_output_ns: 0u64,
+                cmd_seq: 0u64,
+            },
+        ],
+    }
+    let s2: session.MxSessionState = session.MxSessionState {
+        request_id: 2u64,
+        session_id: 2u64,
+        revision: 1u64,
+        name: "555",
+        folder: "/tmp/555",
+        active_tab: 20u64,
+        tabs: [
+            session.MxTabState {
+                tab_id: 20u64,
+                title: .None,
+                focused_pane: 201u64,
+                zoomed_pane: .None,
+                root: 0u64,
+                nodes: [.Leaf { pane: session.PaneId { raw: 201u64 } }],
+            },
+        ],
+        panes: [
+            session.MxPaneInfo {
+                pane_id: 201u64,
+                cwd: "/tmp/555",
+                title: "sh",
+                size: session.SpTermSize { rows: 24u16, cols: 80u16 },
+                state: .Running,
+                exit_acked: false,
+                password_hidden: false,
+                last_output_ns: 0u64,
+                cmd_seq: 0u64,
+            },
+        ],
+    }
+    [s1, s2]
+}
+
+test "parse_subcommand parses new, split, send, read, list, kill, detach, and help" {
+    // Plain bmux and --cmd stay outside scripting subcommands.
+    assert parse_subcommand([]) == .Ok(.None)
+    assert parse_subcommand(["--cmd", "cmd.exe"]) == .Ok(.None)
+    assert parse_subcommand(["--session-host"]) == .Ok(.None)
+
+    // new -d with options and -- cmd...
+    let .Ok(.Some(.New(n))) = parse_subcommand([
+        "new", "dev", "-d", "-c", "sub/dir", "--cols", "120", "--rows=40", "--json",
+        "--pipe", "\\\\.\\pipe\\p1", "--", "cmd.exe", "/c", "echo hi",
+    ]) else { assert false; return }
+    assert n.name == .Some("dev")
+    assert n.detached
+    assert n.dir == .Some("sub/dir")
+    assert n.cols == 120u16 && n.rows == 40u16
+    assert n.json
+    assert n.pipe_name == .Some("\\\\.\\pipe\\p1")
+    assert n.program == "cmd.exe" && n.args == ["/c", "echo hi"]
+
+    // Leading --pipe works before subcommand; per-command --help works (and split -h is Horizontal).
+    let .Ok(.Some(.Split(s_default))) = parse_subcommand(["--pipe", "\\\\.\\pipe\\p2", "split"]) else { assert false; return }
+    assert s_default.dir == .Vertical && s_default.percent == 50u64 && s_default.pipe_name == .Some("\\\\.\\pipe\\p2")
+
+    let .Ok(.Some(.Split(s_h))) = parse_subcommand(["split", "-h", "-t", "%12", "-p", "30", "-c", ".", "--", "pwsh"]) else { assert false; return }
+    assert s_h.dir == .Horizontal && s_h.target == .Some("%12") && s_h.percent == 30u64 && s_h.program == "pwsh"
+    assert parse_subcommand(["split", "--help"]) == .Ok(.Some(.Help(.Split)))
+    assert parse_subcommand(["new", "-h"]) == .Ok(.Some(.Help(.New)))
+
+    // send with --key, text, --enter, and literal - after --
+    let .Ok(.Some(.Send(snd))) = parse_subcommand(["send", "-t", "work", "--key", "Esc", ":wq", "--enter", "--json"]) else { assert false; return }
+    assert snd.target == .Some("work") && snd.enter && snd.json
+    assert snd.items == [.Key([0x1Bu8]), .Text(":wq")]
+
+    let .Ok(.Some(.Send(snd_stdin))) = parse_subcommand(["send", "-t", "1", "-"]) else { assert false; return }
+    assert snd_stdin.items == [.Stdin]
+
+    let .Ok(.Some(.Send(snd_dash))) = parse_subcommand(["send", "-t", "1", "--", "-"]) else { assert false; return }
+    assert snd_dash.items == [.Text("-")]
+
+    // read with wait modes and timeout
+    let .Ok(.Some(.Read(rd1))) = parse_subcommand(["read", "-t", "9", "-n", "50", "--vt", "--wait-idle", "250", "--timeout", "1000", "--json"]) else { assert false; return }
+    assert rd1.target == .Some("9") && rd1.lines == 50u32 && rd1.raw_vt && rd1.wait_mode == .Idle { ms: 250u32 } && rd1.timeout_ms == 1000u32 && rd1.json
+
+    let .Ok(.Some(.Read(rd2))) = parse_subcommand(["read", "--scrollback", "--wait-command"]) else { assert false; return }
+    assert rd2.scrollback && rd2.wait_mode == .Command
+
+    let .Ok(.Some(.Read(rd3))) = parse_subcommand(["read", "--wait-exit", "--timeout=200"]) else { assert false; return }
+    assert rd3.wait_mode == .Exit && rd3.timeout_ms == 200u32
+
+    // list, kill, detach
+    let .Ok(.Some(.List(ls))) = parse_subcommand(["list", "--panes", "--session", "work", "--json"]) else { assert false; return }
+    assert ls.panes && ls.session == .Some("work") && ls.json
+
+    let .Ok(.Some(.Kill(k1))) = parse_subcommand(["kill", "-t", "work:2", "--json"]) else { assert false; return }
+    assert k1.mode == .Pane(.Some("work:2")) && k1.json
+    let .Ok(.Some(.Kill(k2))) = parse_subcommand(["kill", "--session", "work"]) else { assert false; return }
+    assert k2.mode == .Session("work")
+    let .Ok(.Some(.Kill(k3))) = parse_subcommand(["kill", "--all"]) else { assert false; return }
+    assert k3.mode == .All
+
+    let .Ok(.Some(.Detach(dt))) = parse_subcommand(["detach", "-t", "work", "--json"]) else { assert false; return }
+    assert dt.target == .Some("work") && dt.json
+}
+
+test "parse_subcommand rejects bad arguments with clear errors" {
+    // new without -d
+    let .Err(no_d) = parse_subcommand(["new", "demo"]) else { assert false; return }
+    assert no_d.contains("-d")
+
+    // attach / pick not ready yet
+    assert parse_subcommand(["attach", "demo"]) is .Err(_)
+    assert parse_subcommand(["pick"]) is .Err(_)
+
+    // Invalid numeric bounds and missing option values
+    assert parse_subcommand(["new", "-d", "--cols", "0"]) is .Err(_)
+    assert parse_subcommand(["new", "-d", "--rows", "9999"]) is .Err(_)
+    assert parse_subcommand(["new", "-d", "--"]) is .Err(_)
+    assert parse_subcommand(["new", "-d", "a", "b"]) is .Err(_)
+    assert parse_subcommand(["split", "-h", "-v"]) is .Err(_)
+    assert parse_subcommand(["split", "-p", "5"]) is .Err(_)
+    assert parse_subcommand(["split", "-p", "95"]) is .Err(_)
+    assert parse_subcommand(["split", "--"]) is .Err(_)
+    assert parse_subcommand(["send", "--key", "Bogus"]) is .Err(_)
+    assert parse_subcommand(["send", "one", "two"]) is .Err(_)
+    assert parse_subcommand(["read", "--wait-exit", "--wait-command"]) is .Err(_)
+    assert parse_subcommand(["read", "--wait-idle", "0"]) is .Err(_)
+    assert parse_subcommand(["read", "--timeout", "0"]) is .Err(_)
+    assert parse_subcommand(["read", "-n", "10", "--scrollback"]) is .Err(_)
+    assert parse_subcommand(["kill", "-t", "1", "--all"]) is .Err(_)
+    assert parse_subcommand(["kill", "--session", "s", "--all"]) is .Err(_)
+    assert parse_subcommand(["list", "--bogus"]) is .Err(_)
+    assert parse_subcommand(["detach", "-t"]) is .Err(_)
+    assert parse_subcommand(["--pipe", ""]) is .Err(_)
+    assert parse_subcommand(["--pipe", "\\\\.\\pipe\\p"]) is .Err(_)
+    assert parse_cli(["bogus"], true, .None) is .Err(_)
+}
+
+test "parse_key_name and assemble_send_bytes cover all documented keys and --enter" {
+    assert parse_key_name("Enter") == .Some([0x0Du8])
+    assert parse_key_name("enter") == .Some([0x0Du8])
+    assert parse_key_name("C-c") == .Some([0x03u8])
+    assert parse_key_name("c-c") == .Some([0x03u8])
+    assert parse_key_name("C-d") == .Some([0x04u8])
+    assert parse_key_name("C-z") == .Some([0x1Au8])
+    assert parse_key_name("Esc") == .Some([0x1Bu8])
+    assert parse_key_name("Tab") == .Some([0x09u8])
+    assert parse_key_name("BSpace") == .Some([0x7Fu8])
+    assert parse_key_name("Up") == .Some([0x1Bu8, '[', 'A'])
+    assert parse_key_name("Down") == .Some([0x1Bu8, '[', 'B'])
+    assert parse_key_name("Right") == .Some([0x1Bu8, '[', 'C'])
+    assert parse_key_name("Left") == .Some([0x1Bu8, '[', 'D'])
+    assert parse_key_name("F99") is .None
+
+    assert assemble_send_bytes([.Text("echo hi")], b"", true) == std.bytes.of_str("echo hi\r")
+    assert assemble_send_bytes([.Key([0x1Bu8]), .Text(":q")], b"", true) == [0x1Bu8, ':', 'q', 0x0Du8]
+    assert assemble_send_bytes([.Stdin], b"pipe data", false) == std.bytes.of_str("pipe data")
+    assert assemble_send_bytes([], b"from pipe", true) == std.bytes.of_str("from pipe\r")
+    assert assemble_send_bytes([], b"", true) == [0x0Du8]
+}
+
+test "target, folder, pipe, and split ratio resolution handle defaults and edge cases" {
+    let states: Vec<session.MxSessionState> = make_test_states()
+
+    let .Ok(by_id) = find_pane(states.view_of(), "101") else { assert false; return }
+    assert by_id.session_id == 1u64 && by_id.tab_id == 10u64 && by_id.pane_id == 101u64
+    let .Ok(by_percent) = find_pane(states.view_of(), "%103") else { assert false; return }
+    assert by_percent.tab_id == 11u64 && by_percent.pane_id == 103u64
+
+    // A session means the focused pane of its active tab, `session:2` that of its second tab
+    let .Ok(by_session) = find_pane(states.view_of(), "work") else { assert false; return }
+    assert by_session.pane_id == 102u64
+    let .Ok(by_tab) = find_pane(states.view_of(), "work:2") else { assert false; return }
+    assert by_tab.pane_id == 103u64
+
+    // A bare number is always a pane id; a session with such a name needs its tab
+    assert find_pane(states.view_of(), "555") is .Err(CmdFail { code: 3u8, .. })
+    let .Ok(numeric) = find_pane(states.view_of(), "555:1") else { assert false; return }
+    assert numeric.pane_id == 201u64
+
+    assert find_pane(states.view_of(), "%abc") is .Err(CmdFail { code: 2u8, .. })
+    for missing in ["%999", "work:0", "work:9", "nope"] {
+        assert find_pane(states.view_of(), missing) is .Err(CmdFail { code: 3u8, .. })
+    }
+
+    assert select_target(.Some(" 101 "), .Some("999"), "$$BMUX_PANE") == .Ok("101")
+    assert select_target(.None, .Some("102"), "$$BMUX_PANE") == .Ok("102")
+    assert select_target(.None, .None, "$$BMUX_PANE") is .Err(CmdFail { code: 2u8, .. })
+
+    // Session target resolution supports exact name and numeric $BMUX_SESSION id
+    let sums: Vec<session.MxSessionSummary> = [
+        session.MxSessionSummary {
+            session_id: 4u64, name: "work", folder: "C:\\work", tab_count: 1u32, pane_count: 2u32,
+            attached: false, attached_kind: .None, in_window: false, last_active_ns: 0u64,
+        },
+    ]
+    let .Ok(by_name) = find_session(sums.view_of(), "work") else { assert false; return }
+    assert by_name.session_id == 4u64
+    let .Ok(sess_by_id) = find_session(sums.view_of(), "4") else { assert false; return }
+    assert sess_by_id.name == "work"
+    assert find_session(sums.view_of(), "missing") is .Err(CmdFail { code: 3u8, .. })
+
+    // Pipe override, folder resolution, verbatim stripping, and split ratio
+    assert resolve_pipe_override(.Some("\\\\.\\pipe\\a"), .Some("\\\\.\\pipe\\b")) == .Some("\\\\.\\pipe\\a")
+    assert resolve_pipe_override(.None, .Some("\\\\.\\pipe\\b")) == .Some("\\\\.\\pipe\\b")
+    assert resolve_pipe_override(.None, .None) is .None
+
+    assert strip_win_verbatim("\\\\?\\C:\\work\\app") == "C:\\work\\app"
+    assert strip_win_verbatim("\\\\?\\UNC\\srv\\share") == "\\\\srv\\share"
+    assert resolve_folder_pure(.None, "\\\\?\\C:\\work\\app", true) == "C:\\work\\app"
+    assert resolve_folder_pure(.Some("sub\\..\\dir"), "C:\\work\\app", true) == "C:\\work\\app\\dir"
+    assert resolve_folder_pure(.Some("D:\\other"), "C:\\work\\app", true) == "D:\\other"
+    assert resolve_folder_pure(.Some("sub/../dir"), "/tmp/base", false) == "/tmp/base/dir"
+
+    assert split_ratio_from_percent(50u64) == 0.5f32
+    assert split_ratio_from_percent(30u64) == 0.7f32
+}
+
+priv fn doc_str(node: std.json.DocNode, key: str) -> Option<str> {
+    let .Some(v) = node.get(key) else { return .None }
+    v.as_str()
+}
+
+priv fn doc_u64(node: std.json.DocNode, key: str) -> Option<u64> {
+    let .Some(v) = node.get(key) else { return .None }
+    v.as_u64()
+}
+
+priv fn doc_i64(node: std.json.DocNode, key: str) -> Option<i64> {
+    let .Some(v) = node.get(key) else { return .None }
+    v.as_i64()
+}
+
+priv fn doc_bool(node: std.json.DocNode, key: str) -> Option<bool> {
+    let .Some(v) = node.get(key) else { return .None }
+    v.as_bool()
+}
+
+test "text and JSON formatting escape quotes, backslashes, control chars, and non-ASCII" {
+    assert format_new_output(1u64, "work", 2u64, 3u64, false) == "1 3\n"
+    let new_json: str = format_new_output(1u64, "a\"b\\c\n日本", 2u64, 3u64, true)
+    assert new_json == "{\"session_id\":1,\"name\":\"a\\\"b\\\\c\\n日本\",\"tab_id\":2,\"pane_id\":3}\n"
+    let parsed_new: std.json.Doc = std.json.Doc.parse(new_json)?
+    assert doc_str(parsed_new.root(), "name") == .Some("a\"b\\c\n日本")
+
+    assert format_split_output(1u64, 2u64, 9u64, false) == "9\n"
+    assert format_split_output(1u64, 2u64, 9u64, true) == "{\"session_id\":1,\"tab_id\":2,\"pane_id\":9}\n"
+
+    assert format_send_output(9u64, 12u64, false) == ""
+    assert format_send_output(9u64, 12u64, true) == "{\"pane_id\":9,\"bytes\":12}\n"
+
+    assert format_kill_output([1u64, 2u64], false) == ""
+    assert format_kill_output([1u64, 2u64], true) == "{\"killed\":[1,2]}\n"
+
+    assert format_detach_output(4u64, false) == ""
+    assert format_detach_output(4u64, true) == "{\"session_id\":4}\n"
+
+    // Read output: control characters (\x00, \x07, \x1b, \t, \r, \n), quotes, backslash, emoji/CJK
+    let tricky: str = "say \"hi\" \\ \u{0000}\u{0007}\u{001b}\t\r\n日本語🚀"
+    let running_cmd: session.MxPaneTextReply = session.MxPaneTextReply {
+        pane_id: 7u64,
+        alt_screen: false,
+        state: .Running,
+        cmd_exit_code: .Some(0i32),
+        data: std.bytes.of_str(tricky),
+    }
+    assert format_read_output(running_cmd, false, false) == "${tricky}\n"
+    let read_json: str = format_read_output(running_cmd, false, true)
+    let parsed_read: std.json.Doc = std.json.Doc.parse(read_json)?
+    assert doc_u64(parsed_read.root(), "pane_id") == .Some(7u64)
+    assert doc_str(parsed_read.root(), "state") == .Some("running")
+    assert doc_i64(parsed_read.root(), "exit_code") == .Some(0i64)
+    assert doc_bool(parsed_read.root(), "alt_screen") == .Some(false)
+    assert doc_str(parsed_read.root(), "text") == .Some(tricky)
+
+    // Exited pane reports state "exited" and exit_code from SpSessionState.Exited
+    let exited_reply: session.MxPaneTextReply = session.MxPaneTextReply {
+        pane_id: 8u64,
+        alt_screen: true,
+        state: .Exited(3i32),
+        cmd_exit_code: .None,
+        data: std.bytes.of_str("fail"),
+    }
+    let exited_json: str = format_read_output(exited_reply, false, true)
+    let parsed_exited: std.json.Doc = std.json.Doc.parse(exited_json)?
+    assert doc_str(parsed_exited.root(), "state") == .Some("exited")
+    assert doc_i64(parsed_exited.root(), "exit_code") == .Some(3i64)
+    assert doc_bool(parsed_exited.root(), "alt_screen") == .Some(true)
+
+    // List sessions and panes (empty + non-empty)
+    assert format_list_sessions_output([], false) == ""
+    assert format_list_sessions_output([], true) == "[]\n"
+    let sums: Vec<session.MxSessionSummary> = [
+        session.MxSessionSummary {
+            session_id: 1u64, name: "work", folder: "C:\\a\\b", tab_count: 2u32, pane_count: 3u32,
+            attached: true, attached_kind: .Some(.Gui), in_window: true, last_active_ns: 0u64,
+        },
+    ]
+    assert format_list_sessions_output(sums.view_of(), false) == "work\t2\t3\tgui\tC:\\a\\b\n"
+    let list_json: str = format_list_sessions_output(sums.view_of(), true)
+    let parsed_list: std.json.Doc = std.json.Doc.parse(list_json)?
+    assert parsed_list.root().len() == 1u64
+    let .Some(s0) = parsed_list.root().at(0u64) else { assert false; return }
+    assert doc_str(s0, "folder") == .Some("C:\\a\\b")
+
+    let states: Vec<session.MxSessionState> = make_test_states()
+    let rows: Vec<PaneRow> = collect_pane_rows(states.view_of())
+    assert rows.len() == 4u64
+    assert rows[0u64].pane_id == 101u64 && rows[1u64].pane_id == 102u64 && rows[1u64].focused
+    assert rows[2u64].pane_id == 103u64 && rows[2u64].tab_index == 2u32
+    let panes_tsv: str = format_list_panes_output(rows.view_of(), false)
+    assert panes_tsv.contains("102\twork\t1\texited(3)\t100x15\tC:\\work\\app\\src\ttests\n")
+    let panes_json: str = format_list_panes_output(rows.view_of(), true)
+    let parsed_panes: std.json.Doc = std.json.Doc.parse(panes_json)?
+    assert parsed_panes.root().len() == 4u64
+    let .Some(p1) = parsed_panes.root().at(1u64) else { assert false; return }
+    assert doc_i64(p1, "exit_code") == .Some(3i64)
+}
+
+test "exit code mapping covers codes 0 through 5" {
+    assert map_rpc_error_exit(.Pipe(.NotFound), false) == EXIT_NOT_FOUND
+    assert map_rpc_error_exit(.Pipe(.NotFound), true) == EXIT_ERROR
+    assert map_rpc_error_exit(.Pipe(.PermissionDenied), false) == EXIT_PERMISSION
+    assert map_rpc_error_exit(.Pipe(.PeerMismatch), false) == EXIT_PERMISSION
+    assert map_rpc_error_exit(.Pipe(.Invalid("bad")), false) == EXIT_USAGE
+    assert map_rpc_error_exit(.HostFailed { code: .NotFound, message: "not found" }, false) == EXIT_NOT_FOUND
+    assert map_rpc_error_exit(.HostFailed { code: .TimedOut, message: "read timed out" }, false) == EXIT_TIMEOUT
+    assert map_rpc_error_exit(.TimedOut, false) == EXIT_TIMEOUT
+    assert map_rpc_error_exit(.HostFailed { code: .SpawnFailed, message: "fail" }, true) == EXIT_ERROR
+    assert map_rpc_error_exit(.VersionMismatch { host_version: 1u32 }, false) == EXIT_ERROR
+    assert map_rpc_error_exit(.Closed, false) == EXIT_ERROR
+}

@@ -91,18 +91,20 @@ Bloodterm keeps a thin `src/session_bridge.blood` (mapping `SessionState` <-> `B
 
 Every shell spawned by the host receives `BMUX_PANE=<pane_id>`, `BMUX_SESSION=<session_id>`, and (only if a custom pipe is used) `BMUX_PIPE=<pipe_name>`. `TERM_PROGRAM` is passed by the spawning client (Bloodterm sends `"Bloodterm"`, `bmux` preserves the outer terminal's `TERM_PROGRAM` or sets `"bmux"`), fixing today's hardcoded `"Bloodterm"` in `sh_stage_shell_env` (`src/session_host.blood:634`). `BMUX_*` joins the variables that `sc_is_filtered_env_key` drops, so a program started from one pane never passes that pane's id on to new shells.
 
-**Target resolution (`-t <target>`)**: `<pane_id>` or `%<pane_id>` selects a pane; `<session_name>` selects that session's active tab's focused pane; `<session_name>:<1-based-tab>` selects that tab's focused pane. When `-t` is omitted, pane commands use `$BMUX_PANE` and session commands use `$BMUX_SESSION`; if unset, exit `2` (except `list`, `new`, `attach`).
+**Target resolution (`-t <target>`)**: `<pane_id>` or `%<pane_id>` selects a pane; `<session_name>` selects that session's active tab's focused pane; `<session_name>:<1-based-tab>` selects that tab's focused pane. A bare number is always a pane id, so a session named `5` is reached as `5:1`. Session targets (`detach -t`, `kill --session`, `list --session`) match by exact session name first, then numeric `session_id` (matching `$BMUX_SESSION`). When `-t` is omitted, pane commands (`split`, `send`, `read`, `kill`) use `$BMUX_PANE` and session commands (`detach`) use `$BMUX_SESSION`; if unset, exit `2` (except `list`, `new`, `attach`).
+
+**Pipe and host startup**: Every command accepts `--pipe <name>` (before or after the command name), falling back to `$BMUX_PIPE` and then the default per-user pipe `\\.\pipe\bmux-<sid>-<rid>-v2`. New panes run Windows PowerShell unless a program follows `--`, even when the host was started from Git Bash, which sets `SHELL`. `bmux new` starts the host automatically when none is running; every other command never starts a host (when no host is running, `list` prints nothing — or `[]` with `--json` — and exits `0`, while the other commands exit `3`). Relative `-c <dir>` paths and the default folder for `new`/`split` resolve against the caller's working directory before sending to the host.
 
 | Command | Key arguments | Default text output | `--json` output |
 | --- | --- | --- | --- |
 | `bmux [attach] [name]` | `[name]`, `--pipe <p>` | Attaches TUI or switches Bloodterm | n/a |
-| `bmux new [name]` | `-d`, `-c <dir>`, `--cols N`, `--rows N`, `--json`, `[-- cmd...]` | With `-d`: `<session_id> <pane_id>` | `{"session_id","name","tab_id","pane_id"}` |
-| `bmux split` | `-t <t>`, `-h`/`--right`, `-v`/`--down` (default `-v`), `-c <dir>`, `-p <10..90>`, `--json`, `[-- cmd...]` | `<pane_id>` | `{"session_id","tab_id","pane_id"}` |
-| `bmux send` | `-t <t>`, `-e`/`--enter`, `--key <name>`, `<text \| ->` | (none) | `{"pane_id","bytes"}` |
-| `bmux read` | `-t <t>`, `-n <lines>`, `--scrollback`, `--vt`, `--wait-exit`, `--wait-command`, `--wait-idle <ms>`, `--timeout <ms>`, `--json` | Plain UTF-8 text (or VT with `--vt`) | `{"pane_id","state","exit_code","alt_screen","text"}` |
-| `bmux list` | `--panes`, `--session <name>`, `--json` | Tab-separated rows (`name`, `tabs`, `panes`, `attached`, `folder`; or pane rows) | Array of session or pane objects |
-| `bmux kill` | `-t <t>`, `--session <name>`, `--all` | (none) | `{"killed":[...]}` |
-| `bmux detach` | `-t <session>` | (none) | `{"session_id"}` |
+| `bmux new [name]` | `-d`, `-c <dir>`, `--cols N`, `--rows N`, `--json`, `--pipe <p>`, `[-- cmd...]` | With `-d`: `<session_id> <pane_id>` | `{"session_id","name","tab_id","pane_id"}` |
+| `bmux split` | `-t <t>`, `-h`/`--right`, `-v`/`--down` (default `-v`), `-c <dir>`, `-p <10..90>` (new pane %, default `50`), `--json`, `--pipe <p>`, `[-- cmd...]` | `<pane_id>` | `{"session_id","tab_id","pane_id"}` |
+| `bmux send` | `-t <t>`, `-e`/`--enter`, `--key <name>`, `--json`, `--pipe <p>`, `<text \| ->` | (none) | `{"pane_id","bytes"}` |
+| `bmux read` | `-t <t>`, `-n <lines>`, `--scrollback`, `--vt`, `--wait-exit`, `--wait-command`, `--wait-idle <ms>`, `--timeout <ms>`, `--json`, `--pipe <p>` | Plain UTF-8 text (or VT with `--vt`) | `{"pane_id","state","exit_code","alt_screen","text"}` |
+| `bmux list` | `--panes`, `--session <name>`, `--json`, `--pipe <p>` | Tab-separated rows (`name`, `tabs`, `panes`, `attached`, `folder`; or pane rows `pane_id`, `session`, `tab`, `state`, `colsxrows`, `cwd`, `title`) | Array of session (`session_id`, `name`, `tabs`, `panes`, `attached`, `attached_kind`, `in_window`, `folder`) or pane (`pane_id`, `session_id`, `session_name`, `tab_id`, `tab_index`, `focused`, `state`, `exit_code`, `cols`, `rows`, `cwd`, `title`) objects |
+| `bmux kill` | `-t <t>`, `--session <name>`, `--all`, `--json`, `--pipe <p>` | (none) | `{"killed":[...]}` |
+| `bmux detach` | `-t <session>`, `--json`, `--pipe <p>` | (none) | `{"session_id"}` |
 | `bmux pick` | `--pipe <p>` | Interactive picker (or native Bloodterm picker) | n/a |
 
 **`send` and Enter**: `bmux send` sends UTF-8 bytes verbatim; `-e`/`--enter` appends `\r` (`0x0D`, matching ConPTY/PSReadLine and `wezterm-sessionizer/plugin/restore.lua:34`, not `\n`). `--key <name>` maps `Enter`, `C-c`, `C-d`, `C-z`, `Esc`, `Tab`, `BSpace`, `Up/Down/Left/Right` to bytes so scripts never guess escapes. Stdin is read when `<text>` is `-` or omitted on a pipe (4 MiB cap).
@@ -112,7 +114,7 @@ Every shell spawned by the host receives `BMUX_PANE=<pane_id>`, `BMUX_SESSION=<s
 - Interactive shell: `bmux send -t $id --enter "blood test"` then `bmux read -t $id --wait-command --timeout 60000`.
 - Any other program: `bmux read -t $id --wait-idle 500 --timeout 60000 -n 100`. Silence is only a guess that work is done, so prefer the two above.
 
-`--wait-command` returns the output and exit code of the last command. It uses the marks that the shell integration already prints (`133;C` and `133;D;<code>`, `src/transport.blood`), which `vt` reports as `PromptMark` events. `cmd_seq` counts them, and `send --enter` remembers the count, so a command that finishes before `read` arrives is not missed. A shell without marks, such as cmd, answers with an error that suggests `--wait-idle`. A shell that is still starting has printed no marks either, so the host waits for the first mark and gives that error only once the shell has been quiet for a while.
+`--wait-command` returns the output and exit code of the last command. It uses the marks that the shell integration already prints (`133;C` and `133;D;<code>`, `src/transport.blood`), which `vt` reports as `PromptMark` events. `cmd_seq` counts them, and `send --enter` remembers the count, so a command that finishes before `read` arrives is not missed. A shell without marks, such as cmd, answers with an error that suggests `--wait-idle`. A shell that is still starting has printed no marks either, so a new pane gets 10 seconds to print its first one. After that, a pane that has been quiet for 2 seconds gets that error.
 
 **Results outlive the pane**: Bloodterm acknowledges an exit at once and closes the split (`exit_behavior`), so a fast command would be gone before `read --wait-exit` arrives. The host therefore answers waiting reads before it handles `AckExit`, and keeps the exit code and last 1,000 lines of panes started by a `Cli` client for 10 minutes, at most 32 of them.
 

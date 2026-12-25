@@ -214,6 +214,9 @@ test "mx tracks OSC 133 cmd_seq, exit code, output range, and SendInput race pro
     assert mx_note_send_input(mut store, pid, b"echo hello\r", 25u64) is .Ok(_)
     // A send restarts the quiet time that --wait-idle measures.
     assert mx_pane_quiet_since_ns(store, pid) == .Some(25u64)
+    // A new pane has its startup time to show a prompt; an older one only its quiet time.
+    assert mx_pane_marks_deadline_ns(store, pid, 5u64, 100u64) == .Some(110u64)
+    assert mx_pane_marks_deadline_ns(store, pid, 5u64, 1u64) == .Some(30u64)
     let .Ok(f1) = mx_feed_output(
         mut store,
         pid,
