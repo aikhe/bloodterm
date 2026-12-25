@@ -1,0 +1,1647 @@
+/// Host-owned Session -> Tab -> Split -> Pane state model (`namespace session`, prefix `Mx` / `mx_`).
+/// Pure in-memory code with zero clocks, pipes, processes, or windows: builds on `layout.blood`
+/// for split trees and reuses `SsStore` (`store.blood`) for each pane's `vt.Terminal`, snapshot
+/// synthesis, and exit state.
+namespace session
+
+priv const MX_MAX_SESSIONS: u64 = SP_MAX_SESSIONS
+priv const MX_CLI_RESULT_TTL_NS: u64 = 600_000_000_000u64
+priv const MX_CLI_RESULT_MAX_COUNT: u64 = 32u64
+priv const MX_CLI_RESULT_MAX_LINES: u64 = 1000u64
+
+/// Errors returned by `MxStore` operations.
+@derive(Copy, Eq, Hash, Show)
+priv enum MxStoreError {
+    NotFound,
+    InvalidSize,
+    InvalidRequest,
+    Conflict,
+    LimitReached,
+    NameInUse,
+    NoPromptMarks,
+}
+
+/// Converts a store error to the v2 wire `MxFailCode`.
+priv fn mx_store_error_to_fail_code(err: MxStoreError) -> MxFailCode {
+    match err {
+        .NotFound => .NotFound,
+        .InvalidSize => .InvalidRequest,
+        .InvalidRequest => .InvalidRequest,
+        .Conflict => .Conflict,
+        .LimitReached => .LimitReached,
+        .NameInUse => .InvalidRequest,
+        .NoPromptMarks => .InvalidRequest,
+    }
+}
+
+/// Anchored row/col span of a finished command's output (from OSC 133;C to 133;D).
+@derive(Copy, Eq, Hash, Show)
+priv struct MxCmdRange {
+    start_row_id: u64,
+    start_abs_row: u64,
+    start_col: u64,
+    end_row_id: u64,
+    end_abs_row: u64,
+    end_col: u64,
+}
+
+/// Output and exit code of the last finished OSC 133 command in a pane.
+@derive(Eq, Show)
+priv struct MxCommandOutput {
+    cmd_seq: u64,
+    exit_code: Option<i32>,
+    range: Option<MxCmdRange>,
+    text: str,
+    has_prompt_marks: bool,
+}
+
+/// Readiness result for a `ReadPane { wait_mode: .Command }` request.
+@derive(Copy, Eq, Hash, Show)
+priv enum MxCommandWaitState {
+    Ready { cmd_seq: u64 },
+    Waiting { target_cmd_seq: u64 },
+}
+
+/// Result of creating a new session.
+@derive(Eq, Show)
+priv struct MxCreateSessionResult {
+    session_id: u64,
+    tab_id: u64,
+    pane_id: u64,
+    name: str,
+    revision: u64,
+}
+
+/// Result of creating a new tab or split pane inside an existing session.
+@derive(Copy, Eq, Hash, Show)
+priv struct MxPaneCreatedResult {
+    session_id: u64,
+    tab_id: u64,
+    pane_id: u64,
+    revision: u64,
+}
+
+/// Result of killing a session.
+@derive(Eq, Show)
+priv struct MxKillSessionResult {
+    session_id: u64,
+    detached_client: Option<u64>,
+    closed_pane_ids: Vec<u64>,
+}
+
+/// Result of applying a `MxLayoutOp` to a session.
+@derive(Eq, Show)
+priv struct MxLayoutOpResult {
+    changed: bool,
+    revision: u64,
+    session_closed: bool,
+    detached_client: Option<u64>,
+    closed_pane_ids: Vec<u64>,
+}
+
+/// Per-pane snapshot bundle produced when attaching to a session.
+@derive(Eq, Show)
+priv struct MxPaneSnapshot {
+    pane_id: u64,
+    snapshot: Vec<u8>,
+    password_hidden: bool,
+    pending_exit: Option<i32>,
+}
+
+/// Result of attaching a client to a session (snapshots ordered active tab first).
+@derive(Eq, Show)
+priv struct MxAttachResult {
+    displaced_client: Option<u64>,
+    state: MxSessionState,
+    snapshots: Vec<MxPaneSnapshot>,
+}
+
+/// Result of feeding raw shell output bytes into a pane. `title` and `folder` are filled only when
+/// one of them changed.
+@derive(Eq, Show)
+priv struct MxFeedResult {
+    target_client: Option<u64>,
+    replies: Vec<Vec<u8>>,
+    title_changed: bool,
+    folder_changed: bool,
+    title: str,
+    folder: str,
+    cmd_finished: bool,
+    cmd_seq: u64,
+}
+
+/// Result of acknowledging an exited pane and collapsing its split/tab/session.
+@derive(Copy, Eq, Hash, Show)
+priv struct MxAckExitResult {
+    session_id: u64,
+    revision: u64,
+    session_closed: bool,
+    detached_client: Option<u64>,
+    retained_cli_result: bool,
+}
+
+/// Result of reading a pane's text (live pane or retained CLI result).
+@derive(Eq, Show)
+priv struct MxReadResult {
+    pane_id: u64,
+    alt_screen: bool,
+    state: SpSessionState,
+    cmd_exit_code: Option<i32>,
+    text: str,
+}
+
+/// Resolved CLI target identifying a live session, tab, and pane.
+@derive(Copy, Eq, Hash, Show)
+priv struct MxTargetRef {
+    session_id: u64,
+    tab_id: u64,
+    pane_id: u64,
+}
+
+/// One pane row returned by `mx_list_panes` for CLI inspection and `bmux list --panes`.
+@derive(Eq, Show)
+priv struct MxPaneListEntry {
+    session_id: u64,
+    session_name: str,
+    tab_id: u64,
+    tab_index: u32,
+    active_tab: bool,
+    focused: bool,
+    pane: MxPaneInfo,
+}
+
+/// Routing info for `RequestSwitch` originating from a pane inside a session.
+@derive(Copy, Eq, Hash, Show)
+priv struct MxSwitchRoute {
+    from_session_id: u64,
+    attached_client: Option<u64>,
+    attached_kind: Option<MxClientKind>,
+}
+
+priv struct MxPaneRecord {
+    pane_id: u64,
+    session_id: u64,
+    created_by: MxClientKind,
+    last_output_ns: u64,
+    exited_at_ns: Option<u64>,
+    cmd_seq: u64,
+    has_prompt_marks: bool,
+    cmd_in_progress: bool,
+    last_send_cmd_seq: Option<u64>,
+    last_cmd_exit_code: Option<i32>,
+    last_cmd_range: Option<MxCmdRange>,
+}
+
+priv struct MxSession {
+    session_id: u64,
+    name: str,
+    folder: str,
+    ws: LyWorkspace,
+    revision: u64,
+    last_active_ns: u64,
+    last_client_kind: MxClientKind,
+    in_window: bool,
+    auto_restore: bool,
+    attached_client: Option<u64>,
+    attached_kind: Option<MxClientKind>,
+}
+
+priv struct MxCliResult {
+    pane_id: u64,
+    exit_code: i32,
+    alt_screen: bool,
+    plain_text: str,
+    vt_text: str,
+    exited_at_ns: u64,
+}
+
+/// Host-owned v2 session store combining `LyWorkspace` trees, `SsStore` terminals, and CLI result cache.
+priv struct MxStore {
+    priv panes: SsStore,
+    priv pane_meta: Vec<MxPaneRecord>,
+    priv sessions: Vec<MxSession>,
+    priv cli_results: Vec<MxCliResult>,
+    priv next_session_id: u64,
+    priv next_tab_id: u64,
+    priv next_split_id: u64,
+}
+
+/// Creates a fresh empty v2 session store with `scrollback_lines` per pane.
+priv fn mx_store_new(scrollback_lines: u64) -> MxStore {
+    MxStore {
+        panes: ss_store_new(scrollback_lines),
+        pane_meta: Vec.new<MxPaneRecord>(),
+        sessions: Vec.new<MxSession>(),
+        cli_results: Vec.new<MxCliResult>(),
+        next_session_id: 1u64,
+        next_tab_id: 1u64,
+        next_split_id: 1u64,
+    }
+}
+
+/// Returns the number of live sessions in `store`.
+priv fn mx_session_count(store: MxStore) -> u64 {
+    store.sessions.len()
+}
+
+/// Returns the number of live panes across all sessions in `store`.
+priv fn mx_pane_count(store: MxStore) -> u64 {
+    ss_session_count(store.panes)
+}
+
+/// Returns the number of retained exited CLI pane results currently cached in `store`.
+priv fn mx_cli_result_count(store: MxStore) -> u64 {
+    store.cli_results.len()
+}
+
+priv fn mx_find_session_idx(store: MxStore, session_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < store.sessions.len() {
+        if store.sessions[i].session_id == session_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mx_find_pane_meta_idx(store: MxStore, pane_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < store.pane_meta.len() {
+        if store.pane_meta[i].pane_id == pane_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mx_name_exists(store: MxStore, name: str) -> bool {
+    let i: u64 = 0u64
+    while i < store.sessions.len() {
+        if store.sessions[i].name == name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Extracts `(parent, name)` path components from `folder`, stripping trailing separators.
+priv fn mx_path_parent_name(folder: str) -> (str, str) {
+    let trimmed: str = folder.trim()
+    let end: u64 = trimmed.len()
+    while end > 0u64 && is_sep(trimmed.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return ("", "")
+    }
+    // Skip drive-only paths like "C:".
+    if end == 2u64 && trimmed.byte(1u64) == ':' {
+        return ("", "")
+    }
+    let sep_pos: u64 = end
+    while sep_pos > 0u64 && !is_sep(trimmed.byte(sep_pos - 1u64)) {
+        sep_pos -= 1u64
+    }
+    let name: str = trimmed[sep_pos..end].clone()
+    let pend: u64 = sep_pos
+    while pend > 0u64 && is_sep(trimmed.byte(pend - 1u64)) {
+        pend -= 1u64
+    }
+    if pend == 0u64 {
+        return ("", name)
+    }
+    let pstart: u64 = pend
+    while pstart > 0u64 && !is_sep(trimmed.byte(pstart - 1u64)) {
+        pstart -= 1u64
+    }
+    let parent: str = trimmed[pstart..pend].clone()
+    (parent, name)
+}
+
+/// Returns `base`, or `base-2`, `base-3`, ... when that name is in `used`.
+priv fn mx_free_name(used: Vec<str>, base: str) -> str {
+    if !used.contains(base) { return base.clone() }
+    let n: u64 = 2u64
+    while used.contains("${base}-${n}") { n += 1u64 }
+    "${base}-${n}"
+}
+
+priv fn mx_pick_unique_name(store: MxStore, requested: Option<str>, folder: str) -> str {
+    let used: Vec<str> = Vec.with_capacity<str>(store.sessions.len())
+    for i in 0u64..store.sessions.len() { used.push(store.sessions[i].name.clone()) }
+    if requested is .Some(raw) {
+        let trimmed: str = raw.trim()
+        if !trimmed.is_empty() {
+            return mx_free_name(used, trimmed)
+        }
+    }
+    let (parent, base): (str, str) = mx_path_parent_name(folder)
+    if !base.is_empty() {
+        if !mx_name_exists(store, base) {
+            return base
+        }
+        if !parent.is_empty() {
+            let qualified: str = "${parent}/${base}"
+            return mx_free_name(used, qualified)
+        }
+        return mx_free_name(used, base)
+    }
+    mx_free_name(used, "default")
+}
+
+priv fn mx_new_pane_record(pane_id: u64, session_id: u64, created_by: MxClientKind, now_ns: u64) -> MxPaneRecord {
+    MxPaneRecord {
+        pane_id,
+        session_id,
+        created_by,
+        last_output_ns: now_ns,
+        exited_at_ns: .None,
+        cmd_seq: 0u64,
+        has_prompt_marks: false,
+        cmd_in_progress: false,
+        last_send_cmd_seq: .None,
+        last_cmd_exit_code: .None,
+        last_cmd_range: .None,
+    }
+}
+
+priv fn mx_session_pane_count(s: MxSession) -> u32 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.ws.tabs.len() {
+        total += ly_pane_count(s.ws.tabs[i])
+        i += 1u64
+    }
+    total.to_u32()
+}
+
+priv fn mx_collect_session_panes(s: MxSession) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    let ti: u64 = 0u64
+    while ti < s.ws.tabs.len() {
+        let tab_panes: Vec<PaneId> = ly_tab_panes(s.ws.tabs[ti])
+        let pi: u64 = 0u64
+        while pi < tab_panes.len() {
+            out.push(tab_panes[pi].raw)
+            pi += 1u64
+        }
+        ti += 1u64
+    }
+    out
+}
+
+priv fn mx_detach_session_panes(mut store: MxStore, s_idx: u64, client_id: u64) {
+    let pane_ids: Vec<u64> = mx_collect_session_panes(store.sessions[s_idx])
+    let i: u64 = 0u64
+    while i < pane_ids.len() {
+        let _ = ss_detach(mut store.panes, pane_ids[i], client_id)
+        i += 1u64
+    }
+}
+
+priv fn mx_trim_trailing_empty_lines(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '\n' {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn mx_tail_lines(s: str, max_lines: u64) -> str {
+    let trimmed: str = mx_trim_trailing_empty_lines(s)
+    if max_lines == 0u64 || trimmed.is_empty() {
+        return ""
+    }
+    let seen: u64 = 0u64
+    let i: u64 = trimmed.len()
+    while i > 0u64 {
+        i -= 1u64
+        if trimmed.byte(i) == '\n' {
+            seen += 1u64
+            if seen == max_lines {
+                return trimmed[i + 1u64..trimmed.len()].clone()
+            }
+        }
+    }
+    trimmed
+}
+
+/// Drops retained CLI pane results older than `MX_CLI_RESULT_TTL_NS` (10 minutes) at `now_ns`.
+priv fn mx_prune_cli_results(mut store: MxStore, now_ns: u64) {
+    let i: u64 = 0u64
+    while i < store.cli_results.len() {
+        let exited: u64 = store.cli_results[i].exited_at_ns
+        if now_ns >= exited && (now_ns - exited) >= MX_CLI_RESULT_TTL_NS {
+            let _ = store.cli_results.try_remove(i)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn mx_maybe_retain_cli_result(mut store: MxStore, pane_id: u64, now_ns: u64) -> bool {
+    let .Some(mi) = mx_find_pane_meta_idx(store, pane_id) else {
+        return false
+    }
+    if !(store.pane_meta[mi].created_by is .Cli) {
+        return false
+    }
+    let .Some(info) = ss_session_info(store.panes, pane_id) else {
+        return false
+    }
+    let .Exited(exit_code) = info.state else {
+        return false
+    }
+    let .Some(term) = ss_terminal_view(store.panes, pane_id) else {
+        return false
+    }
+    let sb_len: u64 = term.scrollback_len()
+    let raw_plain: str = vt.format_terminal_plain(term, sb_len)
+    let plain_text: str = mx_tail_lines(raw_plain, MX_CLI_RESULT_MAX_LINES)
+    let vt_sb: u64 = if sb_len > MX_CLI_RESULT_MAX_LINES { MX_CLI_RESULT_MAX_LINES } else { sb_len }
+    let vt_text: str = vt.format_terminal_vt(term, vt_sb)
+    let alt_screen: bool = term.is_alt_screen()
+    let exited_at_ns: u64 = store.pane_meta[mi].exited_at_ns ?? now_ns
+
+    mx_prune_cli_results(mut store, now_ns)
+    while store.cli_results.len() >= MX_CLI_RESULT_MAX_COUNT {
+        let _ = store.cli_results.try_remove(0u64)
+    }
+    store.cli_results.push(MxCliResult {
+        pane_id,
+        exit_code,
+        alt_screen,
+        plain_text,
+        vt_text,
+        exited_at_ns,
+    })
+    true
+}
+
+priv fn mx_remove_pane_records(mut store: MxStore, pane_id: u64) {
+    let _ = ss_close_session(mut store.panes, pane_id)
+    if mx_find_pane_meta_idx(store, pane_id) is .Some(mi) {
+        let _ = store.pane_meta.try_remove(mi)
+    }
+}
+
+/// Creates a new hosted session with one initial tab and pane, choosing a unique name according
+/// to the `default` / `default-2` / folder basename / `parent/name` collision rules.
+priv fn mx_create_session(
+    mut store: MxStore,
+    name: Option<str>,
+    folder: str,
+    size: SpTermSize,
+    attach: bool,
+    auto_restore: bool,
+    client_id: u64,
+    client_kind: MxClientKind,
+    now_ns: u64,
+) -> Result<MxCreateSessionResult, MxStoreError> {
+    if store.sessions.len() >= MX_MAX_SESSIONS {
+        return .Err(.LimitReached)
+    }
+    let pane_id: u64 = match ss_create_session(mut store.panes, folder, "", size) {
+        .Ok(id) => id,
+        .Err(.InvalidSize) => return .Err(.InvalidSize),
+        .Err(.NotFound) => return .Err(.NotFound),
+    }
+    let session_id: u64 = store.next_session_id
+    store.next_session_id += 1u64
+    let tab_id: u64 = store.next_tab_id
+    store.next_tab_id += 1u64
+
+    let chosen_name: str = mx_pick_unique_name(store, name, folder)
+    let ws: LyWorkspace = ly_workspace_with_ids(TabId { raw: tab_id }, PaneId { raw: pane_id })
+
+    let attached_client: Option<u64> = .None
+    let attached_kind: Option<MxClientKind> = .None
+    let in_window: bool = false
+    if attach {
+        let _ = ss_attach(mut store.panes, pane_id, client_id)
+        attached_client = .Some(client_id)
+        attached_kind = .Some(client_kind)
+        if client_kind is .Gui {
+            in_window = auto_restore
+        }
+    }
+
+    store.pane_meta.push(mx_new_pane_record(pane_id, session_id, client_kind, now_ns))
+    store.sessions.push(MxSession {
+        session_id,
+        name: chosen_name.clone(),
+        folder: folder.clone(),
+        ws,
+        revision: 1u64,
+        last_active_ns: now_ns,
+        last_client_kind: client_kind,
+        in_window,
+        auto_restore,
+        attached_client,
+        attached_kind,
+    })
+    .Ok(MxCreateSessionResult {
+        session_id,
+        tab_id,
+        pane_id,
+        name: chosen_name,
+        revision: 1u64,
+    })
+}
+
+/// Renames `session_id` to `new_name` if non-empty and unused by any other session.
+priv fn mx_rename_session(
+    mut store: MxStore,
+    session_id: u64,
+    new_name: str,
+    now_ns: u64,
+) -> Result<u64, MxStoreError> {
+    let trimmed: str = new_name.trim()
+    if trimmed.is_empty() {
+        return .Err(.InvalidRequest)
+    }
+    let .Some(idx) = mx_find_session_idx(store, session_id) else {
+        return .Err(.NotFound)
+    }
+    if store.sessions[idx].name == trimmed {
+        return .Ok(store.sessions[idx].revision)
+    }
+    if mx_name_exists(store, trimmed) {
+        return .Err(.NameInUse)
+    }
+    store.sessions[idx].name = trimmed.clone()
+    store.sessions[idx].revision += 1u64
+    store.sessions[idx].last_active_ns = now_ns
+    .Ok(store.sessions[idx].revision)
+}
+
+/// Deletes `session_id` and removes all of its panes from the store.
+priv fn mx_kill_session(mut store: MxStore, session_id: u64) -> Result<MxKillSessionResult, MxStoreError> {
+    let .Some(idx) = mx_find_session_idx(store, session_id) else {
+        return .Err(.NotFound)
+    }
+    let detached_client: Option<u64> = store.sessions[idx].attached_client
+    let closed_pane_ids: Vec<u64> = mx_collect_session_panes(store.sessions[idx])
+    let i: u64 = 0u64
+    while i < closed_pane_ids.len() {
+        mx_remove_pane_records(mut store, closed_pane_ids[i])
+        i += 1u64
+    }
+    let _ = store.sessions.try_remove(idx)
+    .Ok(MxKillSessionResult {
+        session_id,
+        detached_client,
+        closed_pane_ids,
+    })
+}
+
+/// Adds a new tab with one pane to `session_id`, honoring `expected_rev` (`0` = apply regardless).
+priv fn mx_new_tab(
+    mut store: MxStore,
+    session_id: u64,
+    expected_rev: u64,
+    title: Option<str>,
+    folder: str,
+    size: SpTermSize,
+    created_by: MxClientKind,
+    now_ns: u64,
+) -> Result<MxPaneCreatedResult, MxStoreError> {
+    let .Some(idx) = mx_find_session_idx(store, session_id) else {
+        return .Err(.NotFound)
+    }
+    if expected_rev != 0u64 && store.sessions[idx].revision != expected_rev {
+        return .Err(.Conflict)
+    }
+    if store.sessions[idx].ws.tabs.len() >= LY_MAX_TABS {
+        return .Err(.LimitReached)
+    }
+    if !sp_valid_size(size) {
+        return .Err(.InvalidSize)
+    }
+    let pane_id: u64 = match ss_create_session(mut store.panes, folder, "", size) {
+        .Ok(id) => id,
+        .Err(.InvalidSize) => return .Err(.InvalidSize),
+        .Err(.NotFound) => return .Err(.NotFound),
+    }
+    if store.sessions[idx].attached_client is .Some(cid) {
+        let _ = ss_attach(mut store.panes, pane_id, cid)
+    }
+    let tab_id: u64 = store.next_tab_id
+    store.next_tab_id += 1u64
+    let ok: bool = ly_new_tab_with_ids(mut store.sessions[idx].ws, TabId { raw: tab_id }, PaneId { raw: pane_id }, title)
+    if !ok {
+        let _ = ss_close_session(mut store.panes, pane_id)
+        return .Err(.LimitReached)
+    }
+    store.pane_meta.push(mx_new_pane_record(pane_id, session_id, created_by, now_ns))
+    store.sessions[idx].revision += 1u64
+    store.sessions[idx].last_active_ns = now_ns
+    .Ok(MxPaneCreatedResult {
+        session_id,
+        tab_id,
+        pane_id,
+        revision: store.sessions[idx].revision,
+    })
+}
+
+/// Splits `target_pane_id` inside `session_id`, honoring `expected_rev` (`0` = apply regardless).
+priv fn mx_split_pane(
+    mut store: MxStore,
+    session_id: u64,
+    expected_rev: u64,
+    target_pane_id: u64,
+    dir: SplitDir,
+    ratio: f32,
+    folder: str,
+    size: SpTermSize,
+    created_by: MxClientKind,
+    now_ns: u64,
+) -> Result<MxPaneCreatedResult, MxStoreError> {
+    if !std.f32.is_finite(ratio) {
+        return .Err(.InvalidRequest)
+    }
+    let .Some(idx) = mx_find_session_idx(store, session_id) else {
+        return .Err(.NotFound)
+    }
+    if expected_rev != 0u64 && store.sessions[idx].revision != expected_rev {
+        return .Err(.Conflict)
+    }
+    let .Some(found) = ly_find_pane(store.sessions[idx].ws, PaneId { raw: target_pane_id }) else {
+        return .Err(.NotFound)
+    }
+    if ly_pane_count(store.sessions[idx].ws.tabs[found.tab_idx]) >= LY_MAX_PANES_PER_TAB {
+        return .Err(.LimitReached)
+    }
+    if !sp_valid_size(size) {
+        return .Err(.InvalidSize)
+    }
+    let pane_id: u64 = match ss_create_session(mut store.panes, folder, "", size) {
+        .Ok(id) => id,
+        .Err(.InvalidSize) => return .Err(.InvalidSize),
+        .Err(.NotFound) => return .Err(.NotFound),
+    }
+    if store.sessions[idx].attached_client is .Some(cid) {
+        let _ = ss_attach(mut store.panes, pane_id, cid)
+    }
+    let split_id: u64 = store.next_split_id
+    store.next_split_id += 1u64
+    let .Some(tab_id) = ly_split_pane_with_ids(
+        mut store.sessions[idx].ws,
+        PaneId { raw: target_pane_id },
+        dir,
+        ratio,
+        SplitId { raw: split_id },
+        PaneId { raw: pane_id },
+    ) else {
+        let _ = ss_close_session(mut store.panes, pane_id)
+        return .Err(.LimitReached)
+    }
+    store.pane_meta.push(mx_new_pane_record(pane_id, session_id, created_by, now_ns))
+    store.sessions[idx].revision += 1u64
+    store.sessions[idx].last_active_ns = now_ns
+    .Ok(MxPaneCreatedResult {
+        session_id,
+        tab_id: tab_id.raw,
+        pane_id,
+        revision: store.sessions[idx].revision,
+    })
+}
+
+priv fn mx_resolve_tab_idx_or_active(ws: LyWorkspace, tab_id: u64) -> Option<u64> {
+    if tab_id == 0u64 {
+        if ws.tabs.len() == 0u64 || ws.active >= ws.tabs.len() {
+            return .None
+        }
+        return .Some(ws.active)
+    }
+    ly_find_tab_by_id(ws, TabId { raw: tab_id })
+}
+
+/// Applies one `MxLayoutOp` to `session_id`, honoring `expected_rev` (`0` = apply regardless)
+/// and collapsing splits, tabs, and the session itself when the last pane is closed.
+priv fn mx_apply_layout_op(
+    mut store: MxStore,
+    session_id: u64,
+    expected_rev: u64,
+    op: MxLayoutOp,
+    now_ns: u64,
+) -> Result<MxLayoutOpResult, MxStoreError> {
+    let .Some(idx) = mx_find_session_idx(store, session_id) else {
+        return .Err(.NotFound)
+    }
+    if expected_rev != 0u64 && store.sessions[idx].revision != expected_rev {
+        return .Err(.Conflict)
+    }
+    let closed_pane_ids: Vec<u64> = Vec.new<u64>()
+    let changed: bool = false
+    match op {
+        .SelectTab { tab_id } => {
+            let .Some(ti) = ly_find_tab_by_id(store.sessions[idx].ws, TabId { raw: tab_id }) else {
+                return .Err(.NotFound)
+            }
+            changed = ly_select_tab(mut store.sessions[idx].ws, ti)
+        },
+        .MoveTab { tab_id, to_index } => {
+            let .Some(from) = ly_find_tab_by_id(store.sessions[idx].ws, TabId { raw: tab_id }) else {
+                return .Err(.NotFound)
+            }
+            let to: u64 = to_index.to_u64()
+            if to >= store.sessions[idx].ws.tabs.len() {
+                return .Err(.InvalidRequest)
+            }
+            changed = ly_move_tab(mut store.sessions[idx].ws, from, to)
+        },
+        .RenameTab { tab_id, title } => {
+            let .Some(ti) = ly_find_tab_by_id(store.sessions[idx].ws, TabId { raw: tab_id }) else {
+                return .Err(.NotFound)
+            }
+            changed = ly_rename_tab(mut store.sessions[idx].ws, ti, title)
+        },
+        .FocusPane { pane_id } => {
+            if !ly_focus_pane(mut store.sessions[idx].ws, PaneId { raw: pane_id }) {
+                return .Err(.NotFound)
+            }
+            changed = true
+        },
+        .ResizeSplit { split_id, ratio } => {
+            if !std.f32.is_finite(ratio) {
+                return .Err(.InvalidRequest)
+            }
+            if !ly_resize_split_any_tab(mut store.sessions[idx].ws, SplitId { raw: split_id }, ratio) {
+                return .Err(.NotFound)
+            }
+            changed = true
+        },
+        .Equalize { tab_id } => {
+            let .Some(ti) = mx_resolve_tab_idx_or_active(store.sessions[idx].ws, tab_id) else {
+                return .Err(.NotFound)
+            }
+            changed = ly_equalize_tab(mut store.sessions[idx].ws, ti)
+        },
+        .ToggleZoom { tab_id } => {
+            let .Some(ti) = mx_resolve_tab_idx_or_active(store.sessions[idx].ws, tab_id) else {
+                return .Err(.NotFound)
+            }
+            changed = ly_toggle_zoom_tab(mut store.sessions[idx].ws, ti)
+        },
+        .CloseTab { tab_id } => {
+            let .Some(ti) = ly_find_tab_by_id(store.sessions[idx].ws, TabId { raw: tab_id }) else {
+                return .Err(.NotFound)
+            }
+            let removed: Vec<PaneId> = ly_close_tab(mut store.sessions[idx].ws, ti)
+            let i: u64 = 0u64
+            while i < removed.len() {
+                let pid: u64 = removed[i].raw
+                let _ = mx_maybe_retain_cli_result(mut store, pid, now_ns)
+                mx_remove_pane_records(mut store, pid)
+                closed_pane_ids.push(pid)
+                i += 1u64
+            }
+            changed = true
+        },
+        .ClosePane { pane_id } => {
+            if !ly_close_pane(mut store.sessions[idx].ws, PaneId { raw: pane_id }) {
+                return .Err(.NotFound)
+            }
+            let _ = mx_maybe_retain_cli_result(mut store, pane_id, now_ns)
+            mx_remove_pane_records(mut store, pane_id)
+            closed_pane_ids.push(pane_id)
+            changed = true
+        },
+    }
+
+    if ly_is_empty(store.sessions[idx].ws) {
+        let detached_client: Option<u64> = store.sessions[idx].attached_client
+        let _ = store.sessions.try_remove(idx)
+        return .Ok(MxLayoutOpResult {
+            changed: true,
+            revision: 0u64,
+            session_closed: true,
+            detached_client,
+            closed_pane_ids,
+        })
+    }
+
+    if changed {
+        store.sessions[idx].revision += 1u64
+        store.sessions[idx].last_active_ns = now_ns
+    }
+    .Ok(MxLayoutOpResult {
+        changed,
+        revision: store.sessions[idx].revision,
+        session_closed: false,
+        detached_client: .None,
+        closed_pane_ids,
+    })
+}
+
+/// Attaches `client_id` (`client_kind`) to `session_id`, updating `in_window` according to the
+/// Gui/Tui/auto_restore rules and building pane snapshots ordered active tab first.
+priv fn mx_attach_session(
+    mut store: MxStore,
+    session_id: u64,
+    client_id: u64,
+    client_kind: MxClientKind,
+    now_ns: u64,
+) -> Result<MxAttachResult, MxStoreError> {
+    let .Some(idx) = mx_find_session_idx(store, session_id) else {
+        return .Err(.NotFound)
+    }
+    let displaced_client: Option<u64> = match store.sessions[idx].attached_client {
+        .Some(prev) => if prev != client_id { .Some(prev) } else { .None },
+        .None => .None,
+    }
+    store.sessions[idx].attached_client = .Some(client_id)
+    store.sessions[idx].attached_kind = .Some(client_kind)
+    store.sessions[idx].last_active_ns = now_ns
+    store.sessions[idx].last_client_kind = client_kind
+    match client_kind {
+        .Gui => { store.sessions[idx].in_window = store.sessions[idx].auto_restore },
+        .Tui => { store.sessions[idx].in_window = false },
+        .Cli => {},
+    }
+
+    // Order snapshots with the active tab's panes first, followed by remaining tabs in order.
+    let ordered_panes: Vec<u64> = Vec.new<u64>()
+    let active_idx: u64 = store.sessions[idx].ws.active
+    let n_tabs: u64 = store.sessions[idx].ws.tabs.len()
+    if active_idx < n_tabs {
+        let act_panes: Vec<PaneId> = ly_tab_panes(store.sessions[idx].ws.tabs[active_idx])
+        let k: u64 = 0u64
+        while k < act_panes.len() {
+            ordered_panes.push(act_panes[k].raw)
+            k += 1u64
+        }
+    }
+    let ti: u64 = 0u64
+    while ti < n_tabs {
+        if ti != active_idx {
+            let tab_panes: Vec<PaneId> = ly_tab_panes(store.sessions[idx].ws.tabs[ti])
+            let k: u64 = 0u64
+            while k < tab_panes.len() {
+                ordered_panes.push(tab_panes[k].raw)
+                k += 1u64
+            }
+        }
+        ti += 1u64
+    }
+
+    let snapshots: Vec<MxPaneSnapshot> = Vec.with_capacity<MxPaneSnapshot>(ordered_panes.len())
+    let pi: u64 = 0u64
+    while pi < ordered_panes.len() {
+        let pid: u64 = ordered_panes[pi]
+        if ss_attach(mut store.panes, pid, client_id) is .Ok(att) {
+            snapshots.push(MxPaneSnapshot {
+                pane_id: pid,
+                snapshot: att.snapshot,
+                password_hidden: att.password_hidden,
+                pending_exit: att.pending_exit,
+            })
+        }
+        pi += 1u64
+    }
+
+    let state: MxSessionState = mx_build_session_state(store, session_id, 0u64)?
+    .Ok(MxAttachResult { displaced_client, state, snapshots })
+}
+
+/// Detaches `client_id` from `session_id`, clearing `in_window` only when `switching` is true.
+priv fn mx_detach_session(
+    mut store: MxStore,
+    session_id: u64,
+    client_id: u64,
+    switching: bool,
+    now_ns: u64,
+) -> Result<bool, MxStoreError> {
+    let .Some(idx) = mx_find_session_idx(store, session_id) else {
+        return .Err(.NotFound)
+    }
+    if store.sessions[idx].attached_client != .Some(client_id) {
+        return .Ok(false)
+    }
+    store.sessions[idx].attached_client = .None
+    store.sessions[idx].attached_kind = .None
+    if switching {
+        store.sessions[idx].in_window = false
+    }
+    store.sessions[idx].last_active_ns = now_ns
+    mx_detach_session_panes(mut store, idx, client_id)
+    .Ok(true)
+}
+
+/// Detaches `client_id` from all sessions on disconnect while preserving `in_window` flags.
+priv fn mx_disconnect_client(mut store: MxStore, client_id: u64) -> Vec<u64> {
+    let detached: Vec<u64> = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < store.sessions.len() {
+        if store.sessions[i].attached_client == .Some(client_id) {
+            store.sessions[i].attached_client = .None
+            store.sessions[i].attached_kind = .None
+            mx_detach_session_panes(mut store, i, client_id)
+            detached.push(store.sessions[i].session_id)
+        }
+        i += 1u64
+    }
+    detached
+}
+
+/// Finds the output of the command that just ended with `exit_code`. One piece of output can already
+/// hold the start of the next command, so start marks after the end mark are skipped. A command that
+/// prints nothing has no range, because its end mark replaces its start mark.
+priv fn mx_locate_last_cmd_range(term: vt.Terminal, exit_code: Option<i32>) -> Option<MxCmdRange> {
+    let i: u64 = term.primary.marks.len()
+    while i > 1u64 {
+        i -= 1u64
+        let .Some(end) = term.primary.marks.get(i) else { return .None }
+        if !(end.phase is .Output { .. }) { continue }
+        if (end.phase is .Output { exit_code: .None }) && (exit_code is .Some(_)) { continue }
+        let .Some(start) = term.primary.marks.get(i - 1u64) else { return .None }
+        if !(start.phase is .Output { exit_code: .None }) { return .None }
+        return .Some(MxCmdRange {
+            start_row_id: start.row_id.raw(),
+            start_abs_row: start.abs_row,
+            start_col: start.col,
+            end_row_id: end.row_id.raw(),
+            end_abs_row: end.abs_row,
+            end_col: end.col,
+        })
+    }
+    .None
+}
+
+/// Feeds raw shell output bytes into `pane_id`, updating `last_output_ns`, metadata, and
+/// OSC 133 command completion state (`cmd_seq`, last exit code, and output range).
+priv fn mx_feed_output(
+    mut store: MxStore,
+    pane_id: u64,
+    data: [u8],
+    now_ns: u64,
+) -> Result<MxFeedResult, MxStoreError> {
+    let .Some(mi) = mx_find_pane_meta_idx(store, pane_id) else {
+        return .Err(.NotFound)
+    }
+    let prompt_events: Vec<vt.PromptEvent> = Vec.new<vt.PromptEvent>()
+    let feed: SsFeedResult = match ss_feed_output_marks(mut store.panes, pane_id, data, mut prompt_events) {
+        .Ok(r) => r,
+        .Err(.NotFound) => return .Err(.NotFound),
+        .Err(.InvalidSize) => return .Err(.InvalidSize),
+    }
+    if data.len() > 0u64 {
+        store.pane_meta[mi].last_output_ns = now_ns
+    }
+
+    let cmd_finished: bool = false
+    let pe_i: u64 = 0u64
+    while pe_i < prompt_events.len() {
+        store.pane_meta[mi].has_prompt_marks = true
+        match prompt_events[pe_i] {
+            .PromptStart | .CommandStart => {},
+            .CommandExecuted => {
+                store.pane_meta[mi].cmd_in_progress = true
+            },
+            // Some shells send an end mark before their first prompt, when no command has run yet.
+            .CommandEnd { .. } if !store.pane_meta[mi].cmd_in_progress => {},
+            .CommandEnd { exit_code } => {
+                store.pane_meta[mi].cmd_seq += 1u64
+                store.pane_meta[mi].last_cmd_exit_code = exit_code
+                cmd_finished = true
+                if ss_terminal_view(store.panes, pane_id) is .Some(term) {
+                    store.pane_meta[mi].last_cmd_range = mx_locate_last_cmd_range(term, exit_code)
+                }
+                store.pane_meta[mi].cmd_in_progress = false
+            },
+        }
+        pe_i += 1u64
+    }
+
+    let (title, folder): (str, str) = if (feed.title_changed || feed.folder_changed)
+        && ss_session_info(store.panes, pane_id) is .Some(info)
+    {
+        (info.title, info.folder)
+    } else {
+        ("", "")
+    }
+    .Ok(MxFeedResult {
+        target_client: feed.target_client,
+        replies: feed.replies,
+        title_changed: feed.title_changed,
+        folder_changed: feed.folder_changed,
+        title,
+        folder,
+        cmd_finished,
+        cmd_seq: store.pane_meta[mi].cmd_seq,
+    })
+}
+
+/// Records `SendInput` against `pane_id`, rejecting exited panes and remembering `cmd_seq`
+/// whenever the payload submits a line (`\r` or `\n`) so `--wait-command` never misses fast exits.
+priv fn mx_note_send_input(mut store: MxStore, pane_id: u64, data: [u8]) -> Result<(), MxStoreError> {
+    let .Some(mi) = mx_find_pane_meta_idx(store, pane_id) else {
+        return .Err(.NotFound)
+    }
+    let .Some(info) = ss_session_info(store.panes, pane_id) else {
+        return .Err(.NotFound)
+    }
+    if info.state is .Exited(_) {
+        return .Err(.InvalidRequest)
+    }
+    let has_enter: bool = false
+    let i: u64 = 0u64
+    while i < data.len() {
+        if data[i] == 0x0Du8 || data[i] == 0x0Au8 {
+            has_enter = true
+            break
+        }
+        i += 1u64
+    }
+    if has_enter {
+        store.pane_meta[mi].last_send_cmd_seq = .Some(store.pane_meta[mi].cmd_seq)
+    }
+    .Ok(())
+}
+
+/// Checks whether a `--wait-command` read on `pane_id` is already satisfied (e.g. finished after
+/// `SendInput`) or must wait for a future `cmd_seq`. Fails with `.NoPromptMarks` for shells without
+/// OSC 133 marks.
+priv fn mx_command_wait_state(
+    mut store: MxStore,
+    pane_id: u64,
+    consume_send_mark: bool,
+) -> Result<MxCommandWaitState, MxStoreError> {
+    let .Some(mi) = mx_find_pane_meta_idx(store, pane_id) else {
+        return .Err(.NotFound)
+    }
+    if !store.pane_meta[mi].has_prompt_marks {
+        return .Err(.NoPromptMarks)
+    }
+    let cur: u64 = store.pane_meta[mi].cmd_seq
+    if store.pane_meta[mi].last_send_cmd_seq is .Some(sent) {
+        if cur > sent {
+            if consume_send_mark {
+                store.pane_meta[mi].last_send_cmd_seq = .None
+            }
+            return .Ok(.Ready { cmd_seq: cur })
+        }
+        return .Ok(.Waiting { target_cmd_seq: sent + 1u64 })
+    }
+    .Ok(.Waiting { target_cmd_seq: cur + 1u64 })
+}
+
+/// Resizes `pane_id`'s terminal grid and optional pixel dimensions.
+priv fn mx_resize_pane(mut store: MxStore, pane_id: u64, size: SpTermSize) -> Result<Vec<Vec<u8>>, MxStoreError> {
+    match ss_resize(mut store.panes, pane_id, size) {
+        .Ok(replies) => {
+            let out: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(replies.len())
+            let i: u64 = 0u64
+            while i < replies.len() {
+                out.push(replies[i].clone())
+                i += 1u64
+            }
+            .Ok(move out)
+        },
+        .Err(.NotFound) => .Err(.NotFound),
+        .Err(.InvalidSize) => .Err(.InvalidSize),
+    }
+}
+
+/// Updates password-hiding state for `pane_id`; returns the attached client to notify if changed.
+priv fn mx_set_password_hidden(mut store: MxStore, pane_id: u64, hidden: bool) -> Result<Option<u64>, MxStoreError> {
+    match ss_set_password_hidden(mut store.panes, pane_id, hidden) {
+        .Ok(opt) => .Ok(opt),
+        .Err(.NotFound) => .Err(.NotFound),
+        .Err(.InvalidSize) => .Err(.InvalidSize),
+    }
+}
+
+/// Marks `pane_id` as exited with `exit_code` at `now_ns`; returns the attached client to notify.
+priv fn mx_mark_pane_exited(
+    mut store: MxStore,
+    pane_id: u64,
+    exit_code: i32,
+    now_ns: u64,
+) -> Result<Option<u64>, MxStoreError> {
+    let .Some(mi) = mx_find_pane_meta_idx(store, pane_id) else {
+        return .Err(.NotFound)
+    }
+    let notify: Option<u64> = match ss_mark_exited(mut store.panes, pane_id, exit_code) {
+        .Ok(opt) => opt,
+        .Err(.NotFound) => return .Err(.NotFound),
+        .Err(.InvalidSize) => return .Err(.InvalidSize),
+    }
+    if store.pane_meta[mi].exited_at_ns is .None {
+        store.pane_meta[mi].exited_at_ns = .Some(now_ns)
+    }
+    .Ok(notify)
+}
+
+/// Acknowledges an exited pane, retaining its result when started by a `Cli` client, removing the
+/// pane, and collapsing its split, tab, and session if it was the last pane.
+priv fn mx_ack_exit(mut store: MxStore, pane_id: u64, now_ns: u64) -> Result<MxAckExitResult, MxStoreError> {
+    let .Some(mi) = mx_find_pane_meta_idx(store, pane_id) else {
+        return .Err(.NotFound)
+    }
+    let .Some(info) = ss_session_info(store.panes, pane_id) else {
+        return .Err(.NotFound)
+    }
+    if !(info.state is .Exited(_)) {
+        return .Err(.InvalidRequest)
+    }
+    let _ = ss_ack_exit(mut store.panes, pane_id)
+    let session_id: u64 = store.pane_meta[mi].session_id
+    let retained_cli_result: bool = mx_maybe_retain_cli_result(mut store, pane_id, now_ns)
+
+    let .Some(si) = mx_find_session_idx(store, session_id) else {
+        mx_remove_pane_records(mut store, pane_id)
+        return .Ok(MxAckExitResult {
+            session_id,
+            revision: 0u64,
+            session_closed: true,
+            detached_client: .None,
+            retained_cli_result,
+        })
+    }
+
+    let _ = ly_close_pane(mut store.sessions[si].ws, PaneId { raw: pane_id })
+    mx_remove_pane_records(mut store, pane_id)
+
+    if ly_is_empty(store.sessions[si].ws) {
+        let detached_client: Option<u64> = store.sessions[si].attached_client
+        let _ = store.sessions.try_remove(si)
+        return .Ok(MxAckExitResult {
+            session_id,
+            revision: 0u64,
+            session_closed: true,
+            detached_client,
+            retained_cli_result,
+        })
+    }
+
+    store.sessions[si].revision += 1u64
+    store.sessions[si].last_active_ns = now_ns
+    .Ok(MxAckExitResult {
+        session_id,
+        revision: store.sessions[si].revision,
+        session_closed: false,
+        detached_client: .None,
+        retained_cli_result,
+    })
+}
+
+/// Reads plain UTF-8 or VT text from a live pane (or a retained exited CLI pane result).
+/// Default (`lines == 0 && !scrollback`) returns the visible viewport with trailing empty rows trimmed;
+/// `lines > 0` returns the last `lines` lines across scrollback + screen; `scrollback` returns all history.
+priv fn mx_read_pane(
+    mut store: MxStore,
+    pane_id: u64,
+    lines: u32,
+    scrollback: bool,
+    raw_vt: bool,
+    now_ns: u64,
+) -> Result<MxReadResult, MxStoreError> {
+    mx_prune_cli_results(mut store, now_ns)
+    if ss_terminal_view(store.panes, pane_id) is .Some(term) {
+        let .Some(info) = ss_session_info(store.panes, pane_id) else {
+            return .Err(.NotFound)
+        }
+        let alt_screen: bool = term.is_alt_screen()
+        let sb_len: u64 = term.scrollback_len()
+        let text: str = if raw_vt {
+            if scrollback {
+                vt.format_terminal_vt(term, sb_len)
+            } else if lines > 0u32 {
+                let want: u64 = lines.to_u64()
+                let rows: u64 = term.rows()
+                let need_sb: u64 = if want > rows { want - rows } else { 0u64 }
+                let take_sb: u64 = if need_sb < sb_len { need_sb } else { sb_len }
+                vt.format_terminal_vt(term, take_sb)
+            } else {
+                vt.format_terminal_vt(term, 0u64)
+            }
+        } else if lines > 0u32 {
+            let full: str = vt.format_terminal_plain(term, sb_len)
+            mx_tail_lines(full, lines.to_u64())
+        } else if scrollback {
+            mx_trim_trailing_empty_lines(vt.format_terminal_plain(term, sb_len))
+        } else {
+            mx_trim_trailing_empty_lines(vt.format_terminal_plain(term, 0u64))
+        }
+        return .Ok(MxReadResult {
+            pane_id,
+            alt_screen,
+            state: info.state,
+            cmd_exit_code: .None,
+            text,
+        })
+    }
+
+    let ci: u64 = 0u64
+    while ci < store.cli_results.len() {
+        if store.cli_results[ci].pane_id == pane_id {
+            let res: MxCliResult = store.cli_results[ci]
+            let text: str = if raw_vt {
+                res.vt_text.clone()
+            } else if lines > 0u32 {
+                mx_tail_lines(res.plain_text, lines.to_u64())
+            } else {
+                res.plain_text.clone()
+            }
+            return .Ok(MxReadResult {
+                pane_id,
+                alt_screen: res.alt_screen,
+                state: .Exited(res.exit_code),
+                cmd_exit_code: .None,
+                text,
+            })
+        }
+        ci += 1u64
+    }
+    .Err(.NotFound)
+}
+
+priv fn mx_find_mark_row_by_id(term: vt.Terminal, row_id: u64) -> Option<u64> {
+    let n: u64 = term.primary.marks.len()
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        if term.primary.marks.get(i) is .Some(m) {
+            if m.row_id.raw() == row_id {
+                return .Some(m.abs_row)
+            }
+        }
+    }
+    .None
+}
+
+priv fn mx_extract_cmd_range_text(term: vt.Terminal, range: MxCmdRange) -> str {
+    let cols: u64 = term.cols()
+    let total_rows: u64 = term.primary.pages.total_rows
+    if cols == 0u64 || total_rows == 0u64 {
+        return ""
+    }
+    let s_row: u64 = match mx_find_mark_row_by_id(term, range.start_row_id) {
+        .Some(r) => r,
+        .None => 0u64,
+    }
+    let s_col: u64 = if mx_find_mark_row_by_id(term, range.start_row_id) is .Some(_) {
+        range.start_col
+    } else {
+        0u64
+    }
+    let .Some(e_row) = mx_find_mark_row_by_id(term, range.end_row_id) else {
+        return ""
+    }
+    let e_col: u64 = range.end_col
+    if e_row < s_row || (e_row == s_row && e_col <= s_col) {
+        return ""
+    }
+    let f_row: u64 = 0u64
+    let f_col: u64 = 0u64
+    if e_col == 0u64 {
+        if e_row == 0u64 || e_row <= s_row {
+            return ""
+        }
+        f_row = e_row - 1u64
+        f_col = cols - 1u64
+    } else {
+        f_row = e_row
+        f_col = if e_col - 1u64 < cols { e_col - 1u64 } else { cols - 1u64 }
+    }
+    let a_row: u64 = s_row
+    let a_col: u64 = s_col
+    if a_col >= cols {
+        a_row = s_row + 1u64
+        a_col = 0u64
+    } else if a_col > 0u64 && a_row < f_row {
+        // When 133;C sits at the end of the prompt/command line before `\r\n`, skip the empty tail.
+        let tail_check: str = vt.selection_extract_text(
+            term.primary,
+            vt.Selection {
+                anchor: vt.AbsPoint.new(a_row, a_col),
+                focus: vt.AbsPoint.new(a_row, cols - 1u64),
+                kind: .Char,
+            },
+        )
+        if tail_check.is_empty() {
+            a_row = s_row + 1u64
+            a_col = 0u64
+        }
+    }
+    if a_row > f_row || (a_row == f_row && a_col > f_col) {
+        return ""
+    }
+    vt.selection_extract_text(
+        term.primary,
+        vt.Selection {
+            anchor: vt.AbsPoint.new(a_row, a_col),
+            focus: vt.AbsPoint.new(f_row, f_col),
+            kind: .Char,
+        },
+    )
+}
+
+/// Returns the last finished command's `cmd_seq`, exit code, output range, and extracted text
+/// from the pane's OSC 133;C / 133;D marks.
+priv fn mx_read_last_command(store: MxStore, pane_id: u64) -> Result<MxCommandOutput, MxStoreError> {
+    let .Some(mi) = mx_find_pane_meta_idx(store, pane_id) else {
+        return .Err(.NotFound)
+    }
+    let .Some(term) = ss_terminal_view(store.panes, pane_id) else {
+        return .Err(.NotFound)
+    }
+    let rec: MxPaneRecord = store.pane_meta[mi]
+    let text: str = match rec.last_cmd_range {
+        .Some(range) => mx_extract_cmd_range_text(term, range),
+        .None => "",
+    }
+    .Ok(MxCommandOutput {
+        cmd_seq: rec.cmd_seq,
+        exit_code: rec.last_cmd_exit_code,
+        range: rec.last_cmd_range,
+        text,
+        has_prompt_marks: rec.has_prompt_marks,
+    })
+}
+
+priv fn mx_build_pane_info(store: MxStore, pane_id: u64) -> Option<MxPaneInfo> {
+    let .Some(si) = ss_find_index(store.panes, pane_id) else {
+        return .None
+    }
+    let .Some(mi) = mx_find_pane_meta_idx(store, pane_id) else {
+        return .None
+    }
+    let ss: SsSession = store.panes.sessions[si]
+    let rec: MxPaneRecord = store.pane_meta[mi]
+    .Some(MxPaneInfo {
+        pane_id,
+        cwd: ss.folder.clone(),
+        title: ss.title.clone(),
+        size: ss.size,
+        state: ss.status,
+        exit_acked: ss.exit_acked,
+        password_hidden: ss.password_hidden,
+        last_output_ns: rec.last_output_ns,
+        cmd_seq: rec.cmd_seq,
+    })
+}
+
+/// Builds a full `MxSessionState` wire message for `session_id`.
+priv fn mx_build_session_state(
+    store: MxStore,
+    session_id: u64,
+    request_id: u64,
+) -> Result<MxSessionState, MxStoreError> {
+    let .Some(idx) = mx_find_session_idx(store, session_id) else {
+        return .Err(.NotFound)
+    }
+    let s: MxSession = store.sessions[idx]
+    let n_tabs: u64 = s.ws.tabs.len()
+    let active_tab: u64 = if n_tabs > 0u64 && s.ws.active < n_tabs {
+        s.ws.tabs[s.ws.active].id.raw
+    } else {
+        0u64
+    }
+    let tabs: Vec<MxTabState> = Vec.with_capacity<MxTabState>(n_tabs)
+    let panes: Vec<MxPaneInfo> = Vec.new<MxPaneInfo>()
+    let ti: u64 = 0u64
+    while ti < n_tabs {
+        let tab: LyTab = s.ws.tabs[ti]
+        let nodes: Vec<LyNode> = Vec.with_capacity<LyNode>(tab.nodes.len())
+        let ni: u64 = 0u64
+        while ni < tab.nodes.len() {
+            nodes.push(tab.nodes[ni])
+            ni += 1u64
+        }
+        let title_copy: Option<str> = match tab.title {
+            .Some(t) => .Some(t.clone()),
+            .None => .None,
+        }
+        let zoomed_pane: Option<u64> = match tab.zoomed {
+            .Some(zp) => .Some(zp.raw),
+            .None => .None,
+        }
+        tabs.push(MxTabState {
+            tab_id: tab.id.raw,
+            title: title_copy,
+            focused_pane: tab.focused.raw,
+            zoomed_pane,
+            root: tab.root,
+            nodes,
+        })
+        let tab_panes: Vec<PaneId> = ly_tab_panes(tab)
+        let pi: u64 = 0u64
+        while pi < tab_panes.len() {
+            if mx_build_pane_info(store, tab_panes[pi].raw) is .Some(info) {
+                panes.push(move info)
+            }
+            pi += 1u64
+        }
+        ti += 1u64
+    }
+    .Ok(MxSessionState {
+        request_id,
+        session_id: s.session_id,
+        revision: s.revision,
+        name: s.name.clone(),
+        folder: s.folder.clone(),
+        active_tab,
+        tabs,
+        panes,
+    })
+}
+
+/// Builds `MxSessionSummary` entries for all live sessions (for `MxHostMsg.SessionList`).
+priv fn mx_build_session_list(store: MxStore) -> Vec<MxSessionSummary> {
+    let n: u64 = store.sessions.len()
+    let out: Vec<MxSessionSummary> = Vec.with_capacity<MxSessionSummary>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let s: MxSession = store.sessions[i]
+        out.push(MxSessionSummary {
+            session_id: s.session_id,
+            name: s.name.clone(),
+            folder: s.folder.clone(),
+            tab_count: s.ws.tabs.len().to_u32(),
+            pane_count: mx_session_pane_count(s),
+            attached: s.attached_client is .Some(_),
+            attached_kind: s.attached_kind,
+            in_window: s.in_window,
+            last_active_ns: s.last_active_ns,
+        })
+        i += 1u64
+    }
+    out
+}
+
+/// Looks up a live session ID by exact unique `name`.
+priv fn mx_find_session_by_name(store: MxStore, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < store.sessions.len() {
+        if store.sessions[i].name == name {
+            return .Some(store.sessions[i].session_id)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns the owning session and tab for a live `pane_id`.
+priv fn mx_pane_location(store: MxStore, pane_id: u64) -> Option<MxTargetRef> {
+    let .Some(mi) = mx_find_pane_meta_idx(store, pane_id) else {
+        return .None
+    }
+    let sid: u64 = store.pane_meta[mi].session_id
+    let .Some(si) = mx_find_session_idx(store, sid) else {
+        return .None
+    }
+    let .Some(found) = ly_find_pane(store.sessions[si].ws, PaneId { raw: pane_id }) else {
+        return .None
+    }
+    .Some(MxTargetRef {
+        session_id: sid,
+        tab_id: store.sessions[si].ws.tabs[found.tab_idx].id.raw,
+        pane_id,
+    })
+}
+
+priv fn mx_parse_u64_strict(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        i += 1u64
+    }
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+/// Resolves a CLI `-t <target>` string (`<pane_id>`, `%<pane_id>`, `<session_name>`, or
+/// `<session_name>:<1-based-tab>`) into `(session_id, tab_id, pane_id)`.
+priv fn mx_resolve_target(store: MxStore, target: str) -> Result<MxTargetRef, MxStoreError> {
+    let t: str = target.trim()
+    if t.is_empty() {
+        return .Err(.InvalidRequest)
+    }
+    if t.starts_with("%") {
+        let .Some(pid) = mx_parse_u64_strict(t[1u64..t.len()]) else {
+            return .Err(.InvalidRequest)
+        }
+        match mx_pane_location(store, pid) {
+            .Some(loc) => return .Ok(loc),
+            .None => return .Err(.NotFound),
+        }
+    }
+    if mx_parse_u64_strict(t) is .Some(pid) {
+        if mx_pane_location(store, pid) is .Some(loc) {
+            return .Ok(loc)
+        }
+    }
+    if mx_find_session_by_name(store, t) is .Some(sid) {
+        let .Some(si) = mx_find_session_idx(store, sid) else {
+            return .Err(.NotFound)
+        }
+        let ws: LyWorkspace = store.sessions[si].ws
+        if ws.tabs.len() == 0u64 || ws.active >= ws.tabs.len() {
+            return .Err(.NotFound)
+        }
+        let tab: LyTab = ws.tabs[ws.active]
+        return .Ok(MxTargetRef { session_id: sid, tab_id: tab.id.raw, pane_id: tab.focused.raw })
+    }
+    // Check `<session_name>:<1-based-tab>` splitting at the last `:`.
+    let colon: Option<u64> = .None
+    let ci: u64 = t.len()
+    while ci > 0u64 {
+        ci -= 1u64
+        if t.byte(ci) == ':' {
+            colon = .Some(ci)
+            break
+        }
+    }
+    if colon is .Some(pos) {
+        let sname: str = t[0u64..pos]
+        let tab_str: str = t[pos + 1u64..t.len()]
+        if mx_parse_u64_strict(tab_str) is .Some(tab_one_based) {
+            if tab_one_based == 0u64 {
+                return .Err(.NotFound)
+            }
+            let .Some(sid) = mx_find_session_by_name(store, sname) else {
+                return .Err(.NotFound)
+            }
+            let .Some(si) = mx_find_session_idx(store, sid) else {
+                return .Err(.NotFound)
+            }
+            let tab_idx: u64 = tab_one_based - 1u64
+            if tab_idx >= store.sessions[si].ws.tabs.len() {
+                return .Err(.NotFound)
+            }
+            let tab: LyTab = store.sessions[si].ws.tabs[tab_idx]
+            return .Ok(MxTargetRef { session_id: sid, tab_id: tab.id.raw, pane_id: tab.focused.raw })
+        }
+    }
+    .Err(.NotFound)
+}
+
+/// Lists live pane metadata across all sessions (or a single `session_filter`) for `bmux list --panes`.
+priv fn mx_list_panes(store: MxStore, session_filter: Option<u64>) -> Vec<MxPaneListEntry> {
+    let out: Vec<MxPaneListEntry> = Vec.new<MxPaneListEntry>()
+    let si: u64 = 0u64
+    while si < store.sessions.len() {
+        let s: MxSession = store.sessions[si]
+        if session_filter is .Some(want_sid) && s.session_id != want_sid {
+            si += 1u64
+            continue
+        }
+        let ti: u64 = 0u64
+        while ti < s.ws.tabs.len() {
+            let tab: LyTab = s.ws.tabs[ti]
+            let is_active: bool = ti == s.ws.active
+            let tab_panes: Vec<PaneId> = ly_tab_panes(tab)
+            let pi: u64 = 0u64
+            while pi < tab_panes.len() {
+                let pid: u64 = tab_panes[pi].raw
+                if mx_build_pane_info(store, pid) is .Some(info) {
+                    out.push(MxPaneListEntry {
+                        session_id: s.session_id,
+                        session_name: s.name.clone(),
+                        tab_id: tab.id.raw,
+                        tab_index: ti.to_u32(),
+                        active_tab: is_active,
+                        focused: tab.focused.raw == pid,
+                        pane: move info,
+                    })
+                }
+                pi += 1u64
+            }
+            ti += 1u64
+        }
+        si += 1u64
+    }
+    out
+}
+
+/// Resolves the owning session and currently attached interactive client for `RequestSwitch`.
+priv fn mx_resolve_switch_source(store: MxStore, from_pane_id: u64) -> Result<MxSwitchRoute, MxStoreError> {
+    let .Some(mi) = mx_find_pane_meta_idx(store, from_pane_id) else {
+        return .Err(.NotFound)
+    }
+    let sid: u64 = store.pane_meta[mi].session_id
+    let .Some(si) = mx_find_session_idx(store, sid) else {
+        return .Err(.NotFound)
+    }
+    .Ok(MxSwitchRoute {
+        from_session_id: sid,
+        attached_client: store.sessions[si].attached_client,
+        attached_kind: store.sessions[si].attached_kind,
+    })
+}

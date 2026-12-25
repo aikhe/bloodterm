@@ -1,39 +1,39 @@
-/// Pure binary-tree split layout and tab workspace state machine for `bloodterm` (`namespace bloodterm`).
+/// Pure binary-tree split layout and tab workspace state machine (`namespace session`).
 /// Zero I/O and zero `WindowHost` coupling so `layout_tests.blood` exercises all transitions,
 /// geometry, arena compaction, and directional focus navigation deterministically.
-namespace bloodterm
+namespace session
 
 priv const LY_MIN_RATIO: f32 = 0.1
 priv const LY_MAX_RATIO: f32 = 0.9
 priv const LY_DEFAULT_RATIO: f32 = 0.5
-priv const LY_MAX_PANES_PER_TAB: u64 = 64u64
-priv const LY_MAX_TABS: u64 = 64u64
+pub const LY_MAX_PANES_PER_TAB: u64 = 64u64
+pub const LY_MAX_TABS: u64 = 64u64
 priv const LY_NO_NODE: u64 = std.u64.MAX
 
 @derive(Copy, Eq, Hash, Show)
-priv struct PaneId { priv raw: u64 }
+pub struct PaneId { pub raw: u64 }
 
-priv fn ly_pane_raw(id: PaneId) -> u64 { id.raw }
-
-@derive(Copy, Eq, Hash, Show)
-priv struct TabId { priv raw: u64 }
-
-priv fn ly_tab_raw(id: TabId) -> u64 { id.raw }
+pub fn ly_pane_raw(id: PaneId) -> u64 { id.raw }
 
 @derive(Copy, Eq, Hash, Show)
-priv struct SplitId { priv raw: u64 }
+pub struct TabId { pub raw: u64 }
 
-priv fn ly_split_raw(id: SplitId) -> u64 { id.raw }
+pub fn ly_tab_raw(id: TabId) -> u64 { id.raw }
+
+@derive(Copy, Eq, Hash, Show)
+pub struct SplitId { pub raw: u64 }
+
+pub fn ly_split_raw(id: SplitId) -> u64 { id.raw }
 
 /// `Horizontal` splits left/right side by side; `Vertical` splits top/bottom.
 @derive(Copy, Eq, Hash, Show)
-priv enum SplitDir {
+pub enum SplitDir {
     Horizontal,
     Vertical,
 }
 
 @derive(Copy, Eq, Hash, Show)
-priv enum NavDir {
+pub enum NavDir {
     Left,
     Right,
     Up,
@@ -41,84 +41,84 @@ priv enum NavDir {
 }
 
 @derive(Copy, Eq, Show)
-priv struct LyRect {
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
+pub struct LyRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
 }
 
 @derive(Copy, Eq, Show)
-priv struct LyPaneRect {
-    pane: PaneId,
-    rect: LyRect,
+pub struct LyPaneRect {
+    pub pane: PaneId,
+    pub rect: LyRect,
 }
 
 @derive(Copy, Eq, Show)
 /// Divider geometry keyed by stable `SplitId` (immune to arena compaction on pane close).
-priv struct LyDivider {
-    split: SplitId,
-    dir: SplitDir,
-    rect: LyRect,
-    container_start: f32,
-    container_span: f32,
+pub struct LyDivider {
+    pub split: SplitId,
+    pub dir: SplitDir,
+    pub rect: LyRect,
+    pub container_start: f32,
+    pub container_span: f32,
 }
 
-priv struct LyLayoutResult {
-    panes: Vec<LyPaneRect>,
-    dividers: Vec<LyDivider>,
+pub struct LyLayoutResult {
+    pub panes: Vec<LyPaneRect>,
+    pub dividers: Vec<LyDivider>,
 }
 
 @derive(Copy, Eq, Show)
-priv enum LyNode {
+pub enum LyNode {
     Leaf { pane: PaneId },
     Split { id: SplitId, dir: SplitDir, ratio: f32, first: u64, second: u64 },
 }
 
-priv struct LyTab {
-    id: TabId,
-    root: u64,
-    nodes: Vec<LyNode>,
-    focused: PaneId,
-    zoomed: Option<PaneId>,
-    title: Option<str>,
-    unread: bool,
-    mru_seq: u64,
+pub struct LyTab {
+    pub id: TabId,
+    pub root: u64,
+    pub nodes: Vec<LyNode>,
+    pub focused: PaneId,
+    pub zoomed: Option<PaneId>,
+    pub title: Option<str>,
+    pub unread: bool,
+    pub mru_seq: u64,
 }
 
-priv struct LyWorkspace {
-    tabs: Vec<LyTab>,
-    active: u64,
-    next_pane: u64,
-    next_tab: u64,
-    next_split: u64,
-    next_seq: u64,
-}
-
-@derive(Copy)
-priv struct LyPaneLoc {
-    node_idx: u64,
-    parent_idx: u64,
-    is_first: bool,
+pub struct LyWorkspace {
+    pub tabs: Vec<LyTab>,
+    pub active: u64,
+    pub next_pane: u64,
+    pub next_tab: u64,
+    pub next_split: u64,
+    pub next_seq: u64,
 }
 
 @derive(Copy)
-priv struct LyTabPaneLoc {
-    tab_idx: u64,
-    loc: LyPaneLoc,
+pub struct LyPaneLoc {
+    pub node_idx: u64,
+    pub parent_idx: u64,
+    pub is_first: bool,
 }
 
 @derive(Copy)
-priv struct LyLayoutFrame {
-    node_idx: u64,
-    rect: LyRect,
+pub struct LyTabPaneLoc {
+    pub tab_idx: u64,
+    pub loc: LyPaneLoc,
 }
 
 @derive(Copy)
-priv struct LySpanSplit {
-    first_len: f32,
-    div_len: f32,
-    second_len: f32,
+pub struct LyLayoutFrame {
+    pub node_idx: u64,
+    pub rect: LyRect,
+}
+
+@derive(Copy)
+pub struct LySpanSplit {
+    pub first_len: f32,
+    pub div_len: f32,
+    pub second_len: f32,
 }
 
 @derive(Copy)
@@ -144,31 +144,31 @@ priv fn ly_make_single_pane_tab(tab_id: TabId, pane: PaneId, mru_seq: u64) -> Ly
     }
 }
 
-priv fn ly_alloc_pane(mut ws: LyWorkspace) -> PaneId {
+pub fn ly_alloc_pane(mut ws: LyWorkspace) -> PaneId {
     let raw: u64 = ws.next_pane
     ws.next_pane += 1u64
     PaneId { raw }
 }
 
-priv fn ly_alloc_tab(mut ws: LyWorkspace) -> TabId {
+pub fn ly_alloc_tab(mut ws: LyWorkspace) -> TabId {
     let raw: u64 = ws.next_tab
     ws.next_tab += 1u64
     TabId { raw }
 }
 
-priv fn ly_alloc_split(mut ws: LyWorkspace) -> SplitId {
+pub fn ly_alloc_split(mut ws: LyWorkspace) -> SplitId {
     let raw: u64 = ws.next_split
     ws.next_split += 1u64
     SplitId { raw }
 }
 
-priv fn ly_alloc_seq(mut ws: LyWorkspace) -> u64 {
+pub fn ly_alloc_seq(mut ws: LyWorkspace) -> u64 {
     let seq: u64 = ws.next_seq
     ws.next_seq += 1u64
     seq
 }
 
-priv fn ly_clamp_ratio(ratio: f32) -> f32 {
+pub fn ly_clamp_ratio(ratio: f32) -> f32 {
     if !std.f32.is_finite(ratio) {
         LY_DEFAULT_RATIO
     } else if ratio < LY_MIN_RATIO {
@@ -180,7 +180,7 @@ priv fn ly_clamp_ratio(ratio: f32) -> f32 {
     }
 }
 
-priv fn ly_sanitize_rect(bounds: LyRect) -> LyRect {
+pub fn ly_sanitize_rect(bounds: LyRect) -> LyRect {
     let x: f32 = if std.f32.is_finite(bounds.x) { bounds.x } else { 0.0f32 }
     let y: f32 = if std.f32.is_finite(bounds.y) { bounds.y } else { 0.0f32 }
     let w: f32 = if std.f32.is_finite(bounds.w) && bounds.w > 0.0f32 && std.f32.is_finite(x + bounds.w) { bounds.w } else { 0.0f32 }
@@ -188,7 +188,7 @@ priv fn ly_sanitize_rect(bounds: LyRect) -> LyRect {
     LyRect { x, y, w, h }
 }
 
-priv fn ly_split_span(span: f32, ratio: f32, div_px: f32) -> LySpanSplit {
+pub fn ly_split_span(span: f32, ratio: f32, div_px: f32) -> LySpanSplit {
     let eff_div: f32 = if div_px > span { span } else { div_px }
     let avail: f32 = span - eff_div
     let t: f32 = if std.f32.is_finite(ratio) { ly_clamp_ratio(ratio) } else { LY_DEFAULT_RATIO }
@@ -226,7 +226,7 @@ priv fn ly_first_leaf(nodes: [LyNode], start: u64) -> Option<PaneId> {
     .None
 }
 
-priv fn ly_find_pane_in_tab(tab: LyTab, target: PaneId) -> Option<LyPaneLoc> {
+pub fn ly_find_pane_in_tab(tab: LyTab, target: PaneId) -> Option<LyPaneLoc> {
     let n: u64 = tab.nodes.len()
     if n == 0u64 || tab.root >= n {
         return .None
@@ -254,7 +254,7 @@ priv fn ly_find_pane_in_tab(tab: LyTab, target: PaneId) -> Option<LyPaneLoc> {
     .None
 }
 
-priv fn ly_find_pane(ws: LyWorkspace, target: PaneId) -> Option<LyTabPaneLoc> {
+pub fn ly_find_pane(ws: LyWorkspace, target: PaneId) -> Option<LyTabPaneLoc> {
     let n: u64 = ws.tabs.len()
     let i: u64 = 0u64
     while i < n {
@@ -414,7 +414,7 @@ priv fn ly_nav_is_better(cand: LyNavScore, best: LyNavScore, eps: f32) -> bool {
     }
 }
 
-priv fn ly_workspace_new() -> (LyWorkspace, PaneId) {
+pub fn ly_workspace_new() -> (LyWorkspace, PaneId) {
     let pane: PaneId = PaneId { raw: 1u64 }
     let tab_id: TabId = TabId { raw: 1u64 }
     let tabs: Vec<LyTab> = Vec.with_capacity<LyTab>(1u64)
@@ -430,18 +430,18 @@ priv fn ly_workspace_new() -> (LyWorkspace, PaneId) {
     (ws, pane)
 }
 
-priv fn ly_is_empty(ws: LyWorkspace) -> bool {
+pub fn ly_is_empty(ws: LyWorkspace) -> bool {
     ws.tabs.len() == 0u64
 }
 
-priv fn ly_active_pane(ws: LyWorkspace) -> Option<PaneId> {
+pub fn ly_active_pane(ws: LyWorkspace) -> Option<PaneId> {
     if ws.tabs.len() == 0u64 || ws.active >= ws.tabs.len() {
         return .None
     }
     .Some(ws.tabs[ws.active].focused)
 }
 
-priv fn ly_pane_count(tab: LyTab) -> u64 {
+pub fn ly_pane_count(tab: LyTab) -> u64 {
     let n: u64 = tab.nodes.len()
     if n == 0u64 || tab.root >= n {
         return 0u64
@@ -466,7 +466,7 @@ priv fn ly_pane_count(tab: LyTab) -> u64 {
     count
 }
 
-priv fn ly_tab_panes(tab: LyTab) -> Vec<PaneId> {
+pub fn ly_tab_panes(tab: LyTab) -> Vec<PaneId> {
     let n: u64 = tab.nodes.len()
     if n == 0u64 || tab.root >= n {
         return Vec.new<PaneId>()
@@ -491,19 +491,17 @@ priv fn ly_tab_panes(tab: LyTab) -> Vec<PaneId> {
     out
 }
 
-priv fn ly_new_tab(mut ws: LyWorkspace) -> Option<PaneId> {
+pub fn ly_new_tab(mut ws: LyWorkspace) -> Option<PaneId> {
     if ws.tabs.len() >= LY_MAX_TABS {
         return .None
     }
     let pane: PaneId = ly_alloc_pane(mut ws)
     let tab_id: TabId = ly_alloc_tab(mut ws)
-    let seq: u64 = ly_alloc_seq(mut ws)
-    ws.tabs.push(ly_make_single_pane_tab(tab_id, pane, seq))
-    ws.active = ws.tabs.len() - 1u64
+    let _ = ly_new_tab_with_ids(mut ws, tab_id, pane, .None)
     .Some(pane)
 }
 
-priv fn ly_select_tab(mut ws: LyWorkspace, idx: u64) -> bool {
+pub fn ly_select_tab(mut ws: LyWorkspace, idx: u64) -> bool {
     if idx >= ws.tabs.len() {
         return false
     }
@@ -514,7 +512,7 @@ priv fn ly_select_tab(mut ws: LyWorkspace, idx: u64) -> bool {
     true
 }
 
-priv fn ly_cycle_tab(mut ws: LyWorkspace, delta: i64) -> bool {
+pub fn ly_cycle_tab(mut ws: LyWorkspace, delta: i64) -> bool {
     let n: u64 = ws.tabs.len()
     if n == 0u64 {
         return false
@@ -530,7 +528,7 @@ priv fn ly_cycle_tab(mut ws: LyWorkspace, delta: i64) -> bool {
     ly_select_tab(mut ws, next)
 }
 
-priv fn ly_move_tab(mut ws: LyWorkspace, from: u64, to: u64) -> bool {
+pub fn ly_move_tab(mut ws: LyWorkspace, from: u64, to: u64) -> bool {
     let n: u64 = ws.tabs.len()
     if from >= n || to >= n {
         return false
@@ -564,7 +562,7 @@ priv fn ly_move_tab(mut ws: LyWorkspace, from: u64, to: u64) -> bool {
     true
 }
 
-priv fn ly_rename_tab(mut ws: LyWorkspace, idx: u64, title: Option<str>) -> bool {
+pub fn ly_rename_tab(mut ws: LyWorkspace, idx: u64, title: Option<str>) -> bool {
     if idx >= ws.tabs.len() {
         return false
     }
@@ -575,7 +573,7 @@ priv fn ly_rename_tab(mut ws: LyWorkspace, idx: u64, title: Option<str>) -> bool
     true
 }
 
-priv fn ly_set_unread(mut ws: LyWorkspace, pane: PaneId, unread: bool) -> bool {
+pub fn ly_set_unread(mut ws: LyWorkspace, pane: PaneId, unread: bool) -> bool {
     let .Some(found) = ly_find_pane(ws, pane) else {
         return false
     }
@@ -591,37 +589,18 @@ priv fn ly_set_unread(mut ws: LyWorkspace, pane: PaneId, unread: bool) -> bool {
     true
 }
 
-priv fn ly_split(mut ws: LyWorkspace, dir: SplitDir) -> Option<PaneId> {
-    if ws.tabs.len() == 0u64 || ws.active >= ws.tabs.len() {
+pub fn ly_split(mut ws: LyWorkspace, dir: SplitDir) -> Option<PaneId> {
+    if ws.active >= ws.tabs.len() || ly_pane_count(ws.tabs[ws.active]) >= LY_MAX_PANES_PER_TAB {
         return .None
     }
-    let active: u64 = ws.active
-    if ly_pane_count(ws.tabs[active]) >= LY_MAX_PANES_PER_TAB {
-        return .None
-    }
-    let old_pane: PaneId = ws.tabs[active].focused
-    let .Some(loc) = ly_find_pane_in_tab(ws.tabs[active], old_pane) else {
-        return .None
-    }
+    let old_pane: PaneId = ws.tabs[ws.active].focused
     let new_pane: PaneId = ly_alloc_pane(mut ws)
     let split_id: SplitId = ly_alloc_split(mut ws)
-    let first_idx: u64 = ws.tabs[active].nodes.len()
-    ws.tabs[active].nodes.push(LyNode.Leaf { pane: old_pane })
-    let second_idx: u64 = ws.tabs[active].nodes.len()
-    ws.tabs[active].nodes.push(LyNode.Leaf { pane: new_pane })
-    ws.tabs[active].nodes[loc.node_idx] = LyNode.Split {
-        id: split_id,
-        dir,
-        ratio: LY_DEFAULT_RATIO,
-        first: first_idx,
-        second: second_idx,
-    }
-    ws.tabs[active].focused = new_pane
-    ws.tabs[active].zoomed = .None
+    let _ = ly_split_pane_with_ids(mut ws, old_pane, dir, LY_DEFAULT_RATIO, split_id, new_pane) ?? return .None
     .Some(new_pane)
 }
 
-priv fn ly_close_pane(mut ws: LyWorkspace, pane: PaneId) -> bool {
+pub fn ly_close_pane(mut ws: LyWorkspace, pane: PaneId) -> bool {
     let .Some(found) = ly_find_pane(ws, pane) else {
         return false
     }
@@ -665,7 +644,7 @@ priv fn ly_close_pane(mut ws: LyWorkspace, pane: PaneId) -> bool {
     true
 }
 
-priv fn ly_close_tab(mut ws: LyWorkspace, idx: u64) -> Vec<PaneId> {
+pub fn ly_close_tab(mut ws: LyWorkspace, idx: u64) -> Vec<PaneId> {
     let removed: Option<LyTab> = ly_remove_tab_and_select_mru(mut ws, idx)
     match removed {
         .Some(tab) => ly_tab_panes(tab),
@@ -673,24 +652,12 @@ priv fn ly_close_tab(mut ws: LyWorkspace, idx: u64) -> Vec<PaneId> {
     }
 }
 
-priv fn ly_toggle_zoom(mut ws: LyWorkspace) -> bool {
-    if ws.tabs.len() == 0u64 || ws.active >= ws.tabs.len() {
-        return false
-    }
+pub fn ly_toggle_zoom(mut ws: LyWorkspace) -> bool {
     let active: u64 = ws.active
-    if ly_pane_count(ws.tabs[active]) <= 1u64 {
-        return false
-    }
-    if ws.tabs[active].zoomed is .Some(_) {
-        ws.tabs[active].zoomed = .None
-    } else {
-        let foc: PaneId = ws.tabs[active].focused
-        ws.tabs[active].zoomed = .Some(foc)
-    }
-    true
+    ly_toggle_zoom_tab(mut ws, active)
 }
 
-priv fn ly_focus_pane(mut ws: LyWorkspace, pane: PaneId) -> bool {
+pub fn ly_focus_pane(mut ws: LyWorkspace, pane: PaneId) -> bool {
     let .Some(found) = ly_find_pane(ws, pane) else {
         return false
     }
@@ -706,61 +673,29 @@ priv fn ly_focus_pane(mut ws: LyWorkspace, pane: PaneId) -> bool {
     true
 }
 
-priv fn ly_resize_split(mut ws: LyWorkspace, split: SplitId, ratio: f32) -> bool {
+pub fn ly_resize_split(mut ws: LyWorkspace, split: SplitId, ratio: f32) -> bool {
+    ws.active < ws.tabs.len() && ly_set_ratio(mut ws.tabs[ws.active], split, ratio)
+}
+
+priv fn ly_set_ratio(mut tab: LyTab, split: SplitId, ratio: f32) -> bool {
     if !std.f32.is_finite(ratio) {
         return false
     }
-    if ws.tabs.len() == 0u64 || ws.active >= ws.tabs.len() {
-        return false
-    }
-    let active: u64 = ws.active
-    let n: u64 = ws.tabs[active].nodes.len()
-    let i: u64 = 0u64
-    while i < n {
-        if ws.tabs[active].nodes[i] is LyNode.Split { id, dir, first, second, .. } {
-            if id == split {
-                ws.tabs[active].nodes[i] = LyNode.Split {
-                    id,
-                    dir,
-                    ratio: ly_clamp_ratio(ratio),
-                    first,
-                    second,
-                }
-                return true
-            }
+    for i in 0u64..tab.nodes.len() {
+        if tab.nodes[i] is LyNode.Split { id, dir, first, second, .. } && id == split {
+            tab.nodes[i] = LyNode.Split { id, dir, ratio: ly_clamp_ratio(ratio), first, second }
+            return true
         }
-        i += 1u64
     }
     false
 }
 
-priv fn ly_equalize(mut ws: LyWorkspace) -> bool {
-    if ws.tabs.len() == 0u64 || ws.active >= ws.tabs.len() {
-        return false
-    }
+pub fn ly_equalize(mut ws: LyWorkspace) -> bool {
     let active: u64 = ws.active
-    let n: u64 = ws.tabs[active].nodes.len()
-    let i: u64 = 0u64
-    while i < n {
-        let node: LyNode = ws.tabs[active].nodes[i]
-        match node {
-            LyNode.Leaf { .. } => {}
-            LyNode.Split { id, dir, first, second, .. } => {
-                ws.tabs[active].nodes[i] = LyNode.Split {
-                    id,
-                    dir,
-                    ratio: LY_DEFAULT_RATIO,
-                    first,
-                    second,
-                }
-            }
-        }
-        i += 1u64
-    }
-    true
+    ly_equalize_tab(mut ws, active)
 }
 
-priv fn ly_compute_rects(ws: LyWorkspace, bounds: LyRect, divider_px: f32) -> LyLayoutResult {
+pub fn ly_compute_rects(ws: LyWorkspace, bounds: LyRect, divider_px: f32) -> LyLayoutResult {
     let panes: Vec<LyPaneRect> = Vec.new<LyPaneRect>()
     let dividers: Vec<LyDivider> = Vec.new<LyDivider>()
     if ws.tabs.len() == 0u64 || ws.active >= ws.tabs.len() {
@@ -842,7 +777,7 @@ priv fn ly_compute_rects(ws: LyWorkspace, bounds: LyRect, divider_px: f32) -> Ly
     LyLayoutResult { panes, dividers }
 }
 
-priv fn ly_focus_dir(mut ws: LyWorkspace, dir: NavDir, bounds: LyRect) -> bool {
+pub fn ly_focus_dir(mut ws: LyWorkspace, dir: NavDir, bounds: LyRect) -> bool {
     if ws.tabs.len() == 0u64 || ws.active >= ws.tabs.len() {
         return false
     }
@@ -898,4 +833,130 @@ priv fn ly_focus_dir(mut ws: LyWorkspace, dir: NavDir, bounds: LyRect) -> bool {
         return false
     }
     ly_focus_pane(mut ws, best_pane)
+}
+
+/// Creates a single-tab workspace with caller-assigned stable `tab_id` and `pane`.
+priv fn ly_workspace_with_ids(tab_id: TabId, pane: PaneId) -> LyWorkspace {
+    let tabs: Vec<LyTab> = Vec.with_capacity<LyTab>(1u64)
+    tabs.push(ly_make_single_pane_tab(tab_id, pane, 1u64))
+    LyWorkspace {
+        tabs,
+        active: 0u64,
+        next_pane: pane.raw + 1u64,
+        next_tab: tab_id.raw + 1u64,
+        next_split: 1u64,
+        next_seq: 2u64,
+    }
+}
+
+/// Finds the index of the tab with stable `tab_id`, if present.
+priv fn ly_find_tab_by_id(ws: LyWorkspace, tab_id: TabId) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < ws.tabs.len() {
+        if ws.tabs[i].id == tab_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Appends a new single-pane tab with caller-assigned `tab_id`, `pane`, and optional `title`,
+/// making it the active tab. Returns `false` when `LY_MAX_TABS` is reached.
+priv fn ly_new_tab_with_ids(mut ws: LyWorkspace, tab_id: TabId, pane: PaneId, title: Option<str>) -> bool {
+    if ws.tabs.len() >= LY_MAX_TABS {
+        return false
+    }
+    let seq: u64 = ly_alloc_seq(mut ws)
+    let tab: LyTab = ly_make_single_pane_tab(tab_id, pane, seq)
+    tab.title = match title {
+        .Some(text) => .Some(text.clone()),
+        .None => .None,
+    }
+    ws.tabs.push(move tab)
+    ws.active = ws.tabs.len() - 1u64
+    true
+}
+
+/// Splits `target_pane` in whichever tab holds it, assigning caller-provided `split_id` and
+/// `new_pane` with clamped `ratio`. Returns the owning `TabId` on success.
+priv fn ly_split_pane_with_ids(
+    mut ws: LyWorkspace,
+    target_pane: PaneId,
+    dir: SplitDir,
+    ratio: f32,
+    split_id: SplitId,
+    new_pane: PaneId,
+) -> Option<TabId> {
+    if !std.f32.is_finite(ratio) {
+        return .None
+    }
+    let .Some(found) = ly_find_pane(ws, target_pane) else {
+        return .None
+    }
+    let ti: u64 = found.tab_idx
+    if ly_pane_count(ws.tabs[ti]) >= LY_MAX_PANES_PER_TAB {
+        return .None
+    }
+    let first_idx: u64 = ws.tabs[ti].nodes.len()
+    ws.tabs[ti].nodes.push(LyNode.Leaf { pane: target_pane })
+    let second_idx: u64 = ws.tabs[ti].nodes.len()
+    ws.tabs[ti].nodes.push(LyNode.Leaf { pane: new_pane })
+    ws.tabs[ti].nodes[found.loc.node_idx] = LyNode.Split {
+        id: split_id,
+        dir,
+        ratio: ly_clamp_ratio(ratio),
+        first: first_idx,
+        second: second_idx,
+    }
+    ws.tabs[ti].focused = new_pane
+    ws.tabs[ti].zoomed = .None
+    .Some(ws.tabs[ti].id)
+}
+
+/// Updates the ratio of `split` in whichever tab of `ws` contains it.
+priv fn ly_resize_split_any_tab(mut ws: LyWorkspace, split: SplitId, ratio: f32) -> bool {
+    for ti in 0u64..ws.tabs.len() {
+        if ly_set_ratio(mut ws.tabs[ti], split, ratio) { return true }
+    }
+    false
+}
+
+/// Resets every split in tab `tab_idx` to `LY_DEFAULT_RATIO`.
+priv fn ly_equalize_tab(mut ws: LyWorkspace, tab_idx: u64) -> bool {
+    if tab_idx >= ws.tabs.len() {
+        return false
+    }
+    let n: u64 = ws.tabs[tab_idx].nodes.len()
+    let i: u64 = 0u64
+    while i < n {
+        if ws.tabs[tab_idx].nodes[i] is LyNode.Split { id, dir, first, second, .. } {
+            ws.tabs[tab_idx].nodes[i] = LyNode.Split {
+                id,
+                dir,
+                ratio: LY_DEFAULT_RATIO,
+                first,
+                second,
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Toggles zoom on the focused pane of tab `tab_idx` (requires at least 2 panes in the tab).
+priv fn ly_toggle_zoom_tab(mut ws: LyWorkspace, tab_idx: u64) -> bool {
+    if tab_idx >= ws.tabs.len() {
+        return false
+    }
+    if ly_pane_count(ws.tabs[tab_idx]) <= 1u64 {
+        return false
+    }
+    if ws.tabs[tab_idx].zoomed is .Some(_) {
+        ws.tabs[tab_idx].zoomed = .None
+    } else {
+        let foc: PaneId = ws.tabs[tab_idx].focused
+        ws.tabs[tab_idx].zoomed = .Some(foc)
+    }
+    true
 }

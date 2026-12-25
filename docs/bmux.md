@@ -58,7 +58,7 @@ Framing is unchanged from `src/session_proto.blood`: 4-byte LE `payload_len`, 1-
 | `Password` | `pane_id`, `hidden` |
 | `Exited` | `pane_id`, `exit_code` |
 | `SessionDetached` | `session_id`, `reason` (`TakenOver` or `Closed`) |
-| `PaneText` | `request_id`, `pane_id`, `more`, `alt_screen`, `state`, `data`. Chunked response to `ReadPane` |
+| `PaneText` | `request_id`, `pane_id`, `more`, `alt_screen`, `state`, `cmd_exit_code?`, `data`. Chunked response to `ReadPane`. `cmd_exit_code` is set for `--wait-command` |
 | `SwitchRequested` | `from_session_id`, `target_session_id`. Delivered to the client attached to `from_pane_id` |
 
 **Conflict avoidance**: The host runs a single-threaded event loop (`sh_run_host_stoppable` in `src/session_host.blood`), so edits execute sequentially. Interactive clients send `expected_rev = session.revision` on `NewTab`, `SplitPane`, and `LayoutOp`; if a CLI command mutated the session first, the host returns `Failed { Conflict }` and the client already has the pushed `SessionState`. CLI commands pass `expected_rev = 0` (apply by stable `pane_id`/`tab_id`).
@@ -76,7 +76,7 @@ Create a workspace member `pkg/session` (`namespace session`) depending **only**
 | `pty_shell.blood` | `ui.terminal.LocalSession` (`blood/pkg/ui/terminal/transport.blood`) | Linear `PtyShell` wrapping `pty.Pty` + 4 MiB `TxQueue` + 64 KiB POSIX read scratch + `O_NONBLOCK`. Same API (`poll_read`, `enqueue_write`, `flush_tx`, `resize`, `try_wait`, `line_mode`), zero `ui` imports |
 | `console_win.c` | `pkg/desktop/win/console_win.c` | Runs shells on Microsoft's newer console when `conpty.dll` and `OpenConsole.exe` sit beside the exe. Both programs need it, because either can be the host. The installer puts `bmux.exe` in the same folder as `bloodterm.exe`, so they share the two files |
 | `shell_env.blood` | Helpers in `src/args.blood`, `src/transport.blood`, `src/config_io.blood` | `resolve_local_shell`, `local_shell_command`, `shell_basename`, own `ShellKind` enum (replaces `ui.terminal.ShellKind`), `local_hostname`, `decode_osc7_cwd`, `powershell_integration_script`, `stage_shell_env` |
-| `layout.blood` | `src/layout.blood` | Pure binary split tree, tabs, rects, directional focus (`LyWorkspace`, `SplitDir`, `ly_compute_rects`) |
+| `layout.blood` | Moved from `src/` | Pure binary split tree, tabs, rects, directional focus (`LyWorkspace`, `SplitDir`, `ly_compute_rects`) |
 | `proto.blood` | `src/session_proto.blood` | v2 wire types, framing, incremental `SpDecoder` |
 | `store.blood` | `src/session_store.blood` | Host-owned Session -> Tab -> Split -> Pane store, `vt.Terminal`, snapshot builder, `vt.format_terminal_plain` reader |
 | `host.blood` | `src/session_host.blood` | Pipe server, ConPTY polling, ordered delivery, `ReadPane` wait queue, `run_host_cli` |
@@ -112,7 +112,7 @@ Every shell spawned by the host receives `BMUX_PANE=<pane_id>`, `BMUX_SESSION=<s
 - Interactive shell: `bmux send -t $id --enter "blood test"` then `bmux read -t $id --wait-command --timeout 60000`.
 - Any other program: `bmux read -t $id --wait-idle 500 --timeout 60000 -n 100`. Silence is only a guess that work is done, so prefer the two above.
 
-`--wait-command` returns the output and exit code of the last command. It uses the marks that the shell integration already prints (`133;C` and `133;D;<code>`, `src/transport.blood`), which `vt` reports as `PromptMark` events. `cmd_seq` counts them, and `send --enter` remembers the count, so a command that finishes before `read` arrives is not missed. A shell without marks, such as cmd, answers with an error that suggests `--wait-idle`.
+`--wait-command` returns the output and exit code of the last command. It uses the marks that the shell integration already prints (`133;C` and `133;D;<code>`, `src/transport.blood`), which `vt` reports as `PromptMark` events. `cmd_seq` counts them, and `send --enter` remembers the count, so a command that finishes before `read` arrives is not missed. A shell without marks, such as cmd, answers with an error that suggests `--wait-idle`. A shell that is still starting has printed no marks either, so the host waits for the first mark and gives that error only once the shell has been quiet for a while.
 
 **Results outlive the pane**: Bloodterm acknowledges an exit at once and closes the split (`exit_behavior`), so a fast command would be gone before `read --wait-exit` arrives. The host therefore answers waiting reads before it handles `AckExit`, and keeps the exit code and last 1,000 lines of panes started by a `Cli` client for 10 minutes, at most 32 of them.
 
@@ -124,7 +124,7 @@ Host resolves `--wait-exit` on `ss_mark_exited`, `--wait-command` on the next fi
 
 Move `src/projects.blood` into `pkg/session/projects.blood` and add `build_sessionizer_items(sessions: [SessionSummary], project_dirs: [str], home: str) -> Vec<SessionizerItem>`:
 
-1. Open sessions sorted by `last_active_ns` descending (each shows name, tab/pane count, folder).
+1. Open sessions sorted by `last_active_ns` descending (each shows name, tab/pane count, folder). Opening, leaving or editing a session counts as activity, output does not, so a busy log does not stay on top.
 2. Git repositories from `pj_find` across configured `projects` folders plus sibling repos of all open sessions' folders, omitting any path that already has an open session. Session names default to folder basename, disambiguating collisions as `parent/name`.
 
 - **`bmux` TUI**: `Ctrl+B s` (or `Ctrl+B f`, configurable in `%APPDATA%\bmux\config.toml`, reloading on save like `cio_poll_reload` in `src/config_io.blood`) opens a fuzzy picker over `ListSessions` + `build_sessionizer_items`. Picking an open session sends `AttachSession`; picking a project sends `CreateSession { name, folder, attach: true }`. If `bmux`'s `projects` setting is empty, read `projects` from `%APPDATA%\bloodterm\config.toml` so Ike sets it once.
@@ -179,9 +179,9 @@ Every step keeps `bloodterm` building and passing `blood check` and `blood test`
 
 | Step | Scope & File ownership | Parallel with | Verification check |
 | --- | --- | --- | --- |
-| 1 | Move, not copy: `pkg/session/` with `pty_shell`, `shell_env`, `console_win.c`, `projects`, and the protocol, store, host and client files as they are. Bloodterm uses the package; messages and behaviour stay the same | - | All tests; no `ui` in `pkg/session/package.blood`; shells from before the change reattach; typing latency check |
-| 2 | v2 messages in `proto.blood` | 3 | Round-trip and corrupt-frame tests |
-| 3 | Host-owned sessions, tabs and splits in `store.blood`, `layout.blood`; reading text; `build_sessionizer_items` | 2 | Tree edits, conflicts, plain read |
+| 1 (done) | Move, not copy: `pkg/session/` with `pty_shell`, `shell_env`, `console_win.c`, `projects`, and the protocol, store, host and client files as they are. Bloodterm uses the package; messages and behaviour stay the same | - | All tests; no `ui` in `pkg/session/package.blood`; shells from before the change reattach; typing latency check |
+| 2 (done) | v2 messages in `mux_proto.blood`, beside v1 until step 7 | 3 | Round-trip and corrupt-frame tests |
+| 3 (done) | Host-owned sessions, tabs and splits in `mux_store.blood`, `layout.blood`; reading text; `build_sessionizer_items` | 2 | Tree edits, conflicts, plain read |
 | 4 | v2 host and client beside v1 (`host_v2.blood`, `client_v2.blood`), on their own pipe | - | Real shells, no window; reconnect; send, read, results, waits |
 | 5 | `bmux` commands and its own tabs and splits in `apps/bmux/` | 6 | `blood test apps/bmux/`; a full day of use in WezTerm |
 | 6 | Bloodterm on v2 (`src/session_bridge.blood`, `src/main.blood`) behind a hidden setting, off by default | 5 | All tests with the setting on and off; typing latency check |

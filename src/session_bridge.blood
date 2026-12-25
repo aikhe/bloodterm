@@ -18,7 +18,7 @@ priv const SC_MAX_LAYOUT_BYTES: u64 = session.SP_MAX_HOST_FRAME_LEN - session.SP
 @derive(Eq, Show)
 priv enum ScLayoutNode {
     Leaf { session_id: u64, title: str, folder: str },
-    Split { dir: SplitDir, ratio: f32, first: u64, second: u64 },
+    Split { dir: session.SplitDir, ratio: f32, first: u64, second: u64 },
 }
 
 /// Serialized tab metadata and split tree.
@@ -141,7 +141,7 @@ priv fn sc_encode_node(
     }
     match nodes[idx] {
         .Leaf { session_id, title, folder } => {
-            if leaves >= LY_MAX_PANES_PER_TAB {
+            if leaves >= session.LY_MAX_PANES_PER_TAB {
                 return .Err(.LimitExceeded)
             }
             leaves += 1u64
@@ -155,7 +155,7 @@ priv fn sc_encode_node(
             .Ok(())
         },
         .Split { dir, ratio, first, second } => {
-            let clamped: f32 = ly_clamp_ratio(ratio)
+            let clamped: f32 = session.ly_clamp_ratio(ratio)
             out.push_byte(1u8)
             out.push_byte(match dir { .Horizontal => 0u8, .Vertical => 1u8 })
             out.push_u32_le(clamped.to_bits())
@@ -179,7 +179,7 @@ priv fn sc_encode_layout(layout: ScLayout) -> Result<Vec<u8>, ScLayoutError> {
     let wi: u64 = 0u64
     while wi < layout.windows.len() {
         let win: ScLayoutWindow = layout.windows[wi]
-        if win.tabs.len() > LY_MAX_TABS {
+        if win.tabs.len() > session.LY_MAX_TABS {
             return .Err(.LimitExceeded)
         }
         out.push_u32_le(win.active_tab.to_u32())
@@ -230,7 +230,7 @@ priv fn sc_decode_node(
     }
     let tag: u8 = sc_read_u8(mut r)?
     if tag == 0u8 {
-        if leaves >= LY_MAX_PANES_PER_TAB {
+        if leaves >= session.LY_MAX_PANES_PER_TAB {
             return .Err(.LimitExceeded)
         }
         leaves += 1u64
@@ -249,7 +249,7 @@ priv fn sc_decode_node(
         .Ok(idx)
     } else if tag == 1u8 {
         let dir_raw: u8 = sc_read_u8(mut r)?
-        let dir: SplitDir = if dir_raw == 0u8 {
+        let dir: session.SplitDir = if dir_raw == 0u8 {
             .Horizontal
         } else if dir_raw == 1u8 {
             .Vertical
@@ -261,7 +261,7 @@ priv fn sc_decode_node(
         if !std.f32.is_finite(ratio) {
             return .Err(.InvalidRatio)
         }
-        let clamped: f32 = ly_clamp_ratio(ratio)
+        let clamped: f32 = session.ly_clamp_ratio(ratio)
         let idx: u64 = nodes.len()
         nodes.push(.Split { dir, ratio: clamped, first: 0u64, second: 0u64 })
         let first: u64 = sc_decode_node(mut r, mut nodes, depth + 1u64, mut leaves, mut seen_ids)?
@@ -303,7 +303,7 @@ priv fn sc_decode_layout(bytes: [u8]) -> Result<ScLayout, ScLayoutError> {
     while wi < win_count {
         let active_tab: u64 = sc_read_u32(mut r)?.to_u64()
         let tab_count: u64 = sc_read_u32(mut r)?.to_u64()
-        if tab_count > LY_MAX_TABS {
+        if tab_count > session.LY_MAX_TABS {
             return .Err(.LimitExceeded)
         }
         let tabs: Vec<ScLayoutTab> = Vec.with_capacity<ScLayoutTab>(tab_count)
@@ -401,7 +401,7 @@ priv fn sc_prune_node_for_mode(
             match (f_opt, s_opt) {
                 (.Some(fi), .Some(si)) => {
                     let out_idx: u64 = dst.len()
-                    dst.push(.Split { dir, ratio: ly_clamp_ratio(ratio), first: fi, second: si })
+                    dst.push(.Split { dir, ratio: session.ly_clamp_ratio(ratio), first: fi, second: si })
                     .Some(out_idx)
                 },
                 (.Some(fi), .None) => .Some(fi),
@@ -547,7 +547,7 @@ priv fn sc_plan_restore(layout_bytes: [u8], sessions: [session.SpSessionInfo]) -
             active_window = 0u64
         } else {
             for tab in move extras {
-                if restore_windows[0u64].tabs.len() < LY_MAX_TABS {
+                if restore_windows[0u64].tabs.len() < session.LY_MAX_TABS {
                     restore_windows[0u64].tabs.push(move tab)
                 }
             }
@@ -699,13 +699,13 @@ priv fn sc_filter_snapshot_actions(mut actions: Vec<ui.terminal.PaneAction>) {
 }
 
 /// Computes pane rectangles for any tab `tab` (including background tabs) inside `bounds`.
-priv fn sc_tab_pane_rects(tab: LyTab, bounds: LyRect, divider_px: f32) -> Vec<LyPaneRect> {
-    let panes: Vec<LyPaneRect> = Vec.new<LyPaneRect>()
-    let safe_bounds: LyRect = ly_sanitize_rect(bounds)
+priv fn sc_tab_pane_rects(tab: session.LyTab, bounds: session.LyRect, divider_px: f32) -> Vec<session.LyPaneRect> {
+    let panes: Vec<session.LyPaneRect> = Vec.new<session.LyPaneRect>()
+    let safe_bounds: session.LyRect = session.ly_sanitize_rect(bounds)
     let div_px: f32 = if std.f32.is_finite(divider_px) && divider_px > 0.0f32 { divider_px } else { 0.0f32 }
     if tab.zoomed is .Some(z_pane) {
-        if ly_find_pane_in_tab(tab, z_pane) is .Some(_) {
-            panes.push(LyPaneRect { pane: z_pane, rect: safe_bounds })
+        if session.ly_find_pane_in_tab(tab, z_pane) is .Some(_) {
+            panes.push(session.LyPaneRect { pane: z_pane, rect: safe_bounds })
             return panes
         }
     }
@@ -714,31 +714,31 @@ priv fn sc_tab_pane_rects(tab: LyTab, bounds: LyRect, divider_px: f32) -> Vec<Ly
         return panes
     }
     let visited: Vec<bool> = Vec.filled<bool>(n, false)
-    let stack: Vec<LyLayoutFrame> = Vec.with_capacity<LyLayoutFrame>(n)
-    stack.push(LyLayoutFrame { node_idx: tab.root, rect: safe_bounds })
+    let stack: Vec<session.LyLayoutFrame> = Vec.with_capacity<session.LyLayoutFrame>(n)
+    stack.push(session.LyLayoutFrame { node_idx: tab.root, rect: safe_bounds })
     while stack.try_pop() is .Some(frame) {
         if frame.node_idx >= n || visited[frame.node_idx] {
             continue
         }
         visited[frame.node_idx] = true
-        let r: LyRect = frame.rect
+        let r: session.LyRect = frame.rect
         match tab.nodes[frame.node_idx] {
-            .Leaf { pane } => panes.push(LyPaneRect { pane, rect: r }),
+            .Leaf { pane } => panes.push(session.LyPaneRect { pane, rect: r }),
             .Split { dir, ratio, first, second, .. } => {
                 match dir {
                     .Horizontal => {
-                        let sp: LySpanSplit = ly_split_span(r.w, ratio, div_px)
-                        let r1: LyRect = LyRect { x: r.x, y: r.y, w: sp.first_len, h: r.h }
-                        let r2: LyRect = LyRect { x: r.x + sp.first_len + sp.div_len, y: r.y, w: sp.second_len, h: r.h }
-                        stack.push(LyLayoutFrame { node_idx: second, rect: r2 })
-                        stack.push(LyLayoutFrame { node_idx: first, rect: r1 })
+                        let sp: session.LySpanSplit = session.ly_split_span(r.w, ratio, div_px)
+                        let r1: session.LyRect = session.LyRect { x: r.x, y: r.y, w: sp.first_len, h: r.h }
+                        let r2: session.LyRect = session.LyRect { x: r.x + sp.first_len + sp.div_len, y: r.y, w: sp.second_len, h: r.h }
+                        stack.push(session.LyLayoutFrame { node_idx: second, rect: r2 })
+                        stack.push(session.LyLayoutFrame { node_idx: first, rect: r1 })
                     },
                     .Vertical => {
-                        let sp: LySpanSplit = ly_split_span(r.h, ratio, div_px)
-                        let r1: LyRect = LyRect { x: r.x, y: r.y, w: r.w, h: sp.first_len }
-                        let r2: LyRect = LyRect { x: r.x, y: r.y + sp.first_len + sp.div_len, w: r.w, h: sp.second_len }
-                        stack.push(LyLayoutFrame { node_idx: second, rect: r2 })
-                        stack.push(LyLayoutFrame { node_idx: first, rect: r1 })
+                        let sp: session.LySpanSplit = session.ly_split_span(r.h, ratio, div_px)
+                        let r1: session.LyRect = session.LyRect { x: r.x, y: r.y, w: r.w, h: sp.first_len }
+                        let r2: session.LyRect = session.LyRect { x: r.x, y: r.y + sp.first_len + sp.div_len, w: r.w, h: sp.second_len }
+                        stack.push(session.LyLayoutFrame { node_idx: second, rect: r2 })
+                        stack.push(session.LyLayoutFrame { node_idx: first, rect: r1 })
                     },
                 }
             },

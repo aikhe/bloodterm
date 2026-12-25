@@ -1,9 +1,32 @@
-/// Finds the Git repositories offered in the search box.
+/// Finds the Git repositories offered in the search box and builds sessionizer picker entries.
 namespace session
 
 pub struct BtProject {
     pub path: str,
     pub branch: str,
+}
+
+/// Distinguishes open sessions from unopen Git repositories in `SessionizerItem`.
+@derive(Copy, Eq, Hash, Show)
+pub enum SessionizerKind {
+    Session,
+    Project,
+}
+
+/// One entry shown by the bmux or Bloodterm sessionizer picker.
+@derive(Eq, Show)
+pub struct SessionizerItem {
+    pub kind: SessionizerKind,
+    pub session_id: u64,
+    pub name: str,
+    pub folder: str,
+    pub branch: str,
+    pub tab_count: u32,
+    pub pane_count: u32,
+    pub attached: bool,
+    pub attached_kind: Option<MxClientKind>,
+    pub in_window: bool,
+    pub last_active_ns: u64,
 }
 
 /// Returns the branch checked out in `dir`, `""` when it is on no branch, or `.None` when `dir` is not
@@ -28,7 +51,10 @@ priv fn pj_join(base: str, child: str) -> str {
 }
 
 priv fn pj_read(path: str) -> Option<str> needs { std.sys.Fs } {
-    try { Option<str>.Some(std.sys.Fs.read_text(path)?.trim().clone()) } catch { _ => .None }
+    try { Option<str>.Some(std.sys.Fs.read_text(path)?.trim().clone()) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
 }
 
 /// Returns the folder of the repository that holds `cwd`. Network paths are skipped, because looking
@@ -54,19 +80,49 @@ pub fn pj_folder(setting: str, home: str) -> str {
     std.path.normalize_in(std.path.host_flavor(), folder)
 }
 
-/// Lists the repositories in the `projects` folder and those beside the repositories in `cwds`.
-pub fn pj_find(cwds: [str], projects: str, home: str) -> Vec<BtProject> needs { std.sys.Fs } {
-    let folders = Vec.new<str>()
-    if !projects.trim().is_empty() { folders.push(pj_folder(projects, home)) }
-    for cwd in cwds {
-        if pj_root(cwd) is .Some(root) && std.path.parent_view_in(std.path.host_flavor(), root) is .Some(up) {
-            let folder: str = up.to_owned()
-            if !folders.contains(folder) { folders.push(folder) }
-        }
+priv fn pj_norm_path(path: str) -> str {
+    let trimmed: str = path.trim()
+    if trimmed.is_empty() {
+        return ""
     }
-    let found = Vec.new<BtProject>()
+    let norm: str = std.path.normalize_in(std.path.host_flavor(), trimmed)
+    let end: u64 = norm.len()
+    while end > 1u64 && is_sep(norm.byte(end - 1u64)) {
+        // Keep drive root like `C:\`.
+        if end == 3u64 && norm.byte(1u64) == ':' {
+            break
+        }
+        end -= 1u64
+    }
+    norm[0u64..end].clone()
+}
+
+priv fn pj_same_path(a: str, b: str) -> bool {
+    let na: str = pj_norm_path(a)
+    let nb: str = pj_norm_path(b)
+    if std.os.target() is .Windows {
+        std.text.eq_ignore_ascii_case(na, nb)
+    } else {
+        na == nb
+    }
+}
+
+priv fn pj_path_list_contains(paths: [str], candidate: str) -> bool {
+    let i: u64 = 0u64
+    while i < paths.len() {
+        if pj_same_path(paths[i], candidate) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Lists the repositories directly inside `folders`, which must not repeat a folder.
+priv fn pj_scan_dirs(folders: [str]) -> Vec<BtProject> needs { std.sys.Fs } {
+    let found: Vec<BtProject> = Vec.new<BtProject>()
     for folder in folders {
-        let entries = try { std.sys.Fs.list(folder)? } catch { _ => Vec.new<std.sys.DirEntry>() }
+        let entries = try { std.sys.Fs.list(folder)? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
         for entry in entries {
             if !(entry.kind is std.sys.FileKind.Dir) { continue }
             let path = pj_join(folder, entry.name)
@@ -75,4 +131,137 @@ pub fn pj_find(cwds: [str], projects: str, home: str) -> Vec<BtProject> needs { 
     }
     found.sort_by(|a: BtProject, b: BtProject| -> Ordering { a.path.cmp(b.path) })
     found
+}
+
+/// Lists the repositories in the `projects` folder and those beside the repositories in `cwds`.
+pub fn pj_find(cwds: [str], projects: str, home: str) -> Vec<BtProject> needs { std.sys.Fs } {
+    let folders = Vec.new<str>()
+    if !projects.trim().is_empty() { folders.push(pj_folder(projects, home)) }
+    for cwd in cwds {
+        if pj_root(cwd) is .Some(root) && std.path.parent_view_in(std.path.host_flavor(), root) is .Some(up) {
+            let folder: str = up.to_owned()
+            if !pj_path_list_contains(folders.view_of(), folder) { folders.push(folder) }
+        }
+    }
+    pj_scan_dirs(folders.view_of())
+}
+
+/// Builds the ordered sessionizer list: open sessions sorted by `last_active_ns` descending,
+/// followed by unopen Git repositories across `project_dirs` and sibling folders of open sessions,
+/// with colliding project basenames disambiguated as `parent/name`.
+pub fn build_sessionizer_items(
+    sessions: [MxSessionSummary],
+    project_dirs: [str],
+    home: str,
+) -> Vec<SessionizerItem> needs { std.sys.Fs } {
+    let out: Vec<SessionizerItem> = Vec.with_capacity<SessionizerItem>(sessions.len())
+    let open_paths: Vec<str> = Vec.new<str>()
+    let used_names: Vec<str> = Vec.new<str>()
+    let search_dirs: Vec<str> = Vec.new<str>()
+
+    let di: u64 = 0u64
+    while di < project_dirs.len() {
+        let trimmed: str = project_dirs[di].trim()
+        if !trimmed.is_empty() {
+            let expanded: str = pj_folder(trimmed, home)
+            if !pj_path_list_contains(search_dirs.view_of(), expanded) {
+                search_dirs.push(expanded)
+            }
+        }
+        di += 1u64
+    }
+
+    let i: u64 = 0u64
+    while i < sessions.len() {
+        let s: MxSessionSummary = sessions[i]
+        used_names.push(s.name.clone())
+        if !s.folder.trim().is_empty() {
+            if !pj_path_list_contains(open_paths.view_of(), s.folder) {
+                open_paths.push(s.folder.clone())
+            }
+            if pj_root(s.folder) is .Some(root) {
+                if !pj_path_list_contains(open_paths.view_of(), root) {
+                    open_paths.push(root.clone())
+                }
+                if std.path.parent_view_in(std.path.host_flavor(), root) is .Some(up) {
+                    let parent_dir: str = up.to_owned()
+                    if !pj_path_list_contains(search_dirs.view_of(), parent_dir) {
+                        search_dirs.push(parent_dir)
+                    }
+                }
+            }
+        }
+        out.push(SessionizerItem {
+            kind: .Session,
+            session_id: s.session_id,
+            name: s.name.clone(),
+            folder: s.folder.clone(),
+            branch: "",
+            tab_count: s.tab_count,
+            pane_count: s.pane_count,
+            attached: s.attached,
+            attached_kind: s.attached_kind,
+            in_window: s.in_window,
+            last_active_ns: s.last_active_ns,
+        })
+        i += 1u64
+    }
+
+    out.sort_by(|a: SessionizerItem, b: SessionizerItem| -> Ordering {
+        if a.last_active_ns != b.last_active_ns { b.last_active_ns.cmp(a.last_active_ns) } else { a.name.cmp(b.name) }
+    })
+
+    let discovered: Vec<BtProject> = pj_scan_dirs(search_dirs.view_of())
+    let candidates: Vec<BtProject> = Vec.new<BtProject>()
+    let pi: u64 = 0u64
+    while pi < discovered.len() {
+        if !pj_path_list_contains(open_paths.view_of(), discovered[pi].path) {
+            candidates.push(BtProject {
+                path: discovered[pi].path.clone(),
+                branch: discovered[pi].branch.clone(),
+            })
+        }
+        pi += 1u64
+    }
+
+    let ci: u64 = 0u64
+    while ci < candidates.len() {
+        let proj: BtProject = candidates[ci]
+        let (parent, base): (str, str) = mx_path_parent_name(proj.path)
+        let dup_base: bool = false
+        let cj: u64 = 0u64
+        while cj < candidates.len() {
+            if cj != ci {
+                let (_, other_base): (str, str) = mx_path_parent_name(candidates[cj].path)
+                if other_base == base {
+                    dup_base = true
+                    break
+                }
+            }
+            cj += 1u64
+        }
+        let chosen: str = if base.is_empty() {
+            mx_free_name(used_names, "default")
+        } else if (dup_base || used_names.contains(base)) && !parent.is_empty() {
+            mx_free_name(used_names, "${parent}/${base}")
+        } else {
+            mx_free_name(used_names, base)
+        }
+        used_names.push(chosen.clone())
+        out.push(SessionizerItem {
+            kind: .Project,
+            session_id: 0u64,
+            name: chosen,
+            folder: proj.path.clone(),
+            branch: proj.branch.clone(),
+            tab_count: 0u32,
+            pane_count: 0u32,
+            attached: false,
+            attached_kind: .None,
+            in_window: false,
+            last_active_ns: 0u64,
+        })
+        ci += 1u64
+    }
+    out
 }

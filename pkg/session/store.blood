@@ -252,8 +252,14 @@ priv fn ss_format_selection_color_reply(cmd: u64, c: vt.Rgb, term: vt.OscTermina
 }
 
 /// Feeds raw shell output bytes into `session_id`'s `vt.Terminal`, updates title/folder metadata,
-/// and returns query replies ONLY when nobody is attached to the session.
-priv fn ss_feed_output(mut store: SsStore, session_id: u64, data: [u8]) -> Result<SsFeedResult, SsError> {
+/// appends any OSC 133 `PromptEvent`s into `prompt_events`, and returns query replies ONLY when
+/// nobody is attached to the session.
+priv fn ss_feed_output_marks(
+    mut store: SsStore,
+    session_id: u64,
+    data: [u8],
+    mut prompt_events: Vec<vt.PromptEvent>,
+) -> Result<SsFeedResult, SsError> {
     let .Some(idx) = ss_find_index(store, session_id) else {
         return .Err(.NotFound)
     }
@@ -306,7 +312,10 @@ priv fn ss_feed_output(mut store: SsStore, session_id: u64, data: [u8]) -> Resul
                     _ => {},
                 }
             },
-            .Bell | .IconTitle(_) | .PromptMark(_) | .PaletteChanged { .. } | .TmuxControl(_) => {},
+            .PromptMark(pe) => {
+                prompt_events.push(pe)
+            },
+            .Bell | .IconTitle(_) | .PaletteChanged { .. } | .TmuxControl(_) => {},
         }
     }
     .Ok(SsFeedResult {
@@ -315,6 +324,13 @@ priv fn ss_feed_output(mut store: SsStore, session_id: u64, data: [u8]) -> Resul
         title_changed,
         folder_changed,
     })
+}
+
+/// Feeds raw shell output bytes into `session_id`'s `vt.Terminal`, updates title/folder metadata,
+/// and returns query replies ONLY when nobody is attached to the session.
+priv fn ss_feed_output(mut store: SsStore, session_id: u64, data: [u8]) -> Result<SsFeedResult, SsError> {
+    let ignored: Vec<vt.PromptEvent> = Vec.new<vt.PromptEvent>()
+    ss_feed_output_marks(mut store, session_id, data, mut ignored)
 }
 
 priv fn ss_push_osc_safe(mut out: std.bytes.Bytes, s: str) {

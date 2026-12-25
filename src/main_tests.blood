@@ -769,8 +769,8 @@ test "dm_pane_has_visible_output ignores control sequences and counts text or Ki
 }
 
 test "bt_echo_wait state transitions cap flood hold and preserve unexpired waits" {
-    let p1: PaneId = PaneId { raw: 1u64 }
-    let p2: PaneId = PaneId { raw: 2u64 }
+    let p1: session.PaneId = session.PaneId { raw: 1u64 }
+    let p2: session.PaneId = session.PaneId { raw: 2u64 }
     let t0: u64 = 100_000_000u64
 
     let ew0: BtEchoWait = BtEchoWait {}
@@ -819,7 +819,7 @@ test "bt_echo_wait state transitions cap flood hold and preserve unexpired waits
 }
 
 test "bt_should_present_now and bt_pane_present_deadline_ns enforce flood hold, echo bypass, and chrome immediacy" {
-    let p1: PaneId = PaneId { raw: 1u64 }
+    let p1: session.PaneId = session.PaneId { raw: 1u64 }
     let t_pres: u64 = 100_000_000u64
     let empty: BtEchoWait = BtEchoWait {}
 
@@ -1140,7 +1140,7 @@ test "bt_apply_pane_options sets, changes, and clears colors.selection_text" {
 
 test "bt_apply_pane_config restores cursor visibility when cursor_blink turns off while blinked off" {
     let pane: BtPaneEntry = BtPaneEntry {
-        id: PaneId { raw: 1u64 },
+        id: session.PaneId { raw: 1u64 },
         mux_id: 1u64,
         state: ui.terminal.PaneState.new(4u64, 40u64, .Dark),
         title: "shell",

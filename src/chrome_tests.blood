@@ -2,7 +2,7 @@
 namespace bloodterm
 
 priv fn cht_model() -> BtWinModel {
-    let (ws, _) = ly_workspace_new()
+    let (ws, _) = session.ly_workspace_new()
     BtWinModel {
         win_id: 1, is_quick: false, is_focused: true,
         win_w: 860.0, win_h: 556.0, top_inset: 0.0,
@@ -14,9 +14,9 @@ priv fn cht_model() -> BtWinModel {
     }
 }
 
-priv fn cht_pane(id: PaneId) -> BtPaneEntry {
+priv fn cht_pane(id: session.PaneId) -> BtPaneEntry {
     BtPaneEntry {
-        id, mux_id: ly_pane_raw(id), state: ui.terminal.PaneState.new(2, 2, .Dark),
+        id, mux_id: session.ly_pane_raw(id), state: ui.terminal.PaneState.new(2, 2, .Dark),
         title: "", cwd: "", running: true, exited_banner: false, exit_status: "", is_remote: false,
         notif_buf: Vec.new<DmNotifPending>(), a11y_tracker: DmA11yTracker {},
     }
@@ -64,11 +64,11 @@ test "chrome tab labels sanitize each source and fall back through pane title, f
     m.panes.push(cht_pane(pane))
     m.panes[0].title = "build\u{2029}\u{2066}log\u{2069}"
     m.panes[0].cwd = "/work/d\u{202E}ir\u{0085}name/"
-    assert ly_rename_tab(mut m.ws, 0, .Some("  name\u{001B}wi\u{202D}th\u{007F}controls  "))
+    assert session.ly_rename_tab(mut m.ws, 0, .Some("  name\u{001B}wi\u{202D}th\u{007F}controls  "))
     assert bt_tab_label(m, m.ws.tabs[0], 0) == "name with controls"
-    assert ly_rename_tab(mut m.ws, 0, .Some("Blood Terminal"))
+    assert session.ly_rename_tab(mut m.ws, 0, .Some("Blood Terminal"))
     assert bt_tab_label(m, m.ws.tabs[0], 0) == "Blood Terminal"
-    assert ly_rename_tab(mut m.ws, 0, .Some("\r\u{2028}\u{2068}"))
+    assert session.ly_rename_tab(mut m.ws, 0, .Some("\r\u{2028}\u{2068}"))
     assert bt_tab_label(m, m.ws.tabs[0], 0) == "build log"
     m.panes[0].title = "Bloodterm"
     assert bt_tab_label(m, m.ws.tabs[0], 0) == "dir name"
@@ -76,7 +76,7 @@ test "chrome tab labels sanitize each source and fall back through pane title, f
     assert bt_tab_label(m, m.ws.tabs[0], 0) == "~"
     m.panes[0].cwd = "/work/\u{202E}\u{001B}"
     assert bt_tab_label(m, m.ws.tabs[0], 0) == dm_DEFAULT_TITLE
-    assert ly_new_tab(mut m.ws) is .Some(_)
+    assert session.ly_new_tab(mut m.ws) is .Some(_)
     assert bt_tab_label(m, m.ws.tabs[0], 0) == "Tab 1"
     assert bt_tab_label(m, m.ws.tabs[1], 1) == "Tab 2"
 }
@@ -99,7 +99,7 @@ test "chrome tab labels show the folder instead of the path a Windows shell puts
 test "chrome title bar keeps free space for moving the window however many tabs are open" {
     let m = cht_model()
     m.frame = 1u64
-    for _ in 0..30 { let _ = ly_new_tab(mut m.ws) }
+    for _ in 0..30 { let _ = session.ly_new_tab(mut m.ws) }
     let scene = ui.Scene.open<BtMsg>(1024u64, m.win_w, m.win_h)
     defer scene.close()
     let shell = ui.Window.headless(.Dark)
@@ -134,7 +134,7 @@ test "chrome tab and accessibility names are bounded even when the source is a l
     m.panes[0].cwd = "other"
     assert bt_tab_label(m, m.ws.tabs[0], 0) == expected
     m.panes[0].title = "other"
-    assert ly_rename_tab(mut m.ws, 0, .Some(long))
+    assert session.ly_rename_tab(mut m.ws, 0, .Some(long))
     assert bt_tab_label(m, m.ws.tabs[0], 0) == expected
 }
 
@@ -197,7 +197,7 @@ test "chrome height respects the inset, tab count and quick terminal" {
     assert bt_chrome_bar_height(m) == 38.0
     m.is_quick = true
     assert bt_chrome_bar_height(m) == 0.0
-    assert ly_new_tab(mut m.ws) is .Some(_)
+    assert session.ly_new_tab(mut m.ws) is .Some(_)
     assert bt_chrome_bar_height(m) == 34.0
     m.is_quick = false
     m.top_inset = 0.0
@@ -233,7 +233,7 @@ test "chrome background opacity clamps, uses the glass default and recovers from
 test "chrome pane lookup uses pane IDs, independent of storage order" {
     let m = cht_model()
     let first = m.ws.tabs[0].focused
-    let .Some(second) = ly_new_tab(mut m.ws) else { assert false; return }
+    let .Some(second) = session.ly_new_tab(mut m.ws) else { assert false; return }
     assert bt_find_pane_idx(m.panes.view_of(), first) is .None
     m.panes.push(cht_pane(second))
     assert bt_find_pane_idx(m.panes.view_of(), first) is .None
@@ -371,8 +371,8 @@ test "chrome bar buttons expose accessible labels and long paths/errors keep tra
 
     // Bar buttons expose non-empty accessible labels.
     let mb = cht_model()
-    let (ws, p0) = ly_workspace_new()
-    let .Some(p1) = ly_new_tab(mut ws) else { assert false; return }
+    let (ws, p0) = session.ly_workspace_new()
+    let .Some(p1) = session.ly_new_tab(mut ws) else { assert false; return }
     mb.ws = move ws
     mb.panes.push(cht_pane(p0))
     mb.panes.push(cht_pane(p1))

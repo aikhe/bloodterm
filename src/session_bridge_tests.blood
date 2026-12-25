@@ -25,7 +25,7 @@ priv fn sbt_leaf_tab(sid: u64, title: str, folder: str, tab_title: Option<str>) 
 }
 
 priv fn sbt_split_tab(
-    dir: SplitDir,
+    dir: session.SplitDir,
     ratio: f32,
     sid1: u64,
     sid2: u64,

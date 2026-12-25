@@ -1,0 +1,551 @@
+/// Focused tests for `mux_proto.blood`: round trip of every v2 client and host message,
+/// byte-boundary streaming decode, multi-frame chunking of Output/Snapshot/PaneText/Input,
+/// and rejection of truncated, trailing, oversized, non-finite, deep-tree, and corrupt frames.
+namespace session
+
+priv fn mpt_bytes(xs: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(xs.len())
+    b.push_bytes(xs)
+    b.into_vec()
+}
+
+priv fn mpt_decode_all_client_by_one(wire: [u8]) -> Result<Vec<MxClientMsg>, MxError> {
+    let dec: MxDecoder = mx_decoder_new()
+    let out: Vec<MxClientMsg> = Vec.new<MxClientMsg>()
+    let i: u64 = 0u64
+    while i < wire.len() {
+        mx_decoder_push(mut dec, wire[i..i + 1u64])
+        loop {
+            match mx_decoder_next_client(mut dec)? {
+                .Some(msg) => out.push(move msg),
+                .None => break,
+            }
+        }
+        i += 1u64
+    }
+    assert mx_decoder_buffered(dec) == 0u64
+    .Ok(move out)
+}
+
+priv fn mpt_decode_all_host_by_one(wire: [u8]) -> Result<Vec<MxHostMsg>, MxError> {
+    let dec: MxDecoder = mx_decoder_new()
+    let out: Vec<MxHostMsg> = Vec.new<MxHostMsg>()
+    let i: u64 = 0u64
+    while i < wire.len() {
+        mx_decoder_push(mut dec, wire[i..i + 1u64])
+        loop {
+            match mx_decoder_next_host(mut dec)? {
+                .Some(msg) => out.push(move msg),
+                .None => break,
+            }
+        }
+        i += 1u64
+    }
+    assert mx_decoder_buffered(dec) == 0u64
+    .Ok(move out)
+}
+
+priv fn mpt_raw_frame(tag: u8, payload: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SP_HEADER_LEN + payload.len())
+    b.push_u32_le(payload.len().to_u32())
+    b.push_byte(tag)
+    b.push_bytes(payload)
+    b.into_vec()
+}
+
+test "mx round trip all client messages in bulk and split at every byte boundary" {
+    let args1: Vec<str> = Vec.new<str>()
+    args1.push("-NoLogo")
+    args1.push("-Command")
+    args1.push("echo ok")
+    let env1: Vec<SpEnvVar> = Vec.new<SpEnvVar>()
+    env1.push(SpEnvVar { key: "TERM_PROGRAM", value: "Bloodterm" })
+    env1.push(SpEnvVar { key: "EMPTY", value: "" })
+
+    let args2: Vec<str> = Vec.new<str>()
+    args2.push("--login")
+    let env2: Vec<SpEnvVar> = Vec.new<SpEnvVar>()
+    env2.push(SpEnvVar { key: "FOO", value: "bar" })
+
+    let sz: SpTermSize = SpTermSize { rows: 30u16, cols: 100u16, pixel_width: 800u32, pixel_height: 600u32 }
+
+    let msgs: Vec<MxClientMsg> = Vec.new<MxClientMsg>()
+    msgs.push(.Hello { version: MX_PROTOCOL_VERSION, client_kind: .Gui })
+    msgs.push(.Hello { version: MX_PROTOCOL_VERSION, client_kind: .Tui })
+    msgs.push(.Hello { version: MX_PROTOCOL_VERSION, client_kind: .Cli })
+    msgs.push(.ListSessions { request_id: 1u64 })
+    msgs.push(.InspectSession { request_id: 2u64, session_id: 7u64 })
+    msgs.push(.CreateSession(MxCreateSessionReq {
+        request_id: 3u64,
+        name: .Some("work/app"),
+        folder: "C:\\work\\日本語",
+        program: "pwsh.exe",
+        args: args1,
+        env: env1,
+        size: sz,
+        attach: true,
+        auto_restore: false,
+    }))
+    msgs.push(.CreateSession(MxCreateSessionReq {
+        request_id: 4u64,
+        name: .None,
+        folder: "",
+        program: "",
+        args: Vec.new<str>(),
+        env: Vec.new<SpEnvVar>(),
+        size: SpTermSize { rows: 24u16, cols: 80u16 },
+        attach: false,
+        auto_restore: true,
+    }))
+    msgs.push(.AttachSession { request_id: 5u64, session_id: 7u64 })
+    msgs.push(.DetachSession { request_id: 6u64, session_id: 7u64, switching: true })
+    msgs.push(.DetachSession { request_id: 7u64, session_id: 7u64, switching: false })
+    msgs.push(.RenameSession { request_id: 8u64, session_id: 7u64, name: "renamed" })
+    msgs.push(.KillSession { request_id: 9u64, session_id: 7u64 })
+    msgs.push(.NewTab(MxNewTabReq {
+        request_id: 10u64,
+        session_id: 7u64,
+        expected_rev: 3u64,
+        title: .Some("logs"),
+        folder: "C:\\logs",
+        program: "bash",
+        args: args2,
+        env: env2,
+        size: sz,
+    }))
+    msgs.push(.SplitPane(MxSplitPaneReq {
+        request_id: 11u64,
+        session_id: 7u64,
+        expected_rev: 0u64,
+        target_pane_id: 12u64,
+        dir: .Vertical,
+        ratio: 0.35f32,
+        folder: "C:\\work",
+        program: "cmd.exe",
+        args: Vec.new<str>(),
+        env: Vec.new<SpEnvVar>(),
+        size: sz,
+    }))
+    msgs.push(.LayoutOp { request_id: 12u64, session_id: 7u64, expected_rev: 4u64, op: .SelectTab { tab_id: 2u64 } })
+    msgs.push(.LayoutOp { request_id: 13u64, session_id: 7u64, expected_rev: 4u64, op: .MoveTab { tab_id: 2u64, to_index: 0u32 } })
+    msgs.push(.LayoutOp { request_id: 14u64, session_id: 7u64, expected_rev: 4u64, op: .RenameTab { tab_id: 2u64, title: .Some("build") } })
+    msgs.push(.LayoutOp { request_id: 15u64, session_id: 7u64, expected_rev: 4u64, op: .RenameTab { tab_id: 2u64, title: .None } })
+    msgs.push(.LayoutOp { request_id: 16u64, session_id: 7u64, expected_rev: 4u64, op: .FocusPane { pane_id: 12u64 } })
+    msgs.push(.LayoutOp { request_id: 17u64, session_id: 7u64, expected_rev: 4u64, op: .ResizeSplit { split_id: 9u64, ratio: 0.625f32 } })
+    msgs.push(.LayoutOp { request_id: 18u64, session_id: 7u64, expected_rev: 4u64, op: .Equalize { tab_id: 2u64 } })
+    msgs.push(.LayoutOp { request_id: 19u64, session_id: 7u64, expected_rev: 4u64, op: .ToggleZoom { tab_id: 2u64 } })
+    msgs.push(.LayoutOp { request_id: 20u64, session_id: 7u64, expected_rev: 4u64, op: .CloseTab { tab_id: 2u64 } })
+    msgs.push(.LayoutOp { request_id: 21u64, session_id: 7u64, expected_rev: 4u64, op: .ClosePane { pane_id: 12u64 } })
+    msgs.push(.Input { pane_id: 12u64, data: mpt_bytes([0x00u8, 0x1Bu8, 0x5Bu8, 0x41u8, 0xFFu8]) })
+    msgs.push(.Input { pane_id: 12u64, data: Vec.new<u8>() })
+    msgs.push(.SendInput { request_id: 22u64, pane_id: 12u64, data: mpt_bytes([0x65u8, 0x63u8, 0x68u8, 0x6Fu8, 0x0Du8]) })
+    msgs.push(.Resize { pane_id: 12u64, size: SpTermSize { rows: 40u16, cols: 160u16 } })
+    msgs.push(.AckExit { pane_id: 12u64 })
+    msgs.push(.ReadPane(MxReadPaneReq {
+        request_id: 23u64,
+        pane_id: 12u64,
+        lines: 0u32,
+        scrollback: false,
+        raw_vt: false,
+        wait_mode: .None,
+        timeout_ms: 0u32,
+    }))
+    msgs.push(.ReadPane(MxReadPaneReq {
+        request_id: 24u64,
+        pane_id: 12u64,
+        lines: 200u32,
+        scrollback: true,
+        raw_vt: true,
+        wait_mode: .Exit,
+        timeout_ms: 60_000u32,
+    }))
+    msgs.push(.ReadPane(MxReadPaneReq {
+        request_id: 25u64,
+        pane_id: 12u64,
+        lines: 0u32,
+        scrollback: false,
+        raw_vt: false,
+        wait_mode: .Command,
+        timeout_ms: 30_000u32,
+    }))
+    msgs.push(.ReadPane(MxReadPaneReq {
+        request_id: 26u64,
+        pane_id: 12u64,
+        lines: 50u32,
+        scrollback: false,
+        raw_vt: false,
+        wait_mode: .Idle { ms: 500u32 },
+        timeout_ms: 15_000u32,
+    }))
+    msgs.push(.RequestSwitch { request_id: 27u64, from_pane_id: 12u64, target_session_id: 0u64 })
+
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < msgs.len() {
+        assert mx_encode_client(msgs[i], mut wire) is .Ok(_)
+        i += 1u64
+    }
+
+    let dec: MxDecoder = mx_decoder_new()
+    mx_decoder_push(mut dec, wire.view_of())
+    let bulk: Vec<MxClientMsg> = Vec.new<MxClientMsg>()
+    loop {
+        let .Ok(opt) = mx_decoder_next_client(mut dec) else { assert false; return }
+        match move opt {
+            .Some(m) => bulk.push(move m),
+            .None => break,
+        }
+    }
+    assert bulk == msgs
+
+    let .Ok(stepped) = mpt_decode_all_client_by_one(wire.view_of()) else { assert false; return }
+    assert stepped == msgs
+}
+
+test "mx round trip all host messages including split trees in bulk and byte-by-byte" {
+    let summaries: Vec<MxSessionSummary> = Vec.new<MxSessionSummary>()
+    summaries.push(MxSessionSummary {
+        session_id: 1u64,
+        name: "bloodterm",
+        folder: "C:\\work\\bloodterm",
+        tab_count: 2u32,
+        pane_count: 3u32,
+        attached: true,
+        attached_kind: .Some(.Gui),
+        in_window: true,
+        last_active_ns: 123_456u64,
+    })
+    summaries.push(MxSessionSummary {
+        session_id: 2u64,
+        name: "default",
+        folder: "",
+        tab_count: 1u32,
+        pane_count: 1u32,
+        attached: false,
+        attached_kind: .None,
+        in_window: false,
+        last_active_ns: 99_000u64,
+    })
+
+    // Build a 3-pane split tree: Split(H, 0.4) -> [Leaf(10), Split(V, 0.7) -> [Leaf(11), Leaf(12)]]
+    let nodes: Vec<LyNode> = Vec.new<LyNode>()
+    nodes.push(.Split { id: SplitId { raw: 1u64 }, dir: .Horizontal, ratio: 0.4f32, first: 1u64, second: 2u64 })
+    nodes.push(.Leaf { pane: PaneId { raw: 10u64 } })
+    nodes.push(.Split { id: SplitId { raw: 2u64 }, dir: .Vertical, ratio: 0.7f32, first: 3u64, second: 4u64 })
+    nodes.push(.Leaf { pane: PaneId { raw: 11u64 } })
+    nodes.push(.Leaf { pane: PaneId { raw: 12u64 } })
+
+    let tabs: Vec<MxTabState> = Vec.new<MxTabState>()
+    tabs.push(MxTabState {
+        tab_id: 5u64,
+        title: .Some("main"),
+        focused_pane: 11u64,
+        zoomed_pane: .Some(11u64),
+        root: 0u64,
+        nodes,
+    })
+
+    let panes: Vec<MxPaneInfo> = Vec.new<MxPaneInfo>()
+    panes.push(MxPaneInfo {
+        pane_id: 10u64,
+        cwd: "C:\\work",
+        title: "pwsh",
+        size: SpTermSize { rows: 30u16, cols: 100u16 },
+        state: .Running,
+        exit_acked: false,
+        password_hidden: false,
+        last_output_ns: 1000u64,
+        cmd_seq: 3u64,
+    })
+    panes.push(MxPaneInfo {
+        pane_id: 11u64,
+        cwd: "C:\\work\\sub",
+        title: "test",
+        size: SpTermSize { rows: 15u16, cols: 60u16, pixel_width: 480u32, pixel_height: 240u32 },
+        state: .Exited(-1i32),
+        exit_acked: true,
+        password_hidden: true,
+        last_output_ns: 2000u64,
+        cmd_seq: 4u64,
+    })
+
+    let msgs: Vec<MxHostMsg> = Vec.new<MxHostMsg>()
+    msgs.push(.Welcome { version: MX_PROTOCOL_VERSION, flags: 0u32 })
+    msgs.push(.Ok { request_id: 1u64 })
+    msgs.push(.Failed { request_id: 2u64, code: .Conflict, message: "revision mismatch" })
+    msgs.push(.Failed { request_id: 3u64, code: .TimedOut, message: "wait timed out" })
+    msgs.push(.SessionList { request_id: 4u64, sessions: summaries })
+    msgs.push(.SessionCreated { request_id: 5u64, session_id: 1u64, tab_id: 5u64, pane_id: 10u64 })
+    msgs.push(.PaneCreated { request_id: 6u64, session_id: 1u64, tab_id: 5u64, pane_id: 11u64 })
+    msgs.push(.SessionState(MxSessionState {
+        request_id: 0u64,
+        session_id: 1u64,
+        revision: 9u64,
+        name: "bloodterm",
+        folder: "C:\\work\\bloodterm",
+        active_tab: 5u64,
+        tabs,
+        panes,
+    }))
+    msgs.push(.PaneMeta { pane_id: 10u64, title: "vim", folder: "C:\\work" })
+    msgs.push(.Snapshot { pane_id: 10u64, more: true, data: mpt_bytes([0x1Bu8, 0x5Bu8, 0x32u8, 0x4Au8]) })
+    msgs.push(.Snapshot { pane_id: 10u64, more: false, data: Vec.new<u8>() })
+    msgs.push(.Output { pane_id: 10u64, data: mpt_bytes([0x68u8, 0x69u8]) })
+    msgs.push(.Password { pane_id: 10u64, hidden: true })
+    msgs.push(.Exited { pane_id: 11u64, exit_code: -1073741510i32 })
+    msgs.push(.SessionDetached { session_id: 1u64, reason: .TakenOver })
+    msgs.push(.SessionDetached { session_id: 2u64, reason: .Closed })
+    msgs.push(.PaneText {
+        request_id: 7u64,
+        pane_id: 10u64,
+        more: false,
+        alt_screen: true,
+        state: .Running,
+        cmd_exit_code: .Some(42i32),
+        data: mpt_bytes([0x6Fu8, 0x6Bu8]),
+    })
+    msgs.push(.PaneText {
+        request_id: 8u64,
+        pane_id: 11u64,
+        more: false,
+        alt_screen: false,
+        state: .Exited(0i32),
+        cmd_exit_code: .None,
+        data: Vec.new<u8>(),
+    })
+    msgs.push(.SwitchRequested { from_session_id: 1u64, target_session_id: 2u64 })
+
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < msgs.len() {
+        assert mx_encode_host(msgs[i], mut wire) is .Ok(_)
+        i += 1u64
+    }
+
+    let .Ok(stepped) = mpt_decode_all_host_by_one(wire.view_of()) else { assert false; return }
+    assert stepped == msgs
+}
+
+test "mx splits PaneText and Snapshot into <= 1 MiB frames with more flag" {
+    let big: Vec<u8> = Vec.filled<u8>(MX_MAX_PANE_TEXT_CHUNK + 500u64, 0x41u8)
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert mx_encode_host(.PaneText {
+        request_id: 99u64,
+        pane_id: 3u64,
+        more: false,
+        alt_screen: false,
+        state: .Running,
+        cmd_exit_code: .Some(0i32),
+        data: big,
+    }, mut wire) is .Ok(_)
+
+    // Check every wire frame fits in SP_MAX_HOST_FRAME_LEN.
+    let w: [u8] = wire.view_of()
+    let off: u64 = 0u64
+    let frame_count: u64 = 0u64
+    while off < w.len() {
+        let plen: u64 = std.bytes.load_u32_le(w, off).to_u64()
+        assert SP_HEADER_LEN + plen <= SP_MAX_HOST_FRAME_LEN
+        off += SP_HEADER_LEN + plen
+        frame_count += 1u64
+    }
+    assert frame_count == 2u64
+
+    let dec: MxDecoder = mx_decoder_new()
+    mx_decoder_push(mut dec, w)
+    let .Ok(.Some(.PaneText { more: m0, data: d0, cmd_exit_code: c0, .. })) = mx_decoder_next_host(mut dec) else { assert false; return }
+    assert m0 && d0.len() == MX_MAX_PANE_TEXT_CHUNK && c0 == .Some(0i32)
+    let .Ok(.Some(.PaneText { more: m1, data: d1, cmd_exit_code: c1, .. })) = mx_decoder_next_host(mut dec) else { assert false; return }
+    assert !m1 && d1.len() == 500u64 && c1 == .Some(0i32)
+    assert mx_decoder_next_host(mut dec) is .Ok(.None)
+}
+
+test "mx rejects truncated, trailing, oversized, unknown tag, bad enum, non-finite ratio, and over-deep tree" {
+    // 1. Oversized frame rejected on header alone.
+    let big_hdr: std.bytes.Bytes = std.bytes.Bytes.new()
+    big_hdr.push_u32_le((SP_MAX_PAYLOAD_LEN + 1u64).to_u32())
+    big_hdr.push_byte(MX_TAG_LIST_SESSIONS)
+    let d1: MxDecoder = mx_decoder_new()
+    mx_decoder_push(mut d1, big_hdr.view_of())
+    assert mx_decoder_next_client(mut d1) is .Err(.FrameTooLarge { .. })
+    // Poisoned decoder stays failed on subsequent calls.
+    assert mx_decoder_next_client(mut d1) is .Err(.FrameTooLarge { .. })
+
+    // 2. Unknown message tag.
+    let d2: MxDecoder = mx_decoder_new()
+    mx_decoder_push(mut d2, mpt_raw_frame(0x7Fu8, []).view_of())
+    assert mx_decoder_next_client(mut d2) is .Err(.UnknownType { tag: 0x7Fu8 })
+
+    // 3. Trailing bytes on fixed-size message.
+    let d3: MxDecoder = mx_decoder_new()
+    let trail: std.bytes.Bytes = std.bytes.Bytes.new()
+    trail.push_u64_le(1u64)
+    trail.push_byte(0u8)
+    mx_decoder_push(mut d3, mpt_raw_frame(MX_TAG_LIST_SESSIONS, trail.view_of()).view_of())
+    assert mx_decoder_next_client(mut d3) is .Err(.TrailingBytes { extra: 1u64 })
+
+    // 4. Truncated payload.
+    let d4: MxDecoder = mx_decoder_new()
+    mx_decoder_push(mut d4, mpt_raw_frame(MX_TAG_LIST_SESSIONS, [1u8, 2u8, 3u8]).view_of())
+    assert mx_decoder_next_client(mut d4) is .Err(.TruncatedPayload)
+
+    // 5. Unknown client_kind enum value in Hello.
+    let d5: MxDecoder = mx_decoder_new()
+    let bad_hello: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_hello.push_u32_le(MX_PROTOCOL_VERSION)
+    bad_hello.push_byte(9u8)
+    mx_decoder_push(mut d5, mpt_raw_frame(MX_TAG_HELLO, bad_hello.view_of()).view_of())
+    assert mx_decoder_next_client(mut d5) is .Err(.InvalidTag { raw: 9u8 })
+
+    // 6. Non-finite ratio (NaN and +Inf) rejected on encode and decode.
+    let nan_f32: f32 = std.f32.from_bits(0x7FC0_0000u32)
+    let inf_f32: f32 = std.f32.from_bits(0x7F80_0000u32)
+    let enc_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert mx_encode_client(.LayoutOp {
+        request_id: 1u64,
+        session_id: 1u64,
+        expected_rev: 0u64,
+        op: .ResizeSplit { split_id: 1u64, ratio: nan_f32 },
+    }, mut enc_buf) is .Err(.InvalidRatio)
+    assert enc_buf.len() == 0u64
+
+    let bad_ratio: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_ratio.push_u64_le(1u64)
+    bad_ratio.push_u64_le(1u64)
+    bad_ratio.push_u64_le(0u64)
+    bad_ratio.push_byte(5u8)
+    bad_ratio.push_u64_le(1u64)
+    bad_ratio.push_u32_le(inf_f32.to_bits())
+    let d6: MxDecoder = mx_decoder_new()
+    mx_decoder_push(mut d6, mpt_raw_frame(MX_TAG_LAYOUT_OP, bad_ratio.view_of()).view_of())
+    assert mx_decoder_next_client(mut d6) is .Err(.InvalidRatio)
+
+    // 7. Count exceeding limit rejected before allocation.
+    let huge_list: std.bytes.Bytes = std.bytes.Bytes.new()
+    huge_list.push_u64_le(1u64)
+    huge_list.push_u32_le((SP_MAX_SESSIONS + 1u64).to_u32())
+    let d7: MxDecoder = mx_decoder_new()
+    mx_decoder_push(mut d7, mpt_raw_frame(MX_TAG_SESSION_LIST, huge_list.view_of()).view_of())
+    assert mx_decoder_next_host(mut d7) is .Err(.CountTooLarge { .. })
+
+    // 8. Tree deeper than MX_MAX_SPLIT_DEPTH rejected without stack blowup.
+    let deep: std.bytes.Bytes = std.bytes.Bytes.new()
+    deep.push_u64_le(0u64)
+    deep.push_u64_le(1u64)
+    deep.push_u64_le(1u64)
+    deep.push_u32_le(1u32)
+    deep.push_str("s")
+    deep.push_u32_le(0u32)
+    deep.push_u64_le(1u64)
+    deep.push_u32_le(1u32)
+    deep.push_u64_le(1u64)
+    deep.push_byte(0u8)
+    deep.push_u64_le(1u64)
+    deep.push_byte(0u8)
+    let depth_i: u64 = 0u64
+    while depth_i <= MX_MAX_SPLIT_DEPTH {
+        deep.push_byte(1u8)
+        deep.push_u64_le(depth_i + 1u64)
+        deep.push_byte(0u8)
+        deep.push_u32_le(0.5f32.to_bits())
+        depth_i += 1u64
+    }
+    deep.push_byte(0u8)
+    deep.push_u64_le(1u64)
+    let d8: MxDecoder = mx_decoder_new()
+    mx_decoder_push(mut d8, mpt_raw_frame(MX_TAG_SESSION_STATE, deep.view_of()).view_of())
+    assert mx_decoder_next_host(mut d8) is .Err(.TreeTooDeep { .. })
+
+    // 9. SessionSummary with attached=false and non-None kind rejected.
+    let bad_sum: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_sum.push_u64_le(1u64)
+    bad_sum.push_u32_le(1u32)
+    bad_sum.push_u64_le(1u64)
+    bad_sum.push_u32_le(1u32)
+    bad_sum.push_str("a")
+    bad_sum.push_u32_le(0u32)
+    bad_sum.push_u32_le(1u32)
+    bad_sum.push_u32_le(1u32)
+    bad_sum.push_byte(0u8)
+    bad_sum.push_byte(1u8)
+    bad_sum.push_byte(0u8)
+    bad_sum.push_u64_le(0u64)
+    let d9: MxDecoder = mx_decoder_new()
+    mx_decoder_push(mut d9, mpt_raw_frame(MX_TAG_SESSION_LIST, bad_sum.view_of()).view_of())
+    assert mx_decoder_next_host(mut d9) is .Err(.InvalidTag { raw: 1u8 })
+
+    // 10. Input frame header matches v1 13-byte layout (4B len + 1B tag + 8B pane_id).
+    let in_wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert mx_encode_client(.Input { pane_id: 42u64, data: mpt_bytes([0x61u8, 0x62u8]) }, mut in_wire) is .Ok(_)
+    let iw: [u8] = in_wire.view_of()
+    assert iw.len() == 15u64
+    assert std.bytes.load_u32_le(iw, 0u64) == 10u32
+    assert iw[4u64] == MX_TAG_INPUT
+    assert std.bytes.load_u64_le(iw, 5u64) == 42u64
+
+    // 11. Invalid UTF-8 string rejected.
+    let bad_utf8: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_utf8.push_u64_le(1u64)
+    bad_utf8.push_u64_le(1u64)
+    bad_utf8.push_u32_le(2u32)
+    bad_utf8.push_byte(0xFFu8)
+    bad_utf8.push_byte(0xFEu8)
+    let d10: MxDecoder = mx_decoder_new()
+    mx_decoder_push(mut d10, mpt_raw_frame(MX_TAG_RENAME_SESSION, bad_utf8.view_of()).view_of())
+    assert mx_decoder_next_client(mut d10) is .Err(.InvalidUtf8)
+
+    // 12. Invalid bool byte (2) rejected.
+    let bad_bool: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_bool.push_u64_le(1u64)
+    bad_bool.push_u64_le(1u64)
+    bad_bool.push_byte(2u8)
+    let d11: MxDecoder = mx_decoder_new()
+    mx_decoder_push(mut d11, mpt_raw_frame(MX_TAG_DETACH_SESSION, bad_bool.view_of()).view_of())
+    assert mx_decoder_next_client(mut d11) is .Err(.InvalidBool { raw: 2u8 })
+
+    // 13. Unknown WaitMode subtag rejected.
+    let bad_wait: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_wait.push_u64_le(1u64)
+    bad_wait.push_u64_le(1u64)
+    bad_wait.push_u32_le(0u32)
+    bad_wait.push_byte(0u8)
+    bad_wait.push_byte(0u8)
+    bad_wait.push_byte(99u8)
+    bad_wait.push_u32_le(0u32)
+    let d12: MxDecoder = mx_decoder_new()
+    mx_decoder_push(mut d12, mpt_raw_frame(MX_TAG_READ_PANE, bad_wait.view_of()).view_of())
+    assert mx_decoder_next_client(mut d12) is .Err(.InvalidTag { raw: 99u8 })
+
+    // 14. Duplicate pane_id in SessionState split tree rejected as InvalidTree.
+    let dup_tree: std.bytes.Bytes = std.bytes.Bytes.new()
+    dup_tree.push_u64_le(0u64)
+    dup_tree.push_u64_le(1u64)
+    dup_tree.push_u64_le(1u64)
+    dup_tree.push_u32_le(1u32)
+    dup_tree.push_str("s")
+    dup_tree.push_u32_le(0u32)
+    dup_tree.push_u64_le(1u64)
+    dup_tree.push_u32_le(1u32)
+    dup_tree.push_u64_le(1u64)
+    dup_tree.push_byte(0u8)
+    dup_tree.push_u64_le(5u64)
+    dup_tree.push_byte(0u8)
+    dup_tree.push_byte(1u8)
+    dup_tree.push_u64_le(1u64)
+    dup_tree.push_byte(0u8)
+    dup_tree.push_u32_le(0.5f32.to_bits())
+    dup_tree.push_byte(0u8)
+    dup_tree.push_u64_le(5u64)
+    dup_tree.push_byte(0u8)
+    dup_tree.push_u64_le(5u64)
+    dup_tree.push_u32_le(0u32)
+    let d13: MxDecoder = mx_decoder_new()
+    mx_decoder_push(mut d13, mpt_raw_frame(MX_TAG_SESSION_STATE, dup_tree.view_of()).view_of())
+    assert mx_decoder_next_host(mut d13) is .Err(.InvalidTree)
+
+    // 15. Oversized SendInput rejected without splitting.
+    let huge_send: Vec<u8> = Vec.filled<u8>(MX_MAX_SEND_INPUT_DATA + 1u64, 0x61u8)
+    let send_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert mx_encode_client(.SendInput { request_id: 1u64, pane_id: 1u64, data: huge_send }, mut send_buf) is .Err(.FrameTooLarge { .. })
+    assert send_buf.len() == 0u64
+}

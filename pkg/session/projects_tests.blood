@@ -23,3 +23,66 @@ test "pj_find lists repositories beside the open one and in the projects folder,
         assert pj_find([pj_join(code, "notes")], "", home).is_empty()
     }
 }
+
+test "build_sessionizer_items orders sessions by last_active_ns desc, omits open repos, and disambiguates collisions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sessionizer")?
+        defer { let _ = try { std.r#test.TempDir.close(move tmp)?; true } catch { _ => false } }
+        let home = tmp.path().clone()
+        let work = pj_join(home, "work")
+        let personal = pj_join(home, "personal")
+
+        std.sys.Fs.make_dir_all(pj_join(work, "alpha/.git"))?
+        std.sys.Fs.make_dir_all(pj_join(work, "alpha/sub"))?
+        std.sys.Fs.make_dir_all(pj_join(work, "app/.git"))?
+        std.sys.Fs.make_dir_all(pj_join(personal, "app/.git"))?
+        std.sys.Fs.make_dir_all(pj_join(personal, "solo/.git"))?
+        std.sys.Fs.write(pj_join(work, "alpha/.git/HEAD"), std.bytes.of_str("ref: refs/heads/main\n"))?
+        std.sys.Fs.write(pj_join(work, "app/.git/HEAD"), std.bytes.of_str("ref: refs/heads/dev\n"))?
+        std.sys.Fs.write(pj_join(personal, "app/.git/HEAD"), std.bytes.of_str("ref: refs/heads/feat\n"))?
+        std.sys.Fs.write(pj_join(personal, "solo/.git/HEAD"), std.bytes.of_str("ref: refs/heads/main\n"))?
+
+        // Two open sessions: older one inside work/alpha/sub (so work/alpha repo must be omitted and
+        // sibling work/app discovered!), newer one named "solo" (collides with personal/solo!).
+        let sessions: Vec<MxSessionSummary> = Vec.new<MxSessionSummary>()
+        sessions.push(MxSessionSummary {
+            session_id: 1u64,
+            name: "alpha",
+            folder: pj_join(work, "alpha/sub"),
+            tab_count: 2u32,
+            pane_count: 3u32,
+            attached: true,
+            attached_kind: .Some(.Gui),
+            in_window: true,
+            last_active_ns: 100u64,
+        })
+        sessions.push(MxSessionSummary {
+            session_id: 2u64,
+            name: "solo",
+            folder: "",
+            tab_count: 1u32,
+            pane_count: 1u32,
+            attached: false,
+            attached_kind: .None,
+            in_window: false,
+            last_active_ns: 500u64,
+        })
+
+        let items: Vec<SessionizerItem> = build_sessionizer_items(
+            sessions.view_of(),
+            ["~/personal"],
+            home,
+        )
+
+        // Expect 2 open sessions (sorted by last_active_ns desc) + 3 unopen repos (personal/app, personal/solo, work/app).
+        assert items.len() == 5u64
+        assert items[0u64].kind == .Session && items[0u64].name == "solo" && items[0u64].session_id == 2u64
+        assert items[1u64].kind == .Session && items[1u64].name == "alpha" && items[1u64].session_id == 1u64
+        assert items[1u64].tab_count == 2u32 && items[1u64].pane_count == 3u32
+
+        // Unopen repos sorted by path: personal/app, personal/solo, work/app; work/alpha omitted.
+        assert items[2u64].kind == .Project && items[2u64].name == "personal/app" && items[2u64].branch == "feat"
+        assert items[3u64].kind == .Project && items[3u64].name == "personal/solo" && items[3u64].branch == "main"
+        assert items[4u64].kind == .Project && items[4u64].name == "work/app" && items[4u64].branch == "dev"
+    }
+}

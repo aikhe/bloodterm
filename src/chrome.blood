@@ -128,7 +128,7 @@ priv enum BtMsg {
 }
 
 priv struct BtPaneEntry {
-    id: PaneId,
+    id: session.PaneId,
     mux_id: u64,
     state: ui.terminal.PaneState,
     title: str,
@@ -164,7 +164,7 @@ priv struct BtWinModel {
     win_w: f32,
     win_h: f32,
     top_inset: f32,
-    ws: LyWorkspace,
+    ws: session.LyWorkspace,
     panes: Vec<BtPaneEntry>,
     cfg: BtConfig,
     theme: ui.terminal.Theme,
@@ -208,7 +208,7 @@ priv struct ChPalette {
 }
 
 /// Returns the index of `id` in `panes`, or `.None` when absent.
-priv fn bt_find_pane_idx(panes: [BtPaneEntry], id: PaneId) -> Option<u64> {
+priv fn bt_find_pane_idx(panes: [BtPaneEntry], id: session.PaneId) -> Option<u64> {
     let i: u64 = 0u64
     let n: u64 = panes.len()
     while i < n {
@@ -287,7 +287,7 @@ priv fn ch_path_title(title: str) -> Option<str> {
 }
 
 /// Resolve one bounded label for the native title, tab, accessibility and close sheet.
-priv fn bt_tab_label(m: BtWinModel, tab: LyTab, idx: u64) -> str {
+priv fn bt_tab_label(m: BtWinModel, tab: session.LyTab, idx: u64) -> str {
     if tab.title is .Some(t) {
         let custom = ch_sanitize_title(t)
         if !custom.is_empty() { return ch_truncate_utf8(custom, CH_TAB_LABEL_CHARS) }
@@ -788,7 +788,7 @@ priv fn bt_split_veil(cfg: BtConfig) -> f32 {
 priv fn bt_draw_split_node(
     m: BtWinModel,
     pal: ChPalette,
-    nodes: [LyNode],
+    nodes: [session.LyNode],
     node_idx: u64,
     w_pt: f32,
     h_pt: f32,
@@ -801,13 +801,13 @@ priv fn bt_draw_split_node(
     let w_sz: ui.Sizing = if depth == 0u64 { .Fill } else { .Fixed { pt: w_pt } }
     let h_sz: ui.Sizing = if depth == 0u64 { .Fill } else { .Fixed { pt: h_pt } }
     match nodes[node_idx] {
-        LyNode.Leaf { pane } => {
+        session.LyNode.Leaf { pane } => {
             let a: f32 = bt_effective_bg_alpha(m.cfg)
             // `bt_split_veil` fades splits in solid windows. Here it would fill in the see-through background.
-            let shown: f32 = if a >= 1.0 || depth == 0u64 || ly_active_pane(m.ws) == .Some(pane) { 1.0 } else { m.cfg.unfocused_split_opacity }
+            let shown: f32 = if a >= 1.0 || depth == 0u64 || session.ly_active_pane(m.ws) == .Some(pane) { 1.0 } else { m.cfg.unfocused_split_opacity }
             // Fading a split also fades its background, so this puts back what is lost.
             let back: Option<ui.Color> = if shown < 1.0 { .Some(ch_bg(pal, a * (1.0 - shown) / (1.0 - a * shown))) } else { .None }
-            v.col_ix(ly_pane_raw(pane), ui.Box { style: v.style(ui.Style { clip_children: true, bg: back }), w: w_sz, h: h_sz }) { mut v =>
+            v.col_ix(session.ly_pane_raw(pane), ui.Box { style: v.style(ui.Style { clip_children: true, bg: back }), w: w_sz, h: h_sz }) { mut v =>
                 v.col("faded", ui.Box.fill().with_style(v.style(ui.Style { opacity: shown }))) { mut v =>
                     if bt_find_pane_idx(m.panes.view_of(), pane) is .Some(pi) {
                         ui.terminal.view_pane(m.panes[pi].state, mut v)
@@ -815,8 +815,8 @@ priv fn bt_draw_split_node(
                 }
             }
         }
-        LyNode.Split { id, dir, ratio, first, second } => {
-            let split_key: u64 = ly_split_raw(id).wrapping_add(CH_SPLIT_KEY_OFFSET)
+        session.LyNode.Split { id, dir, ratio, first, second } => {
+            let split_key: u64 = session.ly_split_raw(id).wrapping_add(CH_SPLIT_KEY_OFFSET)
             let clip_st: ui.StyleId = v.style(ui.Style { clip_children: true })
             let solid: bool = bt_effective_bg_alpha(m.cfg) >= 1.0
             // Light lines come out much stronger than dark ones at the same alpha.
@@ -830,8 +830,8 @@ priv fn bt_draw_split_node(
             let div_st: ui.StyleId = v.style(ui.Style { bg: .Some(line) })
             let div_px: f32 = m.cfg.split_width
             match dir {
-                SplitDir.Horizontal => {
-                    let sp: LySpanSplit = ly_split_span(w_pt, ratio, div_px)
+                session.SplitDir.Horizontal => {
+                    let sp: session.LySpanSplit = session.ly_split_span(w_pt, ratio, div_px)
                     v.row_ix(split_key, ui.Box { style: clip_st, w: w_sz, h: h_sz }) { mut v =>
                         bt_draw_split_node(m, pal, nodes, first, sp.first_len, h_pt, depth + 1u64, mut v)
                         v.rect("div", ui.Box { w: .Fixed { pt: sp.div_len }, h: .Fill, style: div_st })
@@ -839,8 +839,8 @@ priv fn bt_draw_split_node(
                         bt_draw_split_node(m, pal, nodes, second, sp.second_len, h_pt, depth + 1u64, mut v)
                     }
                 }
-                SplitDir.Vertical => {
-                    let sp: LySpanSplit = ly_split_span(h_pt, ratio, div_px)
+                session.SplitDir.Vertical => {
+                    let sp: session.LySpanSplit = session.ly_split_span(h_pt, ratio, div_px)
                     v.col_ix(split_key, ui.Box { style: clip_st, w: w_sz, h: h_sz }) { mut v =>
                         bt_draw_split_node(m, pal, nodes, first, w_pt, sp.first_len, depth + 1u64, mut v)
                         v.rect("div", ui.Box { h: .Fixed { pt: sp.div_len }, style: div_st })
@@ -865,9 +865,9 @@ priv fn bt_draw_workspace(
         return
     }
     if m.ws.tabs[active].zoomed is .Some(zp) {
-        if ly_find_pane_in_tab(m.ws.tabs[active], zp) is .Some(_) {
+        if session.ly_find_pane_in_tab(m.ws.tabs[active], zp) is .Some(_) {
             v.stack("bt_zoom_stack", ui.Box.fill()) { mut v =>
-                v.col_ix(ly_pane_raw(zp), ui.Box.fill()) { mut v =>
+                v.col_ix(session.ly_pane_raw(zp), ui.Box.fill()) { mut v =>
                     if bt_find_pane_idx(m.panes.view_of(), zp) is .Some(pi) {
                         ui.terminal.view_pane(m.panes[pi].state, mut v)
                     }
@@ -890,7 +890,7 @@ priv fn bt_draw_workspace(
             return
         }
     }
-    let nodes: [LyNode] = m.ws.tabs[active].nodes.view_of()
+    let nodes: [session.LyNode] = m.ws.tabs[active].nodes.view_of()
     bt_draw_split_node(m, pal, nodes, m.ws.tabs[active].root, avail_w, avail_h, 0u64, mut v)
 }
 

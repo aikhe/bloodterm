@@ -1,7 +1,7 @@
 /// Unit tests for `layout.blood`: tab lifecycle, MRU selection, binary-tree splits, arena
 /// compaction, resize clamping (including NaN/Inf), geometry & divider coverage, zoom, unread
 /// suppression, and directional navigation.
-namespace bloodterm
+namespace session
 
 priv fn lyt_approx(a: f32, b: f32, eps: f32) -> bool {
     std.f32.abs(a - b) <= eps

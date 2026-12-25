@@ -1,0 +1,348 @@
+/// Focused tests for `mux_store.blood`: unique session naming & collisions, tree edits & all
+/// LayoutOps, revision conflict handling, Gui/Tui/auto_restore/in_window rules, active-tab-first
+/// attach snapshots, pane exit & collapse, CLI target resolution, plain/VT text reading,
+/// OSC 133 command counting/output extraction, and CLI result retention limits & expiry.
+namespace session
+
+priv fn mst_sz() -> SpTermSize {
+    SpTermSize { rows: 10u16, cols: 40u16 }
+}
+
+test "mx session naming handles default, default-2, folder basename, parent/name, and rename collisions" {
+    let store: MxStore = mx_store_new(100u64)
+
+    // Empty folder + no name -> "default", then "default-2".
+    let .Ok(s1) = mx_create_session(mut store, .None, "", mst_sz(), false, true, 1u64, .Gui, 10u64) else { assert false; return }
+    assert s1.name == "default"
+    let .Ok(s2) = mx_create_session(mut store, .None, "", mst_sz(), false, true, 1u64, .Gui, 20u64) else { assert false; return }
+    assert s2.name == "default-2"
+
+    // Folder basename, then parent/name on collision, then parent/name-2.
+    let .Ok(s3) = mx_create_session(mut store, .None, "C:\\work\\app\\", mst_sz(), false, true, 1u64, .Gui, 30u64) else { assert false; return }
+    assert s3.name == "app"
+    let .Ok(s4) = mx_create_session(mut store, .None, "C:\\other\\app", mst_sz(), false, true, 1u64, .Gui, 40u64) else { assert false; return }
+    assert s4.name == "other/app"
+    let .Ok(s5) = mx_create_session(mut store, .None, "C:\\other\\app", mst_sz(), false, true, 1u64, .Gui, 50u64) else { assert false; return }
+    assert s5.name == "other/app-2"
+
+    // Explicit requested name disambiguates on collision.
+    let .Ok(s6) = mx_create_session(mut store, .Some("default"), "", mst_sz(), false, true, 1u64, .Gui, 60u64) else { assert false; return }
+    assert s6.name == "default-3"
+
+    // Rename rejects empty or duplicate names, succeeds on unique name, and bumps revision.
+    assert mx_rename_session(mut store, s1.session_id, "   ", 70u64) is .Err(.InvalidRequest)
+    assert mx_rename_session(mut store, s1.session_id, "app", 70u64) is .Err(.NameInUse)
+    let .Ok(same_rev) = mx_rename_session(mut store, s1.session_id, "default", 70u64) else { assert false; return }
+    assert same_rev == 1u64
+    let .Ok(new_rev) = mx_rename_session(mut store, s1.session_id, "main", 80u64) else { assert false; return }
+    assert new_rev == 2u64
+    assert mx_find_session_by_name(store, "main") == .Some(s1.session_id)
+    assert mx_find_session_by_name(store, "default") is .None
+
+    // Kill removes session and all its panes.
+    let .Ok(killed) = mx_kill_session(mut store, s2.session_id) else { assert false; return }
+    assert killed.closed_pane_ids.len() == 1u64
+    assert mx_session_count(store) == 5u64
+}
+
+test "mx tree edits, revision conflicts, expected_rev=0 override, and all LayoutOps" {
+    let store: MxStore = mx_store_new(100u64)
+    let .Ok(s) = mx_create_session(mut store, .Some("dev"), "C:\\dev", mst_sz(), true, true, 10u64, .Gui, 100u64) else { assert false; return }
+    let sid: u64 = s.session_id
+    let t1: u64 = s.tab_id
+    let p1: u64 = s.pane_id
+
+    // Wrong expected_rev fails with Conflict without mutating.
+    assert mx_new_tab(mut store, sid, 99u64, .Some("logs"), "C:\\dev", mst_sz(), .Gui, 110u64) is .Err(.Conflict)
+
+    // Matching expected_rev creates tab 2 and bumps rev to 2.
+    let .Ok(nt) = mx_new_tab(mut store, sid, 1u64, .Some("logs"), "C:\\dev", mst_sz(), .Gui, 120u64) else { assert false; return }
+    let t2: u64 = nt.tab_id
+    let p2: u64 = nt.pane_id
+    assert nt.revision == 2u64
+
+    // CLI override expected_rev=0 splits p1 (in non-active tab 1) and bumps rev to 3.
+    let .Ok(sp) = mx_split_pane(mut store, sid, 0u64, p1, .Horizontal, 0.35f32, "C:\\dev", mst_sz(), .Cli, 130u64) else { assert false; return }
+    let p3: u64 = sp.pane_id
+    assert sp.tab_id == t1
+    assert sp.revision == 3u64
+
+    // Stale expected_rev=2 on LayoutOp fails with Conflict.
+    assert mx_apply_layout_op(mut store, sid, 2u64, .SelectTab { tab_id: t1 }, 140u64) is .Err(.Conflict)
+
+    // SelectTab, MoveTab, RenameTab, FocusPane, ResizeSplit, Equalize, ToggleZoom.
+    let .Ok(r1) = mx_apply_layout_op(mut store, sid, 3u64, .SelectTab { tab_id: t1 }, 150u64) else { assert false; return }
+    assert r1.changed && r1.revision == 4u64
+    let .Ok(r2) = mx_apply_layout_op(mut store, sid, 4u64, .MoveTab { tab_id: t2, to_index: 0u32 }, 160u64) else { assert false; return }
+    assert r2.revision == 5u64
+    let .Ok(r3) = mx_apply_layout_op(mut store, sid, 5u64, .RenameTab { tab_id: t1, title: .Some("code") }, 170u64) else { assert false; return }
+    assert r3.revision == 6u64
+    let .Ok(r4) = mx_apply_layout_op(mut store, sid, 6u64, .FocusPane { pane_id: p1 }, 180u64) else { assert false; return }
+    assert r4.revision == 7u64
+    let .Ok(r5) = mx_apply_layout_op(mut store, sid, 7u64, .ResizeSplit { split_id: 1u64, ratio: 0.7f32 }, 190u64) else { assert false; return }
+    assert r5.revision == 8u64
+    let .Ok(r6) = mx_apply_layout_op(mut store, sid, 8u64, .ToggleZoom { tab_id: t1 }, 200u64) else { assert false; return }
+    assert r6.changed && r6.revision == 9u64
+
+    let .Ok(st) = mx_build_session_state(store, sid, 55u64) else { assert false; return }
+    assert st.request_id == 55u64
+    assert st.revision == 9u64
+    assert st.active_tab == t1
+    assert st.tabs.len() == 2u64
+    assert st.tabs[0u64].tab_id == t2
+    assert st.tabs[1u64].tab_id == t1
+    assert st.tabs[1u64].title == .Some("code")
+    assert st.tabs[1u64].focused_pane == p1
+    assert st.tabs[1u64].zoomed_pane == .Some(p1)
+    assert st.panes.len() == 3u64
+
+    // Equalize resets split ratio back to 0.5.
+    let .Ok(r7) = mx_apply_layout_op(mut store, sid, 9u64, .Equalize { tab_id: t1 }, 210u64) else { assert false; return }
+    assert r7.revision == 10u64
+    let .Ok(st2) = mx_build_session_state(store, sid, 0u64) else { assert false; return }
+    if st2.tabs[1u64].nodes[st2.tabs[1u64].root] is .Split { ratio, .. } {
+        assert std.f32.abs(ratio - 0.5f32) < 0.001f32
+    } else {
+        assert false
+    }
+
+    // Target resolution: pane_id, %pane_id, session_name, session_name:1-based-tab.
+    assert mx_resolve_target(store, "${p3}") == .Ok(MxTargetRef { session_id: sid, tab_id: t1, pane_id: p3 })
+    assert mx_resolve_target(store, "%${p2}") == .Ok(MxTargetRef { session_id: sid, tab_id: t2, pane_id: p2 })
+    assert mx_resolve_target(store, "dev") == .Ok(MxTargetRef { session_id: sid, tab_id: t1, pane_id: p1 })
+    assert mx_resolve_target(store, "dev:1") == .Ok(MxTargetRef { session_id: sid, tab_id: t2, pane_id: p2 })
+    assert mx_resolve_target(store, "dev:2") == .Ok(MxTargetRef { session_id: sid, tab_id: t1, pane_id: p1 })
+    assert mx_resolve_target(store, "dev:0") is .Err(.NotFound)
+    assert mx_resolve_target(store, "dev:3") is .Err(.NotFound)
+    assert mx_list_panes(store, .Some(sid)).len() == 3u64
+
+    // CloseTab removes t2 and its pane; ClosePane collapses split and then closes session on last pane.
+    let .Ok(ct) = mx_apply_layout_op(mut store, sid, 0u64, .CloseTab { tab_id: t2 }, 220u64) else { assert false; return }
+    assert !ct.session_closed && ct.closed_pane_ids.len() == 1u64 && ct.closed_pane_ids[0u64] == p2
+    let .Ok(cp1) = mx_apply_layout_op(mut store, sid, 0u64, .ClosePane { pane_id: p3 }, 230u64) else { assert false; return }
+    assert !cp1.session_closed && mx_pane_count(store) == 1u64
+    let .Ok(cp2) = mx_apply_layout_op(mut store, sid, 0u64, .ClosePane { pane_id: p1 }, 240u64) else { assert false; return }
+    assert cp2.session_closed && cp2.detached_client == .Some(10u64)
+    assert mx_session_count(store) == 0u64 && mx_pane_count(store) == 0u64
+}
+
+test "mx attach/detach in_window and auto_restore rules and active-tab-first snapshots" {
+    let store: MxStore = mx_store_new(100u64)
+    // Normal Gui session: auto_restore=true -> in_window=true.
+    let .Ok(s1) = mx_create_session(mut store, .Some("one"), "", mst_sz(), true, true, 1u64, .Gui, 10u64) else { assert false; return }
+    // Standalone --cmd/--dir session: auto_restore=false -> in_window stays false even for Gui.
+    let .Ok(s2) = mx_create_session(mut store, .Some("explicit"), "", mst_sz(), true, false, 1u64, .Gui, 20u64) else { assert false; return }
+
+    let list1: Vec<MxSessionSummary> = mx_build_session_list(store)
+    assert list1[0u64].in_window && list1[0u64].attached && list1[0u64].attached_kind == .Some(.Gui)
+    assert !list1[1u64].in_window && list1[1u64].attached
+
+    // Disconnect (window close/crash) keeps in_window=true on s1.
+    let disc: Vec<u64> = mx_disconnect_client(mut store, 1u64)
+    assert disc.len() == 2u64
+    let list2: Vec<MxSessionSummary> = mx_build_session_list(store)
+    assert list2[0u64].in_window && !list2[0u64].attached && list2[0u64].attached_kind is .None
+
+    // Re-attach as Gui, then Detach with switching=true clears in_window.
+    assert mx_attach_session(mut store, s1.session_id, 2u64, .Gui, 30u64) is .Ok(_)
+    assert mx_build_session_list(store)[0u64].in_window
+    assert mx_detach_session(mut store, s1.session_id, 2u64, true, 40u64) == .Ok(true)
+    assert !mx_build_session_list(store)[0u64].in_window
+
+    // Re-attach as Gui sets in_window=true again; Tui takeover displaces Gui and clears in_window.
+    assert mx_attach_session(mut store, s1.session_id, 2u64, .Gui, 50u64) is .Ok(_)
+    assert mx_build_session_list(store)[0u64].in_window
+    let .Ok(nt) = mx_new_tab(mut store, s1.session_id, 0u64, .None, "", mst_sz(), .Gui, 55u64) else { assert false; return }
+    let .Ok(att) = mx_attach_session(mut store, s1.session_id, 3u64, .Tui, 60u64) else { assert false; return }
+    assert att.displaced_client == .Some(2u64)
+    assert !mx_build_session_list(store)[0u64].in_window
+    assert mx_build_session_list(store)[0u64].attached_kind == .Some(.Tui)
+    // Active tab (tab 2, pane nt.pane_id) snapshot comes BEFORE tab 1 (s1.pane_id).
+    assert att.snapshots.len() == 2u64
+    assert att.snapshots[0u64].pane_id == nt.pane_id
+    assert att.snapshots[1u64].pane_id == s1.pane_id
+}
+
+test "mx plain and VT reading covers viewport, last N lines, and full scrollback" {
+    let store: MxStore = mx_store_new(100u64)
+    let sz: SpTermSize = SpTermSize { rows: 4u16, cols: 20u16 }
+    let .Ok(s) = mx_create_session(mut store, .Some("read"), "", sz, false, true, 1u64, .Cli, 10u64) else { assert false; return }
+    let pid: u64 = s.pane_id
+
+    // Push 7 lines into a 4-row terminal so lines 1..4 scroll into scrollback and 5..7 are visible.
+    let .Ok(_) = mx_feed_output(
+        mut store,
+        pid,
+        b"line1\r\nline2\r\nline3\r\nline4\r\nline5\r\nline6\r\nline7",
+        20u64,
+    ) else { assert false; return }
+
+    // Default: visible viewport with trailing empty rows trimmed.
+    let .Ok(vp) = mx_read_pane(mut store, pid, 0u32, false, false, 30u64) else { assert false; return }
+    assert vp.text == "line4\nline5\nline6\nline7"
+    assert !vp.alt_screen && vp.state == .Running
+
+    // Last N lines across scrollback + screen.
+    let .Ok(tail2) = mx_read_pane(mut store, pid, 2u32, false, false, 30u64) else { assert false; return }
+    assert tail2.text == "line6\nline7"
+    let .Ok(tail5) = mx_read_pane(mut store, pid, 5u32, false, false, 30u64) else { assert false; return }
+    assert tail5.text == "line3\nline4\nline5\nline6\nline7"
+
+    // Full scrollback + screen.
+    let .Ok(all) = mx_read_pane(mut store, pid, 0u32, true, false, 30u64) else { assert false; return }
+    assert all.text == "line1\nline2\nline3\nline4\nline5\nline6\nline7"
+
+    // VT mode includes escape sequences / full content.
+    let .Ok(vt_out) = mx_read_pane(mut store, pid, 0u32, true, true, 30u64) else { assert false; return }
+    assert vt_out.text.contains("line1") && vt_out.text.contains("line7")
+}
+
+test "mx tracks OSC 133 cmd_seq, exit code, output range, and SendInput race protection" {
+    let store: MxStore = mx_store_new(100u64)
+    let .Ok(s) = mx_create_session(mut store, .Some("sh"), "", mst_sz(), false, true, 1u64, .Gui, 10u64) else { assert false; return }
+    let pid: u64 = s.pane_id
+
+    // Without prompt marks, --wait-command reports NoPromptMarks.
+    assert mx_command_wait_state(mut store, pid, false) is .Err(.NoPromptMarks)
+
+    // Initial prompt establishes marks.
+    let .Ok(f0) = mx_feed_output(mut store, pid, b"\x1b]133;A\x07$ \x1b]133;B\x07", 20u64) else { assert false; return }
+    assert !f0.cmd_finished && f0.cmd_seq == 0u64
+    assert mx_command_wait_state(mut store, pid, false) == .Ok(.Waiting { target_cmd_seq: 1u64 })
+
+    // SendInput with \r records cmd_seq=0; command finishes BEFORE ReadPane arrives.
+    assert mx_note_send_input(mut store, pid, b"echo hello\r") is .Ok(_)
+    let .Ok(f1) = mx_feed_output(
+        mut store,
+        pid,
+        b"echo hello\x1b]133;C\x07\r\nhello\r\nworld\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07",
+        30u64,
+    ) else { assert false; return }
+    assert f1.cmd_finished && f1.cmd_seq == 1u64
+    // ReadPane arrives after completion and sees Ready immediately.
+    assert mx_command_wait_state(mut store, pid, true) == .Ok(.Ready { cmd_seq: 1u64 })
+    let .Ok(cmd1) = mx_read_last_command(store, pid) else { assert false; return }
+    assert cmd1.cmd_seq == 1u64
+    assert cmd1.exit_code == .Some(0i32)
+    assert cmd1.text == "hello\nworld"
+
+    // Second command with non-zero exit and zero output.
+    let .Ok(f2) = mx_feed_output(mut store, pid, b"false\x1b]133;C\x07\x1b]133;D;42\x07", 40u64) else { assert false; return }
+    assert f2.cmd_finished && f2.cmd_seq == 2u64
+    let .Ok(cmd2) = mx_read_last_command(store, pid) else { assert false; return }
+    assert cmd2.cmd_seq == 2u64
+    assert cmd2.exit_code == .Some(42i32)
+    assert cmd2.text == ""
+
+    // An end mark without a command changes nothing.
+    let .Ok(f3) = mx_feed_output(mut store, pid, b"\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07", 50u64) else { assert false; return }
+    assert !f3.cmd_finished && f3.cmd_seq == 2u64
+
+    // One command ends and the next one starts in the same piece of output.
+    let .Ok(f4) = mx_feed_output(
+        mut store,
+        pid,
+        b"one\x1b]133;C\x07\r\nfirst\r\n\x1b]133;D;3\x07\x1b]133;A\x07$ \x1b]133;B\x07two\x1b]133;C\x07\r\nsecond",
+        60u64,
+    ) else { assert false; return }
+    assert f4.cmd_finished && f4.cmd_seq == 3u64
+    let .Ok(cmd3) = mx_read_last_command(store, pid) else { assert false; return }
+    assert cmd3.exit_code == .Some(3i32) && cmd3.text == "first"
+
+    // Printing does not move a session up in the sessionizer.
+    assert mx_build_session_list(store)[0].last_active_ns == 10u64
+}
+
+test "mx ack_exit collapses splits/tabs/sessions and retains Cli pane results for 10 min, max 32, last 1000 lines" {
+    let store: MxStore = mx_store_new(2000u64)
+    let .Ok(s) = mx_create_session(mut store, .Some("cli"), "", mst_sz(), true, true, 1u64, .Gui, 10u64) else { assert false; return }
+    let sid: u64 = s.session_id
+    let gui_pane: u64 = s.pane_id
+
+    // Split with a Cli-started pane and feed 1,050 lines so retention caps to the last 1,000 lines.
+    let .Ok(sp) = mx_split_pane(mut store, sid, 0u64, gui_pane, .Vertical, 0.5f32, "", mst_sz(), .Cli, 20u64) else { assert false; return }
+    let cli_pane: u64 = sp.pane_id
+    let big: std.bytes.Bytes = std.bytes.Bytes.new()
+    let li: u64 = 1u64
+    while li <= 1050u64 {
+        big.push_str("row-")
+        big.push_u64(li)
+        big.push_str("\r\n")
+        li += 1u64
+    }
+    assert mx_feed_output(mut store, cli_pane, big.view_of(), 30u64) is .Ok(_)
+    // Running pane cannot be acked yet.
+    assert mx_ack_exit(mut store, cli_pane, 35u64) is .Err(.InvalidRequest)
+
+    // Exit at t=100, AckExit at t=110 removes pane, collapses split, and retains last 1000 lines.
+    assert mx_mark_pane_exited(mut store, cli_pane, 7i32, 100u64) == .Ok(.Some(1u64))
+    assert mx_note_send_input(mut store, cli_pane, b"x") is .Err(.InvalidRequest)
+    let .Ok(ack) = mx_ack_exit(mut store, cli_pane, 110u64) else { assert false; return }
+    assert !ack.session_closed && ack.retained_cli_result
+    assert mx_pane_count(store) == 1u64
+    assert mx_cli_result_count(store) == 1u64
+
+    // Readable before 10-minute TTL; first kept line is row-51, last is row-1050.
+    let .Ok(retained) = mx_read_pane(mut store, cli_pane, 0u32, false, false, 100u64 + MX_CLI_RESULT_TTL_NS - 1u64) else { assert false; return }
+    assert retained.state == .Exited(7i32)
+    assert retained.text.starts_with("row-51\n")
+    assert retained.text.ends_with("\nrow-1050")
+
+    // Expired at exactly 10 minutes -> NotFound.
+    assert mx_read_pane(mut store, cli_pane, 0u32, false, false, 100u64 + MX_CLI_RESULT_TTL_NS) is .Err(.NotFound)
+    assert mx_cli_result_count(store) == 0u64
+
+    // Retention cap of at most 32 Cli results evicts the oldest.
+    let first_cli_id: u64 = 0u64
+    let last_cli_id: u64 = 0u64
+    let k: u64 = 0u64
+    while k < 35u64 {
+        let .Ok(c) = mx_split_pane(mut store, sid, 0u64, gui_pane, .Horizontal, 0.5f32, "", mst_sz(), .Cli, 1000u64 + k) else { assert false; return }
+        if k == 0u64 { first_cli_id = c.pane_id }
+        last_cli_id = c.pane_id
+        assert mx_mark_pane_exited(mut store, c.pane_id, k.to_i32(), 2000u64 + k) is .Ok(_)
+        assert mx_ack_exit(mut store, c.pane_id, 2000u64 + k) is .Ok(_)
+        k += 1u64
+    }
+    assert mx_cli_result_count(store) == MX_CLI_RESULT_MAX_COUNT
+    assert mx_read_pane(mut store, first_cli_id, 0u32, false, false, 3000u64) is .Err(.NotFound)
+    assert mx_read_pane(mut store, last_cli_id, 0u32, false, false, 3000u64) is .Ok(_)
+
+    // Exiting and acking the last Gui pane does NOT retain a CLI result and closes the session.
+    assert mx_mark_pane_exited(mut store, gui_pane, 0i32, 4000u64) == .Ok(.Some(1u64))
+    let .Ok(final_ack) = mx_ack_exit(mut store, gui_pane, 4010u64) else { assert false; return }
+    assert final_ack.session_closed && !final_ack.retained_cli_result
+    assert final_ack.detached_client == .Some(1u64)
+    assert mx_session_count(store) == 0u64
+}
+
+test "mx resize, password state, switch routing, and fail-code mapping" {
+    let store: MxStore = mx_store_new(100u64)
+    let .Ok(s) = mx_create_session(mut store, .Some("main"), "C:\\work", mst_sz(), true, true, 7u64, .Gui, 10u64) else { assert false; return }
+    let pid: u64 = s.pane_id
+
+    // Resize updates stored pane size; invalid size rejected.
+    let big_sz: SpTermSize = SpTermSize { rows: 40u16, cols: 120u16, pixel_width: 960u32, pixel_height: 640u32 }
+    assert mx_resize_pane(mut store, pid, big_sz) is .Ok(_)
+    assert mx_resize_pane(mut store, pid, SpTermSize { rows: 0u16, cols: 80u16 }) is .Err(.InvalidSize)
+
+    // Password state notifies attached client only on transitions.
+    assert mx_set_password_hidden(mut store, pid, true) == .Ok(.Some(7u64))
+    assert mx_set_password_hidden(mut store, pid, true) == .Ok(.None)
+    assert mx_set_password_hidden(mut store, pid, false) == .Ok(.Some(7u64))
+
+    // Switch routing identifies owning session and attached Gui client.
+    let .Ok(route) = mx_resolve_switch_source(store, pid) else { assert false; return }
+    assert route.from_session_id == s.session_id
+    assert route.attached_client == .Some(7u64)
+    assert route.attached_kind == .Some(.Gui)
+
+    // Error mapping covers every variant.
+    assert mx_store_error_to_fail_code(.NotFound) == .NotFound
+    assert mx_store_error_to_fail_code(.Conflict) == .Conflict
+    assert mx_store_error_to_fail_code(.LimitReached) == .LimitReached
+    assert mx_store_error_to_fail_code(.InvalidSize) == .InvalidRequest
+    assert mx_store_error_to_fail_code(.InvalidRequest) == .InvalidRequest
+    assert mx_store_error_to_fail_code(.NameInUse) == .InvalidRequest
+    assert mx_store_error_to_fail_code(.NoPromptMarks) == .InvalidRequest
+}

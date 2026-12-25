@@ -1691,7 +1691,7 @@ priv const bt_ECHO_WAIT_NS: u64 = 6_000_000u64
 
 @derive(Copy, Eq)
 priv struct BtEchoWait {
-    pane: Option<PaneId> = .None,
+    pane: Option<session.PaneId> = .None,
     wait_until_ns: u64 = 0u64,
     flood_hold_until_ns: u64 = 0u64,
     arrived: bool = false,
@@ -1700,12 +1700,12 @@ priv struct BtEchoWait {
 @derive(Copy, Eq)
 priv struct BtInputEffect {
     visual_dirty: bool = false,
-    pty_tx_pane: Option<PaneId> = .None,
+    pty_tx_pane: Option<session.PaneId> = .None,
 }
 
 /// Arms short echo polling and a bounded flood-only hold after sending input bytes to `pane`.
 /// An existing flood hold deadline is never extended so rapid un-echoed input cannot stall output.
-priv fn bt_echo_wait_arm(ew: BtEchoWait, pane: PaneId, now_ns: u64) -> BtEchoWait {
+priv fn bt_echo_wait_arm(ew: BtEchoWait, pane: session.PaneId, now_ns: u64) -> BtEchoWait {
     let wait_until: u64 = now_ns.saturating_add(bt_ECHO_WAIT_NS)
     let hold_until: u64 = if ew.flood_hold_until_ns > 0u64 {
         ew.flood_hold_until_ns
@@ -1721,7 +1721,7 @@ priv fn bt_echo_wait_arm(ew: BtEchoWait, pane: PaneId, now_ns: u64) -> BtEchoWai
 }
 
 /// Marks the awaited echo as arrived when PTY output lands on the waiting pane within the wait window.
-priv fn bt_echo_wait_on_output(ew: BtEchoWait, pane: PaneId, now_ns: u64) -> BtEchoWait {
+priv fn bt_echo_wait_on_output(ew: BtEchoWait, pane: session.PaneId, now_ns: u64) -> BtEchoWait {
     if ew.pane == .Some(pane) && now_ns < ew.wait_until_ns {
         BtEchoWait {
             pane: .None,
@@ -1877,8 +1877,8 @@ priv struct BtWin {
     chrome_theme_synced: bool = false,
     last_chrome_dark: bool = true,
     dragging: bool = false,
-    drag_split: Option<SplitId> = .None,
-    drag_dir: SplitDir = SplitDir.Horizontal,
+    drag_split: Option<session.SplitId> = .None,
+    drag_dir: session.SplitDir = session.SplitDir.Horizontal,
     drag_container_start: f32 = 0.0,
     drag_container_span: f32 = 0.0,
     bar_press_active: bool = false,
@@ -2710,11 +2710,11 @@ priv fn bt_clear_win_pointer_state(mut win: BtWin) needs { ui.WindowHost } {
     }
 }
 
-priv fn bt_pane_in_active_tab(ws: LyWorkspace, pane_id: PaneId) -> bool {
+priv fn bt_pane_in_active_tab(ws: session.LyWorkspace, pane_id: session.PaneId) -> bool {
     if ws.active >= ws.tabs.len() {
         return false
     }
-    ly_find_pane_in_tab(ws.tabs[ws.active], pane_id) is .Some(_)
+    session.ly_find_pane_in_tab(ws.tabs[ws.active], pane_id) is .Some(_)
 }
 
 priv fn bt_refresh_palette_entries_win(
@@ -2749,10 +2749,10 @@ priv fn bt_sync_window_defaults(mut app: BtApp) {
     if !app.rows_given { app.default_rows = app.cfg.window_rows }
 }
 
-priv fn bt_find_pane_by_raw(panes: [BtPaneEntry], raw: u64) -> Option<PaneId> {
+priv fn bt_find_pane_by_raw(panes: [BtPaneEntry], raw: u64) -> Option<session.PaneId> {
     let i: u64 = 0u64
     while i < panes.len() {
-        if ly_pane_raw(panes[i].id) == raw {
+        if session.ly_pane_raw(panes[i].id) == raw {
             return .Some(panes[i].id)
         }
         i += 1u64
@@ -2760,10 +2760,10 @@ priv fn bt_find_pane_by_raw(panes: [BtPaneEntry], raw: u64) -> Option<PaneId> {
     .None
 }
 
-priv fn bt_find_tab_by_raw(tabs: [LyTab], raw: u64) -> Option<u64> {
+priv fn bt_find_tab_by_raw(tabs: [session.LyTab], raw: u64) -> Option<u64> {
     let i: u64 = 0u64
     while i < tabs.len() {
-        if ly_tab_raw(tabs[i].id) == raw {
+        if session.ly_tab_raw(tabs[i].id) == raw {
             return .Some(i)
         }
         i += 1u64
@@ -2771,7 +2771,7 @@ priv fn bt_find_tab_by_raw(tabs: [LyTab], raw: u64) -> Option<u64> {
     .None
 }
 
-priv fn bt_find_pane_by_mux(wins: [BtWin], mux_id: u64) -> Option<(u64, PaneId)> {
+priv fn bt_find_pane_by_mux(wins: [BtWin], mux_id: u64) -> Option<(u64, session.PaneId)> {
     let wi: u64 = 0u64
     while wi < wins.len() {
         let pi: u64 = 0u64
@@ -3031,11 +3031,11 @@ priv fn bt_apply_config_all(
     }
 }
 
-priv fn bt_ws_bounds(m: BtWinModel) -> LyRect {
+priv fn bt_ws_bounds(m: BtWinModel) -> session.LyRect {
     let bar_h: f32 = bt_chrome_bar_height(m)
     let w: f32 = std.f32.max(1.0, if std.f32.is_finite(m.win_w) { m.win_w } else { 1.0 })
     let h: f32 = std.f32.max(1.0, (if std.f32.is_finite(m.win_h) { m.win_h } else { 1.0 }) - bar_h)
-    LyRect { x: 0.0, y: bar_h, w, h }
+    session.LyRect { x: 0.0, y: bar_h, w, h }
 }
 
 /// Hides or shows the Windows title bar to match the setting, and keeps the area that moves the
@@ -3081,14 +3081,14 @@ priv fn bt_sync_window_layout(
     immediate: bool,
 ) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
-    let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)
-    let res: LyLayoutResult = ly_compute_rects(app.wins[wi].model.ws, bounds, app.cfg.split_width)
-    let active_pane: Option<PaneId> = ly_active_pane(app.wins[wi].model.ws)
+    let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
+    let res: session.LyLayoutResult = session.ly_compute_rects(app.wins[wi].model.ws, bounds, app.cfg.split_width)
+    let active_pane: Option<session.PaneId> = session.ly_active_pane(app.wins[wi].model.ws)
     let veil: f32 = if res.panes.len() > 1u64 { bt_split_veil(app.cfg) } else { 0.0 }
     let win_focused: bool = app.wins[wi].model.is_focused
     let ri: u64 = 0u64
     while ri < res.panes.len() {
-        let pr: LyPaneRect = res.panes[ri]
+        let pr: session.LyPaneRect = res.panes[ri]
         let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
         let has_actions: bool = false
         if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pr.pane) is .Some(pi) {
@@ -3112,7 +3112,7 @@ priv fn bt_sync_window_layout(
         }
         ri += 1u64
     }
-    let pane_ids: Vec<PaneId> = Vec.with_capacity<PaneId>(app.wins[wi].model.panes.len())
+    let pane_ids: Vec<session.PaneId> = Vec.with_capacity<session.PaneId>(app.wins[wi].model.panes.len())
     let pi0: u64 = 0u64
     while pi0 < app.wins[wi].model.panes.len() {
         pane_ids.push(app.wins[wi].model.panes[pi0].id)
@@ -3120,7 +3120,7 @@ priv fn bt_sync_window_layout(
     }
     let k: u64 = 0u64
     while k < pane_ids.len() {
-        let pid: PaneId = pane_ids[k]
+        let pid: session.PaneId = pane_ids[k]
         let want_focus: bool = win_focused && (active_pane == .Some(pid))
         let f_actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
         let changed: bool = false
@@ -3148,7 +3148,7 @@ priv fn bt_sync_window_layout(
 priv fn bt_dispatch_pane_actions(
     mut app: BtApp,
     win_id: u64,
-    pane_id: PaneId,
+    pane_id: session.PaneId,
     mut actions: Vec<ui.terminal.PaneAction>,
     mux: view BtMux,
     now_ns: u64,
@@ -3180,7 +3180,7 @@ priv fn bt_dispatch_pane_actions(
                         .Allow => { let _ = app.wins[wi].sh.clipboard_write(text) }
                         .Deny => {}
                         .Ask => {
-                            let is_active: bool = ly_active_pane(app.wins[wi].model.ws) == .Some(pane_id)
+                            let is_active: bool = session.ly_active_pane(app.wins[wi].model.ws) == .Some(pane_id)
                             if (app.wins[wi].model.overlay is BtOverlay.None) && is_active {
                                 app.wins[wi].pending_clipboard = text.clone()
                                 bt_clear_win_pointer_state(mut app.wins[wi])
@@ -3265,7 +3265,7 @@ priv fn bt_find_hosted_pane_by_mux(wins: [BtWin], mux_id: u64) -> Option<(u64, u
     .None
 }
 
-priv fn bt_find_pane_by_session(wins: [BtWin], session_id: u64) -> Option<(u64, PaneId)> {
+priv fn bt_find_pane_by_session(wins: [BtWin], session_id: u64) -> Option<(u64, session.PaneId)> {
     if session_id == 0u64 {
         return .None
     }
@@ -3283,7 +3283,7 @@ priv fn bt_find_pane_by_session(wins: [BtWin], session_id: u64) -> Option<(u64, 
     .None
 }
 
-priv fn bt_find_pane_by_spawn_req(wins: [BtWin], req_id: u64) -> Option<(u64, PaneId)> {
+priv fn bt_find_pane_by_spawn_req(wins: [BtWin], req_id: u64) -> Option<(u64, session.PaneId)> {
     if req_id == 0u64 {
         return .None
     }
@@ -3363,7 +3363,7 @@ priv fn bt_make_pane_state(
 }
 
 priv fn bt_serialize_ly_node(
-    ly_nodes: [LyNode],
+    ly_nodes: [session.LyNode],
     idx: u64,
     panes: [BtPaneEntry],
     mut out: Vec<ScLayoutNode>,
@@ -3394,7 +3394,7 @@ priv fn bt_serialize_ly_node(
             match (f_opt, s_opt) {
                 (.Some(fi), .Some(si)) => {
                     let nidx: u64 = out.len()
-                    out.push(.Split { dir, ratio: ly_clamp_ratio(ratio), first: fi, second: si })
+                    out.push(.Split { dir, ratio: session.ly_clamp_ratio(ratio), first: fi, second: si })
                     .Some(nidx)
                 },
                 (.Some(fi), .None) => .Some(fi),
@@ -3414,7 +3414,7 @@ priv fn bt_serialize_win_layout(win: BtWin) -> Option<ScLayoutWindow> {
     let found_active: bool = false
     let ti: u64 = 0u64
     while ti < win.model.ws.tabs.len() {
-        let src_tab: LyTab = win.model.ws.tabs[ti]
+        let src_tab: session.LyTab = win.model.ws.tabs[ti]
         let nodes: Vec<ScLayoutNode> = Vec.new<ScLayoutNode>()
         let kept_sids: Vec<u64> = Vec.new<u64>()
         if bt_serialize_ly_node(src_tab.nodes.view_of(), src_tab.root, win.model.panes.view_of(), mut nodes, mut kept_sids) is .Some(root_idx) {
@@ -3527,7 +3527,7 @@ priv fn bt_shell_env(app: BtApp) -> Vec<session.SpEnvVar> {
 priv fn bt_enqueue_hosted_spawn(
     mut app: BtApp,
     win_id: u64,
-    pane_id: PaneId,
+    pane_id: session.PaneId,
     size: vt.GridSize,
     cwd: str,
     cmd: str,
@@ -3576,7 +3576,7 @@ priv fn bt_enqueue_hosted_spawn(
 priv fn bt_spawn_pane(
     mut app: BtApp,
     win_id: u64,
-    pane_id: PaneId,
+    pane_id: session.PaneId,
     size: vt.GridSize,
     cwd: str,
     cmd: str,
@@ -3754,7 +3754,7 @@ priv fn bt_open_window_opt(
     if !sh.is_open() {
         return .None
     }
-    let (ws, first_pane_id) = ly_workspace_new()
+    let (ws, first_pane_id) = session.ly_workspace_new()
     let win_id: u64 = app.next_win_id
     app.next_win_id += 1u64
     let entries: Vec<BtPaletteEntry> = km_palette_entries_for(app.platform, app.keymap)
@@ -3992,7 +3992,7 @@ priv fn bt_close_window_force(
 priv fn bt_close_pane_force(
     mut app: BtApp,
     win_id: u64,
-    pane_id: PaneId,
+    pane_id: session.PaneId,
     mux: view BtMux,
     now_ns: u64,
 ) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
@@ -4036,8 +4036,8 @@ priv fn bt_close_pane_force(
     } else if mux_id != 0u64 {
         bt_remove_pty(mut app, mux_id, mux)
     }
-    let _ = ly_close_pane(mut app.wins[wi].model.ws, pane_id)
-    if ly_is_empty(app.wins[wi].model.ws) {
+    let _ = session.ly_close_pane(mut app.wins[wi].model.ws, pane_id)
+    if session.ly_is_empty(app.wins[wi].model.ws) {
         bt_flush_saved_layout(mut app, true)
         bt_close_window_force(mut app, win_id, mux)
     } else {
@@ -4054,7 +4054,7 @@ priv fn bt_close_tab_force(
 ) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     bt_clear_win_pointer_state(mut app.wins[wi])
-    let pane_ids: Vec<PaneId> = ly_close_tab(mut app.wins[wi].model.ws, tab_idx)
+    let pane_ids: Vec<session.PaneId> = session.ly_close_tab(mut app.wins[wi].model.ws, tab_idx)
     let mux_ids: Vec<u64> = Vec.new<u64>()
     let close_sids: Vec<u64> = Vec.new<u64>()
     let ack_sids: Vec<u64> = Vec.new<u64>()
@@ -4103,7 +4103,7 @@ priv fn bt_close_tab_force(
     for mid in mux_ids {
         bt_remove_pty(mut app, mid, mux)
     }
-    if ly_is_empty(app.wins[wi].model.ws) {
+    if session.ly_is_empty(app.wins[wi].model.ws) {
         bt_flush_saved_layout(mut app, true)
         bt_close_window_force(mut app, win_id, mux)
     } else {
@@ -4146,7 +4146,7 @@ priv fn bt_count_running_in_tab(m: BtWinModel, tab_idx: u64) -> u64 {
     if tab_idx >= m.ws.tabs.len() {
         return 0u64
     }
-    let pids: Vec<PaneId> = ly_tab_panes(m.ws.tabs[tab_idx])
+    let pids: Vec<session.PaneId> = session.ly_tab_panes(m.ws.tabs[tab_idx])
     let count: u64 = 0u64
     for pid in pids {
         if bt_find_pane_idx(m.panes.view_of(), pid) is .Some(pi) {
@@ -4184,7 +4184,7 @@ priv fn bt_count_running_all(wins: [BtWin], persist_sessions: bool) -> u64 {
 
 priv fn bt_focused_cwd(app: BtApp, win_id: u64) -> str {
     if app.cfg.inherit_folder && bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-        if ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
+        if session.ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
             if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) is .Some(pi) {
                 if app.wins[wi].model.panes[pi].cwd.len() > 0u64 {
                     return app.wins[wi].model.panes[pi].cwd.clone()
@@ -4198,7 +4198,7 @@ priv fn bt_focused_cwd(app: BtApp, win_id: u64) -> str {
 priv fn bt_request_close_pane(
     mut app: BtApp,
     win_id: u64,
-    pane_id: PaneId,
+    pane_id: session.PaneId,
     mux: view BtMux,
     now_ns: u64,
 ) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
@@ -4216,7 +4216,7 @@ priv fn bt_request_close_pane(
         bt_clear_pending_clipboard_if_overlay(mut app, wi)
         bt_clear_win_pointer_state(mut app.wins[wi])
         app.wins[wi].model.overlay = BtOverlay.Confirm {
-            kind: BtConfirmKind.ClosePane(ly_pane_raw(pane_id)),
+            kind: BtConfirmKind.ClosePane(session.ly_pane_raw(pane_id)),
             running_count: 1u64,
             title,
         }
@@ -4239,7 +4239,7 @@ priv fn bt_request_close_tab(
     }
     let running: u64 = bt_count_running_in_tab(app.wins[wi].model, tab_idx)
     if app.cfg.confirm_close && running > 0u64 {
-        let tab_raw: u64 = ly_tab_raw(app.wins[wi].model.ws.tabs[tab_idx].id)
+        let tab_raw: u64 = session.ly_tab_raw(app.wins[wi].model.ws.tabs[tab_idx].id)
         let title: str = bt_tab_label(app.wins[wi].model, app.wins[wi].model.ws.tabs[tab_idx], tab_idx)
         bt_clear_pending_clipboard_if_overlay(mut app, wi)
         bt_clear_win_pointer_state(mut app.wins[wi])
@@ -4562,11 +4562,11 @@ priv fn bt_reconcile_hotkey_and_liveness(
     }
 }
 
-priv fn bt_find_parent_split(nodes: [LyNode], child_idx: u64) -> Option<u64> {
+priv fn bt_find_parent_split(nodes: [session.LyNode], child_idx: u64) -> Option<u64> {
     let i: u64 = 0u64
     let n: u64 = nodes.len()
     while i < n {
-        if nodes[i] is LyNode.Split { first, second, .. } {
+        if nodes[i] is session.LyNode.Split { first, second, .. } {
             if first == child_idx || second == child_idx {
                 return .Some(i)
             }
@@ -4576,13 +4576,13 @@ priv fn bt_find_parent_split(nodes: [LyNode], child_idx: u64) -> Option<u64> {
     .None
 }
 
-priv fn bt_nudge_split(mut ws: LyWorkspace, want_dir: SplitDir, delta: f32) -> bool {
+priv fn bt_nudge_split(mut ws: session.LyWorkspace, want_dir: session.SplitDir, delta: f32) -> bool {
     if ws.tabs.len() == 0u64 || ws.active >= ws.tabs.len() {
         return false
     }
     let active: u64 = ws.active
-    let focused: PaneId = ws.tabs[active].focused
-    let .Some(loc) = ly_find_pane_in_tab(ws.tabs[active], focused) else {
+    let focused: session.PaneId = ws.tabs[active].focused
+    let .Some(loc) = session.ly_find_pane_in_tab(ws.tabs[active], focused) else {
         return false
     }
     let cur: u64 = loc.node_idx
@@ -4591,9 +4591,9 @@ priv fn bt_nudge_split(mut ws: LyWorkspace, want_dir: SplitDir, delta: f32) -> b
         let .Some(parent_idx) = bt_find_parent_split(ws.tabs[active].nodes.view_of(), cur) else {
             return false
         }
-        if ws.tabs[active].nodes[parent_idx] is LyNode.Split { id, dir, ratio, .. } {
+        if ws.tabs[active].nodes[parent_idx] is session.LyNode.Split { id, dir, ratio, .. } {
             if dir == want_dir {
-                return ly_resize_split(mut ws, id, ratio + delta)
+                return session.ly_resize_split(mut ws, id, ratio + delta)
             }
         }
         cur = parent_idx
@@ -4800,7 +4800,7 @@ priv fn bt_search_entries(m: BtWinModel, km: BtKeymap) -> Vec<BtPaletteEntry> ne
             let folder = session.short_cwd(cwd, m.home)
             out.push(BtPaletteEntry {
                 category: if m.ws.tabs[i].unread { "New output" } else if folder == title { "Open" } else { folder },
-                title, shortcut: "", action: .Unbound, place: .Tab(ly_tab_raw(m.ws.tabs[i].id)),
+                title, shortcut: "", action: .Unbound, place: .Tab(session.ly_tab_raw(m.ws.tabs[i].id)),
             })
         }
         cwds.push(cwd)
@@ -4962,13 +4962,13 @@ priv fn bt_exec_new_tab(
     now_ns: u64,
 ) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
-    let .Some(new_pane) = ly_new_tab(mut app.wins[wi].model.ws) else { return }
-    let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)
+    let .Some(new_pane) = session.ly_new_tab(mut app.wins[wi].model.ws) else { return }
+    let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
     let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless)
     let size: vt.GridSize = metrics.grid_for(bounds.w, bounds.h)
     if !bt_spawn_pane(mut app, win_id, new_pane, size, cwd, "", true, mux, now_ns) {
         if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
-            let _ = ly_close_pane(mut app.wins[wi2].model.ws, new_pane)
+            let _ = session.ly_close_pane(mut app.wins[wi2].model.ws, new_pane)
         }
         bt_set_toast(mut app, win_id, "Failed to start shell", now_ns)
         return
@@ -4979,16 +4979,16 @@ priv fn bt_exec_new_tab(
 priv fn bt_exec_split(
     mut app: BtApp,
     win_id: u64,
-    dir: SplitDir,
+    dir: session.SplitDir,
     mux: view BtMux,
     now_ns: u64,
 ) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     let cwd: str = bt_focused_cwd(app, win_id)
-    let .Some(new_pane) = ly_split(mut app.wins[wi].model.ws, dir) else { return }
-    let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)
-    let res: LyLayoutResult = ly_compute_rects(app.wins[wi].model.ws, bounds, app.cfg.split_width)
-    let rect: LyRect = bounds
+    let .Some(new_pane) = session.ly_split(mut app.wins[wi].model.ws, dir) else { return }
+    let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
+    let res: session.LyLayoutResult = session.ly_compute_rects(app.wins[wi].model.ws, bounds, app.cfg.split_width)
+    let rect: session.LyRect = bounds
     let i: u64 = 0u64
     while i < res.panes.len() {
         if res.panes[i].pane == new_pane {
@@ -5001,7 +5001,7 @@ priv fn bt_exec_split(
     let size: vt.GridSize = metrics.grid_for(rect.w, rect.h)
     if !bt_spawn_pane(mut app, win_id, new_pane, size, cwd, "", true, mux, now_ns) {
         if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
-            let _ = ly_close_pane(mut app.wins[wi2].model.ws, new_pane)
+            let _ = session.ly_close_pane(mut app.wins[wi2].model.ws, new_pane)
         }
         bt_set_toast(mut app, win_id, "Failed to start shell", now_ns)
         return
@@ -5016,7 +5016,7 @@ priv fn bt_skip_paste_prompt(mut state: ui.terminal.PaneState, cfg: BtConfig, mu
 
 priv fn bt_scroll_pane(mut app: BtApp, win_id: u64, target: vt.ScrollTarget) {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
-    let .Some(pid) = ly_active_pane(app.wins[wi].model.ws) else { return }
+    let .Some(pid) = session.ly_active_pane(app.wins[wi].model.ws) else { return }
     let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) else { return }
     app.wins[wi].model.panes[pi].state.term.scroll(target)
     app.wins[wi].model.panes[pi].state.snap_dirty = true
@@ -5032,7 +5032,7 @@ priv fn bt_send_focused_input(
     now_ns: u64,
 ) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
-    let .Some(pid) = ly_active_pane(app.wins[wi].model.ws) else { return }
+    let .Some(pid) = session.ly_active_pane(app.wins[wi].model.ws) else { return }
     let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) else { return }
     if app.wins[wi].model.panes[pi].state.has_pending_snapshot() {
         app.wins[wi].model.panes[pi].state.flush_snapshot()
@@ -5063,7 +5063,7 @@ priv fn bt_exec_action(
         }
         .ClosePane => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                if ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
+                if session.ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
                     bt_request_close_pane(mut app, win_id, pid, mux, now_ns)
                 }
             }
@@ -5072,7 +5072,7 @@ priv fn bt_exec_action(
         .QuitApp => bt_request_quit(mut app, mux, now_ns),
         .NextTab => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                if ly_cycle_tab(mut app.wins[wi].model.ws, 1i64) {
+                if session.ly_cycle_tab(mut app.wins[wi].model.ws, 1i64) {
                     app.layout_dirty = true
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                 }
@@ -5080,7 +5080,7 @@ priv fn bt_exec_action(
         }
         .PrevTab => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                if ly_cycle_tab(mut app.wins[wi].model.ws, -1i64) {
+                if session.ly_cycle_tab(mut app.wins[wi].model.ws, -1i64) {
                     app.layout_dirty = true
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                 }
@@ -5096,7 +5096,7 @@ priv fn bt_exec_action(
                 } else {
                     n
                 }
-                if target < n && ly_select_tab(mut app.wins[wi].model.ws, target) {
+                if target < n && session.ly_select_tab(mut app.wins[wi].model.ws, target) {
                     app.layout_dirty = true
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                 }
@@ -5105,7 +5105,7 @@ priv fn bt_exec_action(
         .MoveTabLeft => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 let cur: u64 = app.wins[wi].model.ws.active
-                if cur > 0u64 && ly_move_tab(mut app.wins[wi].model.ws, cur, cur - 1u64) {
+                if cur > 0u64 && session.ly_move_tab(mut app.wins[wi].model.ws, cur, cur - 1u64) {
                     app.layout_dirty = true
                     app.wins[wi].model.dirty = true
                 }
@@ -5114,18 +5114,18 @@ priv fn bt_exec_action(
         .MoveTabRight => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 let cur: u64 = app.wins[wi].model.ws.active
-                if cur + 1u64 < app.wins[wi].model.ws.tabs.len() && ly_move_tab(mut app.wins[wi].model.ws, cur, cur + 1u64) {
+                if cur + 1u64 < app.wins[wi].model.ws.tabs.len() && session.ly_move_tab(mut app.wins[wi].model.ws, cur, cur + 1u64) {
                     app.layout_dirty = true
                     app.wins[wi].model.dirty = true
                 }
             }
         }
-        .SplitRight => bt_exec_split(mut app, win_id, SplitDir.Horizontal, mux, now_ns),
-        .SplitDown => bt_exec_split(mut app, win_id, SplitDir.Vertical, mux, now_ns),
+        .SplitRight => bt_exec_split(mut app, win_id, session.SplitDir.Horizontal, mux, now_ns),
+        .SplitDown => bt_exec_split(mut app, win_id, session.SplitDir.Vertical, mux, now_ns),
         .FocusLeft => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)
-                if ly_focus_dir(mut app.wins[wi].model.ws, NavDir.Left, bounds) {
+                let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
+                if session.ly_focus_dir(mut app.wins[wi].model.ws, session.NavDir.Left, bounds) {
                     app.layout_dirty = true
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                 }
@@ -5133,8 +5133,8 @@ priv fn bt_exec_action(
         }
         .FocusRight => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)
-                if ly_focus_dir(mut app.wins[wi].model.ws, NavDir.Right, bounds) {
+                let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
+                if session.ly_focus_dir(mut app.wins[wi].model.ws, session.NavDir.Right, bounds) {
                     app.layout_dirty = true
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                 }
@@ -5142,8 +5142,8 @@ priv fn bt_exec_action(
         }
         .FocusUp => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)
-                if ly_focus_dir(mut app.wins[wi].model.ws, NavDir.Up, bounds) {
+                let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
+                if session.ly_focus_dir(mut app.wins[wi].model.ws, session.NavDir.Up, bounds) {
                     app.layout_dirty = true
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                 }
@@ -5151,8 +5151,8 @@ priv fn bt_exec_action(
         }
         .FocusDown => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)
-                if ly_focus_dir(mut app.wins[wi].model.ws, NavDir.Down, bounds) {
+                let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
+                if session.ly_focus_dir(mut app.wins[wi].model.ws, session.NavDir.Down, bounds) {
                     app.layout_dirty = true
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                 }
@@ -5160,7 +5160,7 @@ priv fn bt_exec_action(
         }
         .EqualizeSplits => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                if ly_equalize(mut app.wins[wi].model.ws) {
+                if session.ly_equalize(mut app.wins[wi].model.ws) {
                     app.layout_dirty = true
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                 }
@@ -5168,7 +5168,7 @@ priv fn bt_exec_action(
         }
         .ToggleZoom => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                if ly_toggle_zoom(mut app.wins[wi].model.ws) {
+                if session.ly_toggle_zoom(mut app.wins[wi].model.ws) {
                     app.layout_dirty = true
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                 }
@@ -5176,7 +5176,7 @@ priv fn bt_exec_action(
         }
         .ResizeLeft => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                if bt_nudge_split(mut app.wins[wi].model.ws, SplitDir.Horizontal, -0.05) {
+                if bt_nudge_split(mut app.wins[wi].model.ws, session.SplitDir.Horizontal, -0.05) {
                     app.layout_dirty = true
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                 }
@@ -5184,7 +5184,7 @@ priv fn bt_exec_action(
         }
         .ResizeRight => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                if bt_nudge_split(mut app.wins[wi].model.ws, SplitDir.Horizontal, 0.05) {
+                if bt_nudge_split(mut app.wins[wi].model.ws, session.SplitDir.Horizontal, 0.05) {
                     app.layout_dirty = true
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                 }
@@ -5192,7 +5192,7 @@ priv fn bt_exec_action(
         }
         .ResizeUp => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                if bt_nudge_split(mut app.wins[wi].model.ws, SplitDir.Vertical, -0.05) {
+                if bt_nudge_split(mut app.wins[wi].model.ws, session.SplitDir.Vertical, -0.05) {
                     app.layout_dirty = true
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                 }
@@ -5200,7 +5200,7 @@ priv fn bt_exec_action(
         }
         .ResizeDown => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                if bt_nudge_split(mut app.wins[wi].model.ws, SplitDir.Vertical, 0.05) {
+                if bt_nudge_split(mut app.wins[wi].model.ws, session.SplitDir.Vertical, 0.05) {
                     app.layout_dirty = true
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                 }
@@ -5260,7 +5260,7 @@ priv fn bt_exec_action(
         .JumpNextPrompt => bt_send_focused_input(mut app, win_id, ui.terminal.PaneInput.JumpPrompt(1i64), mux, now_ns),
         .ClearScrollback => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                if ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
+                if session.ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
                     if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) is .Some(pi) {
                         app.wins[wi].model.panes[pi].state.clear_scrollback()
                         app.wins[wi].model.dirty = true
@@ -5278,7 +5278,7 @@ priv fn bt_exec_action(
         .SendText(idx) => {
             if idx < app.keymap.send_texts.len() {
                 if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                    if ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
+                    if session.ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
                         if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) is .Some(pi) {
                             let mux_id: u64 = app.wins[wi].model.panes[pi].mux_id
                             let payload: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -5590,7 +5590,7 @@ priv fn bt_handle_msg(
                     .Tab(raw) => {
                         if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi)
                             && bt_find_tab_by_raw(app.wins[wi].model.ws.tabs.view_of(), raw) is .Some(ti)
-                            && ly_select_tab(mut app.wins[wi].model.ws, ti)
+                            && session.ly_select_tab(mut app.wins[wi].model.ws, ti)
                         {
                             app.layout_dirty = true
                             bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
@@ -5727,11 +5727,11 @@ priv fn bt_shift_ev_xy(ev: ui.engine.HostEvent, ox_pt: f32, oy_pt: f32) -> ui.en
     }
 }
 
-priv fn bt_hit_divider(dividers: [LyDivider], px: f32, py: f32) -> Option<LyDivider> {
+priv fn bt_hit_divider(dividers: [session.LyDivider], px: f32, py: f32) -> Option<session.LyDivider> {
     let i: u64 = 0u64
     while i < dividers.len() {
-        let d: LyDivider = dividers[i]
-        let r: LyRect = d.rect
+        let d: session.LyDivider = dividers[i]
+        let r: session.LyRect = d.rect
         let hit: bool = match d.dir {
             .Horizontal => {
                 let cx: f32 = r.x + r.w * 0.5
@@ -5752,11 +5752,11 @@ priv fn bt_hit_divider(dividers: [LyDivider], px: f32, py: f32) -> Option<LyDivi
     .None
 }
 
-priv fn bt_hit_pane(panes: [LyPaneRect], px: f32, py: f32) -> Option<LyPaneRect> {
+priv fn bt_hit_pane(panes: [session.LyPaneRect], px: f32, py: f32) -> Option<session.LyPaneRect> {
     let i: u64 = 0u64
     while i < panes.len() {
-        let pr: LyPaneRect = panes[i]
-        let r: LyRect = pr.rect
+        let pr: session.LyPaneRect = panes[i]
+        let r: session.LyRect = pr.rect
         if px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h {
             return .Some(pr)
         }
@@ -5765,9 +5765,9 @@ priv fn bt_hit_pane(panes: [LyPaneRect], px: f32, py: f32) -> Option<LyPaneRect>
     .None
 }
 
-priv fn bt_pane_rect_for(m: BtWinModel, pane_id: PaneId) -> LyRect {
-    let bounds: LyRect = bt_ws_bounds(m)
-    let res: LyLayoutResult = ly_compute_rects(m.ws, bounds, m.cfg.split_width)
+priv fn bt_pane_rect_for(m: BtWinModel, pane_id: session.PaneId) -> session.LyRect {
+    let bounds: session.LyRect = bt_ws_bounds(m)
+    let res: session.LyLayoutResult = session.ly_compute_rects(m.ws, bounds, m.cfg.split_width)
     let i: u64 = 0u64
     while i < res.panes.len() {
         if res.panes[i].pane == pane_id {
@@ -5820,7 +5820,7 @@ priv fn bt_use_plain_keys(mut pane: ui.terminal.PaneState) {
 priv fn bt_forward_ev_to_pane(
     mut app: BtApp,
     win_id: u64,
-    pane_id: PaneId,
+    pane_id: session.PaneId,
     ev: ui.engine.HostEvent,
     local_x: f32,
     local_y: f32,
@@ -6095,13 +6095,13 @@ priv fn bt_handle_click(
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     if !(app.wins[wi].model.overlay is BtOverlay.None) { return }
     let (x, y): (f32, f32) = (click.x, click.y)
-    let rects: LyLayoutResult = ly_compute_rects(app.wins[wi].model.ws, bt_ws_bounds(app.wins[wi].model), app.cfg.split_width)
+    let rects: session.LyLayoutResult = session.ly_compute_rects(app.wins[wi].model.ws, bt_ws_bounds(app.wins[wi].model), app.cfg.split_width)
     let .Some(hit) = bt_hit_pane(rects.panes.view_of(), x, y) else { return }
-    if click.down && ly_active_pane(app.wins[wi].model.ws) != .Some(hit.pane) && ly_focus_pane(mut app.wins[wi].model.ws, hit.pane) {
+    if click.down && session.ly_active_pane(app.wins[wi].model.ws) != .Some(hit.pane) && session.ly_focus_pane(mut app.wins[wi].model.ws, hit.pane) {
         app.layout_dirty = true
         bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
     }
-    if ly_active_pane(app.wins[wi].model.ws) != .Some(hit.pane) { return }
+    if session.ly_active_pane(app.wins[wi].model.ws) != .Some(hit.pane) { return }
     let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), hit.pane) else { return }
     let mods: vt.KeyMods = ui.terminal.mods_from_host_for(host_mods, app.platform)
     let (x_pt, y_pt): (f32, f32) = (x - hit.rect.x, y - hit.rect.y)
@@ -6271,7 +6271,7 @@ priv fn bt_handle_host_event(
                         .Vertical => py,
                     }
                     let ratio: f32 = (pos - app.wins[wi].drag_container_start) / span
-                    if ly_resize_split(mut app.wins[wi].model.ws, sid, ratio) {
+                    if session.ly_resize_split(mut app.wins[wi].model.ws, sid, ratio) {
                         bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                     }
                 }
@@ -6307,7 +6307,7 @@ priv fn bt_handle_host_event(
             .Matched(action) => {
                 if (action is BtAction.SendText(_)) || (action is BtAction.Paste) {
                     let tx_before: u64 = app.pty_tx_seq
-                    let act_pid: Option<PaneId> = ly_active_pane(app.wins[wi].model.ws)
+                    let act_pid: Option<session.PaneId> = session.ly_active_pane(app.wins[wi].model.ws)
                     let was_model_dirty: bool = app.wins[wi].model.dirty
                     let was_pane_dirty: bool = false
                     let was_snap_dirty: bool = false
@@ -6356,7 +6356,7 @@ priv fn bt_handle_host_event(
         }
     }
     if ev.kind == ui.engine.EV_KEY {
-        if ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
+        if session.ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
             if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) is .Some(pi) {
                 if app.wins[wi].model.panes[pi].exited_banner && (app.wins[wi].model.panes[pi].state.overlay is ui.terminal.Overlay.None) {
                     let mods: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods, app.platform)
@@ -6369,7 +6369,7 @@ priv fn bt_handle_host_event(
                     }
                 }
             }
-            let rect: LyRect = bt_pane_rect_for(app.wins[wi].model, pid)
+            let rect: session.LyRect = bt_pane_rect_for(app.wins[wi].model, pid)
             let lx: f32 = app.wins[wi].pointer_x - rect.x
             let ly: f32 = app.wins[wi].pointer_y - rect.y
             return bt_forward_ev_to_pane(mut app, win_id, pid, ev, lx, ly, ime_text, mux, now_ns)
@@ -6379,8 +6379,8 @@ priv fn bt_handle_host_event(
     if ev.kind == ui.engine.EV_TEXT || ev.kind == ui.engine.EV_COMMIT || ev.kind == ui.engine.EV_PREEDIT
         || ev.kind == ui.engine.EV_KEY_UP || ev.kind == ui.engine.EV_MODS
     {
-        if ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
-            let rect: LyRect = bt_pane_rect_for(app.wins[wi].model, pid)
+        if session.ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
+            let rect: session.LyRect = bt_pane_rect_for(app.wins[wi].model, pid)
             let lx: f32 = app.wins[wi].pointer_x - rect.x
             let ly: f32 = app.wins[wi].pointer_y - rect.y
             return bt_forward_ev_to_pane(mut app, win_id, pid, ev, lx, ly, ime_text, mux, now_ns)
@@ -6401,8 +6401,8 @@ priv fn bt_handle_host_event(
             bt_drain_win_msgs(mut app, win_id, mux, now_ns)
             return vis_only
         }
-        let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)
-        let res: LyLayoutResult = ly_compute_rects(app.wins[wi].model.ws, bounds, app.cfg.split_width)
+        let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
+        let res: session.LyLayoutResult = session.ly_compute_rects(app.wins[wi].model.ws, bounds, app.cfg.split_width)
         if bt_hit_divider(res.dividers.view_of(), px, py) is .Some(div) {
             app.wins[wi].dragging = true
             app.wins[wi].drag_split = .Some(div.split)
@@ -6412,10 +6412,10 @@ priv fn bt_handle_host_event(
             return vis_only
         }
         if bt_hit_pane(res.panes.view_of(), px, py) is .Some(pr) {
-            let cur_active: Option<PaneId> = ly_active_pane(app.wins[wi].model.ws)
+            let cur_active: Option<session.PaneId> = session.ly_active_pane(app.wins[wi].model.ws)
             let focus_changed: bool = false
             if cur_active != .Some(pr.pane) {
-                if ly_focus_pane(mut app.wins[wi].model.ws, pr.pane) {
+                if session.ly_focus_pane(mut app.wins[wi].model.ws, pr.pane) {
                     app.layout_dirty = true
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                     focus_changed = true
@@ -6442,8 +6442,8 @@ priv fn bt_handle_host_event(
         app.wins[wi].pointer_x = px
         app.wins[wi].pointer_y = py
         if app.wins[wi].pane_drag_active {
-            if ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
-                let rect: LyRect = bt_pane_rect_for(app.wins[wi].model, pid)
+            if session.ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
+                let rect: session.LyRect = bt_pane_rect_for(app.wins[wi].model, pid)
                 let shifted: ui.engine.HostEvent = bt_shift_ev_xy(ev, rect.x, rect.y)
                 return bt_forward_ev_to_pane(mut app, win_id, pid, shifted, px - rect.x, py - rect.y, ime_text, mux, now_ns)
             }
@@ -6462,11 +6462,11 @@ priv fn bt_handle_host_event(
         if !in_bar && !bar_pressed {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
                 if !app.wins[wi2].bar_press_active && (app.wins[wi2].model.overlay is BtOverlay.None) {
-                    let bounds: LyRect = bt_ws_bounds(app.wins[wi2].model)
-                    let res: LyLayoutResult = ly_compute_rects(app.wins[wi2].model.ws, bounds, app.cfg.split_width)
+                    let bounds: session.LyRect = bt_ws_bounds(app.wins[wi2].model)
+                    let res: session.LyLayoutResult = session.ly_compute_rects(app.wins[wi2].model.ws, bounds, app.cfg.split_width)
                     if bt_hit_pane(res.panes.view_of(), px, py) is .Some(pr) {
                         if moved && app.cfg.focus_follows_mouse && app.wins[wi2].model.ws.tabs.len() > 0u64
-                            && ly_active_pane(app.wins[wi2].model.ws) != .Some(pr.pane) && ly_focus_pane(mut app.wins[wi2].model.ws, pr.pane)
+                            && session.ly_active_pane(app.wins[wi2].model.ws) != .Some(pr.pane) && session.ly_focus_pane(mut app.wins[wi2].model.ws, pr.pane)
                         {
                             app.layout_dirty = true
                             bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
@@ -6499,8 +6499,8 @@ priv fn bt_handle_host_event(
         }
         if app.wins[wi].pane_drag_active {
             app.wins[wi].pane_drag_active = false
-            if ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
-                let rect: LyRect = bt_pane_rect_for(app.wins[wi].model, pid)
+            if session.ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
+                let rect: session.LyRect = bt_pane_rect_for(app.wins[wi].model, pid)
                 let shifted: ui.engine.HostEvent = bt_shift_ev_xy(ev, rect.x, rect.y)
                 return bt_forward_ev_to_pane(mut app, win_id, pid, shifted, px - rect.x, py - rect.y, ime_text, mux, now_ns)
             }
@@ -6512,19 +6512,19 @@ priv fn bt_handle_host_event(
         let px: f32 = app.wins[wi].pointer_x
         let py: f32 = app.wins[wi].pointer_y
         if !app.wins[wi].has_ptr || py >= bar_h {
-            let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)
-            let res: LyLayoutResult = ly_compute_rects(app.wins[wi].model.ws, bounds, app.cfg.split_width)
-            let target_opt: Option<LyPaneRect> = if app.wins[wi].has_ptr {
+            let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
+            let res: session.LyLayoutResult = session.ly_compute_rects(app.wins[wi].model.ws, bounds, app.cfg.split_width)
+            let target_opt: Option<session.LyPaneRect> = if app.wins[wi].has_ptr {
                 match bt_hit_pane(res.panes.view_of(), px, py) {
                     .Some(pr) => .Some(pr),
-                    .None => match ly_active_pane(app.wins[wi].model.ws) {
-                        .Some(pid) => .Some(LyPaneRect { pane: pid, rect: bt_pane_rect_for(app.wins[wi].model, pid) }),
+                    .None => match session.ly_active_pane(app.wins[wi].model.ws) {
+                        .Some(pid) => .Some(session.LyPaneRect { pane: pid, rect: bt_pane_rect_for(app.wins[wi].model, pid) }),
                         .None => .None,
                     },
                 }
             } else {
-                match ly_active_pane(app.wins[wi].model.ws) {
-                    .Some(pid) => .Some(LyPaneRect { pane: pid, rect: bt_pane_rect_for(app.wins[wi].model, pid) }),
+                match session.ly_active_pane(app.wins[wi].model.ws) {
+                    .Some(pid) => .Some(session.LyPaneRect { pane: pid, rect: bt_pane_rect_for(app.wins[wi].model, pid) }),
                     .None => .None,
                 }
             }
@@ -6542,7 +6542,7 @@ priv fn bt_sync_cursor_and_ime(mut win: BtWin, update_ime: bool) needs { ui.Wind
     let want_kind: u8 = 0u8
     let want_cursor: ui.PointerCursor = ui.PointerCursor.Default
     if win.dragging {
-        if win.drag_dir == SplitDir.Horizontal {
+        if win.drag_dir == session.SplitDir.Horizontal {
             want_kind = 1u8
             want_cursor = ui.PointerCursor.ResizeEW
         } else {
@@ -6555,15 +6555,15 @@ priv fn bt_sync_cursor_and_ime(mut win: BtWin, update_ime: bool) needs { ui.Wind
             want_kind = 0u8
             want_cursor = ui.PointerCursor.Default
         } else {
-            let bounds: LyRect = bt_ws_bounds(win.model)
-            let res: LyLayoutResult = ly_compute_rects(win.model.ws, bounds, win.model.cfg.split_width)
-            let hit_div: Option<LyDivider> = if !win.pane_drag_active && win.has_ptr {
+            let bounds: session.LyRect = bt_ws_bounds(win.model)
+            let res: session.LyLayoutResult = session.ly_compute_rects(win.model.ws, bounds, win.model.cfg.split_width)
+            let hit_div: Option<session.LyDivider> = if !win.pane_drag_active && win.has_ptr {
                 bt_hit_divider(res.dividers.view_of(), win.pointer_x, win.pointer_y)
             } else {
                 .None
             }
             if hit_div is .Some(div) {
-                if div.dir == SplitDir.Horizontal {
+                if div.dir == session.SplitDir.Horizontal {
                     want_kind = 1u8
                     want_cursor = ui.PointerCursor.ResizeEW
                 } else {
@@ -6598,9 +6598,9 @@ priv fn bt_sync_cursor_and_ime(mut win: BtWin, update_ime: bool) needs { ui.Wind
     }
     let next_ime: DmImeSnap = DmImeSnap {}
     if win.model.is_focused && (win.model.overlay is BtOverlay.None) {
-        if ly_active_pane(win.model.ws) is .Some(pid) {
+        if session.ly_active_pane(win.model.ws) is .Some(pid) {
             if bt_find_pane_idx(win.model.panes.view_of(), pid) is .Some(pi) {
-                let rect: LyRect = bt_pane_rect_for(win.model, pid)
+                let rect: session.LyRect = bt_pane_rect_for(win.model, pid)
                 match win.model.panes[pi].state.snap.cursor {
                     .Visible { row, col, .. } => {
                         let is_dw: bool = row < win.model.panes[pi].state.snap.rows.len()
@@ -6657,7 +6657,7 @@ priv fn bt_step_present_window(
     if !win.sh.is_open() {
         return
     }
-    let active_pid: Option<PaneId> = ly_active_pane(win.model.ws)
+    let active_pid: Option<session.PaneId> = session.ly_active_pane(win.model.ws)
     let any_pane_dirty: bool = false
     let active_pane_dirty: bool = false
     let other_pane_dirty: bool = false
@@ -6721,7 +6721,7 @@ priv fn bt_step_present_window(
         }
         kind = bt_win_step_host(mut win)
         if !offscreen && win.sh.has_cap(ui.CAP_A11Y) {
-            if ly_active_pane(win.model.ws) is .Some(pid) {
+            if session.ly_active_pane(win.model.ws) is .Some(pid) {
                 if bt_find_pane_idx(win.model.panes.view_of(), pid) is .Some(pi) {
                     let tr: DmA11yTracker = win.model.panes[pi].a11y_tracker
                     announce = dm_overlay_announcement(
@@ -6884,12 +6884,12 @@ priv fn bt_apply_mux_events(
                         mut actions,
                     )
                     bt_keep_cursor(mut app.wins[wi].model.panes[pi].state, app.cfg, bytes.view_of(), now_ns)
-                    let is_active_tab: bool = match ly_find_pane(app.wins[wi].model.ws, pane_id) {
+                    let is_active_tab: bool = match session.ly_find_pane(app.wins[wi].model.ws, pane_id) {
                         .Some(loc) => loc.tab_idx == app.wins[wi].model.ws.active,
                         .None => true,
                     }
                     if !is_active_tab {
-                        if ly_set_unread(mut app.wins[wi].model.ws, pane_id, true) {
+                        if session.ly_set_unread(mut app.wins[wi].model.ws, pane_id, true) {
                             app.wins[wi].model.dirty = true
                         }
                     } else {
@@ -6969,7 +6969,7 @@ priv fn bt_tick_windows(
         }
         let pi: u64 = 0u64
         while pi < app.wins[wi].model.panes.len() {
-            let pid: PaneId = app.wins[wi].model.panes[pi].id
+            let pid: session.PaneId = app.wins[wi].model.panes[pi].id
             let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
             app.wins[wi].model.panes[pi].state.tick(now_ns, mut actions)
             if actions.len() > 0u64 {
@@ -6992,7 +6992,7 @@ priv fn bt_win_wait_ms(w: BtWin, now_ns: u64, cur_wait: u64) -> u64 {
     if w.model.toast.len() > 0u64 && w.toast_until_ns > 0u64 {
         wait = dm_clamp_deadline_ms(wait, now_ns, .Some(w.toast_until_ns))
     }
-    let active_pid: Option<PaneId> = ly_active_pane(w.model.ws)
+    let active_pid: Option<session.PaneId> = session.ly_active_pane(w.model.ws)
     let active_pane_dirty: bool = false
     let other_pane_dirty: bool = false
     let pi: u64 = 0u64
@@ -7133,11 +7133,11 @@ priv fn bt_run_headless_demo(
         .Splits => {
             bt_exec_new_tab(mut app, win_id, bt_focused_cwd(app, win_id), mux, now0)
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                let _ = ly_rename_tab(mut app.wins[wi].model.ws, 1u64, .Some("logs"))
-                let _ = ly_select_tab(mut app.wins[wi].model.ws, 0u64)
+                let _ = session.ly_rename_tab(mut app.wins[wi].model.ws, 1u64, .Some("logs"))
+                let _ = session.ly_select_tab(mut app.wins[wi].model.ws, 0u64)
             }
-            bt_exec_split(mut app, win_id, SplitDir.Horizontal, mux, now0)
-            bt_exec_split(mut app, win_id, SplitDir.Vertical, mux, now0)
+            bt_exec_split(mut app, win_id, session.SplitDir.Horizontal, mux, now0)
+            bt_exec_split(mut app, win_id, session.SplitDir.Vertical, mux, now0)
             bt_sync_window_layout(mut app, win_id, mux, now0, true)
         }
         .Settings => {
@@ -7176,15 +7176,15 @@ priv fn bt_run_headless_demo(
 priv fn bt_resize_pane_to_rect(
     mut app: BtApp,
     win_id: u64,
-    pane_id: PaneId,
+    pane_id: session.PaneId,
     mux: view BtMux,
     now_ns: u64,
 ) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
-    let .Some(loc) = ly_find_pane(app.wins[wi].model.ws, pane_id) else { return }
-    let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)
-    let rects: Vec<LyPaneRect> = sc_tab_pane_rects(app.wins[wi].model.ws.tabs[loc.tab_idx], bounds, app.cfg.split_width)
-    let target_rect: LyRect = bounds
+    let .Some(loc) = session.ly_find_pane(app.wins[wi].model.ws, pane_id) else { return }
+    let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
+    let rects: Vec<session.LyPaneRect> = sc_tab_pane_rects(app.wins[wi].model.ws.tabs[loc.tab_idx], bounds, app.cfg.split_width)
+    let target_rect: session.LyRect = bounds
     let i: u64 = 0u64
     while i < rects.len() {
         if rects[i].pane == pane_id {
@@ -7211,15 +7211,15 @@ priv fn bt_build_restored_node(
     src_nodes: [ScLayoutNode],
     idx: u64,
     sessions: [session.SpSessionInfo],
-    mut ws: LyWorkspace,
-    mut ly_nodes: Vec<LyNode>,
+    mut ws: session.LyWorkspace,
+    mut ly_nodes: Vec<session.LyNode>,
     mut panes: Vec<BtPaneEntry>,
     win: BtWin,
     cfg: BtConfig,
     platform: ui.terminal.HostPlatform,
     is_headless: bool,
     mut next_mux_id: u64,
-    mut sid_to_pane: Vec<(u64, PaneId)>,
+    mut sid_to_pane: Vec<(u64, session.PaneId)>,
     mut attach_sids: Vec<u64>,
 ) -> Option<u64> needs { ui.WindowHost } {
     if idx >= src_nodes.len() {
@@ -7229,7 +7229,7 @@ priv fn bt_build_restored_node(
         .Leaf { session_id, title, folder } => {
             let .Some(si) = session.sp_find_session_idx(sessions, session_id) else { return .None }
             let info: session.SpSessionInfo = sessions[si]
-            let pane_id: PaneId = ly_alloc_pane(mut ws)
+            let pane_id: session.PaneId = session.ly_alloc_pane(mut ws)
             let init_sz: vt.GridSize = vt.GridSize.new(info.size.rows.to_u64(), info.size.cols.to_u64())
             let state: ui.terminal.PaneState = bt_make_pane_state(win, cfg, init_sz, platform, is_headless)
             let eff_title: str = if !title.is_empty() {
@@ -7268,13 +7268,13 @@ priv fn bt_build_restored_node(
             sid_to_pane.push((session_id, pane_id))
             attach_sids.push(session_id)
             let out_idx: u64 = ly_nodes.len()
-            ly_nodes.push(LyNode.Leaf { pane: pane_id })
+            ly_nodes.push(session.LyNode.Leaf { pane: pane_id })
             .Some(out_idx)
         },
         .Split { dir, ratio, first, second } => {
-            let split_id: SplitId = ly_alloc_split(mut ws)
+            let split_id: session.SplitId = session.ly_alloc_split(mut ws)
             let out_idx: u64 = ly_nodes.len()
-            ly_nodes.push(LyNode.Split { id: split_id, dir, ratio: ly_clamp_ratio(ratio), first: 0u64, second: 0u64 })
+            ly_nodes.push(session.LyNode.Split { id: split_id, dir, ratio: session.ly_clamp_ratio(ratio), first: 0u64, second: 0u64 })
             let f_opt: Option<u64> = bt_build_restored_node(
                 src_nodes, first, sessions, mut ws, mut ly_nodes, mut panes,
                 win, cfg, platform, is_headless, mut next_mux_id, mut sid_to_pane, mut attach_sids,
@@ -7285,7 +7285,7 @@ priv fn bt_build_restored_node(
             )
             match (f_opt, s_opt) {
                 (.Some(fi), .Some(si)) => {
-                    ly_nodes[out_idx] = LyNode.Split { id: split_id, dir, ratio: ly_clamp_ratio(ratio), first: fi, second: si }
+                    ly_nodes[out_idx] = session.LyNode.Split { id: split_id, dir, ratio: session.ly_clamp_ratio(ratio), first: fi, second: si }
                     .Some(out_idx)
                 },
                 (.Some(fi), .None) => .Some(fi),
@@ -7296,7 +7296,7 @@ priv fn bt_build_restored_node(
     }
 }
 
-priv fn bt_lookup_sid_pane(pairs: [(u64, PaneId)], sid: u64) -> Option<PaneId> {
+priv fn bt_lookup_sid_pane(pairs: [(u64, session.PaneId)], sid: u64) -> Option<session.PaneId> {
     let i: u64 = 0u64
     while i < pairs.len() {
         if pairs[i].0 == sid {
@@ -7317,8 +7317,8 @@ priv fn bt_apply_restore_window(
 ) -> Vec<u64> needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
     let attach_sids: Vec<u64> = Vec.new<u64>()
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return attach_sids }
-    let ws: LyWorkspace = LyWorkspace {
-        tabs: Vec.with_capacity<LyTab>(win_spec.tabs.len()),
+    let ws: session.LyWorkspace = session.LyWorkspace {
+        tabs: Vec.with_capacity<session.LyTab>(win_spec.tabs.len()),
         active: 0u64,
         next_pane: 1u64,
         next_tab: 1u64,
@@ -7329,8 +7329,8 @@ priv fn bt_apply_restore_window(
     let ti: u64 = 0u64
     while ti < win_spec.tabs.len() {
         let tspec: ScLayoutTab = win_spec.tabs[ti]
-        let ly_nodes: Vec<LyNode> = Vec.new<LyNode>()
-        let sid_to_pane: Vec<(u64, PaneId)> = Vec.new<(u64, PaneId)>()
+        let ly_nodes: Vec<session.LyNode> = Vec.new<session.LyNode>()
+        let sid_to_pane: Vec<(u64, session.PaneId)> = Vec.new<(u64, session.PaneId)>()
         if bt_build_restored_node(
             tspec.nodes.view_of(),
             tspec.root,
@@ -7347,23 +7347,23 @@ priv fn bt_apply_restore_window(
             mut attach_sids,
         ) is .Some(root_idx) {
             if sid_to_pane.len() > 0u64 {
-                let focused: PaneId = match bt_lookup_sid_pane(sid_to_pane.view_of(), tspec.focused_session_id) {
+                let focused: session.PaneId = match bt_lookup_sid_pane(sid_to_pane.view_of(), tspec.focused_session_id) {
                     .Some(pid) => pid,
                     .None => sid_to_pane[0u64].1,
                 }
-                let zoomed: Option<PaneId> = match tspec.zoomed_session_id {
+                let zoomed: Option<session.PaneId> = match tspec.zoomed_session_id {
                     .Some(zsid) => {
                         if sid_to_pane.len() > 1u64 { bt_lookup_sid_pane(sid_to_pane.view_of(), zsid) } else { .None }
                     },
                     .None => .None,
                 }
-                let tab_id: TabId = ly_alloc_tab(mut ws)
-                let seq: u64 = ly_alloc_seq(mut ws)
+                let tab_id: session.TabId = session.ly_alloc_tab(mut ws)
+                let seq: u64 = session.ly_alloc_seq(mut ws)
                 let title_copy: Option<str> = match tspec.title {
                     .Some(t) => .Some(t.clone()),
                     .None => .None,
                 }
-                ws.tabs.push(LyTab {
+                ws.tabs.push(session.LyTab {
                     id: tab_id,
                     root: root_idx,
                     nodes: ly_nodes,
@@ -7387,8 +7387,8 @@ priv fn bt_apply_restore_window(
         state.release_gpu_media(mut app.wins[wi].sh)
     }
     app.wins[wi].model.ws = move ws
-    let active_pane: Option<PaneId> = ly_active_pane(app.wins[wi].model.ws)
-    let split: bool = ly_pane_count(app.wins[wi].model.ws.tabs[app.wins[wi].model.ws.active]) > 1u64
+    let active_pane: Option<session.PaneId> = session.ly_active_pane(app.wins[wi].model.ws)
+    let split: bool = session.ly_pane_count(app.wins[wi].model.ws.tabs[app.wins[wi].model.ws.active]) > 1u64
     let veil: f32 = if split { bt_split_veil(app.cfg) } else { 0.0 }
     let pi: u64 = 0u64
     while pi < app.wins[wi].model.panes.len() {
@@ -7409,7 +7409,7 @@ priv fn bt_ack_visible_exits(mut app: BtApp, win_id: u64) needs { pipe.Sys } {
     let sids: Vec<u64> = Vec.new<u64>()
     let pi: u64 = 0u64
     while pi < app.wins[wi].model.panes.len() {
-        let p_id: PaneId = app.wins[wi].model.panes[pi].id
+        let p_id: session.PaneId = app.wins[wi].model.panes[pi].id
         if app.wins[wi].model.panes[pi].is_hosted
             && app.wins[wi].model.panes[pi].pending_ack_exit
             && !app.wins[wi].model.panes[pi].exit_acked
@@ -7457,7 +7457,7 @@ priv fn bt_end_hosted_pane_at(
 priv fn bt_end_hosted_pane_by_id(
     mut app: BtApp,
     win_id: u64,
-    pane_id: PaneId,
+    pane_id: session.PaneId,
     msg: str,
     close_hint: str,
     now_ns: u64,
@@ -7501,8 +7501,8 @@ priv fn bt_apply_session_events(
                     app.session_persist_layout = false
                     if app.wins.len() > 0u64 && app.wins[0u64].model.panes.len() > 0u64 {
                         let wid: u64 = app.wins[0u64].model.win_id
-                        let pid: PaneId = app.wins[0u64].model.panes[0u64].id
-                        let bounds: LyRect = bt_ws_bounds(app.wins[0u64].model)
+                        let pid: session.PaneId = app.wins[0u64].model.panes[0u64].id
+                        let bounds: session.LyRect = bt_ws_bounds(app.wins[0u64].model)
                         let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[0u64].sh, app.cfg, app.wins[0u64].reg_face, app.is_headless)
                         let sz: vt.GridSize = metrics.grid_for(bounds.w, bounds.h)
                         let cmd: str = app.initial_cmd.clone()
@@ -7516,8 +7516,8 @@ priv fn bt_apply_session_events(
                     if plan.restore_windows.len() == 0u64 {
                         if app.wins.len() > 0u64 && app.wins[0u64].model.panes.len() > 0u64 {
                             let wid: u64 = app.wins[0u64].model.win_id
-                            let pid: PaneId = app.wins[0u64].model.panes[0u64].id
-                            let bounds: LyRect = bt_ws_bounds(app.wins[0u64].model)
+                            let pid: session.PaneId = app.wins[0u64].model.panes[0u64].id
+                            let bounds: session.LyRect = bt_ws_bounds(app.wins[0u64].model)
                             let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[0u64].sh, app.cfg, app.wins[0u64].reg_face, app.is_headless)
                             let sz: vt.GridSize = metrics.grid_for(bounds.w, bounds.h)
                             let _ = bt_enqueue_hosted_spawn(mut app, wid, pid, sz, "", "", true, now_ns)
@@ -7562,7 +7562,7 @@ priv fn bt_apply_session_events(
                 app.session_persist_layout = false
                 // Replace any pending placeholder panes with normal local shells so the user is
                 // never left without a working shell.
-                let fallback_targets: Vec<(u64, PaneId, str, str, bool)> = Vec.new<(u64, PaneId, str, str, bool)>()
+                let fallback_targets: Vec<(u64, session.PaneId, str, str, bool)> = Vec.new<(u64, session.PaneId, str, str, bool)>()
                 let wi: u64 = 0u64
                 while wi < app.wins.len() {
                     let wid: u64 = app.wins[wi].model.win_id
@@ -7592,7 +7592,7 @@ priv fn bt_apply_session_events(
                 for item in move fallback_targets {
                     let (wid, pid, cwd, cmd, allow_fb) = move item
                     if bt_find_win_idx(app.wins.view_of(), wid) is .Some(widx) {
-                        let rect: LyRect = bt_pane_rect_for(app.wins[widx].model, pid)
+                        let rect: session.LyRect = bt_pane_rect_for(app.wins[widx].model, pid)
                         let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[widx].sh, app.cfg, app.wins[widx].reg_face, app.is_headless)
                         let sz: vt.GridSize = metrics.grid_for(rect.w, rect.h)
                         let early_input: Vec<u8> = Vec.new<u8>()
@@ -7972,7 +7972,7 @@ priv fn bt_run_app_inner(
         for pair in move polled {
             let (wid, evs) = move pair
             let win_visual_dirty: bool = false
-            let win_pty_tx_pane: Option<PaneId> = .None
+            let win_pty_tx_pane: Option<session.PaneId> = .None
             for item in move evs {
                 if app.quitting {
                     break
