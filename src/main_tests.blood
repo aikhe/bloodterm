@@ -1118,3 +1118,62 @@ test "bt_use_plain_keys lets Shift type letters after an app asks for special ke
         assert pane.term.encode_key(shift_a, .None).into_str_lossy() == "A"
     }
 }
+
+test "bt_apply_pane_options sets, changes, and clears colors.selection_text" {
+    let pane: ui.terminal.PaneState = ui.terminal.PaneState.new(4u64, 40u64, .Dark)
+    let cfg: BtConfig = cfg_default()
+    cfg.colors.selection_text = .Some(bt_hex(0x112233))
+    bt_apply_pane_options(mut pane, cfg, 1_000u64)
+    pane.flush_snapshot()
+    assert pane.selection_fg_override == .Some(bt_hex(0x112233))
+
+    cfg.colors.selection_text = .Some(bt_hex(0x445566))
+    bt_apply_pane_options(mut pane, cfg, 2_000u64)
+    pane.flush_snapshot()
+    assert pane.selection_fg_override == .Some(bt_hex(0x445566))
+
+    cfg.colors.selection_text = .None
+    bt_apply_pane_options(mut pane, cfg, 3_000u64)
+    pane.flush_snapshot()
+    assert pane.selection_fg_override is .None
+}
+
+test "bt_apply_pane_config restores cursor visibility when cursor_blink turns off while blinked off" {
+    let pane: BtPaneEntry = BtPaneEntry {
+        id: PaneId { raw: 1u64 },
+        mux_id: 1u64,
+        state: ui.terminal.PaneState.new(4u64, 40u64, .Dark),
+        title: "shell",
+        cwd: "",
+        running: true,
+        exited_banner: false,
+        exit_status: "",
+        is_remote: false,
+        notif_buf: [],
+        a11y_tracker: DmA11yTracker {},
+    }
+    pane.state.cursor_blink_on = false
+    let cfg: BtConfig = cfg_default()
+    cfg.cursor_blink = false
+    cfg.cursor_style = vt.CursorShape.Bar
+    let theme: ui.terminal.Theme = bt_blood_theme(.Dark)
+    bt_apply_pane_config(
+        mut pane,
+        cfg,
+        theme,
+        .Dark,
+        ui.FACE_MONO,
+        ui.FACE_MONO,
+        ui.FACE_MONO,
+        ui.FACE_MONO,
+        ui.terminal.CellMetrics.default_mono(),
+        false,
+        true,
+        5_000u64,
+    )
+    pane.state.flush_snapshot()
+    assert !pane.state.cursor_blink_enabled
+    assert pane.state.cursor_blink_on
+    assert pane.state.term.primary.cursor.shape is vt.CursorShape.Bar
+    assert !pane.state.term.primary.cursor.blink
+}

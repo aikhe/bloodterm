@@ -401,6 +401,7 @@ test "cio_poll_reload reloads external edits, retains last config on error, and 
         assert (cio_poll_reload(mut store) is .None)
 
         std.sys.Fs.remove(cfg_path)?
+        assert (cio_poll_reload(mut store) is .None)
         match cio_poll_reload(mut store) {
             .Some(reset) => assert reset == cfg_default(),
             .None => assert false,
@@ -614,6 +615,7 @@ test "cio_load and cio_poll_reload mark invalid UTF-8 and directories as non-tra
         assert !del_store.transient_err
         std.sys.Fs.remove(del_bad)?
         del_store.stamp = cio_empty_stamp()
+        assert (cio_poll_reload(mut del_store) is .None)
         let del_reset: BtConfig = match cio_poll_reload(mut del_store) {
             .Some(reset) => reset,
             .None => {
@@ -775,6 +777,7 @@ test "config_io follows symlinks for load, reload, conflict detection, save, and
         assert std.sys.Fs.read_text(real_cfg)?.contains("font_size = 18.5")
 
         std.sys.Fs.remove(real_created)?
+        assert (cio_poll_reload(mut dstore) is .None)
         let dreset: BtConfig = match cio_poll_reload(mut dstore) {
             .Some(reset) => reset,
             .None => {
@@ -997,4 +1000,63 @@ test "cio_is_dir_requiring_path recognizes Windows directory forms" {
     assert cio_is_dir_requiring_path(.Windows, "\\\\server\\share")
     assert !cio_is_dir_requiring_path(.Windows, "C:\\foo\\config.toml")
     assert !cio_is_dir_requiring_path(.Posix, "config.toml")
+}
+
+test "cio_poll_reload avoids default flash on brief delete-recreate and empty truncate" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let dir: str = ciot_temp_dir("no-flash")?
+        defer { let _ = ciot_remove_tree(dir) }
+
+        let cfg_path: str = cio_join_rel(dir, "config.toml", '/')
+        std.sys.write_text(cfg_path, "theme = \"Nord\"\nfont_size = 15.0\n")?
+        let (cfg, store): (BtConfig, BtConfigStore) = cio_load(cfg_path)
+        assert cfg.theme == "Nord" && cfg.font_size == 15.0
+
+        // Delete-and-recreate: first missing poll keeps last config; recreated file reloads cleanly.
+        std.sys.Fs.remove(cfg_path)?
+        assert (cio_poll_reload(mut store) is .None)
+        assert store.status == BtConfigStatus.Loaded
+
+        std.sys.write_text(cfg_path, "theme = \"Gruvbox\"\nfont_size = 17.0\n")?
+        match cio_poll_reload(mut store) {
+            .Some(updated) => assert updated.theme == "Gruvbox" && updated.font_size == 17.0,
+            .None => assert false,
+        }
+
+        // Brief delete then recreate with identical contents stays quiet without reloading defaults.
+        std.sys.Fs.remove(cfg_path)?
+        assert (cio_poll_reload(mut store) is .None)
+        std.sys.write_text(cfg_path, "theme = \"Gruvbox\"\nfont_size = 17.0\n")?
+        assert (cio_poll_reload(mut store) is .None)
+        assert store.status == BtConfigStatus.Loaded
+
+        // Reloading by hand applies the same file again.
+        store.stamp = cio_empty_stamp()
+        store.missing_once = true
+        assert (cio_poll_reload(mut store) is .Some(_))
+
+        // In-place truncate to 0 bytes before write: first empty poll holds last good config.
+        let prev_ns: i64 = store.stamp.mtime_ns
+        std.sys.write_text(cfg_path, "")?
+        std.sys.Fs.set_times(cfg_path, .Omit, .At { value: std.time.Timestamp { ns: prev_ns + 2_000_000_000i64 } })?
+        assert (cio_poll_reload(mut store) is .None)
+        assert store.status == BtConfigStatus.Loaded
+
+        // If the write finishes before the next poll, the new config loads with no default flash.
+        std.sys.write_text(cfg_path, "theme = \"Dracula\"\nfont_size = 18.0\n")?
+        std.sys.Fs.set_times(cfg_path, .Omit, .At { value: std.time.Timestamp { ns: prev_ns + 4_000_000_000i64 } })?
+        match cio_poll_reload(mut store) {
+            .Some(updated) => assert updated.theme == "Dracula" && updated.font_size == 18.0,
+            .None => assert false,
+        }
+
+        // An intentionally emptied file resets to defaults on the second consecutive empty poll.
+        std.sys.write_text(cfg_path, "")?
+        std.sys.Fs.set_times(cfg_path, .Omit, .At { value: std.time.Timestamp { ns: prev_ns + 6_000_000_000i64 } })?
+        assert (cio_poll_reload(mut store) is .None)
+        match cio_poll_reload(mut store) {
+            .Some(reset) => assert reset == cfg_default(),
+            .None => assert false,
+        }
+    }
 }

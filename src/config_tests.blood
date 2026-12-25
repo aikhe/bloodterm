@@ -400,3 +400,12 @@ test "bad values for the new settings are named and leave the default" {
     ]
     assert load.config == cfg_default()
 }
+
+test "cfg_parse_toml and cfg_apply_edits accept a leading UTF-8 BOM" {
+    let bom_src: str = "\u{FEFF}theme = \"Nord\"\r\nfont_size = 16\r\n"
+    let .Ok(load) = cfg_parse_toml(bom_src) else { assert false; return }
+    assert load.warnings.is_empty() && load.config.theme == "Nord" && load.config.font_size == 16.0
+    let .Ok(edited) = cfg_apply_edit(bom_src, "font_size", "18", false) else { assert false; return }
+    let .Ok(after) = cfg_parse_toml(edited) else { assert false; return }
+    assert after.config.theme == "Nord" && after.config.font_size == 18.0
+}

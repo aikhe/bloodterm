@@ -71,7 +71,7 @@ The `[colors]` table replaces single colors of the theme. `bloodterm +list-color
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `title_bar` | `false` | Shows the Windows title bar above the tabs. |
-| `window_columns`, `window_rows` | `100`, `30` | Size of a new window. Needs a restart. |
+| `window_columns`, `window_rows` | `100`, `30` | Size of a new window. |
 | `window_maximized` | `false` | Opens windows maximized. |
 | `padding_x`, `padding_y` | `0` | Extra space around the text, 0 to 64. |
 | `split_width` | `1` | Width of the line between splits, 0 to 16. |

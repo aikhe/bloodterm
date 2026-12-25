@@ -553,11 +553,21 @@ priv fn cfg_decode_doc(doc: toml.Value) -> BtConfigLoad {
     BtConfigLoad { config: cfg, warnings }
 }
 
+/// Strips a leading UTF-8 BOM (`0xEF 0xBB 0xBF`) so files saved by Windows tools parse cleanly.
+priv fn cfg_strip_bom(src: str) -> str {
+    if src.len() >= 3u64 && src.byte(0u64) == 0xEFu8 && src.byte(1u64) == 0xBBu8 && src.byte(2u64) == 0xBFu8 {
+        src[3u64..src.len()].clone()
+    } else {
+        src.clone()
+    }
+}
+
 /// Parses a canonical `bloodterm` TOML document into a validated `BtConfig` and non-fatal warnings.
 /// Returns `.Err` on syntactically invalid TOML; warns about unknown settings and skips them.
 priv fn cfg_parse_toml(src: str) -> Result<BtConfigLoad, str> {
+    let clean: str = cfg_strip_bom(src)
     let parsed: Result<toml.Value, str> = try {
-        .Ok(toml.parse(src)?)
+        .Ok(toml.parse(clean)?)
     } catch {
         e => .Err(cfg_fmt_parse_error(e.line, e.col, e.msg)),
     }
@@ -574,8 +584,9 @@ priv fn cfg_apply_edit(src: str, path: str, raw_value: str, as_string: bool) -> 
 
 /// Applies several edits at once, keeping comments and formatting.
 priv fn cfg_apply_edits(src: str, ops: [toml.EditOp]) -> Result<str, str> {
+    let clean: str = cfg_strip_bom(src)
     try {
-        .Ok(toml.edit(src, ops)?)
+        .Ok(toml.edit(clean, ops)?)
     } catch {
         toml.EditError.Parse(e) => .Err(cfg_fmt_parse_error(e.line, e.col, e.msg)),
         toml.EditError.NotFound(p) => .Err(std.text.concat("TOML path not found: ", p)),

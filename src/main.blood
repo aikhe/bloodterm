@@ -1910,6 +1910,8 @@ priv struct BtApp {
     is_headless: bool,
     default_cols: u64,
     default_rows: u64,
+    cols_given: bool = false,
+    rows_given: bool = false,
     initial_cmd: str,
     initial_cmd_mux_id: u64 = 0u64,
     initial_cmd_exit_code: Option<u8> = .None,
@@ -2742,22 +2744,32 @@ priv fn bt_refresh_palette_entries_win(
     mut win: BtWin,
     platform: ui.terminal.HostPlatform,
     km: BtKeymap,
-) {
-    win.model.palette_entries = km_palette_entries_for(platform, km)
+) needs { std.sys.Fs } {
     win.model.key_rows = sk_rows(km, platform)
-    let query: str = match win.model.overlay {
-        .Palette { query: q, .. } => q.clone(),
-        _ => "",
+    if win.model.overlay is BtOverlay.Palette { query, selected } {
+        let q: str = query.clone()
+        win.model.palette_entries = bt_search_entries(win.model, km)
+        win.model.palette_filtered = km_filter_palette(win.model.palette_entries.view_of(), q)
+        let shown: u64 = std.num.min(win.model.palette_filtered.len(), CH_PALETTE_MAX_ROWS)
+        let next_sel: u64 = if shown == 0u64 { 0u64 } else if selected >= shown { shown - 1u64 } else { selected }
+        win.model.overlay = BtOverlay.Palette { query: move q, selected: next_sel }
+    } else {
+        win.model.palette_entries = km_palette_entries_for(platform, km)
+        win.model.palette_filtered = km_filter_palette(win.model.palette_entries.view_of(), "")
     }
-    win.model.palette_filtered = km_filter_palette(win.model.palette_entries.view_of(), query)
 }
 
-priv fn bt_refresh_palette_entries_all(mut app: BtApp) {
+priv fn bt_refresh_palette_entries_all(mut app: BtApp) needs { std.sys.Fs } {
     let i: u64 = 0u64
     while i < app.wins.len() {
         bt_refresh_palette_entries_win(mut app.wins[i], app.platform, app.keymap)
         i += 1u64
     }
+}
+
+priv fn bt_sync_window_defaults(mut app: BtApp) {
+    if !app.cols_given { app.default_cols = app.cfg.window_columns }
+    if !app.rows_given { app.default_rows = app.cfg.window_rows }
 }
 
 priv fn bt_find_pane_by_raw(panes: [BtPaneEntry], raw: u64) -> Option<PaneId> {
@@ -2913,13 +2925,17 @@ priv fn bt_keep_cursor(mut state: ui.terminal.PaneState, cfg: BtConfig, output: 
 /// Sets the parts of a pane that its theme does not cover.
 priv fn bt_apply_pane_options(mut state: ui.terminal.PaneState, cfg: BtConfig, now_ns: u64) {
     state.min_contrast = cfg.minimum_contrast
-    let .Some(c) = cfg.colors.selection_text else { return }
-    let osc = std.bytes.Bytes.new()
-    osc.push_str("\x1b]19;")
-    cli_push_srgb(mut osc, c)
-    osc.push_str("\x1b\\")
     let actions = Vec.new<ui.terminal.PaneAction>()
-    state.feed_deferred(osc.view_of(), now_ns, mut actions)
+    match cfg.colors.selection_text {
+        .Some(c) => {
+            let osc = std.bytes.Bytes.new()
+            osc.push_str("\x1b]19;")
+            cli_push_srgb(mut osc, c)
+            osc.push_str("\x1b\\")
+            state.feed_deferred(osc.view_of(), now_ns, mut actions)
+        }
+        .None => state.feed_deferred("\x1b]119\x1b\\", now_ns, mut actions),
+    }
 }
 
 priv fn bt_apply_pane_config(
@@ -2938,7 +2954,11 @@ priv fn bt_apply_pane_config(
 ) {
     pane.state.set_custom_theme(move bt_clone_theme(theme), theme_kind)
     bt_apply_pane_options(mut pane.state, cfg, now_ns)
-    if reset_cursor { bt_reset_cursor(mut pane.state, cfg, now_ns) }
+    if reset_cursor {
+        bt_reset_cursor(mut pane.state, cfg, now_ns)
+        pane.state.cursor_blink_on = true
+        pane.state.blink_epoch_ns = now_ns
+    }
     pane.state.bg_alpha = bt_effective_bg_alpha(cfg)
     pane.state.cursor_blink_enabled = cfg.cursor_blink
     pane.state.copy_on_select = cfg.copy_on_select
@@ -4708,10 +4728,11 @@ priv fn bt_apply_imported_config(
     now_ns: u64,
 ) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     app.cfg = move next_cfg
+    bt_sync_window_defaults(mut app)
     app.theme_override = .None
     app.keymap = km_build(app.platform, app.cfg.keys.view_of())
-    bt_refresh_palette_entries_all(mut app)
     bt_apply_config_all(mut app, mux, now_ns, true)
+    bt_refresh_palette_entries_all(mut app)
     bt_sync_hotkey(mut app, mux, now_ns)
     bt_sync_config_meta(mut app)
     bt_set_toast(mut app, win_id, toast_msg, now_ns)
@@ -4732,6 +4753,8 @@ priv fn bt_reload_config(
     }
     if show_feedback {
         app.cfg_store.stamp = cio_empty_stamp()
+        app.cfg_store.missing_once = true
+        app.cfg_store.empty_once = true
     }
     let prev_err: str = match app.cfg_store.status {
         .Error(m) => m.clone(),
@@ -4746,11 +4769,15 @@ priv fn bt_reload_config(
             || next_cfg.padding_x != app.cfg.padding_x
             || next_cfg.padding_y != app.cfg.padding_y
             || next_cfg.font_family != app.cfg.font_family
+            || next_cfg.font_family_bold != app.cfg.font_family_bold
+            || next_cfg.font_family_italic != app.cfg.font_family_italic
+            || next_cfg.font_family_bold_italic != app.cfg.font_family_bold_italic
             || next_cfg.font_weight != app.cfg.font_weight
         app.cfg = move next_cfg
+        bt_sync_window_defaults(mut app)
         app.keymap = km_build(app.platform, app.cfg.keys.view_of())
-        bt_refresh_palette_entries_all(mut app)
         bt_apply_config_all(mut app, mux, now_ns, remeasure)
+        bt_refresh_palette_entries_all(mut app)
         let warnings = bt_config_warnings(app)
         if !warnings.is_empty() { bt_set_toast(mut app, win_id, warnings[0], now_ns) }
         bt_sync_hotkey(mut app, mux, now_ns)
@@ -8165,6 +8192,8 @@ priv fn bt_run_app(parsed: DmArgs) -> u8
         is_headless,
         default_cols,
         default_rows,
+        cols_given: parsed.cols_given,
+        rows_given: parsed.rows_given,
         initial_cmd,
         initial_cwd,
         theme_override,

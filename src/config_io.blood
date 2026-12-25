@@ -40,6 +40,8 @@ priv struct BtConfigStore {
     ghostty_path: Option<str>,
     save_seq: u64,
     transient_err: bool = false,
+    missing_once: bool = false,
+    empty_once: bool = false,
 }
 
 priv fn cio_is_sep(b: u8) -> bool {
@@ -400,8 +402,9 @@ priv fn cio_load(path: str) -> (BtConfig, BtConfigStore) needs { std.sys.Env, st
 }
 
 /// Polls `store.path` for metadata changes, reloading on valid edits, resetting to `cfg_default()`
-/// when deleted, and returning `.None` with `BtConfigStatus.Error` when the updated file cannot be
-/// stat'd, read, or parsed so callers retain their last-known-good configuration.
+/// after two consecutive missing polls (so delete-and-recreate saves do not flash defaults), and
+/// returning `.None` with `BtConfigStatus.Error` when the updated file cannot be stat'd, read, or
+/// parsed so callers retain their last-known-good configuration.
 priv fn cio_poll_reload(mut store: BtConfigStore) -> Option<BtConfig> needs { std.sys.Fs } {
     if store.path.is_empty() {
         return .None
@@ -411,37 +414,50 @@ priv fn cio_poll_reload(mut store: BtConfigStore) -> Option<BtConfig> needs { st
             let had_file: bool = store.stamp.exists || (store.status is BtConfigStatus.Loaded)
             let had_err: bool = store.status is BtConfigStatus.Error(_)
             let was_transient: bool = store.transient_err
+            let should_reset: bool = had_file || (had_err && !was_transient)
+            if should_reset && !store.missing_once {
+                store.missing_once = true
+                return .None
+            }
+            store.missing_once = false
+            store.empty_once = false
             if had_file || had_err || was_transient {
                 store.stamp = cio_empty_stamp()
                 store.raw = ""
                 store.status = .Default
                 store.warnings.clear()
                 store.transient_err = false
-                if had_file || (had_err && !was_transient) {
+                if should_reset {
                     return .Some(cfg_default())
                 }
             }
             return .None
         },
         .Err(msg) => {
+            store.missing_once = false
+            store.empty_once = false
             store.status = .Error(msg)
             store.transient_err = true
             return .None
         },
         .Present(st) => st,
     }
-    if next_stamp == store.stamp && !store.transient_err {
+    let was_missing: bool = store.missing_once
+    store.missing_once = false
+    if next_stamp == store.stamp && !store.transient_err && !was_missing && !store.empty_once {
         return .None
     }
     let read_res: BtReadResult = cio_read_text_bounded(store.path, "failed to read config: ")
     let raw: str = match move read_res {
         .Ok(text) => text,
         .TransientErr(msg) => {
+            store.empty_once = false
             store.status = .Error(msg)
             store.transient_err = true
             return .None
         },
         .PermanentErr(msg) => {
+            store.empty_once = false
             store.stamp = next_stamp
             store.raw = ""
             store.status = .Error(msg)
@@ -449,15 +465,25 @@ priv fn cio_poll_reload(mut store: BtConfigStore) -> Option<BtConfig> needs { st
             return .None
         },
     }
+    // Wait one extra poll when a previously non-empty file is briefly truncated to 0 bytes
+    // during an in-place editor save so defaults do not flash on screen.
+    if raw.is_empty() && store.stamp.exists && !store.raw.is_empty() && !store.empty_once {
+        store.empty_once = true
+        return .None
+    }
+    store.empty_once = false
     let same_stamp: bool = next_stamp == store.stamp
     let was_transient: bool = store.transient_err
+    // A reload asked for by hand clears the stamp first, and always applies the file again.
+    let was_loaded: bool = (store.status is BtConfigStatus.Loaded) && store.stamp.exists
     store.stamp = next_stamp
     store.transient_err = false
     let parsed: Result<BtConfigLoad, str> = cfg_parse_toml(raw)
     match move parsed {
         .Ok(load) => {
             let BtConfigLoad { config, warnings } = move load
-            let unchanged: bool = same_stamp && was_transient && raw == store.raw
+            let unchanged: bool = (same_stamp && was_transient && raw == store.raw)
+                || (was_missing && was_loaded && raw == store.raw)
             store.raw = raw
             store.status = .Loaded
             store.warnings = move warnings
@@ -806,6 +832,8 @@ priv fn cio_write_resolved(
     store.status = cio_clone_status(next_status)
     store.warnings.clear()
     store.transient_err = false
+    store.missing_once = false
+    store.empty_once = false
     .Ok(())
 }
 
