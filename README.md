@@ -36,6 +36,7 @@ It also downloads Microsoft's newer console (about 2 MB), so shells behave the s
 To build without installing:
 
 ```powershell
+blood pkg fetch
 blood build --dev bloodterm.main -o build\bloodterm.exe
 ```
 

@@ -15,7 +15,10 @@ if (-not $Exe) {
     $Exe = Join-Path $root "build\install\Bloodterm.exe"
     New-Item -ItemType Directory -Force (Split-Path $Exe) | Out-Null
     Push-Location $root
-    try { blood build --dev bloodterm.main -o $Exe } finally { Pop-Location }
+    try {
+        blood pkg fetch
+        if ($LASTEXITCODE -eq 0) { blood build --dev bloodterm.main -o $Exe }
+    } finally { Pop-Location }
     if ($LASTEXITCODE -ne 0) { throw "The build failed." }
 }
 
