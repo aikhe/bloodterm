@@ -9,8 +9,8 @@ Package {
     test_caps: [.Scheduler]
     deps: [
         Dep { name: "pipe", source: .Path { path: "../pipe" }, allow_ffi: true }
-        Dep { name: "pty", source: .Git { url: "https://github.com/aikhe/blood.git", rev: "db94d2b468f4e1e7806b9c2e05dfdb0c18900c07", path: "pkg/pty" }, allow_ffi: true }
-        Dep { name: "vt", source: .Git { url: "https://github.com/aikhe/blood.git", rev: "db94d2b468f4e1e7806b9c2e05dfdb0c18900c07", path: "pkg/vt" } }
+        Dep { name: "pty", source: .Git { url: "https://github.com/aikhe/blood.git", rev: "90332b8ecc91e60bc8f451601261e291991c6497", path: "pkg/pty" }, allow_ffi: true }
+        Dep { name: "vt", source: .Git { url: "https://github.com/aikhe/blood.git", rev: "90332b8ecc91e60bc8f451601261e291991c6497", path: "pkg/vt" } }
     ]
     ffi: Ffi {
         symbols: []

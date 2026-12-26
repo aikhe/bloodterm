@@ -35,6 +35,21 @@ priv const CFG_CLICKS: [(str, BtClick); 4] = [("none", .None), ("copy", .Copy), 
 priv const CFG_EXITS: [(str, BtExitBehavior); 3] = [("close_on_clean_exit", .CloseOnCleanExit), ("close", .Close), ("hold", .Hold)]
 priv const CFG_CURSORS: [(str, vt.CursorShape); 3] = [("block", .Block), ("bar", .Bar), ("underline", .Underline)]
 
+/// When the tabs show. `Auto` hides a single tab, unless the bar also stands in for the title bar.
+@derive(Copy, Eq, Show)
+priv enum BtTabBar { Auto, Always, Never }
+
+@derive(Copy, Eq, Show)
+priv enum BtBarSide { Top, Bottom }
+
+@derive(Copy, Eq, Show)
+priv enum BtTabAlign { Left, Center }
+
+priv const CFG_TAB_BARS: [(str, BtTabBar); 3] = [("auto", .Auto), ("always", .Always), ("never", .Never)]
+priv const CFG_BAR_SIDES: [(str, BtBarSide); 2] = [("top", .Top), ("bottom", .Bottom)]
+priv const CFG_TAB_ALIGNS: [(str, BtTabAlign); 2] = [("left", .Left), ("center", .Center)]
+priv const CFG_SCROLLBARS: [(str, ui.terminal.ScrollbarMode); 3] = [("auto", .Auto), ("always", .Always), ("never", .Never)]
+
 /// Colors from `[colors]`. Each one replaces the theme's own color.
 @derive(Copy, Eq, Show)
 priv struct BtColors {
@@ -48,6 +63,14 @@ priv struct BtColors {
     search: Option<ui.terminal.Srgb> = .None,
     search_active: Option<ui.terminal.Srgb> = .None,
     split: Option<ui.terminal.Srgb> = .None,
+    bold: Option<ui.terminal.Srgb> = .None,
+    tab_bar: Option<ui.terminal.Srgb> = .None,
+    tab_text: Option<ui.terminal.Srgb> = .None,
+    tab_active: Option<ui.terminal.Srgb> = .None,
+    tab_active_text: Option<ui.terminal.Srgb> = .None,
+    split_active: Option<ui.terminal.Srgb> = .None,
+    unfocused_split: Option<ui.terminal.Srgb> = .None,
+    scrollbar: Option<ui.terminal.Srgb> = .None,
     palette: [Option<ui.terminal.Srgb>; 16] = [.None; 16],
 }
 
@@ -61,6 +84,33 @@ priv struct BtEnvVar {
 priv struct BtKeybind {
     chord: str,
     action: str,
+}
+
+/// Settings for style and layout that only live in the config file. The defaults are Bloodterm's own look.
+@derive(Eq, Show)
+priv struct BtLook {
+    /// Unset when `padding_x` and `padding_y` are one number for both sides.
+    padding_right: Option<f32> = .None,
+    padding_bottom: Option<f32> = .None,
+    padding_balance: bool = false,
+    bold_is_bright: bool = false,
+    faint_opacity: f32 = 0.62,
+    cursor_opacity: f32 = 1.0,
+    cursor_thickness: f32 = 2.0,
+    cursor_blink_interval: u64 = 530u64,
+    scrollbar: ui.terminal.ScrollbarMode = .Auto,
+    split_gap: f32 = 0.0,
+    tab_bar: BtTabBar = .Auto,
+    tab_bar_position: BtBarSide = .Top,
+    /// 0 picks the usual height.
+    tab_bar_height: f32 = 0.0,
+    tab_width: f32 = 220.0,
+    tab_align: BtTabAlign = .Left,
+    tab_title: str = "{title}",
+    tab_font_size: f32 = 13.0,
+    tab_close_button: bool = true,
+    new_tab_button: bool = true,
+    ui_font_family: str = "",
 }
 
 @derive(Eq, Show)
@@ -110,6 +160,7 @@ priv struct BtConfig {
     cursor_style: vt.CursorShape = .Block,
     prompt_marks: bool = false,
     quick_terminal_hotkey: str = "",
+    look: BtLook = BtLook {},
     colors: BtColors = BtColors {},
     env: Vec<BtEnvVar> = [],
     keys: Vec<BtKeybind> = [],
@@ -281,6 +332,21 @@ priv fn cfg_parse_toml_str(val: toml.Value, key: str, mut warnings: Vec<str>) ->
     .None
 }
 
+/// Reads padding: one number for both sides, or a list of two.
+priv fn cfg_parse_toml_sides(val: toml.Value, key: str, mut warnings: Vec<str>) -> Option<(f32, Option<f32>)> {
+    let .Array(items) = val else {
+        let .Some(both) = cfg_parse_toml_f32(val, key, 0.0, 64.0, mut warnings) else { return .None }
+        return .Some((both, .None))
+    }
+    if items.len() != 2u64 {
+        warnings.push("invalid value for ${key}: expected a number, or a list of two")
+        return .None
+    }
+    let .Some(first) = cfg_parse_toml_f32(items[0u64], key, 0.0, 64.0, mut warnings) else { return .None }
+    let .Some(second) = cfg_parse_toml_f32(items[1u64], key, 0.0, 64.0, mut warnings) else { return .None }
+    .Some((first, if first == second { .None } else { .Some(second) }))
+}
+
 priv fn cfg_parse_toml_count(val: toml.Value, key: str, lo: i64, hi: i64, mut warnings: Vec<str>) -> Option<u64> {
     if val is .Int(n) && n >= lo && n <= hi { return .Some(n.to_u64()) }
     warnings.push("invalid value for ${key}: expected a whole number from ${lo} to ${hi}")
@@ -306,6 +372,14 @@ priv fn cfg_apply_color(mut colors: BtColors, mut warnings: Vec<str>, name: str,
         "search" => colors.search = cfg_parse_toml_color(val, key, mut warnings),
         "search_active" => colors.search_active = cfg_parse_toml_color(val, key, mut warnings),
         "split" => colors.split = cfg_parse_toml_color(val, key, mut warnings),
+        "bold" => colors.bold = cfg_parse_toml_color(val, key, mut warnings),
+        "tab_bar" => colors.tab_bar = cfg_parse_toml_color(val, key, mut warnings),
+        "tab_text" => colors.tab_text = cfg_parse_toml_color(val, key, mut warnings),
+        "tab_active" => colors.tab_active = cfg_parse_toml_color(val, key, mut warnings),
+        "tab_active_text" => colors.tab_active_text = cfg_parse_toml_color(val, key, mut warnings),
+        "split_active" => colors.split_active = cfg_parse_toml_color(val, key, mut warnings),
+        "unfocused_split" => colors.unfocused_split = cfg_parse_toml_color(val, key, mut warnings),
+        "scrollbar" => colors.scrollbar = cfg_parse_toml_color(val, key, mut warnings),
         "palette" => match val {
             .Array(items) => {
                 if items.len() > 16u64 { warnings.push("colors.palette has more than 16 colors; extra ones ignored") }
@@ -424,12 +498,32 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
             },
             _ => warnings.push("invalid value for font_features: expected array of strings"),
         },
-        "padding_x" => if cfg_parse_toml_f32(val, key, 0.0, 64.0, mut warnings) is .Some(v) {
-            cfg.padding_x = v
+        "padding_x" => if cfg_parse_toml_sides(val, key, mut warnings) is .Some((left, right)) {
+            cfg.padding_x = left
+            cfg.look.padding_right = right
         },
-        "padding_y" => if cfg_parse_toml_f32(val, key, 0.0, 64.0, mut warnings) is .Some(v) {
-            cfg.padding_y = v
+        "padding_y" => if cfg_parse_toml_sides(val, key, mut warnings) is .Some((top, bottom)) {
+            cfg.padding_y = top
+            cfg.look.padding_bottom = bottom
         },
+        "padding_balance" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg.look.padding_balance = v },
+        "bold_is_bright" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg.look.bold_is_bright = v },
+        "faint_opacity" => if cfg_parse_toml_f32(val, key, 0.1, 1.0, mut warnings) is .Some(v) { cfg.look.faint_opacity = v },
+        "cursor_opacity" => if cfg_parse_toml_f32(val, key, 0.1, 1.0, mut warnings) is .Some(v) { cfg.look.cursor_opacity = v },
+        "cursor_thickness" => if cfg_parse_toml_f32(val, key, 0.5, 12.0, mut warnings) is .Some(v) { cfg.look.cursor_thickness = v },
+        "cursor_blink_interval" => if cfg_parse_toml_count(val, key, 100i64, 5000i64, mut warnings) is .Some(v) { cfg.look.cursor_blink_interval = v },
+        "scrollbar" => if cfg_parse_toml_name(val, key, CFG_SCROLLBARS, mut warnings) is .Some(v) { cfg.look.scrollbar = v },
+        "split_gap" => if cfg_parse_toml_f32(val, key, 0.0, 64.0, mut warnings) is .Some(v) { cfg.look.split_gap = v },
+        "tab_bar" => if cfg_parse_toml_name(val, key, CFG_TAB_BARS, mut warnings) is .Some(v) { cfg.look.tab_bar = v },
+        "tab_bar_position" => if cfg_parse_toml_name(val, key, CFG_BAR_SIDES, mut warnings) is .Some(v) { cfg.look.tab_bar_position = v },
+        "tab_bar_height" => if cfg_parse_toml_f32(val, key, 0.0, 100.0, mut warnings) is .Some(v) { cfg.look.tab_bar_height = v },
+        "tab_width" => if cfg_parse_toml_f32(val, key, 60.0, 1000.0, mut warnings) is .Some(v) { cfg.look.tab_width = v },
+        "tab_align" => if cfg_parse_toml_name(val, key, CFG_TAB_ALIGNS, mut warnings) is .Some(v) { cfg.look.tab_align = v },
+        "tab_title" => if cfg_parse_toml_str(val, key, mut warnings) is .Some(v) { cfg.look.tab_title = v },
+        "tab_font_size" => if cfg_parse_toml_f32(val, key, 8.0, 32.0, mut warnings) is .Some(v) { cfg.look.tab_font_size = v },
+        "tab_close_button" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg.look.tab_close_button = v },
+        "new_tab_button" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg.look.new_tab_button = v },
+        "ui_font_family" => if cfg_parse_toml_str(val, key, mut warnings) is .Some(v) { cfg.look.ui_font_family = v },
         "background_opacity" => if cfg_parse_toml_f32(val, key, 0.1, 1.0, mut warnings) is .Some(v) {
             cfg.background_opacity = v
         },
@@ -1148,6 +1242,36 @@ priv fn cfg_push_color(mut out: std.bytes.Bytes, name: str, color: Option<ui.ter
     out.push_str("\"\n")
 }
 
+priv fn cfg_push_kv_sides(mut out: std.bytes.Bytes, key: str, first: f32, second: Option<f32>) {
+    let .Some(other) = second else {
+        cfg_push_kv_f32(mut out, key, first)
+        return
+    }
+    out.push_str("${key} = [${bt_fmt_f32_toml(first)}, ${bt_fmt_f32_toml(other)}]\n")
+}
+
+/// Writes the settings in `look` that differ from `own`, or `all` of them.
+priv fn cfg_push_look(mut out: std.bytes.Bytes, look: BtLook, own: BtLook, all: bool) {
+    if all || look.padding_balance != own.padding_balance { cfg_push_kv_bool(mut out, "padding_balance", look.padding_balance) }
+    if all || look.split_gap != own.split_gap { cfg_push_kv_f32(mut out, "split_gap", look.split_gap) }
+    if all || look.scrollbar != own.scrollbar { cfg_push_kv_str(mut out, "scrollbar", cfg_name_of(CFG_SCROLLBARS, look.scrollbar)) }
+    if all || look.bold_is_bright != own.bold_is_bright { cfg_push_kv_bool(mut out, "bold_is_bright", look.bold_is_bright) }
+    if all || look.faint_opacity != own.faint_opacity { cfg_push_kv_f32(mut out, "faint_opacity", look.faint_opacity) }
+    if all || look.cursor_opacity != own.cursor_opacity { cfg_push_kv_f32(mut out, "cursor_opacity", look.cursor_opacity) }
+    if all || look.cursor_thickness != own.cursor_thickness { cfg_push_kv_f32(mut out, "cursor_thickness", look.cursor_thickness) }
+    if all || look.cursor_blink_interval != own.cursor_blink_interval { cfg_push_kv_u64(mut out, "cursor_blink_interval", look.cursor_blink_interval) }
+    if all || look.tab_bar != own.tab_bar { cfg_push_kv_str(mut out, "tab_bar", cfg_name_of(CFG_TAB_BARS, look.tab_bar)) }
+    if all || look.tab_bar_position != own.tab_bar_position { cfg_push_kv_str(mut out, "tab_bar_position", cfg_name_of(CFG_BAR_SIDES, look.tab_bar_position)) }
+    if all || look.tab_bar_height != own.tab_bar_height { cfg_push_kv_f32(mut out, "tab_bar_height", look.tab_bar_height) }
+    if all || look.tab_width != own.tab_width { cfg_push_kv_f32(mut out, "tab_width", look.tab_width) }
+    if all || look.tab_align != own.tab_align { cfg_push_kv_str(mut out, "tab_align", cfg_name_of(CFG_TAB_ALIGNS, look.tab_align)) }
+    if all || look.tab_title != own.tab_title { cfg_push_kv_str(mut out, "tab_title", look.tab_title) }
+    if all || look.tab_font_size != own.tab_font_size { cfg_push_kv_f32(mut out, "tab_font_size", look.tab_font_size) }
+    if all || look.tab_close_button != own.tab_close_button { cfg_push_kv_bool(mut out, "tab_close_button", look.tab_close_button) }
+    if all || look.new_tab_button != own.new_tab_button { cfg_push_kv_bool(mut out, "new_tab_button", look.new_tab_button) }
+    if all || look.ui_font_family != own.ui_font_family { cfg_push_kv_str(mut out, "ui_font_family", look.ui_font_family) }
+}
+
 priv fn cfg_push_colors_table(mut out: std.bytes.Bytes, colors: BtColors) {
     out.push_str("\n[colors]\n")
     cfg_push_color(mut out, "foreground", colors.foreground)
@@ -1160,6 +1284,14 @@ priv fn cfg_push_colors_table(mut out: std.bytes.Bytes, colors: BtColors) {
     cfg_push_color(mut out, "search", colors.search)
     cfg_push_color(mut out, "search_active", colors.search_active)
     cfg_push_color(mut out, "split", colors.split)
+    cfg_push_color(mut out, "bold", colors.bold)
+    cfg_push_color(mut out, "tab_bar", colors.tab_bar)
+    cfg_push_color(mut out, "tab_text", colors.tab_text)
+    cfg_push_color(mut out, "tab_active", colors.tab_active)
+    cfg_push_color(mut out, "tab_active_text", colors.tab_active_text)
+    cfg_push_color(mut out, "split_active", colors.split_active)
+    cfg_push_color(mut out, "unfocused_split", colors.unfocused_split)
+    cfg_push_color(mut out, "scrollbar", colors.scrollbar)
     if colors.palette == [.None; 16] { return }
     out.push_str("palette = [")
     for i in 0u64..16u64 {
@@ -1252,6 +1384,7 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         cursor_style,
         prompt_marks,
         quick_terminal_hotkey,
+        look,
         colors,
         env,
         keys,
@@ -1302,6 +1435,7 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         cursor_style: d_cursor_style,
         prompt_marks: d_prompt_marks,
         quick_terminal_hotkey: d_quick_terminal_hotkey,
+        look: d_look,
         colors: d_colors,
         env: d_env,
         keys: d_keys,
@@ -1340,11 +1474,11 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
     if include_defaults || font_features != d_font_features {
         cfg_push_font_features(mut out, font_features.view_of())
     }
-    if include_defaults || !cfg_f32_eq(padding_x, d_padding_x) {
-        cfg_push_kv_f32(mut out, "padding_x", padding_x)
+    if include_defaults || !cfg_f32_eq(padding_x, d_padding_x) || look.padding_right != d_look.padding_right {
+        cfg_push_kv_sides(mut out, "padding_x", padding_x, look.padding_right)
     }
-    if include_defaults || !cfg_f32_eq(padding_y, d_padding_y) {
-        cfg_push_kv_f32(mut out, "padding_y", padding_y)
+    if include_defaults || !cfg_f32_eq(padding_y, d_padding_y) || look.padding_bottom != d_look.padding_bottom {
+        cfg_push_kv_sides(mut out, "padding_y", padding_y, look.padding_bottom)
     }
     if include_defaults || !cfg_f32_eq(background_opacity, d_background_opacity) {
         cfg_push_kv_f32(mut out, "background_opacity", background_opacity)
@@ -1460,6 +1594,7 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
     if include_defaults || quick_terminal_hotkey != d_quick_terminal_hotkey {
         cfg_push_kv_str(mut out, "quick_terminal_hotkey", quick_terminal_hotkey)
     }
+    cfg_push_look(mut out, look, d_look, include_defaults)
     if colors != d_colors || (include_defaults && colors != BtColors {}) {
         cfg_push_colors_table(mut out, colors)
     }

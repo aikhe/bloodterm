@@ -707,6 +707,7 @@ priv struct BtWin {
     italic_face: u8,
     bold_italic_face: u8,
     fonts_bound: bool = false,
+    bound_ui_font: str = "",
     bound_font_family: str,
     bound_font_weight: u32 = 400u32,
     bound_font_styles: str = "",
@@ -791,6 +792,9 @@ priv struct BtApp {
     mx_ready: bool = false,
     mx_sessions: Vec<session.MxSessionSummary> = [],
     session_action: Option<(u64, BtAction)> = .None,
+    /// The configured values while `toggle_background_opacity` and `toggle_tab_bar` override them.
+    opacity_before: Option<f32> = .None,
+    tab_bar_before: Option<BtTabBar> = .None,
 }
 
 /// Records the first natural exit code of the initial `--cmd` pane (ignoring interactive shells
@@ -1116,6 +1120,25 @@ priv fn bt_bind_windows_fonts(mut win: BtWin, cfg: BtConfig) -> str needs { ui.W
     used
 }
 
+/// Loads `ui_font_family` for the tabs, search and settings.
+priv fn bt_bind_ui_font(mut win: BtWin, want: str, now_ns: u64) needs { ui.WindowHost, desktop.Host } {
+    if win.bound_ui_font == want { return }
+    win.bound_ui_font = want.clone()
+    win.model.own_ui_font = false
+    if want.is_empty() { return }
+    let is_windows: bool = std.os.target() is .Windows
+    for i in 0u8..3u8 {
+        let slot: u8 = CH_FACE_OWN + i
+        let found: bool = if is_windows { bt_bind_windows_face(mut win.sh, slot, want, 400u32 + i.to_u32() * 100u32, false) } else { win.sh.font(slot, want, i) }
+        if !found {
+            win.model.toast = "Can't find the font ${want} for ui_font_family"
+            win.toast_until_ns = now_ns.saturating_add(bt_TOAST_NS)
+            return
+        }
+    }
+    win.model.own_ui_font = true
+}
+
 priv fn bt_bind_window_fonts(mut win: BtWin, cfg: BtConfig, now_ns: u64) -> bool needs { ui.WindowHost, desktop.Host } {
     let want: str = cfg.font_family.trim()
     let (want_raw, valid_csv, rejected_count) = bt_filter_font_features(cfg.font_features.view_of())
@@ -1128,6 +1151,7 @@ priv fn bt_bind_window_fonts(mut win: BtWin, cfg: BtConfig, now_ns: u64) -> bool
     } else {
         win.fonts_bound && !raw_changed
     }
+    bt_bind_ui_font(mut win, cfg.look.ui_font_family.trim(), now_ns)
     if fam_same && feat_same {
         return false
     }
@@ -1202,6 +1226,40 @@ priv fn bt_effective_font_size(cfg: BtConfig, override_size: Option<f32>) -> f32
     ch_clamp_f32(override_size ?? cfg.font_size, 6.0, 72.0)
 }
 
+/// Space around the text of a pane, in points.
+@derive(Copy, Eq, Show)
+priv struct BtPadding { left: f32, top: f32, right: f32, bottom: f32 }
+
+priv fn bt_padding(cfg: BtConfig) -> BtPadding {
+    let own: ui.terminal.CellMetrics = ui.terminal.CellMetrics.default_mono()
+    BtPadding {
+        left: own.pad_x + ch_clamp_f32(cfg.padding_x, 0.0, 64.0),
+        top: own.pad_y + ch_clamp_f32(cfg.padding_y, 0.0, 64.0),
+        right: own.pad_x + ch_clamp_f32(cfg.look.padding_right ?? cfg.padding_x, 0.0, 64.0),
+        bottom: own.pad_y + ch_clamp_f32(cfg.look.padding_bottom ?? cfg.padding_y, 0.0, 64.0),
+    }
+}
+
+/// Moves the text to the middle of the space that is left over beside whole cells. The number of cells stays the same.
+priv fn bt_balance(metrics: ui.terminal.CellMetrics, pad: BtPadding, w: f32, h: f32) -> ui.terminal.CellMetrics {
+    let x: f32 = bt_half_left(w - pad.left - pad.right, metrics.cell_w, metrics.scale_factor)
+    let y: f32 = bt_half_left(h - pad.top - pad.bottom, metrics.cell_h, metrics.scale_factor)
+    ui.terminal.CellMetrics {
+        pad_x: pad.left + x,
+        pad_y: pad.top + y,
+        pad_end_x: pad.right - pad.left - 2.0 * x,
+        pad_end_y: pad.bottom - pad.top - 2.0 * y,
+        ..metrics
+    }
+}
+
+/// Half of what whole cells leave of `room`, in whole pixels so the text stays sharp.
+priv fn bt_half_left(room: f32, cell: f32, scale: f32) -> f32 {
+    if !std.f32.is_finite(room) || room <= cell || cell <= 0.0 || scale <= 0.0 { return 0.0 }
+    let left: f32 = room - (room / cell).to_u64().to_f32() * cell
+    (left * 0.5 * scale).to_u64().to_f32() / scale
+}
+
 priv fn bt_measure_metrics(
     sh: ui.Window,
     cfg: BtConfig,
@@ -1213,8 +1271,8 @@ priv fn bt_measure_metrics(
     let font_size: f32 = bt_effective_font_size(cfg, font_size_override)
     let lh_mult: f32 = ch_clamp_f32(cfg.line_height, 0.8, 2.5)
     let cw_mult: f32 = ch_clamp_f32(cfg.cell_width, 0.7, 1.8)
-    let pad_x: f32 = defaults.pad_x + ch_clamp_f32(cfg.padding_x, 0.0, 64.0)
-    let pad_y: f32 = defaults.pad_y + ch_clamp_f32(cfg.padding_y, 0.0, 64.0)
+    let pad: BtPadding = bt_padding(cfg)
+    let (pad_x, pad_y): (f32, f32) = (pad.left, pad.top)
     let scale_factor: f32 = dm_window_scale(sh, is_headless)
     let size_ratio: f32 = font_size / dm_FONT_SIZE_PT
     let sample_w: f32 = sh.measure_text("MMMMMMMMMM", font_size, reg_face, "")
@@ -1237,6 +1295,8 @@ priv fn bt_measure_metrics(
                     descent: fm.descent,
                     pad_x,
                     pad_y,
+                    pad_end_x: pad.right - pad.left,
+                    pad_end_y: pad.bottom - pad.top,
                     scale_factor,
                 }
             } else {
@@ -1247,6 +1307,8 @@ priv fn bt_measure_metrics(
                     descent: defaults.descent * size_ratio,
                     pad_x,
                     pad_y,
+                    pad_end_x: pad.right - pad.left,
+                    pad_end_y: pad.bottom - pad.top,
                     scale_factor,
                 }
             }
@@ -1258,6 +1320,8 @@ priv fn bt_measure_metrics(
             descent: defaults.descent * size_ratio,
             pad_x,
             pad_y,
+            pad_end_x: pad.right - pad.left,
+            pad_end_y: pad.bottom - pad.top,
             scale_factor,
         },
     }
@@ -1765,6 +1829,7 @@ priv fn bt_keep_cursor(mut state: ui.terminal.PaneState, cfg: BtConfig, output: 
 /// Sets the parts of a pane that its theme does not cover.
 priv fn bt_apply_pane_options(mut state: ui.terminal.PaneState, cfg: BtConfig, colors: BtColors, now_ns: u64) {
     state.min_contrast = cfg.minimum_contrast
+    state.look = bt_pane_look(cfg.look, colors)
     let actions = Vec.new<ui.terminal.PaneAction>()
     match bt_selection_text(colors) {
         .Some(c) => {
@@ -1907,7 +1972,7 @@ priv fn bt_apply_config_all(
 priv fn bt_ws_bounds(m: BtWinModel) -> session.LyRect {
     let bar_h: f32 = bt_chrome_bar_height(m)
     let w: f32 = std.f32.max(1.0, if std.f32.is_finite(m.win_w) { m.win_w } else { 1.0 })
-    let h: f32 = std.f32.max(1.0, (if std.f32.is_finite(m.win_h) { m.win_h } else { 1.0 }) - bar_h)
+    let h: f32 = std.f32.max(1.0, (if std.f32.is_finite(m.win_h) { m.win_h } else { 1.0 }) - bar_h - bt_bottom_bar_height(m))
     session.LyRect { x: 0.0, y: bar_h, w, h }
 }
 
@@ -1919,12 +1984,13 @@ priv fn bt_sync_window_frame(mut win: BtWin) needs { desktop.Host } {
         .Some(area) => desktop.WindowFrame {
             title_bar: win.model.cfg.title_bar,
             see_through: bt_draws_window_buttons(win.model),
-            light: !win.model.is_dark,
+            light: !(if win.model.colors.tab_bar is .Some(c) { bt_srgb_is_dark(c) } else { win.model.is_dark }),
             bar_h: bt_chrome_bar_height(win.model),
             drag_left: area.x,
             drag_right: win.model.win_w - area.x - area.w,
         },
-        .None => desktop.WindowFrame { title_bar: win.model.cfg.title_bar },
+        // Without a bar there is no place for Windows' buttons, so it must not react to clicks there.
+        .None => desktop.WindowFrame { title_bar: win.model.cfg.title_bar, see_through: bt_hides_bar(win.model) },
     }
     if next != win.applied_frame {
         desktop.Host.set_window_frame(win.model.frame, next)
@@ -1955,7 +2021,7 @@ priv fn bt_sync_window_layout(
 ) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
-    let res: session.LyLayoutResult = session.ly_compute_rects(app.wins[wi].model.ws, bounds, app.cfg.split_width)
+    let res: session.LyLayoutResult = session.ly_compute_rects(app.wins[wi].model.ws, bounds, bt_split_space(app.cfg))
     let active_pane: Option<session.PaneId> = session.ly_active_pane(app.wins[wi].model.ws)
     let veil: f32 = if res.panes.len() > 1u64 { bt_split_veil(app.cfg) } else { 0.0 }
     let win_focused: bool = app.wins[wi].model.is_focused
@@ -1969,6 +2035,14 @@ priv fn bt_sync_window_layout(
             if app.wins[wi].model.panes[pi].state.dim_alpha != want_dim {
                 app.wins[wi].model.panes[pi].state.dim_alpha = want_dim
                 app.wins[wi].model.panes[pi].state.dirty = true
+            }
+            if app.cfg.look.padding_balance {
+                let now: ui.terminal.CellMetrics = app.wins[wi].model.panes[pi].state.metrics
+                let even: ui.terminal.CellMetrics = bt_balance(now, bt_padding(app.cfg), pr.rect.w, pr.rect.h)
+                if even != now {
+                    let size: f32 = app.wins[wi].model.panes[pi].state.font_size_pt
+                    app.wins[wi].model.panes[pi].state.set_metrics(even, size)
+                }
             }
             // On shared sessions the resize waits until the restored screen is complete.
             if (app.mx_session is .None) || (!app.wins[wi].model.panes[pi].in_snapshot && !app.wins[wi].model.panes[pi].needs_resize_after_snapshot) {
@@ -2392,15 +2466,16 @@ priv fn bt_open_window_opt(
     let top_inset: f32 = if is_quick { 0.0 } else { dm_top_inset_pt(app.platform, app.is_headless) }
     let can_own_bar: bool = !is_quick && !app.is_headless && (std.os.target() is .Windows)
     let init_bar_h: f32 = if can_own_bar && !app.cfg.title_bar {
-        CH_TITLE_BAR_H_PT
+        bt_title_bar_height(app.cfg.look)
     } else if !is_quick && top_inset > 0.0 {
         BT_TABBAR_H_PT
     } else {
         0.0
     }
     let defaults: ui.terminal.CellMetrics = ui.terminal.CellMetrics.default_mono()
-    let win_w: f32 = cols.to_f32() * defaults.cell_w + (defaults.pad_x + app.cfg.padding_x) * 2.0
-    let win_h: f32 = rows.to_f32() * defaults.cell_h + (defaults.pad_y + app.cfg.padding_y) * 2.0 + init_bar_h
+    let pad: BtPadding = bt_padding(app.cfg)
+    let win_w: f32 = cols.to_f32() * defaults.cell_w + pad.left + pad.right
+    let win_h: f32 = rows.to_f32() * defaults.cell_h + pad.top + pad.bottom + init_bar_h
     let surface_mode: ui.SurfaceMode = if app.is_headless {
         ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x }
     } else if is_quick {
@@ -2480,8 +2555,8 @@ priv fn bt_open_window_opt(
     let _ = bt_bind_window_fonts(mut win, app.cfg, now_ns)
     let metrics: ui.terminal.CellMetrics = bt_measure_metrics(win.sh, app.cfg, win.reg_face, app.is_headless)
     if !app.is_headless && !is_quick {
-        let want_w_u32: u32 = dm_ceil_u32(cols.to_f32() * metrics.cell_w + metrics.pad_x * 2.0)
-        let want_h_u32: u32 = dm_ceil_u32(rows.to_f32() * metrics.cell_h + metrics.pad_y * 2.0 + init_bar_h)
+        let want_w_u32: u32 = dm_ceil_u32(cols.to_f32() * metrics.cell_w + pad.left + pad.right)
+        let want_h_u32: u32 = dm_ceil_u32(rows.to_f32() * metrics.cell_h + pad.top + pad.bottom + init_bar_h)
         win.sh.set_logical_size(want_w_u32, want_h_u32)
         win.model.win_w = want_w_u32.to_f32()
         win.model.win_h = want_h_u32.to_f32()
@@ -2497,7 +2572,7 @@ priv fn bt_open_window_opt(
         )
     }
     bt_apply_glass(mut win, app.cfg, is_dark, theme)
-    let pane_h: f32 = std.f32.max(1.0, win.model.win_h - bt_chrome_bar_height(win.model))
+    let pane_h: f32 = std.f32.max(1.0, bt_ws_bounds(win.model).h)
     let initial_size: vt.GridSize = metrics.grid_for(win.model.win_w, pane_h)
     app.wins.push(move win)
     if defer_spawn {
@@ -3345,10 +3420,12 @@ priv fn bt_zoom_font_size(
         return
     }
     app.wins[wi].font_size_override = normalized
-    let (theme, theme_kind, is_dark) = bt_active_theme(bt_effective_colors(app.cfg, app.cfg_store.theme_colors))
+    let colors: BtColors = bt_effective_colors(app.cfg, app.cfg_store.theme_colors)
+    let (theme, theme_kind, is_dark) = bt_active_theme(colors)
     let _ = bt_apply_config_to_win(
         mut app.wins[wi],
         app.cfg,
+        colors,
         theme,
         theme_kind,
         is_dark,
@@ -3429,14 +3506,16 @@ priv fn bt_reload_config(
         let remeasure: bool = font_size_changed
             || next_cfg.line_height != app.cfg.line_height
             || next_cfg.cell_width != app.cfg.cell_width
-            || next_cfg.padding_x != app.cfg.padding_x
-            || next_cfg.padding_y != app.cfg.padding_y
+            || bt_padding(next_cfg) != bt_padding(app.cfg)
+            || next_cfg.look.padding_balance != app.cfg.look.padding_balance
             || next_cfg.font_family != app.cfg.font_family
             || next_cfg.font_family_bold != app.cfg.font_family_bold
             || next_cfg.font_family_italic != app.cfg.font_family_italic
             || next_cfg.font_family_bold_italic != app.cfg.font_family_bold_italic
             || next_cfg.font_weight != app.cfg.font_weight
         app.cfg = move next_cfg
+        app.opacity_before = .None
+        app.tab_bar_before = .None
         if font_size_changed {
             bt_clear_font_size_overrides(mut app.wins)
         }
@@ -3730,7 +3809,7 @@ priv fn bt_exec_split(
     }
     let .Some(new_pane) = session.ly_split(mut app.wins[wi].model.ws, dir) else { return }
     let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
-    let res: session.LyLayoutResult = session.ly_compute_rects(app.wins[wi].model.ws, bounds, app.cfg.split_width)
+    let res: session.LyLayoutResult = session.ly_compute_rects(app.wins[wi].model.ws, bounds, bt_split_space(app.cfg))
     let rect: session.LyRect = bounds
     let i: u64 = 0u64
     while i < res.panes.len() {
@@ -3968,6 +4047,29 @@ priv fn bt_exec_action(
                 bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
             }
         }
+        .ToggleOpacity => {
+            if app.opacity_before is .Some(before) {
+                app.cfg.background_opacity = before
+                app.opacity_before = .None
+            } else if app.cfg.background_opacity < 1.0 {
+                app.opacity_before = .Some(app.cfg.background_opacity)
+                app.cfg.background_opacity = 1.0
+            } else {
+                bt_set_toast(mut app, win_id, "Set background_opacity below 1 first", now_ns)
+                return
+            }
+            bt_apply_config_all(mut app, mux, now_ns, false)
+        }
+        .ToggleTabBar => {
+            if app.tab_bar_before is .Some(before) {
+                app.cfg.look.tab_bar = before
+                app.tab_bar_before = .None
+            } else {
+                app.tab_bar_before = .Some(app.cfg.look.tab_bar)
+                app.cfg.look.tab_bar = if app.cfg.look.tab_bar is BtTabBar.Never { .Always } else { .Never }
+            }
+            bt_apply_config_all(mut app, mux, now_ns, false)
+        }
         .RenameTab => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 let at: u64 = app.wins[wi].model.ws.active
@@ -4149,24 +4251,28 @@ priv fn bt_handle_msg(
         .StepPadX(dir) => {
             let next: f32 = bt_round_2(ch_clamp_f32(app.cfg.padding_x + dir.to_f32() * 2.0, 0.0, 64.0))
             if next != app.cfg.padding_x {
-                let prev: f32 = app.cfg.padding_x
+                let (prev, prev_right): (f32, Option<f32>) = (app.cfg.padding_x, app.cfg.look.padding_right)
                 app.cfg.padding_x = next
+                app.cfg.look.padding_right = .None
                 if bt_persist_field(mut app, win_id, "padding_x", bt_fmt_f32_toml(next), false, now_ns) {
                     bt_apply_config_all(mut app, mux, now_ns, true)
                 } else {
                     app.cfg.padding_x = prev
+                    app.cfg.look.padding_right = prev_right
                 }
             }
         }
         .StepPadY(dir) => {
             let next: f32 = bt_round_2(ch_clamp_f32(app.cfg.padding_y + dir.to_f32() * 2.0, 0.0, 64.0))
             if next != app.cfg.padding_y {
-                let prev: f32 = app.cfg.padding_y
+                let (prev, prev_bottom): (f32, Option<f32>) = (app.cfg.padding_y, app.cfg.look.padding_bottom)
                 app.cfg.padding_y = next
+                app.cfg.look.padding_bottom = .None
                 if bt_persist_field(mut app, win_id, "padding_y", bt_fmt_f32_toml(next), false, now_ns) {
                     bt_apply_config_all(mut app, mux, now_ns, true)
                 } else {
                     app.cfg.padding_y = prev
+                    app.cfg.look.padding_bottom = prev_bottom
                 }
             }
         }
@@ -4643,7 +4749,7 @@ priv fn bt_hit_pane(panes: [session.LyPaneRect], px: f32, py: f32) -> Option<ses
 
 priv fn bt_pane_rect_for(m: BtWinModel, pane_id: session.PaneId) -> session.LyRect {
     let bounds: session.LyRect = bt_ws_bounds(m)
-    let res: session.LyLayoutResult = session.ly_compute_rects(m.ws, bounds, m.cfg.split_width)
+    let res: session.LyLayoutResult = session.ly_compute_rects(m.ws, bounds, bt_split_space(m.cfg))
     let i: u64 = 0u64
     while i < res.panes.len() {
         if res.panes[i].pane == pane_id {
@@ -5038,7 +5144,7 @@ priv fn bt_handle_click(
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     if !(app.wins[wi].model.overlay is BtOverlay.None) { return }
     let (x, y): (f32, f32) = (click.x, click.y)
-    let rects: session.LyLayoutResult = session.ly_compute_rects(app.wins[wi].model.ws, bt_ws_bounds(app.wins[wi].model), app.cfg.split_width)
+    let rects: session.LyLayoutResult = session.ly_compute_rects(app.wins[wi].model.ws, bt_ws_bounds(app.wins[wi].model), bt_split_space(app.cfg))
     let .Some(hit) = bt_hit_pane(rects.panes.view_of(), x, y) else { return }
     if click.down && session.ly_active_pane(app.wins[wi].model.ws) != .Some(hit.pane) && session.ly_focus_pane(mut app.wins[wi].model.ws, hit.pane) {
         bt_mx_send_focus_pane(mut app, win_id)
@@ -5261,7 +5367,6 @@ priv fn bt_handle_host_event(
         bt_handle_overlay_event(mut app, win_id, ev, ime_text, mux, now_ns)
         return vis_only
     }
-    let bar_h: f32 = bt_chrome_bar_height(app.wins[wi].model)
     if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT {
         match km_match_event_full(app.keymap, ev, app.platform) {
             .Matched(action) => {
@@ -5380,7 +5485,7 @@ priv fn bt_handle_host_event(
         app.wins[wi].has_ptr = true
         app.wins[wi].pointer_x = px
         app.wins[wi].pointer_y = py
-        if bar_h > 0.0 && py < bar_h {
+        if bt_in_bar(app.wins[wi].model, py) {
             app.wins[wi].bar_press_active = true
             app.wins[wi].last_ptr_in_bar = true
             let _ = bt_scene_input(mut app.wins[wi], ev, px, py)
@@ -5389,7 +5494,7 @@ priv fn bt_handle_host_event(
             return vis_only
         }
         let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
-        let res: session.LyLayoutResult = session.ly_compute_rects(app.wins[wi].model.ws, bounds, app.cfg.split_width)
+        let res: session.LyLayoutResult = session.ly_compute_rects(app.wins[wi].model.ws, bounds, bt_split_space(app.cfg))
         if bt_hit_divider(res.dividers.view_of(), px, py) is .Some(div) {
             app.wins[wi].dragging = true
             app.wins[wi].drag_split = .Some(div.split)
@@ -5436,7 +5541,7 @@ priv fn bt_handle_host_event(
             }
             return BtInputEffect {}
         }
-        let in_bar: bool = bar_h > 0.0 && py < bar_h
+        let in_bar: bool = bt_in_bar(app.wins[wi].model, py)
         let bar_pressed: bool = app.wins[wi].bar_press_active
         let bar_dirty: bool = false
         if in_bar || bar_pressed || app.wins[wi].last_ptr_in_bar {
@@ -5450,7 +5555,7 @@ priv fn bt_handle_host_event(
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
                 if !app.wins[wi2].bar_press_active && (app.wins[wi2].model.overlay is BtOverlay.None) {
                     let bounds: session.LyRect = bt_ws_bounds(app.wins[wi2].model)
-                    let res: session.LyLayoutResult = session.ly_compute_rects(app.wins[wi2].model.ws, bounds, app.cfg.split_width)
+                    let res: session.LyLayoutResult = session.ly_compute_rects(app.wins[wi2].model.ws, bounds, bt_split_space(app.cfg))
                     if bt_hit_pane(res.panes.view_of(), px, py) is .Some(pr) {
                         if moved && app.cfg.focus_follows_mouse && app.wins[wi2].model.ws.tabs.len() > 0u64
                             && session.ly_active_pane(app.wins[wi2].model.ws) != .Some(pr.pane) && session.ly_focus_pane(mut app.wins[wi2].model.ws, pr.pane)
@@ -5498,9 +5603,9 @@ priv fn bt_handle_host_event(
     if ev.kind == ui.engine.EV_SCROLL {
         let px: f32 = app.wins[wi].pointer_x
         let py: f32 = app.wins[wi].pointer_y
-        if !app.wins[wi].has_ptr || py >= bar_h {
+        if !app.wins[wi].has_ptr || !bt_in_bar(app.wins[wi].model, py) {
             let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
-            let res: session.LyLayoutResult = session.ly_compute_rects(app.wins[wi].model.ws, bounds, app.cfg.split_width)
+            let res: session.LyLayoutResult = session.ly_compute_rects(app.wins[wi].model.ws, bounds, bt_split_space(app.cfg))
             let target_opt: Option<session.LyPaneRect> = if app.wins[wi].has_ptr {
                 match bt_hit_pane(res.panes.view_of(), px, py) {
                     .Some(pr) => .Some(pr),
@@ -5534,12 +5639,11 @@ priv fn bt_sync_cursor_and_ime(mut win: BtWin, update_ime: bool) needs { ui.Wind
             want_cursor = ui.PointerCursor.ResizeNS
         }
     } else if win.model.overlay is BtOverlay.None {
-        let bar_h: f32 = bt_chrome_bar_height(win.model)
-        if !win.pane_drag_active && win.has_ptr && bar_h > 0.0 && win.pointer_y < bar_h {
+        if !win.pane_drag_active && win.has_ptr && bt_in_bar(win.model, win.pointer_y) {
             want_cursor = ui.PointerCursor.Default
         } else {
             let bounds: session.LyRect = bt_ws_bounds(win.model)
-            let res: session.LyLayoutResult = session.ly_compute_rects(win.model.ws, bounds, win.model.cfg.split_width)
+            let res: session.LyLayoutResult = session.ly_compute_rects(win.model.ws, bounds, bt_split_space(win.model.cfg))
             let hit_div: Option<session.LyDivider> = if !win.pane_drag_active && win.has_ptr {
                 bt_hit_divider(res.dividers.view_of(), win.pointer_x, win.pointer_y)
             } else {
@@ -6218,7 +6322,7 @@ priv fn bt_resize_pane_to_rect(
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     let .Some(loc) = session.ly_find_pane(app.wins[wi].model.ws, pane_id) else { return }
     let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
-    let rects: Vec<session.LyPaneRect> = sc_tab_pane_rects(app.wins[wi].model.ws.tabs[loc.tab_idx], bounds, app.cfg.split_width)
+    let rects: Vec<session.LyPaneRect> = sc_tab_pane_rects(app.wins[wi].model.ws.tabs[loc.tab_idx], bounds, bt_split_space(app.cfg))
     let target_rect: session.LyRect = bounds
     let i: u64 = 0u64
     while i < rects.len() {
@@ -6477,12 +6581,12 @@ priv fn bt_mx_enqueue_split(
     }
     let parent_rect: session.LyRect = bt_pane_rect_for(app.wins[wi].model, session.PaneId { raw: target_pane_id })
     let child_w: f32 = match dir {
-        .Horizontal => session.ly_split_span(parent_rect.w, ratio, app.cfg.split_width).second_len,
+        .Horizontal => session.ly_split_span(parent_rect.w, ratio, bt_split_space(app.cfg)).second_len,
         .Vertical => parent_rect.w,
     }
     let child_h: f32 = match dir {
         .Horizontal => parent_rect.h,
-        .Vertical => session.ly_split_span(parent_rect.h, ratio, app.cfg.split_width).second_len,
+        .Vertical => session.ly_split_span(parent_rect.h, ratio, bt_split_space(app.cfg)).second_len,
     }
     let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless, app.wins[wi].font_size_override)
     let size: vt.GridSize = metrics.grid_for(child_w, child_h)

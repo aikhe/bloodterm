@@ -7,11 +7,11 @@ Package {
     deps: [
         Dep { name: "session", source: .Path { path: "../../pkg/session" }, caps: [.Clock, .Env, .Fs, .Process], allow_ffi: true }
         Dep { name: "pipe", source: .Path { path: "../../pkg/pipe" }, allow_ffi: true }
-        Dep { name: "terminal", source: .Git { url: "https://github.com/aikhe/blood.git", rev: "db94d2b468f4e1e7806b9c2e05dfdb0c18900c07", path: "pkg/terminal" }, caps: [.Env], allow_ffi: true }
-        Dep { name: "vt", source: .Git { url: "https://github.com/aikhe/blood.git", rev: "db94d2b468f4e1e7806b9c2e05dfdb0c18900c07", path: "pkg/vt" } }
-        Dep { name: "pty", source: .Git { url: "https://github.com/aikhe/blood.git", rev: "db94d2b468f4e1e7806b9c2e05dfdb0c18900c07", path: "pkg/pty" }, allow_ffi: true }
-        Dep { name: "ui.tokens", source: .Git { url: "https://github.com/aikhe/blood.git", rev: "db94d2b468f4e1e7806b9c2e05dfdb0c18900c07", path: "pkg/ui/tokens" } }
-        Dep { name: "toml", source: .Git { url: "https://github.com/aikhe/blood.git", rev: "db94d2b468f4e1e7806b9c2e05dfdb0c18900c07", path: "pkg/toml" } }
+        Dep { name: "terminal", source: .Git { url: "https://github.com/aikhe/blood.git", rev: "90332b8ecc91e60bc8f451601261e291991c6497", path: "pkg/terminal" }, caps: [.Env], allow_ffi: true }
+        Dep { name: "vt", source: .Git { url: "https://github.com/aikhe/blood.git", rev: "90332b8ecc91e60bc8f451601261e291991c6497", path: "pkg/vt" } }
+        Dep { name: "pty", source: .Git { url: "https://github.com/aikhe/blood.git", rev: "90332b8ecc91e60bc8f451601261e291991c6497", path: "pkg/pty" }, allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Git { url: "https://github.com/aikhe/blood.git", rev: "90332b8ecc91e60bc8f451601261e291991c6497", path: "pkg/ui/tokens" } }
+        Dep { name: "toml", source: .Git { url: "https://github.com/aikhe/blood.git", rev: "90332b8ecc91e60bc8f451601261e291991c6497", path: "pkg/toml" } }
     ]
     ffi: Ffi {
         symbols: ["bmux_win_clipboard_write"]

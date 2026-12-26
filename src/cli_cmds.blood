@@ -224,6 +224,8 @@ priv fn bt_action_name(action: BtAction) -> Option<str> {
         },
         .RenameSession => BtAction.RenameSession,
         .CloseSession => BtAction.CloseSession,
+        .ToggleOpacity => BtAction.ToggleOpacity,
+        .ToggleTabBar => BtAction.ToggleTabBar,
         .SendText(_) => BtAction.SendText(0u64),
     }
     match cli_lookup_action_idx(canonical) {

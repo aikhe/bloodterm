@@ -64,6 +64,14 @@ priv fn bt_merge_colors(base: BtColors, over: BtColors) -> BtColors {
         search: bt_or(over.search, base.search),
         search_active: bt_or(over.search_active, base.search_active),
         split: bt_or(over.split, base.split),
+        bold: bt_or(over.bold, base.bold),
+        tab_bar: bt_or(over.tab_bar, base.tab_bar),
+        tab_text: bt_or(over.tab_text, base.tab_text),
+        tab_active: bt_or(over.tab_active, base.tab_active),
+        tab_active_text: bt_or(over.tab_active_text, base.tab_active_text),
+        split_active: bt_or(over.split_active, base.split_active),
+        unfocused_split: bt_or(over.unfocused_split, base.unfocused_split),
+        scrollbar: bt_or(over.scrollbar, base.scrollbar),
         palette,
     }
 }
@@ -90,6 +98,21 @@ priv fn bt_with_colors(theme: ui.terminal.Theme, c: BtColors) -> ui.terminal.The
 /// Disabled when the user explicitly sets palette color 0 in `[colors]`.
 priv fn bt_color0_bg_default(c: BtColors) -> bool {
     c.palette[0u64] is .None
+}
+
+/// The parts of a pane's look that are not in its theme.
+priv fn bt_pane_look(look: BtLook, c: BtColors) -> ui.terminal.PaneLook {
+    ui.terminal.PaneLook {
+        cursor_alpha: look.cursor_opacity,
+        cursor_thickness: look.cursor_thickness,
+        blink_period_ns: look.cursor_blink_interval * 1_000_000u64,
+        bold_color: c.bold,
+        bold_is_bright: look.bold_is_bright,
+        faint_alpha: look.faint_opacity,
+        scrollbar: look.scrollbar,
+        scrollbar_color: c.scrollbar,
+        dim_color: c.unfocused_split,
+    }
 }
 
 /// The text color inside a selection. A selection color of your own keeps each letter's color

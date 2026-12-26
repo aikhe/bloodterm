@@ -452,3 +452,40 @@ test "programs can pick the pointer, and unknown names keep the current one" {
     assert bt_next_pointer(.Some(.Pointer), .Some("zoom-in")) == .Some(.Pointer)
     assert bt_next_pointer(.Some(.Pointer), .None) is .None
 }
+
+test "chrome tab bar settings move, hide and resize the bar" {
+    let m = cht_model()
+    m.frame = 1u64
+    m.cfg.look.tab_bar_position = .Bottom
+    assert bt_chrome_bar_height(m) == 32.0 && bt_bottom_bar_height(m) == 0.0
+    m.cfg.look.tab_bar = .Always
+    m.cfg.look.tab_bar_height = 28.0
+    assert bt_chrome_bar_height(m) == 32.0 && bt_bottom_bar_height(m) == 28.0
+    assert bt_in_bar(m, 10.0) && !bt_in_bar(m, 100.0) && bt_in_bar(m, m.win_h - 1.0)
+    assert bt_ws_bounds(m).h == m.win_h - 60.0
+    let (_, seen) = cht_render_a11y(m)
+    assert seen.contains("New Tab")
+    m.cfg.look.new_tab_button = false
+    let (_, bare) = cht_render_a11y(m)
+    assert !bare.contains("New Tab")
+
+    m.cfg.look.tab_bar = .Never
+    m.cfg.background_opacity = 0.5
+    assert bt_chrome_bar_height(m) == 0.0 && bt_bottom_bar_height(m) == 0.0 && !bt_draws_window_buttons(m)
+    m.cfg.look.tab_bar = .Auto
+    m.cfg.look.tab_bar_position = .Top
+    m.cfg.look.tab_bar_height = 44.0
+    assert bt_chrome_bar_height(m) == 44.0
+}
+
+test "chrome tab titles follow the template" {
+    let m = cht_model()
+    m.panes.push(cht_pane(m.ws.tabs[0].focused))
+    m.panes[0].title = "vim"
+    m.panes[0].cwd = "/home/etch"
+    assert bt_tab_text(m, m.ws.tabs[0], 0) == "vim"
+    m.cfg.look.tab_title = "{index}: {title} in {folder}"
+    assert bt_tab_text(m, m.ws.tabs[0], 0) == "1: vim in etch"
+    m.cfg.look.tab_title = " "
+    assert bt_tab_text(m, m.ws.tabs[0], 0) == "vim"
+}

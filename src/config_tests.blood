@@ -390,12 +390,12 @@ test "a config file from before the single theme still loads" {
 }
 
 test "bad values for the new settings are named and leave the default" {
-    let .Ok(load) = cfg_parse_toml("cursor_style = \"beam\"\nwindow_rows = 2\n[colors]\nlink = \"red\"\nbold = \"#ffffff\"\n") else { assert false; return }
+    let .Ok(load) = cfg_parse_toml("cursor_style = \"beam\"\nwindow_rows = 2\n[colors]\nlink = \"red\"\nbolder = \"#ffffff\"\n") else { assert false; return }
     assert load.warnings == [
         "invalid value for cursor_style: expected one of block, bar, underline",
         "invalid value for window_rows: expected a whole number from 5 to 500",
         "invalid value for colors.link: expected a color such as #1e1e2e",
-        "unknown setting: colors.bold",
+        "unknown setting: colors.bolder",
     ]
     assert load.config == cfg_default()
 }
@@ -425,4 +425,54 @@ test "shell and projects accept both a single string and a list of strings" {
     assert bad.warnings.len() == 2u64
     assert bad.config.shell == session.Shell.empty()
     assert bad.config.projects.is_empty()
+}
+
+test "look settings load, write back the same and name bad values" {
+    let src: str = r##"padding_x = [4, 12]
+padding_y = 6
+padding_balance = true
+tab_bar = "always"
+tab_bar_position = "bottom"
+tab_align = "center"
+tab_title = "{index} {folder}"
+tab_close_button = false
+split_gap = 8
+scrollbar = "never"
+cursor_blink_interval = 300
+
+[colors]
+split_active = "#ff0000"
+tab_active = "#202020"
+"##
+    let .Ok(load) = cfg_parse_toml(src) else { assert false; return }
+    let look = load.config.look
+    assert load.warnings.is_empty()
+    assert load.config.padding_x == 4.0 && look.padding_right == .Some(12.0) && look.padding_bottom is .None && look.padding_balance
+    assert (look.tab_bar is BtTabBar.Always) && (look.tab_bar_position is BtBarSide.Bottom) && (look.tab_align is BtTabAlign.Center)
+    assert load.config.colors.split_active == .Some(bt_hex(0xFF0000))
+    let .Ok(again) = cfg_parse_toml(cfg_render_toml(load.config)) else { assert false; return }
+    assert again.warnings.is_empty() && again.config == load.config && cfg_clone(load.config) == load.config
+
+    let .Ok(bad) = cfg_parse_toml("padding_x = [1, 2, 3]\ntab_bar = \"hidden\"\n") else { assert false; return }
+    assert bad.warnings == [
+        "invalid value for padding_x: expected a number, or a list of two",
+        "invalid value for tab_bar: expected one of auto, always, never",
+    ]
+    assert bad.config == cfg_default()
+}
+
+test "balanced padding centers the text without changing how much fits" {
+    let cfg = cfg_default()
+    cfg.padding_x = 4.0
+    cfg.look.padding_right = .Some(12.0)
+    let pad = bt_padding(cfg)
+    let base = ui.terminal.CellMetrics { pad_x: pad.left, pad_y: pad.top, pad_end_x: pad.right - pad.left, ..ui.terminal.CellMetrics.default_mono() }
+    for w in [300.0f32, 517.0, 803.5] {
+        let even = bt_balance(base, pad, w, 400.0)
+        assert even.grid_for(w, 400.0) == base.grid_for(w, 400.0)
+        let used: f32 = base.grid_for(w, 400.0).cols.to_f32() * base.cell_w
+        let (left, right): (f32, f32) = (even.pad_x - pad.left, w - even.pad_x - used - pad.right)
+        assert left >= 0.0 && std.f32.abs(right - left) <= 2.0
+        assert bt_balance(even, pad, w, 400.0) == even
+    }
 }

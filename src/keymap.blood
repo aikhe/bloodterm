@@ -54,6 +54,8 @@ priv enum BtAction {
     SelectSession(u64),
     RenameSession,
     CloseSession,
+    ToggleOpacity,
+    ToggleTabBar,
     SendText(u64),
 }
 
@@ -133,7 +135,7 @@ priv fn km_has_ascii_prefix_ci(s: str, prefix: str) -> bool {
 
 /// Single source of truth for canonical Ghostty-compatible action names, shared across
 /// `km_parse_action`, `bt_action_name`, and `bt_fmt_cli_actions`.
-priv const BT_CLI_ACTIONS: [(BtAction, str); 65] = [
+priv const BT_CLI_ACTIONS: [(BtAction, str); 67] = [
     (BtAction.Unbound, "unbind"),
     (BtAction.NewTab, "new_tab"),
     (BtAction.CloseTab, "close_tab"),
@@ -198,6 +200,8 @@ priv const BT_CLI_ACTIONS: [(BtAction, str); 65] = [
     (BtAction.SelectSession(8u64), "goto_session:9"),
     (BtAction.RenameSession, "rename_session"),
     (BtAction.CloseSession, "close_session"),
+    (BtAction.ToggleOpacity, "toggle_background_opacity"),
+    (BtAction.ToggleTabBar, "toggle_tab_bar"),
     (BtAction.SendText(0u64), "text:..."),
 ]
 
@@ -673,6 +677,8 @@ priv fn km_action_allows_repeat(action: BtAction) -> bool {
         | .SelectSession(_)
         | .RenameSession
         | .CloseSession
+        | .ToggleOpacity
+        | .ToggleTabBar
         | .SendText(_) => false,
     }
 }
@@ -1035,6 +1041,8 @@ priv fn km_palette_entries_for(
     km_push_palette_cmd(mut out, bindings, platform, "Increase font size", "View", .FontIncrease)
     km_push_palette_cmd(mut out, bindings, platform, "Decrease font size", "View", .FontDecrease)
     km_push_palette_cmd(mut out, bindings, platform, "Reset font size", "View", .FontReset)
+    km_push_palette_cmd(mut out, bindings, platform, "Toggle tab bar", "View", .ToggleTabBar)
+    km_push_palette_cmd(mut out, bindings, platform, "Toggle background opacity", "View", .ToggleOpacity)
 
     km_push_palette_cmd(mut out, bindings, platform, "Jump to previous prompt", "Navigation", .JumpPrevPrompt)
     km_push_palette_cmd(mut out, bindings, platform, "Jump to next prompt", "Navigation", .JumpNextPrompt)
