@@ -321,7 +321,7 @@ priv fn dm_shoot_command(parsed: DmArgs, command: str, shot_path: str) -> u8
     let now0: u64 = std.sys.Clock.now()
     let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
     let cwd: str = match parsed.cwd { .Some(d) => d.clone(), .None => "" }
-    let .Some(transport) = dm_open_transport_in(parsed.mode, size, cwd, "", false, false, [], mut pane, now0, mut actions) else {
+    let .Some(transport) = dm_open_transport_in(parsed.mode, size, cwd, session.Shell.empty(), false, false, [], mut pane, now0, mut actions) else {
         sh.close()
         return 1u8
     }
@@ -1616,8 +1616,9 @@ priv fn bt_set_toast(mut app: BtApp, win_id: u64, msg: str, now_ns: u64) {
 /// Says which shell starts instead when the one in the config can't be found.
 priv fn bt_tell_missing_shell(mut app: BtApp, win_id: u64, now_ns: u64) needs { std.sys.Env, std.sys.Fs } {
     let is_win = std.os.target() is .Windows
-    if !session.shell_is_missing(app.cfg.shell, is_win) { return }
-    let used = ch_shell_label(session.resolve_local_shell(app.cfg.shell, "", is_win), app.platform)
+    let wanted: session.Shell = session.Shell.from_program(app.cfg.shell)
+    if !session.shell_is_missing(wanted, is_win) { return }
+    let used = ch_shell_label(session.resolve_local_shell(wanted, "", is_win).program, app.platform)
     bt_set_toast(mut app, win_id, "Can't find ${app.cfg.shell.trim()}, using ${used} instead", now_ns)
 }
 
@@ -2240,7 +2241,7 @@ priv fn bt_spawn_pane(
         mode,
         size,
         eff_cwd,
-        app.cfg.shell,
+        session.Shell.from_program(app.cfg.shell),
         enable_si,
         login_shell,
         app.cfg.env.view_of(),
@@ -2265,7 +2266,7 @@ priv fn bt_spawn_pane(
                 retry_mode,
                 size,
                 "",
-                app.cfg.shell,
+                session.Shell.from_program(app.cfg.shell),
                 enable_si,
                 login_shell,
                 app.cfg.env.view_of(),
@@ -5983,16 +5984,16 @@ priv fn bt_mx_build_spawn_params(
     cwd: str,
     cmd: str,
     now_ns: u64,
-) -> (str, Vec<str>, str) needs { std.sys.Env, std.sys.Fs } {
+) -> (session.Shell, str) needs { std.sys.Env, std.sys.Fs } {
     let is_win: bool = std.os.target() is .Windows
-    let shell: str = session.resolve_local_shell(app.cfg.shell, cmd, is_win)
+    let shell: session.Shell = session.resolve_local_shell(session.Shell.from_program(app.cfg.shell), cmd, is_win)
     if cmd.is_empty() { bt_tell_missing_shell(mut app, win_id, now_ns) }
-    let (program, args): (str, Vec<str>) = session.sc_build_spawn_cmd(shell, cmd, app.cfg.shell_integration, is_win)
+    let spawn: session.Shell = session.sc_build_spawn_cmd(shell, cmd, app.cfg.shell_integration, is_win)
     let folder: str = session.sc_spawn_folder(
         app.session_dir,
         if cwd.is_empty() { bt_start_folder(mut app, win_id, now_ns) } else { cwd.clone() },
     )
-    (program, args, folder)
+    (spawn, folder)
 }
 
 priv fn bt_mx_enqueue_create_session(
@@ -6009,7 +6010,7 @@ priv fn bt_mx_enqueue_create_session(
     if app.mx_session is .None {
         return false
     }
-    let (program, args, folder): (str, Vec<str>, str) = bt_mx_build_spawn_params(mut app, win_id, cwd, cmd, now_ns)
+    let (spawn, folder): (session.Shell, str) = bt_mx_build_spawn_params(mut app, win_id, cwd, cmd, now_ns)
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
     let req_id: u64 = session.sc_alloc_req_id()
     let spawn_sz: session.SpTermSize = session.sc_term_size_from_grid(size, .None)
@@ -6038,8 +6039,8 @@ priv fn bt_mx_enqueue_create_session(
             .None => .None,
         },
         folder,
-        program,
-        args,
+        program: spawn.program,
+        args: spawn.args,
         env: bt_shell_env(app),
         size: spawn_sz,
         attach: true,
@@ -6068,7 +6069,7 @@ priv fn bt_mx_enqueue_new_tab(
     let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
     let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless)
     let size: vt.GridSize = metrics.grid_for(bounds.w, bounds.h)
-    let (program, args, folder): (str, Vec<str>, str) = bt_mx_build_spawn_params(mut app, win_id, cwd, "", now_ns)
+    let (spawn, folder): (session.Shell, str) = bt_mx_build_spawn_params(mut app, win_id, cwd, "", now_ns)
     let .Some(wi2) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     let req_id: u64 = session.sc_alloc_req_id()
     app.wins[wi2].mx.pending_ops.push(BtMxPendingOp {
@@ -6080,8 +6081,8 @@ priv fn bt_mx_enqueue_new_tab(
         session_id: sid,
         title: .None,
         folder,
-        program,
-        args,
+        program: spawn.program,
+        args: spawn.args,
         env: bt_shell_env(app),
         size: session.sc_term_size_from_grid(size, .None),
     }
@@ -6116,7 +6117,7 @@ priv fn bt_mx_enqueue_split(
     }
     let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless)
     let size: vt.GridSize = metrics.grid_for(child_w, child_h)
-    let (program, args, folder): (str, Vec<str>, str) = bt_mx_build_spawn_params(mut app, win_id, cwd, "", now_ns)
+    let (spawn, folder): (session.Shell, str) = bt_mx_build_spawn_params(mut app, win_id, cwd, "", now_ns)
     let .Some(wi2) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     let req_id: u64 = session.sc_alloc_req_id()
     app.wins[wi2].mx.pending_ops.push(BtMxPendingOp {
@@ -6130,8 +6131,8 @@ priv fn bt_mx_enqueue_split(
         dir,
         ratio,
         folder,
-        program,
-        args,
+        program: spawn.program,
+        args: spawn.args,
         env: bt_shell_env(app),
         size: session.sc_term_size_from_grid(size, .None),
     }

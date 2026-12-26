@@ -133,7 +133,7 @@ priv fn bt_colon_list_contains(list: str, item: str) -> bool {
 /// enabled and returns extra env pairs plus the shell hook kind. Always sets `TERM_PROGRAM` and
 /// `TERM_PROGRAM_VERSION`.
 priv fn bt_prepare_shell_env_for(
-    shell: str,
+    shell: session.Shell,
     command: str,
     enable_integration: bool,
     login_shell: bool,
@@ -144,10 +144,10 @@ priv fn bt_prepare_shell_env_for(
         ("TERM_PROGRAM", "Bloodterm"),
         ("TERM_PROGRAM_VERSION", session.VERSION_TRIPLE),
     ]
-    if !enable_integration || command.len() > 0u64 {
+    if !enable_integration || command.len() > 0u64 || !shell.args.is_empty() {
         return (move env, .None)
     }
-    let .Some(kind) = session.detect_shell_kind(shell) else { return (move env, .None) }
+    let .Some(kind) = session.detect_shell_kind(shell.program) else { return (move env, .None) }
     let .Some(root) = session.shell_integration_root_for(is_windows, is_macos) else { return (move env, .None) }
     if is_windows {
         if !(kind is .PowerShell) {
@@ -260,7 +260,7 @@ unset BLOODTERM_LOGIN BLOODTERM_BASH_HOOK
 }
 
 priv fn bt_prepare_shell_env(
-    shell: str,
+    shell: session.Shell,
     command: str,
     enable_integration: bool,
     login_shell: bool,
@@ -279,7 +279,7 @@ priv fn dm_open_transport_in(
     mode: DmMode,
     size: vt.GridSize,
     cwd: str,
-    shell_setting: str,
+    shell_setting: session.Shell,
     enable_shell_integration: bool,
     login_shell: bool,
     env: [BtEnvVar],
@@ -297,7 +297,7 @@ priv fn dm_open_transport_in(
         }
         .Local { command } => {
             let is_win: bool = std.os.target() is .Windows
-            let shell: str = session.resolve_local_shell(shell_setting, command, is_win)
+            let shell: session.Shell = session.resolve_local_shell(shell_setting, command, is_win)
             let shell_cmd: std.sys.Command = session.local_shell_command(shell, command, is_win)
             let (extra_env, hook) = bt_prepare_shell_env(shell, command, enable_shell_integration, login_shell)
             for i in 0u64..env.len() { extra_env.push((env[i].name.clone(), env[i].value.clone())) }

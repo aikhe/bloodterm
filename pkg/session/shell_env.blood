@@ -4,6 +4,33 @@ namespace session
 
 pub const VERSION_TRIPLE: str = "0.1.0"
 
+/// A shell program together with any explicit launch arguments.
+@derive(Eq, Show)
+pub struct Shell {
+    pub program: str = "",
+    pub args: Vec<str> = Vec.new<str>(),
+}
+
+/// Returns an empty `Shell`, meaning the platform default shell.
+pub fn Shell.empty() -> Shell {
+    Shell { program: "", args: Vec.new<str>() }
+}
+
+/// Builds a `Shell` with `program` and explicit `args`.
+pub fn Shell.new(program: str, move args: Vec<str>) -> Shell {
+    Shell { program: program.clone(), args }
+}
+
+/// Builds a `Shell` with `program` and no explicit arguments.
+pub fn Shell.from_program(program: str) -> Shell {
+    Shell { program: program.clone(), args: Vec.new<str>() }
+}
+
+/// Reports whether `s` has no configured program.
+pub fn Shell.is_empty(s: Shell) -> bool {
+    std.text.trim_view(s.program).is_empty()
+}
+
 /// Known interactive shell families for shell-integration detection and launch flags.
 @derive(Copy, Eq, Hash, Show)
 pub enum ShellKind {
@@ -61,29 +88,29 @@ pub fn normalize_reveal_path(path: str, is_windows: bool) -> str {
     path.clone()
 }
 
-/// Picks the shell for a new pane: the `setting` (path or program on `PATH`), then a
-/// fully-qualified `SHELL`, then Windows PowerShell or `/bin/sh`. On Windows a one-off
-/// `command` runs in cmd by default because Windows PowerShell does not understand `&&`.
-pub fn resolve_local_shell(setting: str, command: str, is_windows: bool) -> str needs { std.sys.Env, std.sys.Fs } {
+/// Picks the shell for a new pane: `setting` (preserving its explicit arguments when its program
+/// is found), then a fully-qualified `SHELL`, then Windows PowerShell or `/bin/sh`. On Windows a
+/// one-off `command` runs in cmd by default because Windows PowerShell does not understand `&&`.
+pub fn resolve_local_shell(setting: Shell, command: str, is_windows: bool) -> Shell needs { std.sys.Env, std.sys.Fs } {
     let flavor: std.path.PathFlavor = if is_windows {
         std.path.PathFlavor.Windows
     } else {
         std.path.PathFlavor.Posix
     }
-    let wanted: str = std.text.trim(setting)
+    let wanted: str = std.text.trim(setting.program)
     if std.sys.which_for(flavor, wanted, .BinaryOnly) is .Some(found) {
-        return found
+        return Shell { program: found, args: setting.args.clone() }
     }
     if std.sys.Env.var("SHELL") is .Some(sv)
         && std.text.trim_view(sv).len() > 0u64
         && (!is_windows || std.path.is_fully_qualified_win(sv))
     {
-        return sv
+        return Shell.from_program(sv)
     }
     if !is_windows || command.len() > 0u64 {
-        return std.sys.shell_command_for(flavor, "").program
+        return Shell.from_program(std.sys.shell_command_for(flavor, "").program)
     }
-    windows_powershell_path()
+    Shell.from_program(windows_powershell_path())
 }
 
 /// Path of the Windows PowerShell that comes with Windows.
@@ -96,9 +123,9 @@ pub fn windows_powershell_path() -> str needs { std.sys.Env } {
 }
 
 /// Reports whether a configured shell cannot be found so another shell will be started instead.
-pub fn shell_is_missing(setting: str, is_windows: bool) -> bool needs { std.sys.Env, std.sys.Fs } {
+pub fn shell_is_missing(setting: Shell, is_windows: bool) -> bool needs { std.sys.Env, std.sys.Fs } {
     let flavor = if is_windows { std.path.PathFlavor.Windows } else { std.path.PathFlavor.Posix }
-    let wanted = std.text.trim(setting)
+    let wanted = std.text.trim(setting.program)
     !wanted.is_empty() && std.sys.which_for(flavor, wanted, .BinaryOnly) is .None
 }
 
@@ -115,24 +142,61 @@ priv fn shell_basename(shell: str) -> str {
     shell.clone()
 }
 
-/// Builds the shell command for a local PTY launch (`--cmd` when `command` is non-empty, else interactive).
-pub fn local_shell_command(shell: str, command: str, is_windows: bool) -> std.sys.Command {
-    let base: str = shell_basename(shell)
+/// Reports whether `base` is a POSIX-style shell that accepts `-i` for interactive mode.
+priv fn is_posix_interactive_shell(base: str) -> bool {
+    std.text.eq_ignore_ascii_case(base, "sh")
+        || std.text.eq_ignore_ascii_case(base, "sh.exe")
+        || std.text.eq_ignore_ascii_case(base, "bash")
+        || std.text.eq_ignore_ascii_case(base, "bash.exe")
+        || std.text.eq_ignore_ascii_case(base, "zsh")
+        || std.text.eq_ignore_ascii_case(base, "zsh.exe")
+        || std.text.eq_ignore_ascii_case(base, "fish")
+        || std.text.eq_ignore_ascii_case(base, "fish.exe")
+        || std.text.eq_ignore_ascii_case(base, "dash")
+        || std.text.eq_ignore_ascii_case(base, "ash")
+        || std.text.eq_ignore_ascii_case(base, "ksh")
+        || std.text.eq_ignore_ascii_case(base, "mksh")
+}
+
+/// Builds the shell command for a local PTY launch (`--cmd` when `command` is non-empty, else
+/// interactive). Explicit `shell.args` are preserved; non-POSIX programs do not receive `-i`.
+pub fn local_shell_command(shell: Shell, command: str, is_windows: bool) -> std.sys.Command {
+    let base: str = shell_basename(shell.program)
     let is_cmd: bool = is_windows
         && (std.text.eq_ignore_ascii_case(base, "cmd")
             || std.text.eq_ignore_ascii_case(base, "cmd.exe"))
-    if is_cmd {
-        return if command.len() > 0u64 {
-            std.sys.Command.win_shell(shell, command)
-        } else {
-            std.sys.command(shell)
-        }
-    }
-    let cmd: std.sys.Command = std.sys.command(shell)
     let is_ps: bool = std.text.eq_ignore_ascii_case(base, "powershell")
         || std.text.eq_ignore_ascii_case(base, "powershell.exe")
         || std.text.eq_ignore_ascii_case(base, "pwsh")
         || std.text.eq_ignore_ascii_case(base, "pwsh.exe")
+    if !shell.args.is_empty() {
+        let cmd: std.sys.Command = std.sys.command(shell.program)
+        let args: Vec<str> = shell.args.clone()
+        if !command.is_empty() {
+            if is_cmd {
+                args.push("/d")
+                args.push("/s")
+                args.push("/c")
+                args.push(command.clone())
+            } else if is_ps {
+                args.push("-Command")
+                args.push(command.clone())
+            } else {
+                args.push("-c")
+                args.push(command.clone())
+            }
+        }
+        cmd.args = move args
+        return cmd
+    }
+    if is_cmd {
+        return if command.len() > 0u64 {
+            std.sys.Command.win_shell(shell.program, command)
+        } else {
+            std.sys.command(shell.program)
+        }
+    }
+    let cmd: std.sys.Command = std.sys.command(shell.program)
     if is_ps {
         cmd.args = if command.len() > 0u64 {
             ["-NoLogo", "-Command", command.clone()]
@@ -141,7 +205,7 @@ pub fn local_shell_command(shell: str, command: str, is_windows: bool) -> std.sy
         }
     } else if command.len() > 0u64 {
         cmd.args = ["-c", command.clone()]
-    } else {
+    } else if is_posix_interactive_shell(base) {
         cmd.args = ["-i"]
     }
     cmd
@@ -303,11 +367,11 @@ pub fn short_cwd(path: str, home: str) -> str {
 /// Classifies a shell executable path into a known `ShellKind`.
 pub fn detect_shell_kind(shell: str) -> Option<ShellKind> {
     let base: str = shell_basename(shell)
-    if std.text.eq_ignore_ascii_case(base, "zsh") {
+    if std.text.eq_ignore_ascii_case(base, "zsh") || std.text.eq_ignore_ascii_case(base, "zsh.exe") {
         .Some(.Zsh)
     } else if std.text.eq_ignore_ascii_case(base, "bash") || std.text.eq_ignore_ascii_case(base, "bash.exe") {
         .Some(.Bash)
-    } else if std.text.eq_ignore_ascii_case(base, "fish") {
+    } else if std.text.eq_ignore_ascii_case(base, "fish") || std.text.eq_ignore_ascii_case(base, "fish.exe") {
         .Some(.Fish)
     } else if std.text.eq_ignore_ascii_case(base, "pwsh") || std.text.eq_ignore_ascii_case(base, "powershell")
         || std.text.eq_ignore_ascii_case(base, "pwsh.exe") || std.text.eq_ignore_ascii_case(base, "powershell.exe")
@@ -478,16 +542,17 @@ pub fn stage_powershell_hook(root: str) -> Option<str> needs { std.sys.Fs, std.s
     }
 }
 
-/// Applies interactive shell-integration or login switches to `shell_cmd` without touching `--cmd` invocations.
+/// Applies interactive shell-integration or login switches to `shell_cmd` without touching `--cmd`
+/// or explicit-argument shell invocations.
 pub fn apply_shell_integration_args(
     mut shell_cmd: std.sys.Command,
-    shell: str,
+    shell: Shell,
     command: str,
     is_win: bool,
     login_shell: bool,
     hook: ShellHook,
 ) {
-    if !command.is_empty() {
+    if !command.is_empty() || !shell.args.is_empty() {
         return
     }
     if is_win {
@@ -496,7 +561,7 @@ pub fn apply_shell_integration_args(
         }
         return
     }
-    let kind: Option<ShellKind> = detect_shell_kind(shell)
+    let kind: Option<ShellKind> = detect_shell_kind(shell.program)
     if hook is .BashRc(rc_path) {
         shell_cmd.args = ["--rcfile", rc_path.clone(), "-i"]
     } else if login_shell && ((kind is .Some(.Zsh)) || (kind is .Some(.Bash)) || (kind is .Some(.Fish))) {
