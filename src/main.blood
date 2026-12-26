@@ -796,9 +796,14 @@ priv fn bt_srgb_is_dark(c: ui.terminal.Srgb) -> bool {
     luma < 128_000u32
 }
 
-/// The Blood theme with the colors from the config. A light background gets the light window style.
-priv fn bt_active_theme(cfg: BtConfig) -> (ui.terminal.Theme, ui.terminal.ThemeKind, bool) {
-    let theme = bt_with_colors(bt_blood_theme(), cfg.colors)
+/// Combines colors loaded from `themes/<name>.toml` with `[colors]` overrides from `config.toml`.
+priv fn bt_effective_colors(cfg: BtConfig, theme_colors: BtColors) -> BtColors {
+    bt_merge_colors(theme_colors, cfg.colors)
+}
+
+/// The Blood theme with the active theme file and `[colors]` overrides. A light background gets the light window style.
+priv fn bt_active_theme(colors: BtColors) -> (ui.terminal.Theme, ui.terminal.ThemeKind, bool) {
+    let theme = bt_with_colors(bt_blood_theme(), colors)
     let is_dark = bt_srgb_is_dark(theme.bg)
     (theme, if is_dark { .Dark } else { .Light }, is_dark)
 }
@@ -1625,6 +1630,7 @@ priv fn bt_tell_missing_shell(mut app: BtApp, win_id: u64, now_ns: u64) needs { 
 priv fn bt_config_warnings(app: BtApp) -> Vec<str> {
     let out = sk_problems(app.cfg.keys.view_of(), app.platform)
     for i in 0u64..app.cfg_store.warnings.len() { out.push(app.cfg_store.warnings[i].clone()) }
+    for i in 0u64..app.cfg_store.theme_warnings.len() { out.push(app.cfg_store.theme_warnings[i].clone()) }
     out
 }
 
@@ -1715,10 +1721,10 @@ priv fn bt_keep_cursor(mut state: ui.terminal.PaneState, cfg: BtConfig, output: 
 }
 
 /// Sets the parts of a pane that its theme does not cover.
-priv fn bt_apply_pane_options(mut state: ui.terminal.PaneState, cfg: BtConfig, now_ns: u64) {
+priv fn bt_apply_pane_options(mut state: ui.terminal.PaneState, cfg: BtConfig, colors: BtColors, now_ns: u64) {
     state.min_contrast = cfg.minimum_contrast
     let actions = Vec.new<ui.terminal.PaneAction>()
-    match bt_selection_text(cfg.colors) {
+    match bt_selection_text(colors) {
         .Some(c) => {
             let osc = std.bytes.Bytes.new()
             osc.push_str("\x1b]19;")
@@ -1733,6 +1739,7 @@ priv fn bt_apply_pane_options(mut state: ui.terminal.PaneState, cfg: BtConfig, n
 priv fn bt_apply_pane_config(
     mut pane: BtPaneEntry,
     cfg: BtConfig,
+    colors: BtColors,
     theme: ui.terminal.Theme,
     theme_kind: ui.terminal.ThemeKind,
     reg_face: u8,
@@ -1745,7 +1752,7 @@ priv fn bt_apply_pane_config(
     now_ns: u64,
 ) {
     pane.state.set_custom_theme(move bt_clone_theme(theme), theme_kind)
-    bt_apply_pane_options(mut pane.state, cfg, now_ns)
+    bt_apply_pane_options(mut pane.state, cfg, colors, now_ns)
     if reset_cursor {
         bt_reset_cursor(mut pane.state, cfg, now_ns)
         pane.state.cursor_blink_on = true
@@ -1755,7 +1762,7 @@ priv fn bt_apply_pane_config(
     pane.state.cursor_blink_enabled = cfg.cursor_blink
     pane.state.copy_on_select = cfg.copy_on_select
     pane.state.prompt_marks_enabled = cfg.prompt_marks
-    pane.state.color0_bg_default = bt_color0_bg_default(cfg.colors)
+    pane.state.color0_bg_default = bt_color0_bg_default(colors)
     pane.state.set_option_as_alt(cfg.option_as_alt)
     pane.state.mono_face = reg_face
     pane.state.bold_face = bold_face
@@ -1771,6 +1778,7 @@ priv fn bt_apply_pane_config(
 priv fn bt_apply_config_to_win(
     mut win: BtWin,
     cfg: BtConfig,
+    colors: BtColors,
     theme: ui.terminal.Theme,
     theme_kind: ui.terminal.ThemeKind,
     is_dark: bool,
@@ -1789,6 +1797,7 @@ priv fn bt_apply_config_to_win(
     }
     let reset_cursor: bool = win.model.cfg.cursor_style != cfg.cursor_style || win.model.cfg.cursor_blink != cfg.cursor_blink
     win.model.cfg = cfg_clone(cfg)
+    win.model.colors = colors
     win.model.theme = bt_clone_theme(theme)
     win.model.is_dark = is_dark
     if !win.chrome_theme_synced || win.last_chrome_dark != is_dark {
@@ -1806,6 +1815,7 @@ priv fn bt_apply_config_to_win(
         bt_apply_pane_config(
             mut win.model.panes[i],
             cfg,
+            colors,
             theme,
             theme_kind,
             reg_face,
@@ -1829,13 +1839,15 @@ priv fn bt_apply_config_all(
     now_ns: u64,
     force_remeasure: bool,
 ) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
-    let (theme, theme_kind, is_dark) = bt_active_theme(app.cfg)
+    let colors: BtColors = bt_effective_colors(app.cfg, app.cfg_store.theme_colors)
+    let (theme, theme_kind, is_dark) = bt_active_theme(colors)
     let i: u64 = 0u64
     while i < app.wins.len() {
         let wid: u64 = app.wins[i].model.win_id
         let _ = bt_apply_config_to_win(
             mut app.wins[i],
             app.cfg,
+            colors,
             theme,
             theme_kind,
             is_dark,
@@ -2139,7 +2151,8 @@ priv fn bt_make_pane_state(
     platform: ui.terminal.HostPlatform,
     is_headless: bool,
 ) -> ui.terminal.PaneState needs { ui.WindowHost } {
-    let (theme, theme_kind, _) = bt_active_theme(cfg)
+    let colors: BtColors = win.model.colors
+    let (theme, theme_kind, _) = bt_active_theme(colors)
     let state: ui.terminal.PaneState = ui.terminal.PaneState.with_scrollback(
         size.rows,
         size.cols,
@@ -2151,13 +2164,13 @@ priv fn bt_make_pane_state(
     let font_size: f32 = ch_clamp_f32(cfg.font_size, 6.0, 72.0)
     state.set_metrics(metrics, font_size)
     state.set_custom_theme(move theme, theme_kind)
-    bt_apply_pane_options(mut state, cfg, 0u64)
+    bt_apply_pane_options(mut state, cfg, colors, 0u64)
     bt_reset_cursor(mut state, cfg, 0u64)
     state.bg_alpha = bt_effective_bg_alpha(cfg)
     state.cursor_blink_enabled = cfg.cursor_blink
     state.copy_on_select = cfg.copy_on_select
     state.prompt_marks_enabled = cfg.prompt_marks
-    state.color0_bg_default = bt_color0_bg_default(cfg.colors)
+    state.color0_bg_default = bt_color0_bg_default(colors)
     state.set_option_as_alt(cfg.option_as_alt)
     state.mono_face = win.reg_face
     state.bold_face = win.bold_face
@@ -2330,7 +2343,8 @@ priv fn bt_open_window_opt(
     defer_spawn: bool,
     now_ns: u64,
 ) -> Option<u64> needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Poll, std.sys.Clock } {
-    let (theme, _, is_dark) = bt_active_theme(app.cfg)
+    let colors: BtColors = bt_effective_colors(app.cfg, app.cfg_store.theme_colors)
+    let (theme, _, is_dark) = bt_active_theme(colors)
     let top_inset: f32 = if is_quick { 0.0 } else { dm_top_inset_pt(app.platform, app.is_headless) }
     let can_own_bar: bool = !is_quick && !app.is_headless && (std.os.target() is .Windows)
     let init_bar_h: f32 = if can_own_bar && !app.cfg.title_bar {
@@ -2382,6 +2396,7 @@ priv fn bt_open_window_opt(
         ws: move ws,
         panes: Vec.new<BtPaneEntry>(),
         cfg: cfg_clone(app.cfg),
+        colors,
         theme: bt_clone_theme(theme),
         is_dark,
         home: app.home.clone(),
@@ -3289,6 +3304,7 @@ priv fn bt_reload_config(
     }
     if show_feedback {
         app.cfg_store.stamp = cio_empty_stamp()
+        app.cfg_store.theme_stamp = cio_empty_stamp()
         app.cfg_store.missing_once = true
         app.cfg_store.empty_once = true
     }
@@ -7347,12 +7363,13 @@ priv fn bt_info_text(cmd: BtCliCmd, config_path: Option<str>) -> str needs { std
     match cmd {
         .ListActions => return bt_fmt_cli_actions(),
         .Version => return bt_fmt_cli_version(),
-        .ListKeybinds | .ListColors | .ShowConfig => {}
+        .ListKeybinds | .ListColors | .ListThemes | .ShowConfig => {}
     }
-    let (cfg, _) = bt_load_config(config_path)
+    let (cfg, store) = bt_load_config(config_path)
+    if cmd is .ListThemes { return bt_fmt_cli_themes(cio_list_themes(store.path).view_of()) }
     if cmd is .ListKeybinds { return bt_fmt_cli_keybinds(km_build(ui.terminal.HostPlatform.current(), cfg.keys.view_of())) }
     if cmd is .ShowConfig { return bt_fmt_cli_show_config(cfg, true, cfg_default()) }
-    bt_fmt_cli_colors(cfg.colors)
+    bt_fmt_cli_colors(bt_effective_colors(cfg, store.theme_colors))
 }
 
 priv fn bt_run_app(parsed: DmArgs) -> u8

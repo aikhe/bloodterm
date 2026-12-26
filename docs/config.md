@@ -45,10 +45,11 @@ EDITOR = "nvim"
 
 | Setting | Default | What it does |
 | --- | --- | --- |
+| `theme` | `"Blood"` | Built-in `"Blood"`, or the name of a `themes/<name>.toml` file next to `config.toml`. `bloodterm +list-themes` lists them. |
 | `background_opacity` | `1.0` | 0.1 to 1. Lower values let the desktop show through. |
 | `unfocused_split_opacity` | `0.6` | 0.1 to 1. Fades the splits you are not in. |
 
-Bloodterm has one theme, in the colors of [blood-lang.org](https://blood-lang.org). The `[colors]` table changes any part of it:
+Bloodterm includes one built-in theme, Blood (in the colors of [blood-lang.org](https://blood-lang.org)), and loads extra themes from `themes/<name>.toml` beside `config.toml` using the same keys as `[colors]`. The `[colors]` table overrides the active theme:
 
 ```toml
 [colors]

@@ -72,6 +72,7 @@ priv struct BtKeybind {
 
 @derive(Eq, Show)
 priv struct BtConfig {
+    theme: str = "Blood",
     title_bar: bool = false,
     font_family: str = "",
     font_family_bold: str = "",
@@ -359,9 +360,11 @@ priv fn cfg_parse_weight(raw: str) -> Option<u32> {
 priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str, val: toml.Value) {
     match key {
         "theme" => match val {
-            // Older config files still name the theme.
-            .Str(v) if v.trim().eq_ignore_ascii_case("blood") || v.trim().eq_ignore_ascii_case("blood dark") => {}
-            _ => warnings.push("theme: Blood is the only theme now, change its colors under [colors]"),
+            .Str(v) => {
+                let trimmed = v.trim()
+                cfg.theme = if bt_is_builtin_theme(trimmed) { "Blood" } else { trimmed.clone() }
+            },
+            _ => warnings.push("invalid value for theme: expected string"),
         },
         "font_family" => match val {
             .Str(v) => cfg.font_family = v.clone(),
@@ -568,6 +571,31 @@ priv fn cfg_strip_bom(src: str) -> str {
     } else {
         src.clone()
     }
+}
+
+/// Parses a theme TOML file using the same keys as `[colors]` (at top level or under `[colors]`).
+priv fn cfg_parse_theme_toml(src: str) -> Result<(BtColors, Vec<str>), str> {
+    let clean: str = cfg_strip_bom(src)
+    let doc: toml.Value = try { toml.parse(clean)? } catch { e => { return .Err(cfg_fmt_parse_error(e.line, e.col, e.msg)) } }
+    let colors: BtColors = BtColors {}
+    let warnings: Vec<str> = Vec.new<str>()
+    let .Table(entries) = doc else {
+        warnings.push("expected top-level TOML table")
+        return .Ok((colors, warnings))
+    }
+    for i in 0u64..entries.len() {
+        if entries[i].key == "colors" {
+            match entries[i].value {
+                .Table(sub) => for j in 0u64..sub.len() {
+                    cfg_apply_color(mut colors, mut warnings, sub[j].key, sub[j].value)
+                },
+                _ => warnings.push("invalid value for colors: expected table"),
+            }
+        } else {
+            cfg_apply_color(mut colors, mut warnings, entries[i].key, entries[i].value)
+        }
+    }
+    .Ok((colors, warnings))
 }
 
 /// Parses a canonical `bloodterm` TOML document into a validated `BtConfig` and non-fatal warnings.
@@ -1135,6 +1163,7 @@ priv fn cfg_push_keys_table(mut out: std.bytes.Bytes, keys: [BtKeybind]) {
 /// to stay in sync.
 priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults: BtConfig) -> str {
     let BtConfig {
+        theme,
         title_bar,
         font_family,
         font_family_bold,
@@ -1184,6 +1213,7 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         keys,
     } = cfg
     let BtConfig {
+        theme: d_theme,
         title_bar: d_title_bar,
         font_family: d_font_family,
         font_family_bold: d_font_family_bold,
@@ -1233,6 +1263,9 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         keys: d_keys,
     } = defaults
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(if include_defaults { 512u64 } else { 128u64 })
+    if include_defaults || theme != d_theme {
+        cfg_push_kv_str(mut out, "theme", theme)
+    }
     if include_defaults || title_bar != d_title_bar {
         cfg_push_kv_bool(mut out, "title_bar", title_bar)
     }

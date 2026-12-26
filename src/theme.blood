@@ -26,6 +26,48 @@ priv fn bt_blood_theme() -> ui.terminal.Theme {
     }
 }
 
+/// Reports whether `name` refers to the built-in Blood theme (including older `"Blood Dark"` configs).
+priv fn bt_is_builtin_theme(name: str) -> bool {
+    let t = name.trim()
+    t.is_empty() || t.eq_ignore_ascii_case("blood") || t.eq_ignore_ascii_case("blood dark")
+}
+
+/// Reports whether `name` is safe to look up as `themes/<name>.toml` beside the config file.
+priv fn bt_valid_theme_name(name: str) -> bool {
+    let n: u64 = name.len()
+    if n == 0u64 || name == "." || name == ".." || name.ends_with(".") { return false }
+    for i in 0u64..n {
+        let b: u8 = name.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 || b == '/' || b == '\\' || b == ':' { return false }
+    }
+    true
+}
+
+priv fn bt_or(first: Option<ui.terminal.Srgb>, second: Option<ui.terminal.Srgb>) -> Option<ui.terminal.Srgb> {
+    if first is .Some(_) { first } else { second }
+}
+
+/// Places `over` colors on top of `base` colors, keeping `base` wherever `over` is `.None`.
+priv fn bt_merge_colors(base: BtColors, over: BtColors) -> BtColors {
+    let palette: [Option<ui.terminal.Srgb>; 16] = base.palette
+    for i in 0u64..16u64 {
+        if over.palette[i] is .Some(c) { palette[i] = .Some(c) }
+    }
+    BtColors {
+        foreground: bt_or(over.foreground, base.foreground),
+        background: bt_or(over.background, base.background),
+        cursor: bt_or(over.cursor, base.cursor),
+        cursor_text: bt_or(over.cursor_text, base.cursor_text),
+        selection: bt_or(over.selection, base.selection),
+        selection_text: bt_or(over.selection_text, base.selection_text),
+        link: bt_or(over.link, base.link),
+        search: bt_or(over.search, base.search),
+        search_active: bt_or(over.search_active, base.search_active),
+        split: bt_or(over.split, base.split),
+        palette,
+    }
+}
+
 /// Puts the colors from `[colors]` over a theme.
 priv fn bt_with_colors(theme: ui.terminal.Theme, c: BtColors) -> ui.terminal.Theme {
     let ansi: [ui.terminal.Srgb; 16] = theme.ansi

@@ -42,6 +42,11 @@ priv struct BtConfigStore {
     transient_err: bool = false,
     missing_once: bool = false,
     empty_once: bool = false,
+    theme_name: str = "Blood",
+    theme_path: str = "",
+    theme_stamp: BtFileStamp = cio_empty_stamp(),
+    theme_colors: BtColors = BtColors {},
+    theme_warnings: Vec<str> = [],
 }
 
 priv fn cio_clone_status(status: BtConfigStatus) -> BtConfigStatus {
@@ -152,6 +157,7 @@ priv fn cfg_clone(cfg: BtConfig) -> BtConfig {
     let env = Vec.new<BtEnvVar>()
     for i in 0u64..cfg.env.len() { env.push(BtEnvVar { name: cfg.env[i].name.clone(), value: cfg.env[i].value.clone() }) }
     BtConfig {
+        theme: cfg.theme.clone(),
         title_bar: cfg.title_bar,
         font_family: cfg.font_family.clone(),
         font_family_bold: cfg.font_family_bold.clone(),
@@ -282,6 +288,76 @@ priv fn cio_stat(path: str) -> BtFileStamp needs { std.sys.Fs } {
     }
 }
 
+/// Returns the `themes` directory beside `config_path`, or `.None` when `config_path` has no parent.
+priv fn cio_themes_dir(config_path: str) -> Option<str> {
+    if config_path.is_empty() { return .None }
+    let parent: str = cio_host_parent(config_path) ?? return .None
+    .Some(std.path.join_in(std.path.host_flavor(), parent, "themes"))
+}
+
+/// Resolves `themes/<name>.toml` beside `config_path` when `name` is valid.
+priv fn cio_theme_file_path(config_path: str, name: str) -> Option<str> {
+    if !bt_valid_theme_name(name) { return .None }
+    let dir: str = cio_themes_dir(config_path) ?? return .None
+    .Some(std.path.join_in(std.path.host_flavor(), dir, "${name}.toml"))
+}
+
+/// Lists built-in `"Blood"` followed by sorted `.toml` theme names in `themes/` beside `config_path`.
+priv fn cio_list_themes(config_path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = ["Blood"]
+    let .Some(dir) = cio_themes_dir(config_path) else { return out }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+    let found: Vec<str> = Vec.new<str>()
+    for entry in entries {
+        if !(entry.kind is std.sys.FileKind.File) && !(entry.kind is std.sys.FileKind.Symlink) { continue }
+        let n: u64 = entry.name.len()
+        if n <= 5u64 || !entry.name[n - 5u64..n].eq_ignore_ascii_case(".toml") { continue }
+        let stem: str = entry.name[0u64..n - 5u64].clone()
+        if bt_is_builtin_theme(stem) || !bt_valid_theme_name(stem) { continue }
+        found.push(move stem)
+    }
+    found.sort_by(|a: str, b: str| -> Ordering { a.cmp(b) })
+    for i in 0u64..found.len() { out.push(found[i].clone()) }
+    out
+}
+
+/// Loads `themes/<theme_name>.toml` beside `store.path` into `store.theme_colors`,
+/// falling back to Blood with a warning on missing or invalid theme files.
+priv fn cio_sync_theme(mut store: BtConfigStore, theme_name: str) needs { std.sys.Fs } {
+    store.theme_name = theme_name.clone()
+    store.theme_path = ""
+    store.theme_stamp = cio_empty_stamp()
+    store.theme_colors = BtColors {}
+    store.theme_warnings.clear()
+    if bt_is_builtin_theme(theme_name) { return }
+    let .Some(path) = cio_theme_file_path(store.path, theme_name) else {
+        store.theme_warnings.push("unknown theme ${theme_name}: keeping Blood")
+        return
+    }
+    store.theme_path = path.clone()
+    match cio_stat_checked(path) {
+        .Missing => {
+            store.theme_warnings.push("unknown theme ${theme_name}: keeping Blood")
+        },
+        .Err(msg) => {
+            store.theme_warnings.push("failed to read theme ${theme_name}: ${msg}")
+        },
+        .Present(st) => {
+            store.theme_stamp = st
+            match cio_read_text_bounded(path, "failed to read theme: ") {
+                .Ok(text) => match cfg_parse_theme_toml(text) {
+                    .Ok((colors, warns)) => {
+                        store.theme_colors = colors
+                        for i in 0u64..warns.len() { store.theme_warnings.push("theme ${theme_name}: ${warns[i]}") }
+                    },
+                    .Err(msg) => store.theme_warnings.push("theme ${theme_name}: ${msg}"),
+                },
+                .TransientErr(msg) | .PermanentErr(msg) => store.theme_warnings.push("theme ${theme_name}: ${msg}"),
+            }
+        },
+    }
+}
+
 /// Loads `path` into a `(BtConfig, BtConfigStore)` pair and probes for a Ghostty config to import.
 /// Missing or empty paths return `cfg_default()` with `BtConfigStatus.Default`.
 priv fn cio_load(path: str) -> (BtConfig, BtConfigStore) needs { std.sys.Env, std.sys.Fs } {
@@ -356,18 +432,17 @@ priv fn cio_load(path: str) -> (BtConfig, BtConfigStore) needs { std.sys.Env, st
     match move parsed {
         .Ok(load) => {
             let BtConfigLoad { config, warnings } = move load
-            (
-                config,
-                BtConfigStore {
-                    path: path.clone(),
-                    stamp,
-                    raw,
-                    status: .Loaded,
-                    warnings,
-                    ghostty_path,
-                    save_seq: 0u64,
-                },
-            )
+            let store = BtConfigStore {
+                path: path.clone(),
+                stamp,
+                raw,
+                status: .Loaded,
+                warnings,
+                ghostty_path,
+                save_seq: 0u64,
+            }
+            cio_sync_theme(mut store, config.theme)
+            (config, store)
         },
         .Err(msg) => (
             cfg_default(),
@@ -410,6 +485,11 @@ priv fn cio_poll_reload(mut store: BtConfigStore) -> Option<BtConfig> needs { st
                 store.status = .Default
                 store.warnings.clear()
                 store.transient_err = false
+                store.theme_name = "Blood"
+                store.theme_path = ""
+                store.theme_stamp = cio_empty_stamp()
+                store.theme_colors = BtColors {}
+                store.theme_warnings.clear()
                 if should_reset {
                     return .Some(cfg_default())
                 }
@@ -428,6 +508,22 @@ priv fn cio_poll_reload(mut store: BtConfigStore) -> Option<BtConfig> needs { st
     let was_missing: bool = store.missing_once
     store.missing_once = false
     if next_stamp == store.stamp && !store.transient_err && !was_missing && !store.empty_once {
+        if !store.theme_path.is_empty() {
+            let theme_changed: bool = match cio_stat_checked(store.theme_path) {
+                .Missing => store.theme_stamp.exists,
+                .Present(st) => st != store.theme_stamp,
+                .Err(_) => false,
+            }
+            if theme_changed {
+                let name: str = store.theme_name.clone()
+                cio_sync_theme(mut store, name)
+                if cfg_parse_toml(store.raw) is .Ok(load) {
+                    let BtConfigLoad { config, warnings } = move load
+                    store.warnings = move warnings
+                    return .Some(move config)
+                }
+            }
+        }
         return .None
     }
     let read_res: BtReadResult = cio_read_text_bounded(store.path, "failed to read config: ")
@@ -473,6 +569,7 @@ priv fn cio_poll_reload(mut store: BtConfigStore) -> Option<BtConfig> needs { st
             if unchanged {
                 .None
             } else {
+                cio_sync_theme(mut store, config.theme)
                 .Some(move config)
             }
         },

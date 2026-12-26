@@ -179,6 +179,7 @@ priv struct BtWinModel {
     ws: session.LyWorkspace,
     panes: Vec<BtPaneEntry>,
     cfg: BtConfig,
+    colors: BtColors = BtColors {},
     theme: ui.terminal.Theme,
     is_dark: bool,
     home: str,
@@ -890,7 +891,7 @@ priv fn bt_draw_split_node(
             let clip_st: ui.StyleId = v.style(ui.Style { clip_children: true })
             let solid: bool = bt_effective_bg_alpha(m.cfg) >= 1.0
             // Light lines come out much stronger than dark ones at the same alpha.
-            let line: ui.Color = if m.cfg.colors.split is .Some(c) {
+            let line: ui.Color = if m.colors.split is .Some(c) {
                 ui.terminal.srgb_to_ui(c, 1.0)
             } else if solid {
                 ch_mix(pal, 0.13)

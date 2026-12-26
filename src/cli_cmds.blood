@@ -9,6 +9,7 @@ priv enum BtCliCmd {
     ListKeybinds,
     ListActions,
     ListColors,
+    ListThemes,
     ShowConfig,
     Version,
 }
@@ -19,6 +20,7 @@ priv fn bt_parse_cli_cmd(arg: str) -> Option<BtCliCmd> {
         "+list-keybinds" => .Some(BtCliCmd.ListKeybinds),
         "+list-actions" => .Some(BtCliCmd.ListActions),
         "+list-colors" => .Some(BtCliCmd.ListColors),
+        "+list-themes" => .Some(BtCliCmd.ListThemes),
         "+show-config" => .Some(BtCliCmd.ShowConfig),
         "+version" => .Some(BtCliCmd.Version),
         _ => .None,
@@ -92,6 +94,16 @@ priv fn cli_push_srgb(mut out: std.bytes.Bytes, c: ui.terminal.Srgb) {
     cli_push_hex_byte(mut out, c.r)
     cli_push_hex_byte(mut out, c.g)
     cli_push_hex_byte(mut out, c.b)
+}
+
+/// Lists built-in and file-based theme names, one per line.
+priv fn bt_fmt_cli_themes(names: [str]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(names.len() * 16u64)
+    for i in 0u64..names.len() {
+        out.push_str(names[i])
+        out.push_byte('\n')
+    }
+    out.into_str_lossy()
 }
 
 /// Lists the colors in use as a `[colors]` table, ready to copy into the config file and change.
