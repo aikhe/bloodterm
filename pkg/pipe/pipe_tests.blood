@@ -20,6 +20,7 @@ priv fn unique_pipe_name(tag: str) -> str needs { Sys } {
 priv fn accept_within(mut s: Server, timeout_ms: u64) -> Conn needs { Sys } fails { Error } {
     let deadline: u64 = std.perf.now_ns() + timeout_ms * 1_000_000u64
     let w: WaitSet = WaitSet.new()
+    defer WaitSet.close(move w)
     loop {
         if s.try_accept()? is .Some(conn) {
             break move conn
@@ -47,6 +48,7 @@ priv fn transfer_all(
     let sent: u64 = 0u64
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total)
     let w: WaitSet = WaitSet.new()
+    defer WaitSet.close(move w)
     let deadline: u64 = std.perf.now_ns() + timeout_ms * 1_000_000u64
     loop {
         while sent < total {
@@ -233,6 +235,7 @@ test "non-Windows returns Error.Unsupported cleanly" {
         } catch { err => err is Error.Unsupported }
         let e4: bool = try { let _ = spawn_detached("/bin/true", [])?; false } catch { err => err is Error.Unsupported }
         let w: WaitSet = WaitSet.new()
+        defer WaitSet.close(move w)
         let e5: bool = try { let _ = w.wait(std.time.millis(1i64))?; false } catch { err => err is Error.Unsupported }
         assert e1 && e2 && e3 && e4 && e5
     }
@@ -452,6 +455,7 @@ test "peer closing is reported as Closed only after remaining bytes are read" {
         let got: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload_len)
         let saw_closed: bool = false
         let w: WaitSet = WaitSet.new()
+        defer WaitSet.close(move w)
         let deadline: u64 = std.perf.now_ns() + 3_000_000_000u64
         loop {
             match srv_conn.read(mut got)? {
@@ -541,6 +545,7 @@ test "wait helper wakes promptly on data and on timeout with near-zero idle CPU"
         defer Conn.close(move srv_conn)
 
         let w: WaitSet = WaitSet.new()
+        defer WaitSet.close(move w)
 
         let cpu0: u64 = process_cpu_100ns()
         let wall0: u64 = std.perf.now_ns()
@@ -609,7 +614,7 @@ test "server never goes deaf after burst of clients connecting and closing immed
         let server: Server = Server.listen(name)?
         defer Server.close(move server)
 
-        let open_flags: u32 = WIN_FILE_FLAG_OVERLAPPED | WIN_SECURITY_SQOS_PRESENT | WIN_SECURITY_IDENTIFICATION
+        let open_flags: u32 = WIN_FILE_FLAG_OVERLAPPED | WIN_SECURITY_SQOS_PRESENT | WIN_SECURITY_ANONYMOUS
 
         // 1. Rapidly connect and immediately close 40 clients, interleaving try_accept so both
         //    ERROR_NO_DATA on ConnectNamedPipe and disconnect-before-accept on GetOverlappedResult
@@ -651,6 +656,7 @@ test "server never goes deaf after burst of clients connecting and closing immed
             server.accept_ready = false
         }
         let w: WaitSet = WaitSet.new()
+        defer WaitSet.close(move w)
         w.add_server(server)
         assert w.wait(std.time.millis(0i64))? == .Ready
         // Calling try_accept re-arms the listener cleanly.
@@ -733,6 +739,7 @@ test "spawn_detached requires an absolute existing file, handles job breakaway, 
             defer Conn.close(move a_inh)
             defer stop_test_pid(inh_child_pid)
             let w: WaitSet = WaitSet.new()
+            defer WaitSet.close(move w)
             let drain_buf: std.bytes.Bytes = std.bytes.Bytes.new()
             let saw_eof: bool = false
             let dl: u64 = std.perf.now_ns() + 2_000_000_000u64
@@ -782,6 +789,7 @@ test "spawn_detached requires an absolute existing file, handles job breakaway, 
         defer Conn.close(move a_inh)
         defer stop_test_pid(inh_child_pid)
         let w: WaitSet = WaitSet.new()
+        defer WaitSet.close(move w)
         let drain_buf: std.bytes.Bytes = std.bytes.Bytes.new()
         let saw_eof: bool = false
         let dl: u64 = std.perf.now_ns() + 2_000_000_000u64
@@ -813,6 +821,7 @@ test "WakeEvent signals and resets WaitSet cleanly via raw handle" {
 
         // Unsignaled event times out cleanly.
         let w: WaitSet = WaitSet.new()
+        defer WaitSet.close(move w)
         w.add_wake_handle(raw_h)
         assert w.wait(std.time.millis(15i64))? == .TimedOut
 

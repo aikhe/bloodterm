@@ -1766,14 +1766,18 @@ priv fn read_stdin_bounded() -> Result<Vec<u8>, CmdFail> needs { std.sys.Stdio }
 priv fn run_new(cmd: NewCmd) -> Result<str, CmdFail> needs { pipe.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let client: session.MxRpcClient = open_client(cmd.pipe_name, true)?
     defer session.MxRpcClient.close(move client)
-    let program: str = if cmd.program.is_empty() { load_command_shell(cmd.config_path) } else { cmd.program.clone() }
+    let shell: session.Shell = if cmd.program.is_empty() {
+        load_command_shell(cmd.config_path)
+    } else {
+        session.Shell.new(cmd.program, cmd.args.clone())
+    }
     let rid: u64 = client.alloc_req_id()
     let reply: session.MxHostMsg = ask(mut client, rid, .CreateSession(session.MxCreateSessionReq {
         request_id: rid,
         name: clone_opt_str(cmd.name),
         folder: start_folder(cmd.dir),
-        program,
-        args: cmd.args.clone(),
+        program: shell.program,
+        args: shell.args,
         env: capture_spawn_env(),
         size: session.SpTermSize { rows: cmd.rows, cols: cmd.cols },
         attach: false,
@@ -1831,7 +1835,11 @@ priv fn run_split(cmd: SplitCmd) -> Result<str, CmdFail> needs { pipe.Sys, std.s
     let client: session.MxRpcClient = open_client(cmd.pipe_name, false)?
     defer session.MxRpcClient.close(move client)
     let pane: PaneRow = locate_pane(mut client, target)?
-    let program: str = if cmd.program.is_empty() { load_command_shell(cmd.config_path) } else { cmd.program.clone() }
+    let shell: session.Shell = if cmd.program.is_empty() {
+        load_command_shell(cmd.config_path)
+    } else {
+        session.Shell.new(cmd.program, cmd.args.clone())
+    }
     let rid: u64 = client.alloc_req_id()
     let reply: session.MxHostMsg = ask(mut client, rid, .SplitPane(session.MxSplitPaneReq {
         request_id: rid,
@@ -1840,8 +1848,8 @@ priv fn run_split(cmd: SplitCmd) -> Result<str, CmdFail> needs { pipe.Sys, std.s
         dir: cmd.dir,
         ratio: split_ratio_from_percent(cmd.percent),
         folder: start_folder(cmd.dir_folder),
-        program,
-        args: cmd.args.clone(),
+        program: shell.program,
+        args: shell.args,
         env: capture_spawn_env(),
         size: session.SpTermSize { rows: pane.rows, cols: pane.cols },
     }))?

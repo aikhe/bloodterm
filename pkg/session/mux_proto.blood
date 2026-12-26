@@ -21,6 +21,7 @@ pub const SP_MAX_HOST_FRAME_LEN: u64 = 1_048_576u64
 priv const SP_MAX_INPUT_CHUNK: u64 = 4_194_304u64
 priv const SP_MAX_FRAME_LEN: u64 = SP_HEADER_LEN + 8u64 + SP_MAX_INPUT_CHUNK
 priv const SP_MAX_PAYLOAD_LEN: u64 = SP_MAX_FRAME_LEN - SP_HEADER_LEN
+priv const SP_PIPE_WRITE_CAP: u64 = 5_242_880u64
 priv const SP_MAX_DATA_CHUNK: u64 = SP_MAX_HOST_FRAME_LEN - SP_HEADER_LEN - 8u64
 priv const SP_MAX_SNAPSHOT_CHUNK: u64 = SP_MAX_HOST_FRAME_LEN - SP_HEADER_LEN - 9u64
 
@@ -32,11 +33,26 @@ priv const SP_MAX_COLS: u16 = 4096u16
 
 priv const MX_MAX_SPLIT_DEPTH: u64 = 64u64
 priv const MX_MAX_STR_LEN: u64 = 131_072u64
+pub const MX_MAX_NAME_LEN: u64 = 256u64
 priv const MX_MAX_PANES_PER_SESSION: u64 = LY_MAX_TABS * LY_MAX_PANES_PER_TAB
 priv const MX_MAX_SEND_INPUT_DATA: u64 = SP_MAX_PAYLOAD_LEN - 16u64
 // Header overhead inside PaneText payload: request_id(8) + pane_id(8) + more(1) + alt_screen(1)
 // + state(max 5) + cmd_exit_code(max 5) = 28 bytes.
 priv const MX_MAX_PANE_TEXT_CHUNK: u64 = SP_MAX_HOST_FRAME_LEN - SP_HEADER_LEN - 28u64
+
+/// Reports whether `s` is a valid session or tab name: at most `MX_MAX_NAME_LEN` (256) UTF-8
+/// bytes and containing no C0, DEL, or C1 control characters.
+pub fn mx_valid_name(s: str) -> bool {
+    if s.len() > MX_MAX_NAME_LEN {
+        return false
+    }
+    for c in s.chars() {
+        if c < 0x20u32 || c == 0x7Fu32 || (c >= 0x80u32 && c <= 0x9Fu32) {
+            return false
+        }
+    }
+    true
+}
 
 // Client -> Host message type tags.
 priv const MX_TAG_HELLO: u8 = 0x01u8

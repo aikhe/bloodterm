@@ -116,26 +116,18 @@ pub struct PtyShell {
     priv read_scratch_len: u64,
 }
 
-/// Spawns `program` with `args` in a new PTY sized `size`, overlaying `extra_env` on top of the
-/// inherited environment and default `TERM`/`COLORTERM` entries (later duplicates win).
-pub fn PtyShell.spawn_with_env(
+/// Spawns `program` with `args` in a new PTY sized `size` using `env`.
+pub fn PtyShell.spawn(
     program: str,
     args: [str],
     cwd: str,
     size: vt.GridSize,
-    extra_env: [(str, str)],
+    move env: pty.EnvPolicy,
     raw_win_args: Option<str> = .None,
 ) -> PtyShell needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
-    let overlay: Vec<(str, str)> = [
-        ("TERM", "xterm-256color"),
-        ("COLORTERM", "truecolor"),
-    ]
-    for pair in extra_env {
-        overlay.push((pair.0.clone(), pair.1.clone()))
-    }
     let options: pty.SpawnOptions = pty.SpawnOptions {
         cwd: cwd.clone(),
-        env: pty.EnvPolicy.Overlay { set: move overlay },
+        env: move env,
         size: pty_win_size(size, .None),
         raw_win_args: raw_win_args.clone(),
     }

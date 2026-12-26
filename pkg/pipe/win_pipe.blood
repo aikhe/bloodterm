@@ -79,7 +79,7 @@ priv const WIN_GENERIC_READ: u32 = 0x8000_0000u32
 priv const WIN_GENERIC_WRITE: u32 = 0x4000_0000u32
 priv const WIN_OPEN_EXISTING: u32 = 3u32
 priv const WIN_SECURITY_SQOS_PRESENT: u32 = 0x0010_0000u32
-priv const WIN_SECURITY_IDENTIFICATION: u32 = 0x0001_0000u32
+priv const WIN_SECURITY_ANONYMOUS: u32 = 0x0000_0000u32
 
 priv const WIN_HANDLE_FLAG_INHERIT: u32 = 0x0000_0001u32
 priv const WIN_SA_BYTES: u64 = 24u64
@@ -1062,7 +1062,7 @@ priv fn win_server_close(move s: Server) needs { Sys } {
 }
 
 // ---------------------------------------------------------------------------
-// Client connect (bounded wait + SQOS identification + server SID/IL check)
+// Client connect (bounded wait + SQOS anonymous + server SID/IL check)
 // ---------------------------------------------------------------------------
 
 priv fn win_connect(name: str, timeout: std.time.Duration) -> Conn needs { Sys } fails { Error } {
@@ -1073,7 +1073,7 @@ priv fn win_connect(name: str, timeout: std.time.Duration) -> Conn needs { Sys }
     let budget_ms: u64 = duration_to_win_ms(timeout).to_u64()
     let start_ms: u64 = Sys.win_get_tick_count64()
     let deadline_ms: u64 = std.u64.saturating_add(start_ms, budget_ms)
-    let flags: u32 = WIN_FILE_FLAG_OVERLAPPED | WIN_SECURITY_SQOS_PRESENT | WIN_SECURITY_IDENTIFICATION
+    let flags: u32 = WIN_FILE_FLAG_OVERLAPPED | WIN_SECURITY_SQOS_PRESENT | WIN_SECURITY_ANONYMOUS
 
     let h_pipe: u64 = loop {
         let h: u64 = Sys.win_create_file_w(
@@ -1501,7 +1501,40 @@ priv fn win_high_res_due_ticks(ns: u64) -> i64 {
     0i64 - ticks.to_i64()
 }
 
-priv fn win_wait_set(w: WaitSet, timeout: std.time.Duration) -> WaitOutcome needs { Sys } fails { Error } {
+priv fn win_wait_set_ensure_timer(mut w: WaitSet) -> u64 needs { Sys } {
+    if win_handle_valid(w.h_timer) {
+        return w.h_timer
+    }
+    if w.timer_failed {
+        return 0u64
+    }
+    let h_timer: u64 = Sys.win_create_waitable_timer_ex_w(
+        .None,
+        .None,
+        WIN_CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+        WIN_TIMER_ALL_ACCESS,
+    )
+    if !win_handle_valid(h_timer) && Sys.win_get_last_error() == WIN_ERROR_INVALID_PARAMETER {
+        h_timer = Sys.win_create_waitable_timer_ex_w(.None, .None, 0u32, WIN_TIMER_ALL_ACCESS)
+    }
+    if win_handle_valid(h_timer) {
+        let _ = Sys.win_set_handle_information(h_timer, WIN_HANDLE_FLAG_INHERIT, 0u32)
+        w.h_timer = h_timer
+        h_timer
+    } else {
+        w.timer_failed = true
+        0u64
+    }
+}
+
+priv fn win_wait_set_close(move w: WaitSet) needs { Sys } {
+    if std.os.target_os() == 2u8 && win_handle_valid(w.h_timer) {
+        win_close_handle_quiet(w.h_timer)
+    }
+    pipe_guard_close(move w.guard)
+}
+
+priv fn win_wait_set(mut w: WaitSet, timeout: std.time.Duration) -> WaitOutcome needs { Sys } fails { Error } {
     if std.os.target_os() != 2u8 {
         fail .Unsupported
     }
@@ -1512,21 +1545,12 @@ priv fn win_wait_set(w: WaitSet, timeout: std.time.Duration) -> WaitOutcome need
     if count > WIN_MAXIMUM_WAIT_OBJECTS {
         fail .Invalid("WaitSet exceeds Windows limit of 64 handles")
     }
-    // For short positive timeouts (< 15 ms), pair the pipe events with a high-resolution waitable
-    // timer so WaitForMultipleObjects beats the 15.6 ms system clock tick while still waking
-    // immediately on any pipe event.
+    // For short positive timeouts (< 15 ms), pair the pipe events with a cached high-resolution
+    // waitable timer so WaitForMultipleObjects beats the 15.6 ms system clock tick while still
+    // waking immediately on any pipe event.
     if timeout.ns > 0i64 && timeout.ns < WIN_HIGH_RES_WAIT_CUTOFF_NS && count < WIN_MAXIMUM_WAIT_OBJECTS {
-        let h_timer: u64 = Sys.win_create_waitable_timer_ex_w(
-            .None,
-            .None,
-            WIN_CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-            WIN_TIMER_ALL_ACCESS,
-        )
-        if !win_handle_valid(h_timer) && Sys.win_get_last_error() == WIN_ERROR_INVALID_PARAMETER {
-            h_timer = Sys.win_create_waitable_timer_ex_w(.None, .None, 0u32, WIN_TIMER_ALL_ACCESS)
-        }
+        let h_timer: u64 = win_wait_set_ensure_timer(mut w)
         if win_handle_valid(h_timer) {
-            defer win_close_handle_quiet(h_timer)
             let due: i64 = win_high_res_due_ticks(timeout.ns.to_u64())
             if Sys.win_set_waitable_timer(h_timer, mut due, 0i32, .None, .None, 0i32) != 0i32 {
                 if count == 0u64 {
@@ -1534,6 +1558,7 @@ priv fn win_wait_set(w: WaitSet, timeout: std.time.Duration) -> WaitOutcome need
                     if r0 == WIN_WAIT_OBJECT_0 {
                         return .TimedOut
                     }
+                    let _ = Sys.win_cancel_waitable_timer(h_timer)
                 } else {
                     let all: [u64; 64] = [0u64; 64]
                     for i in 0u64..count {
@@ -1554,6 +1579,7 @@ priv fn win_wait_set(w: WaitSet, timeout: std.time.Duration) -> WaitOutcome need
                         let _ = Sys.win_cancel_waitable_timer(h_timer)
                         return .Ready
                     } else {
+                        let _ = Sys.win_cancel_waitable_timer(h_timer)
                         fail win_last_err("WaitForMultipleObjects")
                     }
                 }

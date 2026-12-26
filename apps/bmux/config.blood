@@ -440,21 +440,20 @@ pub fn user_home_dir() -> str needs { std.sys.Env } {
     ""
 }
 
-/// Resolves a configured `shell` setting to a launch program (`""` keeps the host's default shell).
-pub fn resolve_configured_shell(shell_setting: str) -> str needs { std.sys.Env, std.sys.Fs } {
-    let wanted: str = shell_setting.trim()
-    if wanted.is_empty() {
-        return ""
+/// Resolves a configured `shell` setting to a launch `Shell` (empty keeps the host's default shell).
+pub fn resolve_configured_shell(shell_setting: session.Shell) -> session.Shell needs { std.sys.Env, std.sys.Fs } {
+    if shell_setting.is_empty() {
+        return session.Shell.empty()
     }
-    session.resolve_local_shell(wanted, "", std.os.target() is .Windows)
+    session.resolve_local_shell(shell_setting, "", std.os.target() is .Windows)
 }
 
 /// Loads only `shell` from the active config file for CLI commands, ignoring any unrelated errors.
-pub fn load_command_shell(config_flag: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } {
-    let .Some(path) = resolve_config_path(config_flag) else { return "" }
+pub fn load_command_shell(config_flag: Option<str>) -> session.Shell needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = resolve_config_path(config_flag) else { return session.Shell.empty() }
     match read_config_text(path) {
-        .Ok(raw) => resolve_configured_shell(parse_shell_only(raw)),
-        .Err(_) => "",
+        .Ok(raw) => resolve_configured_shell(session.Shell.from_program(parse_shell_only(raw))),
+        .Err(_) => session.Shell.empty(),
     }
 }
 
