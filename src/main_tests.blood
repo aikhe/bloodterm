@@ -537,8 +537,9 @@ test "bt_prepare_shell_env_for stages PowerShell hook and builds quoted Windows 
         std.sys.Fs.make_dir_all(special_local)?
 
         let ps_path: str = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\PowerShell.EXE"
+        let ps_shell: session.Shell = session.Shell.from_program(ps_path)
         let (env, hook) = provide { DmtShellEnv([("LOCALAPPDATA", special_local.clone())]) } {
-            bt_prepare_shell_env_for(ps_path, "", true, false, true, false)
+            bt_prepare_shell_env_for(ps_shell, "", true, false, true, false)
         }
         assert hook == session.ShellHook.PowerShellHook
         let want_hook: str = session.join_rel(special_local, "bloodterm\\shell-integration\\powershell\\integration.ps1", '\\')
@@ -554,8 +555,9 @@ test "bt_prepare_shell_env_for stages PowerShell hook and builds quoted Windows 
         assert staged.contains("9;9;") && staged.contains("PSConsoleHostReadLine")
 
         // Interactive PowerShell gets -NoLogo -NoExit -Command with normal MSVCRT quoting.
-        let ps_cmd: std.sys.Command = session.local_shell_command("C:\\Program Files\\PowerShell\\7\\pwsh.exe", "", true)
-        session.apply_shell_integration_args(mut ps_cmd, "C:\\Program Files\\PowerShell\\7\\pwsh.exe", "", true, false, hook)
+        let pwsh_shell: session.Shell = session.Shell.from_program("C:\\Program Files\\PowerShell\\7\\pwsh.exe")
+        let ps_cmd: std.sys.Command = session.local_shell_command(pwsh_shell, "", true)
+        session.apply_shell_integration_args(mut ps_cmd, pwsh_shell, "", true, false, hook)
         assert ps_cmd.args.len() == 4u64
         assert ps_cmd.args[0u64] == "-NoLogo" && ps_cmd.args[1u64] == "-NoExit" && ps_cmd.args[2u64] == "-Command"
         assert ps_cmd.raw_win_args is .None
@@ -563,38 +565,48 @@ test "bt_prepare_shell_env_for stages PowerShell hook and builds quoted Windows 
         assert line.starts_with("\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -NoLogo -NoExit -Command \"")
         assert line.contains("BLOODTERM_PS_HOOK")
 
+        // Explicit shell arguments bypass shell integration so custom switches are preserved.
+        let custom_ps: session.Shell = session.Shell.new(ps_path, ["-NoProfile"])
+        let (_, hook_custom) = provide { DmtShellEnv([("LOCALAPPDATA", special_local.clone())]) } {
+            bt_prepare_shell_env_for(custom_ps, "", true, false, true, false)
+        }
+        assert hook_custom == session.ShellHook.None
+        let custom_cmd: std.sys.Command = session.local_shell_command(custom_ps, "", true)
+        session.apply_shell_integration_args(mut custom_cmd, custom_ps, "", true, false, .PowerShellHook)
+        assert custom_cmd.args == ["-NoProfile"]
+
         // Disabled integration, --cmd, cmd.exe, missing LOCALAPPDATA, and staging errors fall back cleanly.
         let (_, hook_off) = provide { DmtShellEnv([("LOCALAPPDATA", special_local.clone())]) } {
-            bt_prepare_shell_env_for(ps_path, "", false, false, true, false)
+            bt_prepare_shell_env_for(ps_shell, "", false, false, true, false)
         }
         assert hook_off == session.ShellHook.None
 
         let (_, hook_cmd) = provide { DmtShellEnv([("LOCALAPPDATA", special_local.clone())]) } {
-            bt_prepare_shell_env_for(ps_path, "Write-Output ok", true, false, true, false)
+            bt_prepare_shell_env_for(ps_shell, "Write-Output ok", true, false, true, false)
         }
         assert hook_cmd == session.ShellHook.None
-        let one_shot: std.sys.Command = session.local_shell_command(ps_path, "Write-Output ok", true)
-        session.apply_shell_integration_args(mut one_shot, ps_path, "Write-Output ok", true, false, .PowerShellHook)
+        let one_shot: std.sys.Command = session.local_shell_command(ps_shell, "Write-Output ok", true)
+        session.apply_shell_integration_args(mut one_shot, ps_shell, "Write-Output ok", true, false, .PowerShellHook)
         assert one_shot.args == ["-NoLogo", "-Command", "Write-Output ok"]
 
         let (_, hook_cmdexe) = provide { DmtShellEnv([("LOCALAPPDATA", special_local.clone())]) } {
-            bt_prepare_shell_env_for("C:\\Windows\\System32\\cmd.exe", "", true, false, true, false)
+            bt_prepare_shell_env_for(session.Shell.from_program("C:\\Windows\\System32\\cmd.exe"), "", true, false, true, false)
         }
         assert hook_cmdexe == session.ShellHook.None
 
         let (_, hook_no_env) = provide { DmtShellEnv([]) } {
-            bt_prepare_shell_env_for(ps_path, "", true, false, true, false)
+            bt_prepare_shell_env_for(ps_shell, "", true, false, true, false)
         }
         assert hook_no_env == session.ShellHook.None
 
         let blocked_file: str = session.join_rel(dir, "blocked", '\\')
         std.sys.write_text(blocked_file, "x")?
         let (_, hook_fail) = provide { DmtShellEnv([("LOCALAPPDATA", blocked_file)]) } {
-            bt_prepare_shell_env_for(ps_path, "", true, false, true, false)
+            bt_prepare_shell_env_for(ps_shell, "", true, false, true, false)
         }
         assert hook_fail == session.ShellHook.None
-        let plain_ps: std.sys.Command = session.local_shell_command(ps_path, "", true)
-        session.apply_shell_integration_args(mut plain_ps, ps_path, "", true, false, hook_fail)
+        let plain_ps: std.sys.Command = session.local_shell_command(ps_shell, "", true)
+        session.apply_shell_integration_args(mut plain_ps, ps_shell, "", true, false, hook_fail)
         assert plain_ps.args == ["-NoLogo"] && plain_ps.raw_win_args is .None
 
         // POSIX root and argument behavior stays intact.
@@ -606,8 +618,9 @@ test "bt_prepare_shell_env_for stages PowerShell hook and builds quoted Windows 
         }
         assert mac_root == .Some("/Users/demo/Library/Caches/bloodterm/shell-integration")
         assert linux_root == .Some("/home/demo/.cache/bloodterm/shell-integration")
-        let bash_cmd: std.sys.Command = session.local_shell_command("/bin/bash", "", false)
-        session.apply_shell_integration_args(mut bash_cmd, "/bin/bash", "", false, false, .BashRc("/tmp/rc"))
+        let bash_shell: session.Shell = session.Shell.from_program("/bin/bash")
+        let bash_cmd: std.sys.Command = session.local_shell_command(bash_shell, "", false)
+        session.apply_shell_integration_args(mut bash_cmd, bash_shell, "", false, false, .BashRc("/tmp/rc"))
         assert bash_cmd.args == ["--rcfile", "/tmp/rc", "-i"]
     }
 }

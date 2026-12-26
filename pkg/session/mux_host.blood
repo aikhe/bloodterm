@@ -918,16 +918,14 @@ priv fn mx_spawn_pane_pty(
     host: MxHost,
     session_id: u64,
     pane_id: u64,
-    program: str,
-    args: [str],
+    shell: Shell,
     folder: str,
     req_env: [SpEnvVar],
     size: SpTermSize,
 ) -> Result<PtyShell, std.sys.IoError> needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process } {
     let extra_env: Vec<(str, str)> = mx_build_host_pane_env(session_id, pane_id, host.pipe_name, host.is_default_pipe)
     sh_spawn_pty_shell(
-        program,
-        args,
+        shell,
         folder,
         req_env,
         size,
@@ -1008,8 +1006,7 @@ priv fn mx_handle_create_session(
         host,
         next_sid,
         next_pid,
-        req.program,
-        req.args.view_of(),
+        Shell.new(req.program, req.args.clone()),
         req.folder,
         req.env.view_of(),
         req.size,
@@ -1076,8 +1073,7 @@ priv fn mx_handle_new_tab(
         host,
         req.session_id,
         next_pid,
-        req.program,
-        req.args.view_of(),
+        Shell.new(req.program, req.args.clone()),
         req.folder,
         req.env.view_of(),
         req.size,
@@ -1130,8 +1126,7 @@ priv fn mx_handle_split_pane(
         host,
         req.session_id,
         next_pid,
-        req.program,
-        req.args.view_of(),
+        Shell.new(req.program, req.args.clone()),
         req.folder,
         req.env.view_of(),
         req.size,
@@ -1927,7 +1922,7 @@ pub fn mx_run_cli(
     if std.os.target() is .Windows {
         // Git Bash sets SHELL. Every window shares this host, so its default shell must not depend
         // on where it was started from.
-        env.default_shell = windows_powershell_path()
+        env.default_shell = Shell.from_program(windows_powershell_path())
     }
     mx_run_host_stoppable(pipe_name, is_default, ShConfig { chdir_safe: true }, env, .None)
 }
@@ -1988,7 +1983,7 @@ priv struct ShConfig {
 /// Environment snapshot captured once at startup so the host loop never reads process-global
 /// environment variables while running.
 priv struct ShEnv {
-    default_shell: str,
+    default_shell: Shell,
     integration_root: Option<str>,
     safe_cwd: str,
     local_host: str,
@@ -1997,7 +1992,7 @@ priv struct ShEnv {
 /// Captures default shell, shell-integration staging root, safe working directory, and local host.
 priv fn sh_capture_env() -> ShEnv needs { std.sys.Env, std.sys.Fs } {
     let is_win: bool = std.os.target() is .Windows
-    let default_shell: str = resolve_local_shell("", "", is_win)
+    let default_shell: Shell = resolve_local_shell(Shell.empty(), "", is_win)
     let integration_root: Option<str> = shell_integration_root()
     let safe_cwd: str = if is_win {
         match std.sys.Env.var_non_empty("SystemRoot") {
@@ -2123,8 +2118,8 @@ priv fn sh_update_stall_clock(
 
 /// Returns `true` when a `Spawn` request should stage shell integration hooks (empty program or
 /// known interactive shell started with no explicit arguments).
-priv fn sh_should_use_shell_integration(program: str, args_len: u64) -> bool {
-    program.is_empty() || (args_len == 0u64 && (detect_shell_kind(program) is .Some(_)))
+priv fn sh_should_use_shell_integration(shell: Shell) -> bool {
+    shell.program.is_empty() || (shell.args.is_empty() && (detect_shell_kind(shell.program) is .Some(_)))
 }
 
 /// Client pipe, control-frame queue, and stall/closing state.
@@ -2643,8 +2638,7 @@ priv fn sh_compose_spawn_env(
 /// Spawns a local `PtyShell` using shared shell-integration, `cmd.exe /d /s /c`, and environment
 /// staging rules.
 priv fn sh_spawn_pty_shell(
-    program: str,
-    req_args: [str],
+    shell: Shell,
     folder: str,
     req_env: [SpEnvVar],
     size: SpTermSize,
@@ -2659,39 +2653,35 @@ priv fn sh_spawn_pty_shell(
     let staged_env: Vec<(str, str)> = Vec.new<(str, str)>()
     let raw_win_args: Option<str> = .None
 
-    if sh_should_use_shell_integration(program, req_args.len()) {
-        let shell: str = if program.is_empty() {
+    if sh_should_use_shell_integration(shell) {
+        let eff_shell: Shell = if shell.program.is_empty() {
             env.default_shell.clone()
         } else {
-            program.clone()
+            shell.clone()
         }
-        let shell_cmd: std.sys.Command = local_shell_command(shell, "", is_win)
-        let (s_env, hook) = sh_stage_shell_env(shell, env.integration_root, is_win, force_term_program)
-        apply_shell_integration_args(mut shell_cmd, shell, "", is_win, false, hook)
+        let shell_cmd: std.sys.Command = local_shell_command(eff_shell, "", is_win)
+        let (s_env, hook) = sh_stage_shell_env(eff_shell.program, env.integration_root, is_win, force_term_program)
+        apply_shell_integration_args(mut shell_cmd, eff_shell, "", is_win, false, hook)
         prog = shell_cmd.program.clone()
         args = move shell_cmd.args
         raw_win_args = shell_cmd.raw_win_args.clone()
         staged_env = move s_env
     } else {
-        prog = program.clone()
+        prog = shell.program.clone()
         let base: str = shell_basename(prog)
         let is_win_cmd_exec: bool = is_win
             && (std.text.eq_ignore_ascii_case(base, "cmd")
                 || std.text.eq_ignore_ascii_case(base, "cmd.exe"))
-            && req_args.len() == 4u64
-            && std.text.eq_ignore_ascii_case(req_args[0u64], "/d")
-            && std.text.eq_ignore_ascii_case(req_args[1u64], "/s")
-            && std.text.eq_ignore_ascii_case(req_args[2u64], "/c")
+            && shell.args.len() == 4u64
+            && std.text.eq_ignore_ascii_case(shell.args[0u64], "/d")
+            && std.text.eq_ignore_ascii_case(shell.args[1u64], "/s")
+            && std.text.eq_ignore_ascii_case(shell.args[2u64], "/c")
         if is_win_cmd_exec {
-            let cmd_obj: std.sys.Command = std.sys.Command.win_shell(prog, req_args[3u64])
+            let cmd_obj: std.sys.Command = std.sys.Command.win_shell(prog, shell.args[3u64])
             args = move cmd_obj.args
             raw_win_args = cmd_obj.raw_win_args.clone()
         } else {
-            let ai: u64 = 0u64
-            while ai < req_args.len() {
-                args.push(req_args[ai].clone())
-                ai += 1u64
-            }
+            args = shell.args.clone()
         }
         if force_term_program is .Some(tp) {
             staged_env = [

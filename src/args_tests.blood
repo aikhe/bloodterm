@@ -265,7 +265,7 @@ priv layer DmtShellEnv(vars: Vec<(str, str)>): std.sys.Env {
     fn hostname() -> str fails { std.sys.IoError } { "test-host" }
 }
 priv fn dmt_shell_with(vars: Vec<(str, str)>, is_windows: bool, command: str = "", setting: str = "") -> str needs { std.sys.Fs } {
-    provide { DmtShellEnv(vars.clone()) } { session.resolve_local_shell(setting, command, is_windows) }
+    provide { DmtShellEnv(vars.clone()) } { session.resolve_local_shell(session.Shell.from_program(setting), command, is_windows).program }
 }
 
 test "dm_resolve_local_shell defaults to PowerShell on Windows and /bin/sh elsewhere" {
@@ -306,50 +306,66 @@ test "dm_resolve_local_shell prefers the shell setting and skips one that is mis
         assert std.text.eq_ignore_ascii_case(dmt_shell_with(vars.clone(), true, "", " cmd.exe "), cmd)
         assert dmt_shell_with(vars.clone(), true, "", "no-such-shell") == "C:\\bash.exe"
         provide { DmtShellEnv(vars) } {
-            assert session.shell_is_missing("no-such-shell", true)
-            assert !session.shell_is_missing("cmd.exe", true) && !session.shell_is_missing(" ", true)
+            assert session.shell_is_missing(session.Shell.from_program("no-such-shell"), true)
+            assert !session.shell_is_missing(session.Shell.from_program("cmd.exe"), true) && !session.shell_is_missing(session.Shell.from_program(" "), true)
+            let wsl_like: session.Shell = session.resolve_local_shell(session.Shell.new("cmd.exe", ["/k", "ver"]), "", true)
+            assert std.text.eq_ignore_ascii_case(wsl_like.program, cmd) && wsl_like.args == ["/k", "ver"]
+            let missing_args: session.Shell = session.resolve_local_shell(session.Shell.new("no-such-shell", ["-d", "Ubuntu"]), "", true)
+            assert missing_args.program == "C:\\bash.exe" && missing_args.args.is_empty()
         }
     }
 }
 
-test "dm_local_shell_command selects cmd raw_win_args, PowerShell, and POSIX switches" {
+test "dm_local_shell_command selects cmd raw_win_args, PowerShell, POSIX, and non-POSIX switches" {
     // cmd.exe / cmd on Windows
-    let cmd_i: std.sys.Command = session.local_shell_command("C:\\Windows\\System32\\cmd.exe", "", true)
+    let cmd_i: std.sys.Command = session.local_shell_command(session.Shell.from_program("C:\\Windows\\System32\\cmd.exe"), "", true)
     assert cmd_i.args == [] && cmd_i.raw_win_args is .None
 
-    let cmd_c: std.sys.Command = session.local_shell_command("CMD.EXE", "echo \"hello world\" && dir \"C:\\Program Files\\\" && dir C:\\Windows\\", true)
+    let cmd_c: std.sys.Command = session.local_shell_command(session.Shell.from_program("CMD.EXE"), "echo \"hello world\" && dir \"C:\\Program Files\\\" && dir C:\\Windows\\", true)
     assert cmd_c.args == ["/d", "/s", "/c", "echo \"hello world\" && dir \"C:\\Program Files\\\" && dir C:\\Windows\\"]
     assert cmd_c.raw_win_args == .Some("/d /s /c \"echo \"hello world\" && dir \"C:\\Program Files\\\" && dir C:\\Windows\\\"")
     assert std.sys.win_command_line_for(cmd_c) == "CMD.EXE /d /s /c \"echo \"hello world\" && dir \"C:\\Program Files\\\" && dir C:\\Windows\\\""
 
-    let cmd_slash: std.sys.Command = session.local_shell_command("C:/Windows/System32/cmd", "dir \"C:\\Program Files\"", true)
+    let cmd_slash: std.sys.Command = session.local_shell_command(session.Shell.from_program("C:/Windows/System32/cmd"), "dir \"C:\\Program Files\"", true)
     assert cmd_slash.raw_win_args == .Some("/d /s /c \"dir \"C:\\Program Files\"\"")
-    // Non-Windows literal "cmd" stays POSIX
-    let posix_cmd_i: std.sys.Command = session.local_shell_command("/usr/local/bin/cmd", "", false)
-    let posix_cmd_c: std.sys.Command = session.local_shell_command("/usr/local/bin/cmd", "hi", false)
-    assert posix_cmd_i.args == ["-i"] && posix_cmd_i.raw_win_args is .None
+    // Non-Windows literal "cmd" and Windows non-POSIX programs (wsl.exe, nu.exe) do not get -i.
+    let posix_cmd_i: std.sys.Command = session.local_shell_command(session.Shell.from_program("/usr/local/bin/cmd"), "", false)
+    let posix_cmd_c: std.sys.Command = session.local_shell_command(session.Shell.from_program("/usr/local/bin/cmd"), "hi", false)
+    assert posix_cmd_i.args == [] && posix_cmd_i.raw_win_args is .None
     assert posix_cmd_c.args == ["-c", "hi"] && posix_cmd_c.raw_win_args is .None
+    let wsl_i: std.sys.Command = session.local_shell_command(session.Shell.from_program("C:\\Windows\\System32\\wsl.exe"), "", true)
+    let wsl_args: std.sys.Command = session.local_shell_command(session.Shell.new("wsl.exe", ["-d", "Ubuntu"]), "", true)
+    let nu_i: std.sys.Command = session.local_shell_command(session.Shell.from_program("nu.exe"), "", true)
+    assert wsl_i.args == [] && wsl_i.raw_win_args is .None
+    assert wsl_args.args == ["-d", "Ubuntu"] && wsl_args.raw_win_args is .None
+    assert nu_i.args == [] && nu_i.raw_win_args is .None
 
     // PowerShell / pwsh (Windows and POSIX) keep normal argv quoting
-    let ps_i: std.sys.Command = session.local_shell_command("powershell.exe", "", true)
-    let ps_c: std.sys.Command = session.local_shell_command("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\PowerShell.EXE", "Write-Output ok", true)
-    let pwsh_i: std.sys.Command = session.local_shell_command("pwsh.exe", "", true)
-    let pwsh_c: std.sys.Command = session.local_shell_command("pwsh", "1+1", true)
-    let pwsh_pi: std.sys.Command = session.local_shell_command("/usr/bin/pwsh", "", false)
-    let pwsh_pc: std.sys.Command = session.local_shell_command("/usr/bin/pwsh", "1+1", false)
+    let ps_i: std.sys.Command = session.local_shell_command(session.Shell.from_program("powershell.exe"), "", true)
+    let ps_c: std.sys.Command = session.local_shell_command(session.Shell.from_program("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\PowerShell.EXE"), "Write-Output ok", true)
+    let pwsh_i: std.sys.Command = session.local_shell_command(session.Shell.from_program("pwsh.exe"), "", true)
+    let pwsh_c: std.sys.Command = session.local_shell_command(session.Shell.from_program("pwsh"), "1+1", true)
+    let pwsh_pi: std.sys.Command = session.local_shell_command(session.Shell.from_program("/usr/bin/pwsh"), "", false)
+    let pwsh_pc: std.sys.Command = session.local_shell_command(session.Shell.from_program("/usr/bin/pwsh"), "1+1", false)
+    let pwsh_custom: std.sys.Command = session.local_shell_command(session.Shell.new("pwsh.exe", ["-NoProfile"]), "", true)
     assert ps_i.args == ["-NoLogo"] && ps_i.raw_win_args is .None
     assert ps_c.args == ["-NoLogo", "-Command", "Write-Output ok"] && ps_c.raw_win_args is .None
     assert pwsh_i.args == ["-NoLogo"] && pwsh_i.raw_win_args is .None
     assert pwsh_c.args == ["-NoLogo", "-Command", "1+1"] && pwsh_c.raw_win_args is .None
     assert pwsh_pi.args == ["-NoLogo"] && pwsh_pi.raw_win_args is .None
     assert pwsh_pc.args == ["-NoLogo", "-Command", "1+1"] && pwsh_pc.raw_win_args is .None
+    assert pwsh_custom.args == ["-NoProfile"] && pwsh_custom.raw_win_args is .None
 
-    // POSIX shells (including Git Bash on Windows) keep normal argv quoting
-    let sh_i: std.sys.Command = session.local_shell_command("/bin/sh", "", false)
-    let zsh_c: std.sys.Command = session.local_shell_command("/bin/zsh", "echo hi", false)
-    let gb_i: std.sys.Command = session.local_shell_command("C:\\Program Files\\Git\\bin\\bash.exe", "", true)
-    let gb_c: std.sys.Command = session.local_shell_command("C:\\Program Files\\Git\\bin\\bash.exe", "echo hi", true)
+    // POSIX shells (including Git Bash on Windows) keep normal argv quoting and -i
+    let sh_i: std.sys.Command = session.local_shell_command(session.Shell.from_program("/bin/sh"), "", false)
+    let zsh_i: std.sys.Command = session.local_shell_command(session.Shell.from_program("/bin/zsh"), "", false)
+    let fish_i: std.sys.Command = session.local_shell_command(session.Shell.from_program("/usr/bin/fish"), "", false)
+    let zsh_c: std.sys.Command = session.local_shell_command(session.Shell.from_program("/bin/zsh"), "echo hi", false)
+    let gb_i: std.sys.Command = session.local_shell_command(session.Shell.from_program("C:\\Program Files\\Git\\bin\\bash.exe"), "", true)
+    let gb_c: std.sys.Command = session.local_shell_command(session.Shell.from_program("C:\\Program Files\\Git\\bin\\bash.exe"), "echo hi", true)
     assert sh_i.args == ["-i"] && sh_i.raw_win_args is .None
+    assert zsh_i.args == ["-i"] && zsh_i.raw_win_args is .None
+    assert fish_i.args == ["-i"] && fish_i.raw_win_args is .None
     assert zsh_c.args == ["-c", "echo hi"] && zsh_c.raw_win_args is .None
     assert gb_i.args == ["-i"] && gb_i.raw_win_args is .None
     assert gb_c.args == ["-c", "echo hi"] && gb_c.raw_win_args is .None

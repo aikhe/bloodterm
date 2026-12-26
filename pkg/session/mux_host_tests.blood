@@ -182,11 +182,13 @@ test "sh pure helpers: exit code mapping, snapshot slicing, backpressure, stall 
     assert sh_update_stall_clock(.Some(50u64), true, false, 90u64) == .Some(50u64)
     assert sh_update_stall_clock(.Some(50u64), true, true, 90u64) == .Some(90u64)
 
-    assert sh_should_use_shell_integration("", 0u64)
-    assert sh_should_use_shell_integration("powershell.exe", 0u64)
-    assert sh_should_use_shell_integration("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", 0u64)
-    assert !sh_should_use_shell_integration("powershell.exe", 2u64)
-    assert !sh_should_use_shell_integration("whoami.exe", 0u64)
+    assert sh_should_use_shell_integration(Shell.empty())
+    assert sh_should_use_shell_integration(Shell.from_program("powershell.exe"))
+    assert sh_should_use_shell_integration(Shell.from_program("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"))
+    assert !sh_should_use_shell_integration(Shell.new("powershell.exe", ["-NoProfile", "-NoLogo"]))
+    assert !sh_should_use_shell_integration(Shell.from_program("whoami.exe"))
+    assert !sh_should_use_shell_integration(Shell.from_program("wsl.exe"))
+    assert !sh_should_use_shell_integration(Shell.new("wsl.exe", ["-d", "Ubuntu"]))
 
     assert sh_normalize_session_folder("file://localhost/C:/Users/me/proj", true, "HOST") == "C:\\Users\\me\\proj"
     assert sh_normalize_session_folder("C:\\Users\\me\\proj", true, "HOST") == "C:\\Users\\me\\proj"
