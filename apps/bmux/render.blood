@@ -75,16 +75,73 @@ priv fn intern_grapheme_scalars(mut pool: terminal.GraphemePool, scalars: [u32],
     terminal.pool_intern(mut pool, s)
 }
 
+priv fn selection_row_cols(sel: vt.Selection, abs_row: u64, cols: u64) -> Option<(u64, u64)> {
+    if cols == 0u64 {
+        return .None
+    }
+    let (a, f): (vt.AbsPoint, vt.AbsPoint) = sel.ordered()
+    if abs_row < a.abs_row || abs_row > f.abs_row {
+        return .None
+    }
+    match sel.kind {
+        .Line => .Some((0u64, cols - 1u64)),
+        .Block => {
+            let lo: u64 = std.num.min<u64>(a.col, f.col)
+            let hi: u64 = std.num.min<u64>(std.num.max<u64>(a.col, f.col), cols - 1u64)
+            .Some((lo, hi))
+        },
+        .Char | .Word => {
+            if a.abs_row == f.abs_row {
+                .Some((a.col, std.num.min<u64>(f.col, cols - 1u64)))
+            } else if abs_row == a.abs_row {
+                .Some((a.col, cols - 1u64))
+            } else if abs_row == f.abs_row {
+                .Some((0u64, std.num.min<u64>(f.col, cols - 1u64)))
+            } else {
+                .Some((0u64, cols - 1u64))
+            }
+        },
+    }
+}
+
+priv fn first_match_on_row(matches: [vt.SearchMatch], abs_row: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = matches.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if matches[mid].abs_row < abs_row {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn col_in_row_matches(matches: [vt.SearchMatch], start_idx: u64, abs_row: u64, col: u64) -> bool {
+    let i: u64 = start_idx
+    while i < matches.len() && matches[i].abs_row == abs_row {
+        if col >= matches[i].start_col && col < matches[i].end_col {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
 /// Renders one row from `page` at `cell_off` into `g` at `(dst_x..dst_x+dst_w, dst_y)` and marks
 /// row `dst_y` damaged iff any cell changed.
 priv fn render_page_row_at(
     page: vt.Page,
     cell_off: u64,
     src_cols: u64,
+    abs_row: u64,
     dst_x: u64,
     dst_y: u64,
     dst_w: u64,
     reverse_video: bool,
+    sel_cols: Option<(u64, u64)>,
+    matches: [vt.SearchMatch],
     mut g: terminal.Grid,
     mut scratch: std.bytes.Bytes,
 ) {
@@ -99,10 +156,18 @@ priv fn render_page_row_at(
     let blank_b: u64 = terminal.BLANK_B
     let diff: u64 = 0u64
 
+    let has_sel: bool = sel_cols is .Some(_)
+    let (sel_lo, sel_hi): (u64, u64) = sel_cols ?? (0u64, 0u64)
+    let match_start: u64 = if matches.len() > 0u64 { first_match_on_row(matches, abs_row) } else { 0u64 }
+    let has_row_match: bool = match_start < matches.len() && matches[match_start].abs_row == abs_row
+    let has_row_overlay: bool = has_sel || has_row_match
+
     let c: u64 = 0u64
     while c < cols {
         let raw: u64 = std.buf.get<u64>(page.cells, cell_off + c)
-        if raw == 0u64 {
+        let is_sel: bool = has_sel && c >= sel_lo && c <= sel_hi
+        let is_hit: bool = has_row_match && col_in_row_matches(matches, match_start, abs_row, c)
+        if !has_row_overlay && raw == 0u64 {
             let idx: u64 = dst_base + c
             let oa: u64 = g.next_a.get(idx)
             let ob: u64 = g.next_b.get(idx)
@@ -112,7 +177,7 @@ priv fn render_page_row_at(
             c += 1u64
             continue
         }
-        if raw >= 0x20u64 && raw < 0x7Fu64 {
+        if !has_row_overlay && raw >= 0x20u64 && raw < 0x7Fu64 {
             let idx: u64 = dst_base + c
             let na: u64 = ui.tokens.cell_a(raw, rev_bits, 1u64)
             let oa: u64 = g.next_a.get(idx)
@@ -123,10 +188,31 @@ priv fn render_page_row_at(
             c += 1u64
             continue
         }
+        if raw == 0u64 || (raw >= 0x20u64 && raw < 0x7Fu64) {
+            let ch: u32 = if raw == 0u64 { 32u32 } else { raw.to_u32() }
+            let abits: u16 = if reverse_video != is_sel { ui.tokens.ATTR_REVERSE } else { 0u16 }
+            if is_hit && !is_sel {
+                abits = abits | ui.tokens.ATTR_UNDERLINE | ui.tokens.ATTR_BOLD
+            }
+            let na: u64 = terminal.pack_cell_a_flags(ch, terminal.Attr { bits: abits }, 1u8, 0u16)
+            let idx: u64 = dst_base + c
+            diff = diff | (g.next_a.get(idx) ^ na) | (g.next_b.get(idx) ^ blank_b)
+            g.next_a.set(idx, na)
+            g.next_b.set(idx, blank_b)
+            c += 1u64
+            continue
+        }
 
         let cell: vt.Cell = vt.Cell.from_raw(raw)
         let st: vt.Style = vt.resolve_cell_style(cell, page.styles.get(cell.style_id()))
-        let tst: terminal.Style = vt_style_to_terminal(st, reverse_video)
+        let tst: terminal.Style = vt_style_to_terminal(st, reverse_video != is_sel)
+        if is_hit && !is_sel {
+            tst = terminal.Style {
+                fg: tst.fg,
+                bg: tst.bg,
+                attr: terminal.Attr { bits: tst.attr.bits | ui.tokens.ATTR_UNDERLINE | ui.tokens.ATTR_BOLD },
+            }
+        }
         let pb: u64 = terminal.pack_cell_b(tst.fg, tst.bg)
         let link_flags: u16 = if cell.has_hyperlink() {
             match page.links.get_for_cell((cell_off + c).to_u32()) {
@@ -233,9 +319,10 @@ priv fn render_screen_in_rect(
     rect: CellRect,
     is_focused: bool,
     scroll_offset: u64,
-    scrollback_len: u64,
     reverse_video: bool,
     cursor_mode_visible: bool,
+    copy_cursor: Option<(u64, u64)>,
+    matches: [vt.SearchMatch],
     mut g: terminal.Grid,
     force_all: bool,
     mut scratch: std.bytes.Bytes,
@@ -253,7 +340,15 @@ priv fn render_screen_in_rect(
             let loc: vt.RowLoc = s.pages.locate(abs_r)
             let pid: u64 = loc.page_id.to_u64()
             if !s.pages.pages[pid].is_cold() {
-                render_page_row_at(s.pages.pages[pid], loc.cell_off, s.cols, rect.x, rect.y + r, avail_w, reverse_video, mut g, mut scratch)
+                let sel_cols: Option<(u64, u64)> = match s.selection {
+                    .Some(sel) => selection_row_cols(sel, abs_r, s.cols),
+                    .None => .None,
+                }
+                render_page_row_at(
+                    s.pages.pages[pid], loc.cell_off, s.cols, abs_r,
+                    rect.x, rect.y + r, avail_w, reverse_video,
+                    sel_cols, matches, mut g, mut scratch,
+                )
             }
         }
         r += 1u64
@@ -265,31 +360,53 @@ priv fn render_screen_in_rect(
         r += 1u64
     }
 
-    if scroll_offset > 0u64 && avail_w >= 4u64 {
-        let badge: str = "[${scroll_offset}/${scrollback_len}]"
-        let bw: u64 = badge.len()
-        if bw <= avail_w {
-            let sty: terminal.Style = terminal.Style {
-                fg: terminal.Color.Default,
-                bg: terminal.Color.Default,
-                attr: terminal.ATTR_REVERSE,
+    if is_focused {
+        if copy_cursor is .Some((c_abs, c_col)) {
+            let vp_top: u64 = s.viewport_abs_row(0u64)
+            if c_abs >= vp_top && c_abs < vp_top + avail_h && c_col < avail_w {
+                terminal.set_cursor(mut g, rect.x + c_col, rect.y + (c_abs - vp_top), true)
+            } else {
+                terminal.hide_cursor(mut g)
             }
-            let _ = terminal.put_str_clipped(mut g, rect.x + avail_w - bw, rect.y, bw, badge, sty)
+        } else {
+            let cur: vt.Cursor = s.cursor
+            let vis: bool = scroll_offset == 0u64
+                && cur.visible
+                && cursor_mode_visible
+                && cur.row < avail_h
+                && cur.col < avail_w
+            if vis {
+                terminal.set_cursor(mut g, rect.x + cur.col, rect.y + cur.row, true)
+            } else {
+                terminal.hide_cursor(mut g)
+            }
         }
     }
+}
 
-    if is_focused {
-        let cur: vt.Cursor = s.cursor
-        let vis: bool = scroll_offset == 0u64
-            && cur.visible
-            && cursor_mode_visible
-            && cur.row < avail_h
-            && cur.col < avail_w
-        if vis {
-            terminal.set_cursor(mut g, rect.x + cur.col, rect.y + cur.row, true)
-        } else {
-            terminal.hide_cursor(mut g)
-        }
+/// Copies the active screen of `t` (`primary` or `alt`) into `rect` of `g`, highlighting any
+/// selection or copy-mode search matches and positioning the cursor when `is_focused`.
+pub fn render_vt_in_rect_with_overlay(
+    t: vt.Terminal,
+    rect: CellRect,
+    is_focused: bool,
+    copy_cursor: Option<(u64, u64)>,
+    matches: [vt.SearchMatch],
+    mut g: terminal.Grid,
+    force_all: bool,
+    mut scratch: std.bytes.Bytes,
+) {
+    let rev: bool = t.modes.reverse_video
+    let cvis: bool = t.modes.cursor_visible
+    match t.modes.screen {
+        .Primary => render_screen_in_rect(
+            t.primary, rect, is_focused, t.primary.scroll_offset,
+            rev, cvis, copy_cursor, matches, mut g, force_all, mut scratch,
+        ),
+        .Alternate => render_screen_in_rect(
+            t.alt, rect, is_focused, 0u64,
+            rev, cvis, copy_cursor, matches, mut g, force_all, mut scratch,
+        ),
     }
 }
 
@@ -303,16 +420,5 @@ pub fn render_vt_in_rect(
     force_all: bool,
     mut scratch: std.bytes.Bytes,
 ) {
-    let rev: bool = t.modes.reverse_video
-    let cvis: bool = t.modes.cursor_visible
-    match t.modes.screen {
-        .Primary => render_screen_in_rect(
-            t.primary, rect, is_focused, t.primary.scroll_offset, t.primary.scrollback_len(),
-            rev, cvis, mut g, force_all, mut scratch,
-        ),
-        .Alternate => render_screen_in_rect(
-            t.alt, rect, is_focused, 0u64, 0u64,
-            rev, cvis, mut g, force_all, mut scratch,
-        ),
-    }
+    render_vt_in_rect_with_overlay(t, rect, is_focused, .None, [], mut g, force_all, mut scratch)
 }

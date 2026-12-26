@@ -55,6 +55,7 @@ pub struct StatusSegment {
 pub struct StatusBarLayout {
     pub left: Vec<StatusSegment>,
     pub right: str,
+    pub right_dim: bool = false,
     pub tab_hits: Vec<TabHitSpan>,
     pub prompt_cursor_col: Option<u64>,
 }
@@ -638,6 +639,7 @@ pub fn build_status_bar(
     prefix_active: bool,
     prefix_label: str,
     notice: str,
+    scroll_status: str,
     prompt_label: str,
     prompt_text: str,
     cols: u64,
@@ -646,15 +648,28 @@ pub fn build_status_bar(
     let tab_hits: Vec<TabHitSpan> = Vec.new<TabHitSpan>()
 
     if !prompt_label.is_empty() {
-        let line: str = " ${prompt_label}: ${prompt_text}"
+        let is_search: bool = prompt_label == "/" || prompt_label == "?"
+        let is_confirm: bool = prompt_label.ends_with("(y/n)")
+        let line: str = if is_search {
+            " ${prompt_label}${prompt_text}"
+        } else if is_confirm {
+            " ${prompt_label}"
+        } else {
+            " ${prompt_label}: ${prompt_text}"
+        }
         left.push(StatusSegment { text: line.clone(), bold: true })
-        let cur: u64 = text_cells(line)
-        let clamped_cur: u64 = if cols > 0u64 && cur >= cols { cols - 1u64 } else { cur }
+        let prompt_cursor_col: Option<u64> = if is_confirm {
+            .None
+        } else {
+            let cur: u64 = text_cells(line)
+            .Some(if cols > 0u64 && cur >= cols { cols - 1u64 } else { cur })
+        }
         return StatusBarLayout {
             left,
             right: "",
+            right_dim: false,
             tab_hits,
-            prompt_cursor_col: .Some(clamped_cur),
+            prompt_cursor_col,
         }
     }
 
@@ -690,15 +705,19 @@ pub fn build_status_bar(
         i += 1u64
     }
 
+    let right_dim: bool = false
     let right: str = if prefix_active {
         let lbl: str = if prefix_label.is_empty() { "C-b" } else { prefix_label }
         "[${lbl}] "
     } else if !notice.is_empty() {
         "${notice} "
+    } else if !scroll_status.is_empty() {
+        right_dim = true
+        "${scroll_status} "
     } else {
         ""
     }
-    StatusBarLayout { left, right, tab_hits, prompt_cursor_col: .None }
+    StatusBarLayout { left, right, right_dim, tab_hits, prompt_cursor_col: .None }
 }
 
 /// Returns the `tab_id` clicked at `col` on the status row, if any.
@@ -747,7 +766,8 @@ pub fn render_status_row(bar: StatusBarLayout, outer_rows: u64, mut g: terminal.
     }
     if right_w > 0u64 && right_w <= g.cols {
         let rx: u64 = g.cols - right_w
-        let _ = terminal.put_str_clipped(mut g, rx, row, right_w, bar.right, bold_sty)
+        let rsty: terminal.Style = if bar.right_dim { base_sty } else { bold_sty }
+        let _ = terminal.put_str_clipped(mut g, rx, row, right_w, bar.right, rsty)
     }
     if bar.prompt_cursor_col is .Some(cx) {
         let col: u64 = if cx < g.cols { cx } else { g.cols - 1u64 }

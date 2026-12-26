@@ -1,0 +1,699 @@
+/// Scroll and copy mode (`Ctrl+B [` / `Ctrl+B PageUp`) and Windows clipboard writing for `bmux`.
+/// Pure cursor motion, word stepping, search, selection, and viewport anchoring operate directly
+/// on `vt.Terminal` so they can be unit tested without a console or host.
+namespace bmux
+
+pub extern service BmuxClipSys {
+    @target(os = "windows")
+    fn write_clipboard(utf8: [u8]) -> i32 = "bmux_win_clipboard_write";
+}
+
+/// Copies `text` to the Windows clipboard via Win32 `CF_UNICODETEXT`. Returns `false` on non-Windows.
+pub fn write_win_clipboard(text: str) -> bool needs { BmuxClipSys } {
+    if std.os.target_os() != 2u8 {
+        return false
+    }
+    BmuxClipSys.write_clipboard(std.bytes.of_str(text).view_of()) != 0i32
+}
+
+/// Direction of an incremental `/` or `?` copy-mode search.
+@derive(Copy, Eq, Hash, Show)
+pub enum CopySearchDir {
+    Forward,
+    Backward,
+}
+
+/// Interactive state for one pane's scroll and copy mode.
+pub struct CopyModeState {
+    pub pane_id: u64,
+    pub cursor_abs: u64,
+    pub cursor_col: u64,
+    pub anchor: Option<vt.AbsPoint> = .None,
+    pub search_prompt: Option<CopySearchDir> = .None,
+    pub search_input: str = "",
+    pub search_query: str = "",
+    pub search_dir: CopySearchDir = .Forward,
+    pub matches: Vec<vt.SearchMatch> = Vec.new<vt.SearchMatch>(),
+    pub matches_gen: u64 = 0u64,
+}
+
+/// Outcome of handling one key event in copy mode.
+@derive(Eq, Show)
+pub enum CopyKeyOutcome {
+    Stay,
+    Leave,
+    CopyAndLeave(str),
+    Notice(str),
+}
+
+/// Strips `\r` and `\n` from pasted single-line prompt text.
+pub fn strip_line_breaks(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b != '\r' && b != '\n' {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn active_screen_gen(t: vt.Terminal) -> u64 {
+    match t.modes.screen {
+        .Primary => t.primary.generation,
+        .Alternate => t.alt.generation,
+    }
+}
+
+priv fn cell_class_screen(s: vt.Screen, abs_row: u64, col: u64) -> u8 {
+    if abs_row >= s.pages.total_rows || col >= s.cols {
+        return 0u8
+    }
+    let loc: vt.RowLoc = s.pages.locate(abs_row)
+    let pid: u64 = loc.page_id.to_u64()
+    if s.pages.pages[pid].is_cold() {
+        return 0u8
+    }
+    let raw: u64 = std.buf.get<u64>(s.pages.pages[pid].cells, loc.cell_off + col)
+    if raw == 0u64 {
+        return 0u8
+    }
+    if raw >= 0x20u64 && raw < 0x7Fu64 {
+        let b: u8 = raw.to_u8()
+        if b == ' ' {
+            return 0u8
+        }
+        let is_word: bool = (b >= '0' && b <= '9')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || b == '_'
+        return if is_word { 1u8 } else { 2u8 }
+    }
+    let cell: vt.Cell = vt.Cell.from_raw(raw)
+    let wb: u64 = cell.width_bits()
+    if wb == vt.WIDE_TAIL {
+        if col > 0u64 {
+            return cell_class_screen(s, abs_row, col - 1u64)
+        }
+        return 0u8
+    }
+    if wb == vt.WIDE_HEAD || cell.is_empty() {
+        return 0u8
+    }
+    let tb: u64 = cell.tag_bits()
+    if tb == vt.TAG_GRAPHEME {
+        return 1u8
+    }
+    if tb == vt.TAG_CODEPOINT {
+        let cp: u32 = cell.codepoint()
+        if cp <= 32u32 {
+            return 0u8
+        }
+        let is_word: bool = (cp >= 48u32 && cp <= 57u32)
+            || (cp >= 65u32 && cp <= 90u32)
+            || (cp >= 97u32 && cp <= 122u32)
+            || cp == 95u32
+            || cp >= 128u32
+        return if is_word { 1u8 } else { 2u8 }
+    }
+    0u8
+}
+
+priv fn cell_class(t: vt.Terminal, abs_row: u64, col: u64) -> u8 {
+    match t.modes.screen {
+        .Primary => cell_class_screen(t.primary, abs_row, col),
+        .Alternate => cell_class_screen(t.alt, abs_row, col),
+    }
+}
+
+priv fn row_last_nonblank_col(t: vt.Terminal, abs_row: u64) -> u64 {
+    let cols: u64 = t.cols()
+    let c: u64 = cols
+    while c > 0u64 {
+        c -= 1u64
+        if cell_class(t, abs_row, c) != 0u8 {
+            return c
+        }
+    }
+    0u64
+}
+
+priv fn scroll_to_offset(mut t: vt.Terminal, want_off: u64) {
+    if t.modes.screen is .Alternate {
+        return
+    }
+    let sb: u64 = t.primary.scrollback_len()
+    let target: u64 = if want_off > sb { sb } else { want_off }
+    let cur: u64 = t.primary.scroll_offset
+    if target == cur {
+        return
+    }
+    let delta: i64 = target.to_i64() - cur.to_i64()
+    t.scroll(.Delta(delta))
+}
+
+/// Ensures `cm.cursor_abs` lies inside `t`'s visible viewport, scrolling minimally when needed.
+pub fn copy_mode_ensure_visible(mut cm: CopyModeState, mut t: vt.Terminal) {
+    let total: u64 = t.total_rows()
+    let rows: u64 = t.rows()
+    let cols: u64 = t.cols()
+    if total == 0u64 || rows == 0u64 || cols == 0u64 {
+        cm.cursor_abs = 0u64
+        cm.cursor_col = 0u64
+        return
+    }
+    if cm.cursor_abs >= total {
+        cm.cursor_abs = total - 1u64
+    }
+    if cm.cursor_col >= cols {
+        cm.cursor_col = cols - 1u64
+    }
+    if t.modes.screen is .Alternate {
+        return
+    }
+    let sb: u64 = t.primary.scrollback_len()
+    let cur_off: u64 = t.primary.scroll_offset
+    let vp_top: u64 = if cur_off >= sb { 0u64 } else { sb - cur_off }
+    let vp_end: u64 = vp_top + rows
+    if cm.cursor_abs < vp_top {
+        let want_off: u64 = if sb >= cm.cursor_abs { sb - cm.cursor_abs } else { sb }
+        scroll_to_offset(mut t, want_off)
+    } else if cm.cursor_abs >= vp_end {
+        let new_top: u64 = if cm.cursor_abs + 1u64 >= rows { cm.cursor_abs + 1u64 - rows } else { 0u64 }
+        let want_off: u64 = if sb >= new_top { sb - new_top } else { 0u64 }
+        scroll_to_offset(mut t, want_off)
+    }
+}
+
+/// Keeps `t`'s selection synchronized with `cm.anchor` and `(cm.cursor_abs, cm.cursor_col)`.
+pub fn copy_mode_sync_selection(cm: CopyModeState, mut t: vt.Terminal) {
+    if cm.anchor is .Some(anc) {
+        t.set_selection(vt.Selection {
+            anchor: anc,
+            focus: vt.AbsPoint.new(cm.cursor_abs, cm.cursor_col),
+            kind: .Char,
+        })
+    } else {
+        t.clear_selection()
+    }
+}
+
+/// Enters copy mode on `pane_id`, optionally scrolling one page up (`Ctrl+B PageUp`).
+pub fn copy_mode_enter(pane_id: u64, mut t: vt.Terminal, page_up: bool) -> CopyModeState {
+    if t.modes.screen is .Primary && t.primary.pages.cold_count > 0u64 {
+        t.decompress_all_scrollback()
+    }
+    let rows: u64 = t.rows()
+    let cols: u64 = t.cols()
+    let sb: u64 = t.scrollback_len()
+    let live_cur: vt.Cursor = t.cursor()
+    let cur_row: u64 = if rows > 0u64 && live_cur.row < rows { live_cur.row } else if rows > 0u64 { rows - 1u64 } else { 0u64 }
+    let cur_col: u64 = if cols > 0u64 && live_cur.col < cols { live_cur.col } else if cols > 0u64 { cols - 1u64 } else { 0u64 }
+
+    if page_up && (t.modes.screen is .Primary) {
+        t.scroll(.PageUp)
+    }
+    let off: u64 = t.viewport_offset()
+    let vp_top: u64 = if off >= sb { 0u64 } else { sb - off }
+    let cursor_abs: u64 = vp_top + cur_row
+    let cursor_col: u64 = if off == 0u64 || page_up { cur_col } else { 0u64 }
+    t.clear_selection()
+    let cm: CopyModeState = CopyModeState { pane_id, cursor_abs, cursor_col }
+    copy_mode_ensure_visible(mut cm, mut t)
+    cm
+}
+
+/// Scrolls both the viewport and copy-mode cursor by `delta_up` lines (positive scrolls up,
+/// negative scrolls down), clamping cleanly to history bounds.
+pub fn copy_mode_scroll(mut cm: CopyModeState, mut t: vt.Terminal, delta_up: i64) {
+    let total: u64 = t.total_rows()
+    let rows: u64 = t.rows()
+    if total == 0u64 || rows == 0u64 {
+        return
+    }
+    let sb: u64 = t.scrollback_len()
+    let old_off: u64 = t.viewport_offset()
+    let old_top: u64 = if old_off >= sb { 0u64 } else { sb - old_off }
+    let screen_row: u64 = if cm.cursor_abs >= old_top && cm.cursor_abs < old_top + rows {
+        cm.cursor_abs - old_top
+    } else {
+        0u64
+    }
+
+    if t.modes.screen is .Primary {
+        t.scroll(.Delta(delta_up))
+    }
+    let new_off: u64 = t.viewport_offset()
+    let new_top: u64 = if new_off >= sb { 0u64 } else { sb - new_off }
+    if new_off != old_off {
+        cm.cursor_abs = std.num.min<u64>(new_top + screen_row, total - 1u64)
+    } else if delta_up > 0i64 {
+        let step: u64 = delta_up.to_u64()
+        cm.cursor_abs = if cm.cursor_abs > step { cm.cursor_abs - step } else { 0u64 }
+    } else if delta_up < 0i64 {
+        let step: u64 = (0i64 - delta_up).to_u64()
+        cm.cursor_abs = std.num.min<u64>(cm.cursor_abs.saturating_add(step), total - 1u64)
+    }
+    copy_mode_ensure_visible(mut cm, mut t)
+    copy_mode_sync_selection(cm, mut t)
+}
+
+/// Anchors copy-mode scrollback and cursor coordinates after `t.feed(...)` adds new lines
+/// underneath while the user is reading history.
+pub fn copy_mode_after_feed(
+    mut cm: CopyModeState,
+    mut t: vt.Terminal,
+    evicted_before: u64,
+    sb_before: u64,
+    off_before: u64,
+) {
+    if !(t.modes.screen is .Primary) {
+        let total: u64 = t.total_rows()
+        if total > 0u64 && cm.cursor_abs >= total {
+            cm.cursor_abs = total - 1u64
+        }
+        return
+    }
+    let evicted_after: u64 = t.primary.evicted_rows
+    let sb_after: u64 = t.primary.scrollback_len()
+    let evicted_delta: u64 = if evicted_after > evicted_before { evicted_after - evicted_before } else { 0u64 }
+    let before_total: u64 = evicted_before.saturating_add(sb_before)
+    let after_total: u64 = evicted_after.saturating_add(sb_after)
+    let scrolled_delta: u64 = if after_total > before_total { after_total - before_total } else { 0u64 }
+
+    // vt keeps scroll_offset anchored when off_before > 0, but stays at 0 when off_before == 0.
+    // Freeze the view even at the bottom while copy mode is open.
+    if off_before == 0u64 && scrolled_delta > 0u64 {
+        scroll_to_offset(mut t, scrolled_delta)
+    }
+
+    if evicted_delta > 0u64 {
+        cm.cursor_abs = if cm.cursor_abs > evicted_delta { cm.cursor_abs - evicted_delta } else { 0u64 }
+        if cm.anchor is .Some(anc) {
+            let na: u64 = if anc.abs_row > evicted_delta { anc.abs_row - evicted_delta } else { 0u64 }
+            cm.anchor = .Some(vt.AbsPoint.new(na, anc.col))
+        }
+    }
+    let total: u64 = t.total_rows()
+    if total > 0u64 && cm.cursor_abs >= total {
+        cm.cursor_abs = total - 1u64
+    }
+    if cm.anchor is .Some(_) {
+        copy_mode_sync_selection(cm, mut t)
+    }
+    if !cm.search_query.is_empty() {
+        refresh_search_matches(mut cm, t)
+    }
+}
+
+priv fn step_word_forward(mut cm: CopyModeState, t: vt.Terminal) {
+    let total: u64 = t.total_rows()
+    let cols: u64 = t.cols()
+    if total == 0u64 || cols == 0u64 {
+        return
+    }
+    let r: u64 = cm.cursor_abs
+    let c: u64 = cm.cursor_col
+    let cls0: u8 = cell_class(t, r, c)
+    if cls0 != 0u8 {
+        while c < cols && cell_class(t, r, c) == cls0 {
+            c += 1u64
+        }
+    }
+    loop {
+        while c < cols {
+            if cell_class(t, r, c) != 0u8 {
+                cm.cursor_abs = r
+                cm.cursor_col = c
+                return
+            }
+            c += 1u64
+        }
+        if r + 1u64 >= total {
+            cm.cursor_abs = total - 1u64
+            cm.cursor_col = row_last_nonblank_col(t, total - 1u64)
+            return
+        }
+        r += 1u64
+        c = 0u64
+    }
+}
+
+priv fn step_word_backward(mut cm: CopyModeState, t: vt.Terminal) {
+    let total: u64 = t.total_rows()
+    let cols: u64 = t.cols()
+    if total == 0u64 || cols == 0u64 {
+        return
+    }
+    let r: u64 = cm.cursor_abs
+    let c: u64 = cm.cursor_col
+    // Step back one cell first.
+    if c > 0u64 {
+        c -= 1u64
+    } else if r > 0u64 {
+        r -= 1u64
+        c = cols - 1u64
+    } else {
+        return
+    }
+    // Skip backward over whitespace / empty cells.
+    loop {
+        let cls: u8 = cell_class(t, r, c)
+        if cls != 0u8 {
+            while c > 0u64 && cell_class(t, r, c - 1u64) == cls {
+                c -= 1u64
+            }
+            cm.cursor_abs = r
+            cm.cursor_col = c
+            return
+        }
+        if c > 0u64 {
+            c -= 1u64
+        } else if r > 0u64 {
+            r -= 1u64
+            c = cols - 1u64
+        } else {
+            cm.cursor_abs = 0u64
+            cm.cursor_col = 0u64
+            return
+        }
+    }
+}
+
+priv fn has_ascii_upper(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn refresh_search_matches(mut cm: CopyModeState, t: vt.Terminal) {
+    let gen: u64 = active_screen_gen(t)
+    if cm.search_query.is_empty() {
+        cm.matches.clear()
+        cm.matches_gen = gen
+        return
+    }
+    if cm.matches_gen == gen && cm.matches.len() > 0u64 {
+        return
+    }
+    let case_sensitive: bool = has_ascii_upper(cm.search_query)
+    cm.matches = match t.modes.screen {
+        .Primary => if case_sensitive {
+            vt.search_find_all(t.primary, cm.search_query)
+        } else {
+            vt.search_find_all_icase(t.primary, cm.search_query)
+        },
+        .Alternate => if case_sensitive {
+            vt.search_find_all(t.alt, cm.search_query)
+        } else {
+            vt.search_find_all_icase(t.alt, cm.search_query)
+        },
+    }
+    cm.matches_gen = gen
+}
+
+priv fn jump_search_match(mut cm: CopyModeState, mut t: vt.Terminal, dir: CopySearchDir) -> bool {
+    refresh_search_matches(mut cm, t)
+    let n: u64 = cm.matches.len()
+    if n == 0u64 {
+        return false
+    }
+    let chosen: u64 = match dir {
+        .Forward => {
+            let found: Option<u64> = .None
+            let i: u64 = 0u64
+            while i < n {
+                let m: vt.SearchMatch = cm.matches[i]
+                if m.abs_row > cm.cursor_abs || (m.abs_row == cm.cursor_abs && m.start_col > cm.cursor_col) {
+                    found = .Some(i)
+                    break
+                }
+                i += 1u64
+            }
+            found ?? 0u64
+        },
+        .Backward => {
+            let found: Option<u64> = .None
+            let i: u64 = n
+            while i > 0u64 {
+                i -= 1u64
+                let m: vt.SearchMatch = cm.matches[i]
+                if m.abs_row < cm.cursor_abs || (m.abs_row == cm.cursor_abs && m.start_col < cm.cursor_col) {
+                    found = .Some(i)
+                    break
+                }
+            }
+            found ?? (n - 1u64)
+        },
+    }
+    let hit: vt.SearchMatch = cm.matches[chosen]
+    cm.cursor_abs = hit.abs_row
+    cm.cursor_col = hit.start_col
+    copy_mode_ensure_visible(mut cm, mut t)
+    copy_mode_sync_selection(cm, mut t)
+    true
+}
+
+priv fn opposite_search_dir(dir: CopySearchDir) -> CopySearchDir {
+    match dir {
+        .Forward => .Backward,
+        .Backward => .Forward,
+    }
+}
+
+/// Formats the quiet right-hand status indicator for copy mode (`"copy 12/500"`).
+pub fn format_copy_status(t: vt.Terminal, selecting: bool) -> str {
+    let off: u64 = t.viewport_offset()
+    let sb: u64 = t.scrollback_len()
+    if selecting {
+        "copy ${off}/${sb} sel"
+    } else {
+        "copy ${off}/${sb}"
+    }
+}
+
+/// Handles one key press inside copy mode (either typing in `/` or `?`, or navigating/selecting).
+pub fn handle_copy_mode_key(
+    mut cm: CopyModeState,
+    mut t: vt.Terminal,
+    code: u32,
+    mods: u8,
+    kind: u8,
+    key: u32,
+) -> CopyKeyOutcome {
+    if kind == terminal.KEY_RELEASE || is_modifier_pua(code) || is_modifier_pua(key) {
+        return .Stay
+    }
+
+    // Active `/` or `?` search prompt.
+    if cm.search_prompt is .Some(dir) {
+        if code == terminal.KEY_ESCAPE || (mods == terminal.MOD_CTRL && (code == 'c' || key == 'c')) {
+            cm.search_prompt = .None
+            cm.search_input = ""
+            return .Stay
+        }
+        if code == terminal.KEY_ENTER {
+            let q: str = cm.search_input.clone()
+            cm.search_prompt = .None
+            cm.search_input = ""
+            if q.is_empty() {
+                return .Stay
+            }
+            cm.search_query = q
+            cm.search_dir = dir
+            cm.matches_gen = 0u64
+            if !jump_search_match(mut cm, mut t, dir) {
+                return .Notice("not found")
+            }
+            return .Stay
+        }
+        if code == terminal.KEY_BACKSPACE || (mods == terminal.MOD_CTRL && (code == 'h' || key == 'h')) {
+            cm.search_input = pop_last_scalar(cm.search_input)
+            return .Stay
+        }
+        if mods == terminal.MOD_CTRL && (code == 'u' || key == 'u') {
+            cm.search_input = ""
+            return .Stay
+        }
+        if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) == 0u8 && is_printable_scalar(code) {
+            let ch: str = std.text.from_scalar(code)
+            let next: str = cm.search_input.clone()
+            next.push(ch)
+            cm.search_input = next
+        }
+        return .Stay
+    }
+
+    let total: u64 = t.total_rows()
+    let rows: u64 = t.rows()
+    let cols: u64 = t.cols()
+    let no_cmd_mods: bool = (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) == 0u8
+
+    // Leave copy mode.
+    if code == terminal.KEY_ESCAPE
+        || (mods == terminal.MOD_CTRL && (code == 'c' || key == 'c'))
+        || (no_cmd_mods && code == 'q')
+    {
+        return .Leave
+    }
+
+    // Copy selection (or current line on `y`) and leave.
+    if code == terminal.KEY_ENTER || (no_cmd_mods && code == 'y') {
+        if cm.anchor is .Some(_) {
+            copy_mode_sync_selection(cm, mut t)
+            let text: str = t.selected_text()
+            return .CopyAndLeave(text)
+        }
+        if no_cmd_mods && code == 'y' {
+            t.set_selection(vt.Selection {
+                anchor: vt.AbsPoint.new(cm.cursor_abs, 0u64),
+                focus: vt.AbsPoint.new(cm.cursor_abs, 0u64),
+                kind: .Line,
+            })
+            let text: str = t.selected_text()
+            return .CopyAndLeave(text)
+        }
+        return .Leave
+    }
+
+    // Toggle selection anchor (`Space` or `v`).
+    if no_cmd_mods && (code == ' ' || code == 'v') {
+        if cm.anchor is .Some(_) {
+            cm.anchor = .None
+        } else {
+            cm.anchor = .Some(vt.AbsPoint.new(cm.cursor_abs, cm.cursor_col))
+        }
+        copy_mode_sync_selection(cm, mut t)
+        return .Stay
+    }
+
+    // Start search (`/` forward, `?` backward).
+    if no_cmd_mods && code == '/' {
+        cm.search_prompt = .Some(.Forward)
+        cm.search_input = ""
+        return .Stay
+    }
+    if no_cmd_mods && code == '?' {
+        cm.search_prompt = .Some(.Backward)
+        cm.search_input = ""
+        return .Stay
+    }
+
+    // Next / previous match (`n` / `N`).
+    if no_cmd_mods && code == 'n' {
+        if !cm.search_query.is_empty() && !jump_search_match(mut cm, mut t, cm.search_dir) {
+            return .Notice("not found")
+        }
+        return .Stay
+    }
+    if no_cmd_mods && code == 'N' {
+        if !cm.search_query.is_empty() && !jump_search_match(mut cm, mut t, opposite_search_dir(cm.search_dir)) {
+            return .Notice("not found")
+        }
+        return .Stay
+    }
+
+    // Page and half-page scrolling.
+    if code == terminal.KEY_PAGE_UP {
+        let step: i64 = if rows > 0u64 { rows.to_i64() } else { 1i64 }
+        copy_mode_scroll(mut cm, mut t, step)
+        return .Stay
+    }
+    if code == terminal.KEY_PAGE_DOWN {
+        let step: i64 = if rows > 0u64 { 0i64 - rows.to_i64() } else { -1i64 }
+        copy_mode_scroll(mut cm, mut t, step)
+        return .Stay
+    }
+    if mods == terminal.MOD_CTRL && (code == 'u' || key == 'u') {
+        let half: u64 = if rows >= 2u64 { rows / 2u64 } else { 1u64 }
+        copy_mode_scroll(mut cm, mut t, half.to_i64())
+        return .Stay
+    }
+    if mods == terminal.MOD_CTRL && (code == 'd' || key == 'd') {
+        let half: u64 = if rows >= 2u64 { rows / 2u64 } else { 1u64 }
+        copy_mode_scroll(mut cm, mut t, 0i64 - half.to_i64())
+        return .Stay
+    }
+
+    // Top (`g`) and bottom (`G`).
+    if no_cmd_mods && code == 'g' {
+        cm.cursor_abs = 0u64
+        cm.cursor_col = 0u64
+        if t.modes.screen is .Primary {
+            t.scroll(.Top)
+        }
+        copy_mode_ensure_visible(mut cm, mut t)
+        copy_mode_sync_selection(cm, mut t)
+        return .Stay
+    }
+    if no_cmd_mods && code == 'G' {
+        cm.cursor_abs = if total > 0u64 { total - 1u64 } else { 0u64 }
+        cm.cursor_col = 0u64
+        if t.modes.screen is .Primary {
+            t.scroll(.Bottom)
+        }
+        copy_mode_ensure_visible(mut cm, mut t)
+        copy_mode_sync_selection(cm, mut t)
+        return .Stay
+    }
+
+    // Line start (`0` / `Home`) and line end (`$` / `End`).
+    if code == terminal.KEY_HOME || (no_cmd_mods && code == '0') {
+        cm.cursor_col = 0u64
+        copy_mode_sync_selection(cm, mut t)
+        return .Stay
+    }
+    if code == terminal.KEY_END || (no_cmd_mods && code == '$') {
+        cm.cursor_col = row_last_nonblank_col(t, cm.cursor_abs)
+        copy_mode_sync_selection(cm, mut t)
+        return .Stay
+    }
+
+    // Word motions (`w` / `b`).
+    if no_cmd_mods && code == 'w' {
+        step_word_forward(mut cm, t)
+        copy_mode_ensure_visible(mut cm, mut t)
+        copy_mode_sync_selection(cm, mut t)
+        return .Stay
+    }
+    if no_cmd_mods && code == 'b' {
+        step_word_backward(mut cm, t)
+        copy_mode_ensure_visible(mut cm, mut t)
+        copy_mode_sync_selection(cm, mut t)
+        return .Stay
+    }
+
+    // Directional motions (arrows and `h j k l`).
+    if code == terminal.KEY_LEFT || (no_cmd_mods && code == 'h') {
+        if cm.cursor_col > 0u64 { cm.cursor_col -= 1u64 }
+        copy_mode_sync_selection(cm, mut t)
+        return .Stay
+    }
+    if code == terminal.KEY_RIGHT || (no_cmd_mods && code == 'l') {
+        if cols > 0u64 && cm.cursor_col + 1u64 < cols { cm.cursor_col += 1u64 }
+        copy_mode_sync_selection(cm, mut t)
+        return .Stay
+    }
+    if code == terminal.KEY_UP || (no_cmd_mods && code == 'k') {
+        if cm.cursor_abs > 0u64 { cm.cursor_abs -= 1u64 }
+        copy_mode_ensure_visible(mut cm, mut t)
+        copy_mode_sync_selection(cm, mut t)
+        return .Stay
+    }
+    if code == terminal.KEY_DOWN || (no_cmd_mods && code == 'j') {
+        if total > 0u64 && cm.cursor_abs + 1u64 < total { cm.cursor_abs += 1u64 }
+        copy_mode_ensure_visible(mut cm, mut t)
+        copy_mode_sync_selection(cm, mut t)
+        return .Stay
+    }
+
+    .Stay
+}

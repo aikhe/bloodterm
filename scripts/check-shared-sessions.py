@@ -250,7 +250,8 @@ class ConPtyProcess:
         env_block = None
         creation_flags = EXTENDED_STARTUPINFO_PRESENT
         if env is not None:
-            env_text = "\0".join(f"{k}={v}" for k, v in env.items()) + "\0\0"
+            items = sorted(env.items(), key=lambda kv: kv[0].upper())
+            env_text = "\0".join(f"{k}={v}" for k, v in items) + "\0\0"
             env_block = ctypes.create_unicode_buffer(env_text)
             creation_flags |= CREATE_UNICODE_ENVIRONMENT
         ok = kernel32.CreateProcessW(

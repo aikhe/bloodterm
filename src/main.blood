@@ -7552,7 +7552,7 @@ pub fn main() -> u8 {
     if words.len() > 0u64 && words[0u64] == "--bmux" {
         return provide {
             std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.os.ExitCleanup, ConsoleSys,
-            pipe.Sys, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, pty.PtySys,
+            pipe.Sys, bmux.BmuxClipSys, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, pty.PtySys,
         } {
             console_attach_parent()
             bmux.run_cli(words.view_of()[1u64..])

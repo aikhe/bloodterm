@@ -122,7 +122,7 @@ pub fn parse_cli(raw: [str]) -> Result<CliAction, str> {
 /// Runs `bmux` with the given arguments and returns its exit code. On Windows, Bloodterm calls this
 /// for `bmux.exe`, so the two share one program.
 pub fn run_cli(args: [str]) -> u8
-    needs { pipe.Sys, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, pty.PtySys, std.os.Libc, std.os.ExitCleanup, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+    needs { pipe.Sys, BmuxClipSys, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, pty.PtySys, std.os.Libc, std.os.ExitCleanup, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
 {
     match parse_cli(args) {
         .Err(msg) => {
@@ -143,6 +143,6 @@ pub fn run_cli(args: [str]) -> u8
 pub fn main() -> u8 {
     provide {
         std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.os.ExitCleanup,
-        pipe.Sys, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, pty.PtySys,
+        pipe.Sys, BmuxClipSys, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, pty.PtySys,
     } { run_cli(std.os.args().view_of()) }
 }
