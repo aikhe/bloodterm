@@ -1827,6 +1827,7 @@ priv fn mx_run_host_stoppable(
 
     let host: MxHost = mx_new_host(pipe_name, is_default_pipe, cfg, env, std.sys.Clock.now())
     let wait_set: pipe.WaitSet = pipe.WaitSet.new()
+    defer pipe.WaitSet.close(move wait_set)
     let has_stop: bool = stop is .Some(_)
 
     loop {

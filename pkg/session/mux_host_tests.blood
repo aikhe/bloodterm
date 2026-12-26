@@ -81,6 +81,7 @@ priv fn mxt_send_raw(mut c: MxRawConn, bytes: [u8], timeout_ms: u64) -> bool nee
     let deadline: u64 = std.perf.now_ns() + timeout_ms * 1_000_000u64
     let sent: u64 = 0u64
     let w: pipe.WaitSet = pipe.WaitSet.new()
+    defer pipe.WaitSet.close(move w)
     loop {
         while sent < bytes.len() {
             let rem: u64 = bytes.len() - sent
@@ -117,6 +118,7 @@ priv fn mxt_send_raw(mut c: MxRawConn, bytes: [u8], timeout_ms: u64) -> bool nee
 priv fn mxt_wait_raw_closed(mut c: MxRawConn, timeout_ms: u64) -> bool needs { pipe.Sys } {
     let deadline: u64 = std.perf.now_ns() + timeout_ms * 1_000_000u64
     let w: pipe.WaitSet = pipe.WaitSet.new()
+    defer pipe.WaitSet.close(move w)
     loop {
         if c.closed {
             return true

@@ -69,6 +69,7 @@ priv fn mx_send_blocking(
     }
     let sent: bool = false
     let ws: pipe.WaitSet = pipe.WaitSet.new()
+    defer pipe.WaitSet.close(move ws)
     loop {
         if cancelled() {
             fail .Cancelled
@@ -102,6 +103,7 @@ priv fn mx_recv_blocking(
     cancelled: () -> bool,
 ) -> MxHostMsg needs { pipe.Sys, std.sys.Clock } fails { MxRpcError } {
     let ws: pipe.WaitSet = pipe.WaitSet.new()
+    defer pipe.WaitSet.close(move ws)
     loop {
         if cancelled() {
             fail .Cancelled
@@ -1035,6 +1037,7 @@ pub fn mx_worker_main(
     }
 
     let ws: pipe.WaitSet = pipe.WaitSet.new()
+    defer pipe.WaitSet.close(move ws)
     let out_events: Vec<MxClientEvent> = Vec.new<MxClientEvent>()
 
     loop {
@@ -1586,6 +1589,7 @@ priv fn sc_outbound_queue_flush_before_close(
 ) needs { pipe.Sys, std.sys.Clock } {
     let deadline_ns: u64 = std.sys.Clock.now().saturating_add(budget_ns)
     let ws: pipe.WaitSet = pipe.WaitSet.new()
+    defer pipe.WaitSet.close(move ws)
     loop {
         if !sc_outbound_queue_pump(mut conn, mut q) {
             return
