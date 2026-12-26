@@ -89,18 +89,22 @@ jobs:
         run: blood test src/
 
       - name: Test pkg/desktop
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: blood test pkg/desktop/
 
       - name: Test pkg/pipe
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: blood test pkg/pipe/
 
       - name: Test apps/bmux
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: blood test apps/bmux/
 
       - name: Test pkg/session (isolated)
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: blood test pkg/session/
 

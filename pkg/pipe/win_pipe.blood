@@ -447,12 +447,13 @@ priv fn win_build_cmd_utf16(program: str, args: [str]) -> Vec<u16> fails { Error
 }
 
 /// Checks whether an SDDL DACL string grants access solely via one ALLOW ACE to `user_sid`.
+/// Windows writes the built-in Administrator, whose SID ends in 500, as `LA`.
 priv fn sddl_dacl_is_single_user_allow(sddl: str, user_sid: str) -> bool {
     if !sddl.starts_with("D:P(A;;") {
         return false
     }
-    let suffix: str = ";;;${user_sid})"
-    if !sddl.ends_with(suffix) {
+    let is_admin: bool = user_sid.starts_with("S-1-5-21-") && user_sid.ends_with("-500")
+    if !sddl.ends_with(";;;${user_sid})") && !(is_admin && sddl.ends_with(";;;LA)")) {
         return false
     }
     let open_count: u64 = 0u64
