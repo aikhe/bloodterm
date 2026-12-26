@@ -1649,10 +1649,9 @@ priv fn bt_set_toast(mut app: BtApp, win_id: u64, msg: str, now_ns: u64) {
 /// Says which shell starts instead when the one in the config can't be found.
 priv fn bt_tell_missing_shell(mut app: BtApp, win_id: u64, now_ns: u64) needs { std.sys.Env, std.sys.Fs } {
     let is_win = std.os.target() is .Windows
-    let wanted: session.Shell = session.Shell.from_program(app.cfg.shell)
-    if !session.shell_is_missing(wanted, is_win) { return }
-    let used = ch_shell_label(session.resolve_local_shell(wanted, "", is_win).program, app.platform)
-    bt_set_toast(mut app, win_id, "Can't find ${app.cfg.shell.trim()}, using ${used} instead", now_ns)
+    if !session.shell_is_missing(app.cfg.shell, is_win) { return }
+    let used = ch_shell_label(session.resolve_local_shell(app.cfg.shell, "", is_win).program, app.platform)
+    bt_set_toast(mut app, win_id, "Can't find ${app.cfg.shell.program.trim()}, using ${used} instead", now_ns)
 }
 
 /// Lists what was ignored in the config file.
@@ -2276,7 +2275,7 @@ priv fn bt_spawn_pane(
         mode,
         size,
         eff_cwd,
-        session.Shell.from_program(app.cfg.shell),
+        app.cfg.shell,
         enable_si,
         login_shell,
         app.cfg.env.view_of(),
@@ -2301,7 +2300,7 @@ priv fn bt_spawn_pane(
                 retry_mode,
                 size,
                 "",
-                session.Shell.from_program(app.cfg.shell),
+                app.cfg.shell,
                 enable_si,
                 login_shell,
                 app.cfg.env.view_of(),
@@ -3455,7 +3454,20 @@ priv fn bt_search_entries(m: BtWinModel, km: BtKeymap) -> Vec<BtPaletteEntry> ne
         }
         cwds.push(cwd)
     }
-    for project in session.pj_find(cwds.view_of(), m.cfg.projects, m.home) {
+    let found: Vec<session.BtProject> = if m.cfg.projects.is_empty() {
+        session.pj_find(cwds.view_of(), "", m.home)
+    } else {
+        let all: Vec<session.BtProject> = session.pj_find(cwds.view_of(), m.cfg.projects[0u64], m.home)
+        for pi in 1u64..m.cfg.projects.len() {
+            for p in move session.pj_find([], m.cfg.projects[pi], m.home) {
+                let dup: bool = for ex in all { if ex.path == p.path { break true } } else { false }
+                if !dup { all.push(move p) }
+            }
+        }
+        all.sort_by(|a: session.BtProject, b: session.BtProject| -> Ordering { a.path.cmp(b.path) })
+        all
+    }
+    for project in found {
         if cwds.contains(project.path.clone()) { continue }
         out.push(BtPaletteEntry {
             title: session.short_cwd(project.path, ""), category: project.branch.clone(), shortcut: "", action: .Unbound,
@@ -3475,11 +3487,7 @@ priv fn bt_search_entries_for_win(
     if !mx_active {
         return bt_search_entries(win.model, km)
     }
-    let proj_dirs: Vec<str> = Vec.new<str>()
-    if !win.model.cfg.projects.trim().is_empty() {
-        proj_dirs.push(win.model.cfg.projects.clone())
-    }
-    let items: Vec<session.SessionizerItem> = session.build_sessionizer_items(mx_sessions, proj_dirs.view_of(), win.model.home)
+    let items: Vec<session.SessionizerItem> = session.build_sessionizer_items(mx_sessions, win.model.cfg.projects.view_of(), win.model.home)
     bt_mx_search_entries_from_items(win.model, win.mx.session_id, items.view_of(), km)
 }
 
@@ -4172,9 +4180,9 @@ priv fn bt_handle_msg(
             }
         }
         .CycleShell => {
-            let prev: str = app.cfg.shell.clone()
-            let next: str = bt_next_shell(app.cfg.shell)
-            app.cfg.shell = next.clone()
+            let prev: session.Shell = app.cfg.shell.clone()
+            let next: str = bt_next_shell(app.cfg.shell.program)
+            app.cfg.shell = session.Shell.from_program(next.clone())
             if bt_persist_field(mut app, win_id, "shell", next, true, now_ns) {
                 bt_apply_config_all(mut app, mux, now_ns, false)
             } else {
@@ -6265,7 +6273,7 @@ priv fn bt_mx_build_spawn_params(
     now_ns: u64,
 ) -> (session.Shell, str) needs { std.sys.Env, std.sys.Fs } {
     let is_win: bool = std.os.target() is .Windows
-    let shell: session.Shell = session.resolve_local_shell(session.Shell.from_program(app.cfg.shell), cmd, is_win)
+    let shell: session.Shell = session.resolve_local_shell(app.cfg.shell, cmd, is_win)
     if cmd.is_empty() { bt_tell_missing_shell(mut app, win_id, now_ns) }
     let spawn: session.Shell = session.sc_build_spawn_cmd(shell, cmd, app.cfg.shell_integration, is_win)
     let folder: str = session.sc_spawn_folder(
@@ -7408,6 +7416,10 @@ priv fn bt_run_app_inner(
     if std.os.target() is .Windows {
         DmHostPostSys.use_app_icon()
     }
+    let startup_warnings: Vec<str> = bt_config_warnings(app)
+    if !(app.cfg_store.status is BtConfigStatus.Error(_)) && !startup_warnings.is_empty() {
+        bt_set_toast(mut app, first_id, startup_warnings[0u64], now0)
+    }
     if bt_find_win_idx(app.wins.view_of(), first_id) is .Some(wi) {
         if !defer_init_spawn && app.initial_cmd.len() > 0u64 && app.wins[wi].model.panes.len() > 0u64 {
             app.initial_cmd_mux_id = app.wins[wi].model.panes[0u64].mux_id
@@ -7620,17 +7632,47 @@ priv fn bt_load_config(path: Option<str>) -> (BtConfig, BtConfigStore) needs { s
     if found.is_empty() { (cfg_default(), bt_empty_config_store("")) } else { cio_load(found) }
 }
 
-/// Text for commands such as `+show-config`.
-priv fn bt_info_text(cmd: BtCliCmd, config_path: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } {
+/// Produces `(stdout, stderr_lines, exit_code)` for `+show-config`.
+priv fn bt_eval_show_config(cfg: BtConfig, store: BtConfigStore, platform: ui.terminal.HostPlatform) -> (Option<str>, Vec<str>, u8) {
+    let errs: Vec<str> = Vec.new<str>()
+    if store.status is BtConfigStatus.Error(msg) {
+        errs.push("bloodterm: ${msg}\n")
+        return (.None, errs, 1u8)
+    }
+    let warnings: Vec<str> = sk_problems(cfg.keys.view_of(), platform)
+    for i in 0u64..store.warnings.len() {
+        warnings.push(store.warnings[i].clone())
+    }
+    for i in 0u64..warnings.len() {
+        errs.push("bloodterm: ${warnings[i]}\n")
+    }
+    (.Some(bt_fmt_cli_show_config(cfg, true, cfg_default())), errs, 0u8)
+}
+
+/// Runs a `+` CLI informational subcommand and returns its process exit code.
+priv fn bt_run_info_cmd(cmd: BtCliCmd, config_path: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     match cmd {
-        .ListActions => return bt_fmt_cli_actions(),
-        .Version => return bt_fmt_cli_version(),
+        .ListActions => return if dm_write_stdout(bt_fmt_cli_actions()) { 0u8 } else { 1u8 },
+        .Version => return if dm_write_stdout(bt_fmt_cli_version()) { 0u8 } else { 1u8 },
         .ListKeybinds | .ListColors | .ShowConfig => {}
     }
-    let (cfg, _) = bt_load_config(config_path)
-    if cmd is .ListKeybinds { return bt_fmt_cli_keybinds(km_build(ui.terminal.HostPlatform.current(), cfg.keys.view_of())) }
-    if cmd is .ShowConfig { return bt_fmt_cli_show_config(cfg, true, cfg_default()) }
-    bt_fmt_cli_colors(cfg.colors)
+    let (cfg, store) = bt_load_config(config_path)
+    if cmd is .ShowConfig {
+        let (out_opt, errs, rc) = bt_eval_show_config(cfg, store, ui.terminal.HostPlatform.current())
+        for i in 0u64..errs.len() {
+            dm_write_stderr(errs[i])
+        }
+        if out_opt is .Some(text) {
+            return if dm_write_stdout(text) { rc } else { 1u8 }
+        }
+        return rc
+    }
+    let text: str = if cmd is .ListKeybinds {
+        bt_fmt_cli_keybinds(km_build(ui.terminal.HostPlatform.current(), cfg.keys.view_of()))
+    } else {
+        bt_fmt_cli_colors(cfg.colors)
+    }
+    if dm_write_stdout(text) { 0u8 } else { 1u8 }
 }
 
 priv fn bt_run_app(parsed: DmArgs) -> u8
@@ -7817,7 +7859,7 @@ priv fn dm_run(parsed: DmArgs) -> u8
         return if dm_write_stdout(std.text.concat(VERSION, "\n")) { 0u8 } else { 1u8 }
     }
     if parsed.info is .Some(cmd) {
-        return if dm_write_stdout(bt_info_text(cmd, parsed.config_path)) { 0u8 } else { 1u8 }
+        return bt_run_info_cmd(cmd, parsed.config_path)
     }
     if parsed.screenshot is .Some(shot_path) && parsed.mode is DmMode.Local { command } {
         return dm_shoot_command(parsed, command, shot_path)

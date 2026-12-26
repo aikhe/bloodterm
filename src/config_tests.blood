@@ -25,7 +25,8 @@ test "cfg_default sets expected field defaults and field scopes" {
     assert cfg.unfocused_split_opacity == 0.6
     assert cfg.option_as_alt == vt.OptionAsAlt.None
     assert cfg.scrollback_lines == 10000u64
-    assert cfg.shell == ""
+    assert cfg.shell == session.Shell.empty()
+    assert cfg.projects.is_empty()
     assert cfg.shell_integration
     assert cfg.confirm_close
     assert cfg.persist_sessions
@@ -66,7 +67,8 @@ test "cfg_parse_toml parses valid config including int-for-float, enums, feature
             assert load.config.scrollback_lines == 50000u64
             assert !load.config.shell_integration
             assert !load.config.confirm_close
-            assert load.config.shell == "cmd.exe"
+            assert load.config.shell == session.Shell.from_program("cmd.exe")
+            assert load.config.projects == ["~/code"]
             assert !load.config.persist_sessions
             assert load.config.title_bar
             assert load.config.copy_on_select
@@ -408,8 +410,26 @@ test "bad values for the new settings are named and leave the default" {
 test "cfg_parse_toml and cfg_apply_edits accept a leading UTF-8 BOM" {
     let bom_src: str = "\u{FEFF}shell = \"pwsh.exe\"\r\nfont_size = 16\r\n"
     let .Ok(load) = cfg_parse_toml(bom_src) else { assert false; return }
-    assert load.warnings.is_empty() && load.config.shell == "pwsh.exe" && load.config.font_size == 16.0
+    assert load.warnings.is_empty() && load.config.shell == session.Shell.from_program("pwsh.exe") && load.config.font_size == 16.0
     let .Ok(edited) = cfg_apply_edit(bom_src, "font_size", "18", false) else { assert false; return }
     let .Ok(after) = cfg_parse_toml(edited) else { assert false; return }
-    assert after.config.shell == "pwsh.exe" && after.config.font_size == 18.0
+    assert after.config.shell == session.Shell.from_program("pwsh.exe") && after.config.font_size == 18.0
+}
+
+test "shell and projects accept both a single string and a list of strings" {
+    let src: str = "shell = [\"wsl.exe\", \"-d\", \"Ubuntu\"]\nprojects = [\"~/code\", \"D:/work\"]\n"
+    let .Ok(load) = cfg_parse_toml(src) else { assert false; return }
+    assert load.warnings.is_empty()
+    assert load.config.shell == session.Shell.new("wsl.exe", ["-d", "Ubuntu"])
+    assert load.config.projects == ["~/code", "D:/work"]
+    let rendered: str = cfg_render_toml(load.config)
+    assert rendered.contains("shell = [\"wsl.exe\", \"-d\", \"Ubuntu\"]\n")
+    assert rendered.contains("projects = [\"~/code\", \"D:/work\"]\n")
+    let .Ok(again) = cfg_parse_toml(rendered) else { assert false; return }
+    assert again.warnings.is_empty() && again.config == load.config
+
+    let .Ok(bad) = cfg_parse_toml("shell = [\"\", \"-d\"]\nprojects = [42]\n") else { assert false; return }
+    assert bad.warnings.len() == 2u64
+    assert bad.config.shell == session.Shell.empty()
+    assert bad.config.projects.is_empty()
 }

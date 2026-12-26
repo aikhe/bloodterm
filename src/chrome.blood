@@ -1214,9 +1214,23 @@ priv fn ch_shell_label(shell: str, platform: ui.terminal.HostPlatform) -> str {
     if platform is ui.terminal.HostPlatform.MacOs { "Login shell" } else { "Default" }
 }
 
+priv fn ch_shell_display(shell: session.Shell, platform: ui.terminal.HostPlatform) -> str {
+    let base: str = ch_shell_label(shell.program, platform)
+    if shell.args.is_empty() || shell.program.trim().is_empty() {
+        return base
+    }
+    let out = std.bytes.Bytes.with_capacity(base.len() + 24u64)
+    out.push_str(base)
+    for i in 0u64..shell.args.len() {
+        out.push_byte(' ')
+        out.push_str(shell.args[i])
+    }
+    ch_sanitize_long_middle(out.into_str_lossy(), 36u64)
+}
+
 priv fn bt_settings_general(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
     let is_mac = m.platform is ui.terminal.HostPlatform.MacOs
-    ch_set_row(mut v, "shell", pal, "Shell", ch_shell_label(m.cfg.shell, m.platform), .CycleShell)
+    ch_set_row(mut v, "shell", pal, "Shell", ch_shell_display(m.cfg.shell, m.platform), .CycleShell)
     ch_set_toggle(mut v, "shell_int", pal, "Shell integration", m.cfg.shell_integration, .ToggleShellIntegration)
     ch_set_toggle(mut v, "persist_sessions", pal, "Keep shells running after closing", m.cfg.persist_sessions, .TogglePersistSessions)
     ch_set_toggle(mut v, "confirm_close", pal, "Ask before closing", m.cfg.confirm_close, .ToggleConfirmClose)

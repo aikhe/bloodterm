@@ -245,7 +245,7 @@ test "bt_fmt_cli_show_config diffs defaults, lists all fields, clamps, and forma
     assert bt_fmt_cli_show_config(cfg_default(), false, defs) == ""
 
     let changed: BtConfig = cfg_default()
-    changed.shell = "pwsh.exe"
+    changed.shell = session.Shell.from_program("pwsh.exe")
     changed.font_size = 15.5
     changed.glass = true
     changed.background_opacity = 0.85

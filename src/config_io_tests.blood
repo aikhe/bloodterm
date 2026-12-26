@@ -115,7 +115,8 @@ test "cfg_clone deep-copies all fields independently" {
         unfocused_split_opacity: 0.75,
         option_as_alt: vt.OptionAsAlt.Left,
         scrollback_lines: 25000u64,
-        shell: "cmd.exe",
+        shell: session.Shell.new("cmd.exe", ["/k"]),
+        projects: ["~/code", "D:/work"],
         shell_integration: false,
         confirm_close: false,
         persist_sessions: true,
@@ -133,9 +134,13 @@ test "cfg_clone deep-copies all fields independently" {
 
     cloned.font_family = "Hack"
     cloned.font_features.push("liga")
+    cloned.shell.args.push("echo")
+    cloned.projects.push("E:/more")
     cloned.keys.push(BtKeybind { chord: "f2", action: "copy" })
     assert orig.font_family == "Commit Mono"
     assert orig.font_features.len() == 2u64
+    assert orig.shell.args.len() == 1u64
+    assert orig.projects.len() == 2u64
     assert orig.keys.len() == 1u64
 }
 
@@ -245,7 +250,7 @@ test "cio_save_config creates nested dirs atomically with no leftover temp files
         let nested_dir: str = session.join_rel(dir, "nested/deep", '/')
         let cfg_path: str = session.join_rel(nested_dir, "config.toml", '/')
         let (cfg, store): (BtConfig, BtConfigStore) = cio_load(cfg_path)
-        cfg.shell = "nu.exe"
+        cfg.shell = session.Shell.from_program("nu.exe")
         cfg.font_size = 15.0
         cfg.glass = true
         cfg.font_features.push("-calt")
@@ -292,7 +297,7 @@ test "cio_save_field preserves comments on existing keys and refuses error confi
         let (cfg, store): (BtConfig, BtConfigStore) = cio_load(cfg_path)
         assert store.status == BtConfigStatus.Loaded
 
-        cfg.shell = "pwsh.exe"
+        cfg.shell = session.Shell.from_program("pwsh.exe")
         match cio_save_field(mut store, cfg, "shell", "pwsh.exe", true) {
             .Ok(()) => assert store.status == BtConfigStatus.Loaded,
             .Err(_) => assert false,
@@ -311,7 +316,7 @@ test "cio_save_field preserves comments on existing keys and refuses error confi
         let after_missing: str = std.sys.Fs.read_text(cfg_path)?
         match cfg_parse_toml(after_missing) {
             .Ok(load) => {
-                assert load.config.shell == "pwsh.exe"
+                assert load.config.shell == session.Shell.from_program("pwsh.exe")
                 assert load.config.font_size == 13.0
                 assert !load.config.cursor_blink
             },
@@ -334,7 +339,7 @@ test "cio_save_field preserves comments on existing keys and refuses error confi
         std.sys.write_text(bad_path, bad_src)?
         let (bad_cfg, bad_store): (BtConfig, BtConfigStore) = cio_load(bad_path)
         assert (bad_store.status is BtConfigStatus.Error(_))
-        bad_cfg.shell = "bash.exe"
+        bad_cfg.shell = session.Shell.from_program("bash.exe")
         assert (cio_save_field(mut bad_store, bad_cfg, "shell", "bash.exe", true) is .Err(_))
         assert (bad_store.status is BtConfigStatus.Error(_))
         assert std.sys.Fs.read_text(bad_path)? == bad_src
@@ -356,7 +361,7 @@ test "cio_save_field rejects external edits and preserves the disk file" {
         std.sys.write_text(cfg_path, external)?
         std.sys.Fs.set_times(cfg_path, .Omit, .At { value: std.time.Timestamp { ns: prev_ns + 2_000_000_000i64 } })?
 
-        cfg.shell = "pwsh.exe"
+        cfg.shell = session.Shell.from_program("pwsh.exe")
         assert (cio_save_field(mut store, cfg, "shell", "pwsh.exe", true) is .Err(_))
         assert std.sys.Fs.read_text(cfg_path)? == external
     }
@@ -370,7 +375,7 @@ test "cio_poll_reload reloads external edits, retains last config on error, and 
         let cfg_path: str = session.join_rel(dir, "config.toml", '/')
         std.sys.write_text(cfg_path, "shell = \"cmd.exe\"\nfont_size = 13.0\n")?
         let (active_cfg, store): (BtConfig, BtConfigStore) = cio_load(cfg_path)
-        assert active_cfg.shell == "cmd.exe"
+        assert active_cfg.shell == session.Shell.from_program("cmd.exe")
         assert (cio_poll_reload(mut store) is .None)
 
         let prev_ns: i64 = store.stamp.mtime_ns
@@ -379,7 +384,7 @@ test "cio_poll_reload reloads external edits, retains last config on error, and 
 
         match cio_poll_reload(mut store) {
             .Some(updated) => {
-                assert updated.shell == "pwsh.exe"
+                assert updated.shell == session.Shell.from_program("pwsh.exe")
                 assert updated.font_size == 16.0
                 assert !updated.cursor_blink
                 active_cfg = cfg_clone(updated)
@@ -396,7 +401,7 @@ test "cio_poll_reload reloads external edits, retains last config on error, and 
         let bad_reload: Option<BtConfig> = cio_poll_reload(mut store)
         assert (bad_reload is .None)
         assert (store.status is BtConfigStatus.Error(_))
-        assert active_cfg.shell == "pwsh.exe"
+        assert active_cfg.shell == session.Shell.from_program("pwsh.exe")
         assert active_cfg.font_size == 16.0
         assert (cio_poll_reload(mut store) is .None)
 
@@ -669,7 +674,7 @@ test "config_io follows symlinks for load, reload, conflict detection, save, and
                 cfg_default()
             },
         }
-        assert reloaded.shell == "pwsh.exe"
+        assert reloaded.shell == session.Shell.from_program("pwsh.exe")
         match cio_save_field(mut store, reloaded, "font_size", "17.5", false) {
             .Ok(()) => {},
             .Err(_) => assert false,
@@ -1009,7 +1014,7 @@ test "cio_poll_reload avoids default flash on brief delete-recreate and empty tr
         let cfg_path: str = session.join_rel(dir, "config.toml", '/')
         std.sys.write_text(cfg_path, "shell = \"pwsh.exe\"\nfont_size = 15.0\n")?
         let (cfg, store): (BtConfig, BtConfigStore) = cio_load(cfg_path)
-        assert cfg.shell == "pwsh.exe" && cfg.font_size == 15.0
+        assert cfg.shell == session.Shell.from_program("pwsh.exe") && cfg.font_size == 15.0
 
         // Delete-and-recreate: first missing poll keeps last config; recreated file reloads cleanly.
         std.sys.Fs.remove(cfg_path)?
@@ -1018,7 +1023,7 @@ test "cio_poll_reload avoids default flash on brief delete-recreate and empty tr
 
         std.sys.write_text(cfg_path, "shell = \"nu.exe\"\nfont_size = 17.0\n")?
         match cio_poll_reload(mut store) {
-            .Some(updated) => assert updated.shell == "nu.exe" && updated.font_size == 17.0,
+            .Some(updated) => assert updated.shell == session.Shell.from_program("nu.exe") && updated.font_size == 17.0,
             .None => assert false,
         }
 
@@ -1045,7 +1050,7 @@ test "cio_poll_reload avoids default flash on brief delete-recreate and empty tr
         std.sys.write_text(cfg_path, "shell = \"bash.exe\"\nfont_size = 18.0\n")?
         std.sys.Fs.set_times(cfg_path, .Omit, .At { value: std.time.Timestamp { ns: prev_ns + 4_000_000_000i64 } })?
         match cio_poll_reload(mut store) {
-            .Some(updated) => assert updated.shell == "bash.exe" && updated.font_size == 18.0,
+            .Some(updated) => assert updated.shell == session.Shell.from_program("bash.exe") && updated.font_size == 18.0,
             .None => assert false,
         }
 

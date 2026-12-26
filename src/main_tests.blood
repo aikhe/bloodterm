@@ -805,3 +805,32 @@ test "bt_should_notify_pane allows notifications while Settings is open and bt_d
     assert bt_dismiss_for_notif(mut m)
     assert m.overlay is .None
 }
+
+test "bt_eval_show_config exits 1 with stderr on broken config and prints warnings to stderr" {
+    let broken_store: BtConfigStore = BtConfigStore {
+        path: "broken.toml",
+        stamp: cio_empty_stamp(),
+        raw: "font_size = [",
+        status: .Error("TOML parse error at 1:13: expected value"),
+        warnings: [],
+        ghostty_path: .None,
+        save_seq: 0u64,
+    }
+    let (out_bad, errs_bad, rc_bad) = bt_eval_show_config(cfg_default(), broken_store, .Other)
+    assert out_bad is .None && rc_bad == 1u8 && errs_bad.len() == 1u64 && errs_bad[0u64].contains("TOML parse error")
+
+    let warn_cfg: BtConfig = cfg_default()
+    warn_cfg.keys.push(BtKeybind { chord: "ctrl+x", action: "not_an_action" })
+    let warn_store: BtConfigStore = BtConfigStore {
+        path: "warn.toml",
+        stamp: cio_empty_stamp(),
+        raw: "",
+        status: .Loaded,
+        warnings: ["unknown setting: bogus"],
+        ghostty_path: .None,
+        save_seq: 0u64,
+    }
+    let (out_ok, errs_ok, rc_ok) = bt_eval_show_config(warn_cfg, warn_store, .Other)
+    assert out_ok is .Some(_) && rc_ok == 0u8 && errs_ok.len() == 2u64
+    assert errs_ok[0u64].contains("not_an_action") && errs_ok[1u64].contains("unknown setting: bogus")
+}
