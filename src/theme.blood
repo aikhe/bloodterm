@@ -72,6 +72,7 @@ priv fn bt_merge_colors(base: BtColors, over: BtColors) -> BtColors {
         split_active: bt_or(over.split_active, base.split_active),
         unfocused_split: bt_or(over.unfocused_split, base.unfocused_split),
         scrollbar: bt_or(over.scrollbar, base.scrollbar),
+        gap: bt_or(over.gap, base.gap),
         window_border: bt_or(over.window_border, base.window_border),
         palette,
     }

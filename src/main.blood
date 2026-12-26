@@ -2135,10 +2135,10 @@ priv fn bt_apply_config_all(
 }
 
 priv fn bt_ws_bounds(m: BtWinModel) -> session.LyRect {
-    let bar_h: f32 = bt_chrome_bar_height(m)
-    let w: f32 = std.f32.max(1.0, if std.f32.is_finite(m.win_w) { m.win_w } else { 1.0 })
-    let h: f32 = std.f32.max(1.0, (if std.f32.is_finite(m.win_h) { m.win_h } else { 1.0 }) - bar_h - bt_bottom_bar_height(m))
-    session.LyRect { x: 0.0, y: bar_h, w, h }
+    let taken: ui.Insets = bt_ws_insets(m)
+    let w: f32 = std.f32.max(1.0, (if std.f32.is_finite(m.win_w) { m.win_w } else { 1.0 }) - taken.left - taken.right)
+    let h: f32 = std.f32.max(1.0, (if std.f32.is_finite(m.win_h) { m.win_h } else { 1.0 }) - taken.top - taken.bottom)
+    session.LyRect { x: taken.left, y: taken.top, w, h }
 }
 
 /// Hides or shows the Windows title bar to match the setting, and keeps the area that moves the
@@ -2739,9 +2739,10 @@ priv fn bt_open_window_opt(
     let _ = bt_bind_window_fonts(mut win, app.cfg, now_ns)
     let metrics: ui.terminal.CellMetrics = bt_measure_metrics(win.sh, app.cfg, win.reg_face, app.is_headless)
     if !app.is_headless && !is_quick {
-        let want_w_u32: u32 = dm_ceil_u32(cols.to_f32() * metrics.cell_w + pad.left + pad.right)
+        let taken: ui.Insets = bt_ws_insets(win.model)
+        let want_w_u32: u32 = dm_ceil_u32(cols.to_f32() * metrics.cell_w + pad.left + pad.right + taken.left + taken.right)
         let top_bar_h: f32 = if can_own_bar && !app.cfg.title_bar { init_bar_h } else { bt_chrome_bar_height(win.model) }
-        let bars_h: f32 = top_bar_h + bt_bottom_bar_height(win.model)
+        let bars_h: f32 = top_bar_h - bt_chrome_bar_height(win.model) + taken.top + taken.bottom
         let want_h_u32: u32 = dm_ceil_u32(rows.to_f32() * metrics.cell_h + pad.top + pad.bottom + bars_h)
         win.sh.set_logical_size(want_w_u32, want_h_u32)
         win.model.win_w = want_w_u32.to_f32()
@@ -2765,8 +2766,8 @@ priv fn bt_open_window_opt(
     }
     bt_apply_glass(mut win, app.cfg, is_dark, theme)
     let init_bg_err: Option<str> = bt_sync_bg_image(mut win, app.cfg, app.cfg_store.path, app.home, app.is_headless)
-    let pane_h: f32 = std.f32.max(1.0, bt_ws_bounds(win.model).h)
-    let initial_size: vt.GridSize = metrics.grid_for(win.model.win_w, pane_h)
+    let room: session.LyRect = bt_ws_bounds(win.model)
+    let initial_size: vt.GridSize = metrics.grid_for(room.w, room.h)
     app.wins.push(move win)
     if init_bg_err is .Some(msg) {
         bt_set_toast(mut app, win_id, msg, now_ns)
@@ -3540,6 +3541,27 @@ priv fn bt_persist_field(
     }
     bt_sync_config_meta(mut app)
     saved
+}
+
+/// Changes one setting by its name in the config file, saves it and applies it everywhere.
+priv fn bt_change_setting(
+    mut app: BtApp,
+    win_id: u64,
+    key: str,
+    val: toml.Value,
+    raw_value: str,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.Log, std.sys.Clock } {
+    let prev: BtConfig = app.cfg.clone()
+    let warnings: Vec<str> = []
+    cfg_apply_toml_entry(mut app.cfg, mut warnings, key, val)
+    if app.cfg == prev { return }
+    if bt_persist_field(mut app, win_id, key, raw_value, val is .Str(_), now_ns) {
+        bt_apply_config_all(mut app, mux, now_ns, true)
+    } else {
+        app.cfg = move prev
+    }
 }
 
 /// The config to write to a new file, without what the toggle shortcuts changed for now.
@@ -4472,6 +4494,23 @@ priv fn bt_handle_msg(
                 } else {
                     app.cfg.cell_width = prev
                 }
+            }
+        }
+        .StepSetting(dial, dir) => {
+            let at = st_dial(app.cfg, dial)
+            let next: f32 = bt_round_2(st_dial_next(at, dir))
+            bt_change_setting(mut app, win_id, at.key, .Float(next.to_f64()), bt_fmt_f32_toml(next), mux, now_ns)
+        }
+        .CycleSetting(pick) => {
+            let at = st_pick(app.cfg, pick)
+            if at.names.is_empty() {
+                bt_change_setting(mut app, win_id, at.key, .Bool(!at.is_on), if at.is_on { "false" } else { "true" }, mux, now_ns)
+            } else {
+                // Without the bar there is no way back but the keyboard, so `tab_bar` skips "never" here.
+                let count: u64 = if pick is BtPick.TabBar { at.names.len() - 1u64 } else { at.names.len() }
+                let name: str = at.names[(at.index + 1u64) % count].clone()
+                if pick is BtPick.TabBar { app.tab_bar_before = .None }
+                bt_change_setting(mut app, win_id, at.key, .Str(name.clone()), name, mux, now_ns)
             }
         }
         .StepPadX(dir) => {
@@ -5714,7 +5753,7 @@ priv fn bt_handle_host_event(
         app.wins[wi].has_ptr = true
         app.wins[wi].pointer_x = px
         app.wins[wi].pointer_y = py
-        if bt_in_bar(app.wins[wi].model, py) {
+        if bt_in_bar(app.wins[wi].model, px, py) {
             app.wins[wi].bar_press_active = true
             app.wins[wi].last_ptr_in_bar = true
             let _ = bt_scene_input(mut app.wins[wi], ev, px, py)
@@ -5770,7 +5809,7 @@ priv fn bt_handle_host_event(
             }
             return BtInputEffect {}
         }
-        let in_bar: bool = bt_in_bar(app.wins[wi].model, py)
+        let in_bar: bool = bt_in_bar(app.wins[wi].model, px, py)
         let bar_pressed: bool = app.wins[wi].bar_press_active
         let bar_dirty: bool = false
         if in_bar || bar_pressed || app.wins[wi].last_ptr_in_bar {
@@ -5832,7 +5871,7 @@ priv fn bt_handle_host_event(
     if ev.kind == ui.engine.EV_SCROLL {
         let px: f32 = app.wins[wi].pointer_x
         let py: f32 = app.wins[wi].pointer_y
-        if !app.wins[wi].has_ptr || !bt_in_bar(app.wins[wi].model, py) {
+        if !app.wins[wi].has_ptr || !bt_in_bar(app.wins[wi].model, px, py) {
             let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
             let res: session.LyLayoutResult = session.ly_compute_rects(app.wins[wi].model.ws, bounds, bt_split_space(app.cfg))
             let target_opt: Option<session.LyPaneRect> = if app.wins[wi].has_ptr {
@@ -5868,7 +5907,7 @@ priv fn bt_sync_cursor_and_ime(mut win: BtWin, update_ime: bool) needs { ui.Wind
             want_cursor = ui.PointerCursor.ResizeNS
         }
     } else if win.model.overlay is BtOverlay.None {
-        if !win.pane_drag_active && win.has_ptr && bt_in_bar(win.model, win.pointer_y) {
+        if !win.pane_drag_active && win.has_ptr && bt_in_bar(win.model, win.pointer_x, win.pointer_y) {
             want_cursor = ui.PointerCursor.Default
         } else {
             let bounds: session.LyRect = bt_ws_bounds(win.model)

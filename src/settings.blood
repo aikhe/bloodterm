@@ -1,0 +1,125 @@
+/// The settings that the Look and Layout pages change by their name in the config file
+/// (`namespace bloodterm`).
+namespace bloodterm
+
+/// A number that goes up and down in steps.
+@derive(Copy, Eq, Show)
+priv enum BtDial {
+    WindowPaddingX,
+    WindowPaddingY,
+    SplitGap,
+    SplitWidth,
+    TabBarHeight,
+    TabBarWidth,
+    TabBarPaddingX,
+    TabBarPaddingY,
+    TabWidth,
+    TabPadding,
+    TabGap,
+    TabRadius,
+    TabFontSize,
+    ImageOpacity,
+}
+
+priv struct BtDialAt {
+    key: str,
+    label: str,
+    value: f32,
+    step: f32,
+    lo: f32,
+    hi: f32,
+    percent: bool = false,
+    /// Whether 0, below `lo`, picks the usual value.
+    has_auto: bool = false,
+}
+
+/// A setting with a few names to pick from, or an on and off switch.
+@derive(Copy, Eq, Show)
+priv enum BtPick {
+    Blur,
+    Corners,
+    CursorStyle,
+    Scrollbar,
+    PromptMarks,
+    ImageFit,
+    PaddingBalance,
+    TabBar,
+    TabBarPosition,
+    TabAlign,
+    TabCloseButton,
+    NewTabButton,
+}
+
+priv struct BtPickAt {
+    key: str,
+    label: str,
+    /// Empty for a switch.
+    names: Vec<str> = [],
+    index: u64 = 0u64,
+    is_on: bool = false,
+}
+
+priv fn st_dial(cfg: BtConfig, dial: BtDial) -> BtDialAt {
+    let look: view BtLook = cfg.look
+    match dial {
+        .WindowPaddingX => BtDialAt { key: "window_padding_x", label: "Beside all splits", value: look.window_padding_x.first, step: 2.0, lo: 0.0, hi: 64.0 },
+        .WindowPaddingY => BtDialAt { key: "window_padding_y", label: "Above and below all splits", value: look.window_padding_y.first, step: 2.0, lo: 0.0, hi: 64.0 },
+        .SplitGap => BtDialAt { key: "split_gap", label: "Between splits", value: look.split_gap, step: 2.0, lo: 0.0, hi: 64.0 },
+        .SplitWidth => BtDialAt { key: "split_width", label: "Line between splits", value: cfg.split_width, step: 1.0, lo: 0.0, hi: 16.0 },
+        .TabBarHeight => BtDialAt { key: "tab_bar_height", label: "Height", value: look.tab_bar_height, step: 2.0, lo: 24.0, hi: 100.0, has_auto: true },
+        .TabBarWidth => BtDialAt { key: "tab_bar_width", label: "Width", value: look.tab_bar_width, step: 10.0, lo: 60.0, hi: 600.0 },
+        .TabBarPaddingX => BtDialAt { key: "tab_bar_padding_x", label: "Beside the tabs", value: look.tab_bar_padding_x.first, step: 1.0, lo: 0.0, hi: 64.0 },
+        .TabBarPaddingY => BtDialAt { key: "tab_bar_padding_y", label: "Above and below the tabs", value: look.tab_bar_padding_y.first, step: 1.0, lo: 0.0, hi: 64.0 },
+        .TabWidth => BtDialAt { key: "tab_width", label: "Widest tab", value: look.tab_width, step: 20.0, lo: 60.0, hi: 1000.0 },
+        .TabPadding => BtDialAt { key: "tab_padding", label: "Inside a tab", value: look.tab_padding, step: 1.0, lo: 0.0, hi: 64.0 },
+        .TabGap => BtDialAt { key: "tab_gap", label: "Between tabs", value: look.tab_gap, step: 1.0, lo: 0.0, hi: 64.0 },
+        .TabRadius => BtDialAt { key: "tab_radius", label: "Round corners", value: look.tab_radius, step: 1.0, lo: 0.0, hi: 32.0 },
+        .TabFontSize => BtDialAt { key: "tab_font_size", label: "Text size", value: look.tab_font_size, step: 1.0, lo: 8.0, hi: 32.0 },
+        .ImageOpacity => BtDialAt { key: "background_image_opacity", label: "Background image opacity", value: look.background_image_opacity, step: 0.05, lo: 0.0, hi: 1.0, percent: true },
+    }
+}
+
+/// The value `dir` steps away, or the same one at the end of the range.
+priv fn st_dial_next(at: BtDialAt, dir: i32) -> f32 {
+    if at.has_auto && at.value <= 0.0 { return if dir > 0 { CH_TITLE_BAR_H_PT + at.step } else { 0.0 } }
+    let next: f32 = at.value + dir.to_f32() * at.step
+    if at.has_auto && next < at.lo { 0.0 } else { ch_clamp_f32(next, at.lo, at.hi) }
+}
+
+priv fn st_names<T: std.Copy + std.Eq>(key: str, label: str, table: [(str, T)], now: T) -> BtPickAt {
+    let names: Vec<str> = []
+    let index: u64 = 0u64
+    for i in 0u64..table.len() {
+        names.push(table[i].0.clone())
+        if table[i].1 == now { index = i }
+    }
+    BtPickAt { key: key.clone(), label: label.clone(), names, index }
+}
+
+priv fn st_pick(cfg: BtConfig, pick: BtPick) -> BtPickAt {
+    let look: view BtLook = cfg.look
+    match pick {
+        .Blur => st_names("background_blur", "Blur behind the window", CFG_BG_BLURS, look.background_blur),
+        .Corners => st_names("window_corners", "Window corners (Windows 11)", CFG_WINDOW_CORNERS, look.window_corners),
+        .CursorStyle => st_names("cursor_style", "Cursor", CFG_CURSORS, cfg.cursor_style),
+        .Scrollbar => st_names("scrollbar", "Scrollbar", CFG_SCROLLBARS, look.scrollbar),
+        .PromptMarks => BtPickAt { key: "prompt_marks", label: "Dot beside each prompt", is_on: cfg.prompt_marks },
+        .ImageFit => st_names("background_image_fit", "Background image", CFG_IMAGE_FITS, look.background_image_fit),
+        .PaddingBalance => BtPickAt { key: "padding_balance", label: "Center the text", is_on: look.padding_balance },
+        .TabBar => st_names("tab_bar", "Show", CFG_TAB_BARS, look.tab_bar),
+        .TabBarPosition => st_names("tab_bar_position", "Position", CFG_BAR_SIDES, look.tab_bar_position),
+        .TabAlign => st_names("tab_align", "Align", CFG_TAB_ALIGNS, look.tab_align),
+        .TabCloseButton => BtPickAt { key: "tab_close_button", label: "Close button", is_on: look.tab_close_button },
+        .NewTabButton => BtPickAt { key: "new_tab_button", label: "New tab button", is_on: look.new_tab_button },
+    }
+}
+
+/// `"copy_or_paste"` as `"Copy or paste"`.
+priv fn st_name_label(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    for i in 0u64..name.len() {
+        let b: u8 = name.byte(i)
+        out.push_byte(if b == '_' { ' ' } else if i == 0u64 && b >= 'a' && b <= 'z' { b - 32u8 } else { b })
+    }
+    out.into_str_lossy()
+}

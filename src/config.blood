@@ -40,10 +40,10 @@ priv const CFG_CURSORS: [(str, vt.CursorShape); 3] = [("block", .Block), ("bar",
 priv enum BtTabBar { Auto, Always, Never }
 
 @derive(Copy, Eq, Show)
-priv enum BtBarSide { Top, Bottom }
+priv enum BtBarSide { Top, Bottom, Left, Right }
 
 @derive(Copy, Eq, Show)
-priv enum BtTabAlign { Left, Center }
+priv enum BtTabAlign { Left, Center, Fill }
 
 @derive(Copy, Eq, Show)
 priv enum BtImageFit { Cover, Contain, Stretch, None }
@@ -56,8 +56,8 @@ priv enum BtImagePos {
 }
 
 priv const CFG_TAB_BARS: [(str, BtTabBar); 3] = [("auto", .Auto), ("always", .Always), ("never", .Never)]
-priv const CFG_BAR_SIDES: [(str, BtBarSide); 2] = [("top", .Top), ("bottom", .Bottom)]
-priv const CFG_TAB_ALIGNS: [(str, BtTabAlign); 2] = [("left", .Left), ("center", .Center)]
+priv const CFG_BAR_SIDES: [(str, BtBarSide); 4] = [("top", .Top), ("bottom", .Bottom), ("left", .Left), ("right", .Right)]
+priv const CFG_TAB_ALIGNS: [(str, BtTabAlign); 3] = [("left", .Left), ("center", .Center), ("fill", .Fill)]
 priv const CFG_SCROLLBARS: [(str, ui.terminal.ScrollbarMode); 3] = [("auto", .Auto), ("always", .Always), ("never", .Never)]
 priv const CFG_IMAGE_FITS: [(str, BtImageFit); 4] = [("cover", .Cover), ("contain", .Contain), ("stretch", .Stretch), ("none", .None)]
 priv const CFG_WINDOW_CORNERS: [(str, desktop.WindowCorners); 3] = [("round", .Round), ("small", .Small), ("square", .Square)]
@@ -93,6 +93,7 @@ priv struct BtColors {
     tab_active: Option<ui.terminal.Srgb> = .None,
     tab_active_text: Option<ui.terminal.Srgb> = .None,
     split_active: Option<ui.terminal.Srgb> = .None,
+    gap: Option<ui.terminal.Srgb> = .None,
     unfocused_split: Option<ui.terminal.Srgb> = .None,
     scrollbar: Option<ui.terminal.Srgb> = .None,
     window_border: Option<ui.terminal.Srgb> = .None,
@@ -111,7 +112,14 @@ priv struct BtKeybind {
     action: str,
 }
 
-/// Settings for style and layout that only live in the config file. The defaults are Bloodterm's own look.
+/// Space on the left and right, or above and below. `second` is unset when both are the same.
+@derive(Copy, Eq, Show)
+priv struct BtSides {
+    first: f32,
+    second: Option<f32> = .None,
+}
+
+/// Settings for style and layout. Settings > Look and Layout change the common ones. The defaults are Bloodterm's own look.
 @derive(Eq, Show)
 priv struct BtLook {
     /// Unset when `padding_x` and `padding_y` are one number for both sides.
@@ -125,10 +133,20 @@ priv struct BtLook {
     cursor_blink_interval: u64 = 530u64,
     scrollbar: ui.terminal.ScrollbarMode = .Auto,
     split_gap: f32 = 0.0,
+    /// Space around all splits.
+    window_padding_x: BtSides = BtSides { first: 0.0 },
+    window_padding_y: BtSides = BtSides { first: 0.0 },
     tab_bar: BtTabBar = .Auto,
     tab_bar_position: BtBarSide = .Top,
     /// 0 picks the usual height.
     tab_bar_height: f32 = 0.0,
+    /// Only for tabs on the left or right.
+    tab_bar_width: f32 = 200.0,
+    tab_bar_padding_x: BtSides = BtSides { first: 7.0 },
+    tab_bar_padding_y: BtSides = BtSides { first: 0.0 },
+    tab_padding: f32 = 11.0,
+    tab_gap: f32 = 0.0,
+    tab_radius: f32 = 0.0,
     tab_width: f32 = 220.0,
     tab_align: BtTabAlign = .Left,
     tab_title: str = "{title}",
@@ -497,6 +515,7 @@ priv fn cfg_apply_color(mut colors: BtColors, mut warnings: Vec<str>, name: str,
         "split_active" => colors.split_active = cfg_parse_toml_color(val, key, mut warnings),
         "unfocused_split" => colors.unfocused_split = cfg_parse_toml_color(val, key, mut warnings),
         "scrollbar" => colors.scrollbar = cfg_parse_toml_color(val, key, mut warnings),
+        "gap" => colors.gap = cfg_parse_toml_color(val, key, mut warnings),
         "window_border" => colors.window_border = cfg_parse_toml_color(val, key, mut warnings),
         "palette" => match val {
             .Array(items) => {
@@ -632,6 +651,14 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
         "cursor_blink_interval" => if cfg_parse_toml_count(val, key, 100i64, 5000i64, mut warnings) is .Some(v) { cfg.look.cursor_blink_interval = v },
         "scrollbar" => if cfg_parse_toml_name(val, key, CFG_SCROLLBARS, mut warnings) is .Some(v) { cfg.look.scrollbar = v },
         "split_gap" => if cfg_parse_toml_f32(val, key, 0.0, 64.0, mut warnings) is .Some(v) { cfg.look.split_gap = v },
+        "window_padding_x" => if cfg_parse_toml_sides(val, key, mut warnings) is .Some((first, second)) { cfg.look.window_padding_x = BtSides { first, second } },
+        "window_padding_y" => if cfg_parse_toml_sides(val, key, mut warnings) is .Some((first, second)) { cfg.look.window_padding_y = BtSides { first, second } },
+        "tab_bar_width" => if cfg_parse_toml_f32(val, key, 60.0, 600.0, mut warnings) is .Some(v) { cfg.look.tab_bar_width = v },
+        "tab_bar_padding_x" => if cfg_parse_toml_sides(val, key, mut warnings) is .Some((first, second)) { cfg.look.tab_bar_padding_x = BtSides { first, second } },
+        "tab_bar_padding_y" => if cfg_parse_toml_sides(val, key, mut warnings) is .Some((first, second)) { cfg.look.tab_bar_padding_y = BtSides { first, second } },
+        "tab_padding" => if cfg_parse_toml_f32(val, key, 0.0, 64.0, mut warnings) is .Some(v) { cfg.look.tab_padding = v },
+        "tab_gap" => if cfg_parse_toml_f32(val, key, 0.0, 64.0, mut warnings) is .Some(v) { cfg.look.tab_gap = v },
+        "tab_radius" => if cfg_parse_toml_f32(val, key, 0.0, 32.0, mut warnings) is .Some(v) { cfg.look.tab_radius = v },
         "tab_bar" => if cfg_parse_toml_name(val, key, CFG_TAB_BARS, mut warnings) is .Some(v) { cfg.look.tab_bar = v },
         "tab_bar_position" => if cfg_parse_toml_name(val, key, CFG_BAR_SIDES, mut warnings) is .Some(v) { cfg.look.tab_bar_position = v },
         "tab_bar_height" => if cfg_parse_toml_f32(val, key, 0.0, 100.0, mut warnings) is .Some(v) { cfg.look.tab_bar_height = v },
@@ -1381,6 +1408,8 @@ priv fn cfg_push_kv_sides(mut out: std.bytes.Bytes, key: str, first: f32, second
 priv fn cfg_push_look(mut out: std.bytes.Bytes, look: BtLook, own: BtLook, all: bool) {
     if all || look.padding_balance != own.padding_balance { cfg_push_kv_bool(mut out, "padding_balance", look.padding_balance) }
     if all || look.split_gap != own.split_gap { cfg_push_kv_f32(mut out, "split_gap", look.split_gap) }
+    if all || look.window_padding_x != own.window_padding_x { cfg_push_kv_sides(mut out, "window_padding_x", look.window_padding_x.first, look.window_padding_x.second) }
+    if all || look.window_padding_y != own.window_padding_y { cfg_push_kv_sides(mut out, "window_padding_y", look.window_padding_y.first, look.window_padding_y.second) }
     if all || look.scrollbar != own.scrollbar { cfg_push_kv_str(mut out, "scrollbar", cfg_name_of(CFG_SCROLLBARS, look.scrollbar)) }
     if all || look.bold_is_bright != own.bold_is_bright { cfg_push_kv_bool(mut out, "bold_is_bright", look.bold_is_bright) }
     if all || look.faint_opacity != own.faint_opacity { cfg_push_kv_f32(mut out, "faint_opacity", look.faint_opacity) }
@@ -1390,6 +1419,12 @@ priv fn cfg_push_look(mut out: std.bytes.Bytes, look: BtLook, own: BtLook, all: 
     if all || look.tab_bar != own.tab_bar { cfg_push_kv_str(mut out, "tab_bar", cfg_name_of(CFG_TAB_BARS, look.tab_bar)) }
     if all || look.tab_bar_position != own.tab_bar_position { cfg_push_kv_str(mut out, "tab_bar_position", cfg_name_of(CFG_BAR_SIDES, look.tab_bar_position)) }
     if all || look.tab_bar_height != own.tab_bar_height { cfg_push_kv_f32(mut out, "tab_bar_height", look.tab_bar_height) }
+    if all || look.tab_bar_width != own.tab_bar_width { cfg_push_kv_f32(mut out, "tab_bar_width", look.tab_bar_width) }
+    if all || look.tab_bar_padding_x != own.tab_bar_padding_x { cfg_push_kv_sides(mut out, "tab_bar_padding_x", look.tab_bar_padding_x.first, look.tab_bar_padding_x.second) }
+    if all || look.tab_bar_padding_y != own.tab_bar_padding_y { cfg_push_kv_sides(mut out, "tab_bar_padding_y", look.tab_bar_padding_y.first, look.tab_bar_padding_y.second) }
+    if all || look.tab_padding != own.tab_padding { cfg_push_kv_f32(mut out, "tab_padding", look.tab_padding) }
+    if all || look.tab_gap != own.tab_gap { cfg_push_kv_f32(mut out, "tab_gap", look.tab_gap) }
+    if all || look.tab_radius != own.tab_radius { cfg_push_kv_f32(mut out, "tab_radius", look.tab_radius) }
     if all || look.tab_width != own.tab_width { cfg_push_kv_f32(mut out, "tab_width", look.tab_width) }
     if all || look.tab_align != own.tab_align { cfg_push_kv_str(mut out, "tab_align", cfg_name_of(CFG_TAB_ALIGNS, look.tab_align)) }
     if all || look.tab_title != own.tab_title { cfg_push_kv_str(mut out, "tab_title", look.tab_title) }
@@ -1433,6 +1468,7 @@ priv fn cfg_push_colors_table(mut out: std.bytes.Bytes, colors: BtColors) {
     cfg_push_color(mut out, "split_active", colors.split_active)
     cfg_push_color(mut out, "unfocused_split", colors.unfocused_split)
     cfg_push_color(mut out, "scrollbar", colors.scrollbar)
+    cfg_push_color(mut out, "gap", colors.gap)
     cfg_push_color(mut out, "window_border", colors.window_border)
     if colors.palette == [.None; 16] { return }
     out.push_str("palette = [")

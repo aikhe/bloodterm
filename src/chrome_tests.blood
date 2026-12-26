@@ -402,7 +402,7 @@ test "chrome bar buttons expose accessible labels and long paths/errors keep tra
     assert bspoken.contains("Permission denied")
 
     // Sweep all Settings pages at normal and compact widths, plus Confirm overlays.
-    let tabs: [BtSettingsTab; 4] = [.General, .Look, .Text, .Keys]
+    let tabs: [BtSettingsTab; 5] = [.General, .Look, .Layout, .Text, .Keys]
     let widths: [(f32, f32); 2] = [(860.0, 556.0), (480.0, 420.0)]
     for ti in 0u64..tabs.len() {
         for wi in 0u64..widths.len() {
@@ -461,7 +461,7 @@ test "chrome tab bar settings move, hide and resize the bar" {
     m.cfg.look.tab_bar = .Always
     m.cfg.look.tab_bar_height = 28.0
     assert bt_chrome_bar_height(m) == 32.0 && bt_bottom_bar_height(m) == 28.0
-    assert bt_in_bar(m, 10.0) && !bt_in_bar(m, 100.0) && bt_in_bar(m, m.win_h - 1.0)
+    assert bt_in_bar(m, 0.0, 10.0) && !bt_in_bar(m, 0.0, 100.0) && bt_in_bar(m, 0.0, m.win_h - 1.0)
     assert bt_ws_bounds(m).h == m.win_h - 60.0
     let (_, seen) = cht_render_a11y(m)
     assert seen.contains("New Tab")
@@ -476,6 +476,88 @@ test "chrome tab bar settings move, hide and resize the bar" {
     m.cfg.look.tab_bar_position = .Top
     m.cfg.look.tab_bar_height = 44.0
     assert bt_chrome_bar_height(m) == 44.0
+}
+
+test "chrome tabs on the side and window padding take their space from the splits" {
+    let m = cht_model()
+    m.frame = 1u64
+    m.cfg.look.tab_bar_position = .Left
+    assert bt_side_bar_width(m) == 0.0 && bt_ws_bounds(m).w == m.win_w
+    m.cfg.look.tab_bar = .Always
+    m.cfg.look.window_padding_x = BtSides { first: 10.0, second: .Some(20.0) }
+    m.cfg.look.window_padding_y = BtSides { first: 6.0 }
+    let room = bt_ws_bounds(m)
+    assert room.x == 210.0 && room.y == 38.0 && room.w == m.win_w - 230.0 && room.h == m.win_h - 44.0
+    assert bt_in_bar(m, 100.0, 100.0) && !bt_in_bar(m, 205.0, 100.0)
+    let (_, seen) = cht_render_a11y(m)
+    assert seen.contains("New Tab")
+
+    m.cfg.look.tab_bar_position = .Right
+    assert bt_ws_bounds(m).x == 10.0 && bt_in_bar(m, m.win_w - 1.0, 100.0) && !bt_in_bar(m, 5.0, 100.0)
+    // A narrow window keeps half of its width for the splits.
+    m.win_w = 300.0
+    assert bt_side_bar_width(m) == 150.0
+}
+
+test "chrome filled tabs share the whole bar" {
+    let m = cht_model()
+    m.cfg.look.tab_bar_position = .Bottom
+    m.cfg.look.tab_align = .Fill
+    m.cfg.look.tab_gap = 10.0
+    m.cfg.look.new_tab_button = false
+    m.cfg.look.tab_bar_padding_x = BtSides { first: 0.0 }
+    let _ = session.ly_new_tab(mut m.ws)
+    let scene = ui.Scene.open<BtMsg>(1024u64, m.win_w, m.win_h)
+    defer scene.close()
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
+    let tabs = ui.Id.root().child("bt_root").child("bt_main").child("bt_bottom_bar").child("bt_tabs")
+    let .Some(second) = scene.rect_of(tabs.index(1u64)) else { assert false; return }
+    assert second.w == (m.win_w - 10.0) * 0.5 && second.x + second.w == m.win_w
+}
+
+test "settings steps stay in range and names wrap around" {
+    let cfg = cfg_default()
+    assert st_dial_next(st_dial(cfg, .TabGap), -1) == 0.0 && st_dial_next(st_dial(cfg, .TabWidth), 1) == 240.0
+    // 0 is the usual height, and nothing between it and 24 is offered.
+    assert st_dial_next(st_dial(cfg, .TabBarHeight), 1) == 34.0 && st_dial_next(st_dial(cfg, .TabBarHeight), -1) == 0.0
+    cfg.look.tab_bar_height = 24.0
+    assert st_dial_next(st_dial(cfg, .TabBarHeight), -1) == 0.0
+    cfg.look.tab_bar_position = .Right
+    let side = st_pick(cfg, .TabBarPosition)
+    assert side.names == ["top", "bottom", "left", "right"] && side.index == 3u64
+    assert st_name_label("copy_or_paste") == "Copy or paste"
+}
+
+test "every setting on the Look and Layout pages has a name the config file knows" {
+    let dials: [BtDial] = [.WindowPaddingX, .WindowPaddingY, .SplitGap, .SplitWidth, .TabBarHeight, .TabBarWidth, .TabBarPaddingX,
+        .TabBarPaddingY, .TabWidth, .TabPadding, .TabGap, .TabRadius, .TabFontSize, .ImageOpacity]
+    let picks: [BtPick] = [.Blur, .Corners, .CursorStyle, .Scrollbar, .PromptMarks, .ImageFit, .PaddingBalance, .TabBar,
+        .TabBarPosition, .TabAlign, .TabCloseButton, .NewTabButton]
+    let warnings: Vec<str> = []
+    for dial in dials {
+        let cfg = cfg_default()
+        let at = st_dial(cfg, dial)
+        cfg_apply_toml_entry(mut cfg, mut warnings, at.key, .Float(at.lo.to_f64()))
+        let low = st_dial(cfg, dial)
+        assert low.value == at.lo
+        cfg_apply_toml_entry(mut cfg, mut warnings, at.key, .Float(at.hi.to_f64()))
+        let high = st_dial(cfg, dial)
+        assert high.value == at.hi
+    }
+    for pick in picks {
+        let cfg = cfg_default()
+        let at = st_pick(cfg, pick)
+        if at.names.is_empty() {
+            cfg_apply_toml_entry(mut cfg, mut warnings, at.key, .Bool(!at.is_on))
+            assert st_pick(cfg, pick).is_on == !at.is_on
+        } else {
+            let last: u64 = at.names.len() - 1u64
+            cfg_apply_toml_entry(mut cfg, mut warnings, at.key, .Str(at.names[last].clone()))
+            assert st_pick(cfg, pick).index == last
+        }
+    }
+    assert warnings.is_empty()
 }
 
 test "chrome tab titles follow the template" {
