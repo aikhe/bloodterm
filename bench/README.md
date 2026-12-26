@@ -4,7 +4,7 @@ Interleaved A/B (and A/A) benchmark gate comparing two terminal executables on W
 
 ## Results
 
-December 26, 2026, on an Intel i5-3470 with an AMD Radeon R7 200, Windows 10 (19045) and a 60 Hz screen. Middle value of 6 runs, 24 for Bloodterm. Lower is better. All are optimized builds.
+December 26, 2026, on an Intel i5-3470 with an AMD Radeon R7 200, Windows 10 (19045) and a 60 Hz screen. Middle value of 6 runs, 24 for Bloodterm. Lower is better. All are optimized builds. Memory here is the window process alone; the harness now adds up every process the terminal starts.
 
 | | Bloodterm (`9820eff`, `e3e6788`) | Windows Terminal (1.25.3551) | Noctty (1.4.102) | WezTerm (20260729) | bterm (Blood 0.0.23) |
 | --- | --- | --- | --- | --- | --- |
