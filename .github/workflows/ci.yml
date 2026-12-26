@@ -15,7 +15,7 @@ concurrency:
 env:
   BLOOD_VERSION: "0.0.23"
   # Commit SHA of anomalyco/blood tag v0.0.23 so installer scripts are pinned.
-  BLOOD_INSTALLER_REF: "cbdf291834936b5fe4bf66d1ed060ae0909098a9"
+  BLOOD_INSTALLER_REF: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
 
 jobs:
   windows:
