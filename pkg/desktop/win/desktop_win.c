@@ -705,18 +705,16 @@ static void desktop_apply_blur(HWND hwnd, desktop_frame_t *f) {
 // Lets Windows draw its buttons behind the app's bar, and configures Windows 11 system backdrops.
 static void desktop_extend_frame(HWND hwnd, desktop_frame_t *f) {
     COLORREF behind = f->title_bar ? DWMWA_COLOR_DEFAULT : f->light ? RGB(255, 255, 255) : RGB(0, 0, 0);
+    // The blur would show through the title bar too, so that gets Windows' usual colors.
+    if (f->title_bar && f->blur != 0u) behind = f->light ? RGB(243, 243, 243) : RGB(32, 32, 32);
     (void)DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &behind, sizeof(behind));
     int backdrop = f->title_bar ? DWMSBT_MAINWINDOW : DWMSBT_NONE;
     if (f->blur == 3u) backdrop = DWMSBT_MAINWINDOW;
     else if (f->blur == 1u || f->blur == 2u) backdrop = DWMSBT_TRANSIENTWINDOW;
     HRESULT sb_hr = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
     f->has_win11_backdrop = SUCCEEDED(sb_hr);
-    MARGINS over;
-    if (f->has_win11_backdrop && f->blur != 0u) {
-        over = (MARGINS){ -1, -1, -1, -1 };
-    } else {
-        over = (MARGINS){ 0, 0, !desktop_has_native_buttons(f) ? 0 : (int)(f->bar_h * (float)desktop_window_dpi(hwnd) / 96.0f), 0 };
-    }
+    // The blur covers the window without this. Extending the frame would draw a second set of buttons.
+    MARGINS over = { 0, 0, !desktop_has_native_buttons(f) ? 0 : (int)(f->bar_h * (float)desktop_window_dpi(hwnd) / 96.0f), 0 };
     (void)DwmExtendFrameIntoClientArea(hwnd, &over);
 }
 
