@@ -60,6 +60,9 @@ pub extern service DesktopSys {
     fn window_maximize(window: u64) = "blood_ui_desktop_window_maximize"
 
     @target(os = "windows")
+    fn window_position(window: u64, x: i32, y: i32) = "blood_ui_desktop_window_position"
+
+    @target(os = "windows")
     fn window_activate(window: u64) = "blood_ui_desktop_window_activate"
 
     @target(os = "windows")
@@ -250,6 +253,10 @@ pub layer Host.Live: Host needs { DesktopSys } {
 
     fn maximize_window(window: u64) {
         if std.os.target() is .Windows { DesktopSys.window_maximize(window) }
+    }
+
+    fn set_window_position(window: u64, x: i32, y: i32) {
+        if std.os.target() is .Windows { DesktopSys.window_position(window, x, y) }
     }
 
     fn activate_window(window: u64) {

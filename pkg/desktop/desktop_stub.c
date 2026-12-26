@@ -62,6 +62,10 @@ int32_t blood_ui_desktop_poll_notification_click(uint64_t *out_token, uint64_t *
     return BLOOD_DESKTOP_ERR_UNSUPPORTED;
 }
 
+void blood_ui_desktop_window_position(uint64_t window, int32_t x, int32_t y) {
+    (void)window; (void)x; (void)y;
+}
+
 int32_t blood_ui_desktop_decode_image(
     const uint8_t *path, uint64_t path_len,
     uint32_t max_w, uint32_t max_h, uint32_t cover,

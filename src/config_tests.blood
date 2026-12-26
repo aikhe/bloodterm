@@ -507,3 +507,22 @@ background_image_repeat = true
     ]
     assert bad.config == cfg_default()
 }
+
+test "window_fullscreen and window_position parse, round-trip, and reject bad values" {
+    let .Ok(load) = cfg_parse_toml("window_fullscreen = true\nwindow_position = [-120, 80]\n") else { assert false; return }
+    assert load.warnings.is_empty()
+    assert load.config.look.window_fullscreen
+    assert load.config.look.window_position == .Some((-120i32, 80i32))
+    let .Ok(again) = cfg_parse_toml(cfg_render_toml(load.config)) else { assert false; return }
+    assert again.warnings.is_empty() && again.config == load.config
+
+    let .Ok(empty) = cfg_parse_toml("window_position = []\n") else { assert false; return }
+    assert empty.warnings.is_empty() && (empty.config.look.window_position is .None)
+
+    let .Ok(bad) = cfg_parse_toml("window_position = [100]\nwindow_fullscreen = \"yes\"\n") else { assert false; return }
+    assert bad.warnings == [
+        "invalid value for window_position: expected [] or [x, y]",
+        "invalid value for window_fullscreen: expected boolean",
+    ]
+    assert bad.config == cfg_default()
+}

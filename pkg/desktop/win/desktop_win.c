@@ -789,6 +789,47 @@ void blood_ui_desktop_window_maximize(uint64_t window) {
     (void)PostMessageW(hwnd, WM_SYSCOMMAND, IsZoomed(hwnd) ? SC_RESTORE : SC_MAXIMIZE, 0);
 }
 
+// Places the window at (x, y), clamping into the nearest monitor's work area when the requested
+// position would put the window off every screen or its top bar above the work area.
+void blood_ui_desktop_window_position(uint64_t window, int32_t x, int32_t y) {
+    HWND hwnd = (HWND)(uintptr_t)window;
+    RECT outer;
+    if (!hwnd || !GetWindowRect(hwnd, &outer)) return;
+    LONG w = outer.right - outer.left;
+    LONG h = outer.bottom - outer.top;
+    if (w <= 0 || h <= 0) return;
+    RECT want = { (LONG)x, (LONG)y, (LONG)x + w, (LONG)y + h };
+    HMONITOR on = MonitorFromRect(&want, MONITOR_DEFAULTTONULL);
+    bool visible = false;
+    if (on) {
+        MONITORINFO mi = { .cbSize = sizeof(mi) };
+        if (GetMonitorInfoW(on, &mi)) {
+            RECT inter;
+            if (IntersectRect(&inter, &want, &mi.rcWork)
+                && (inter.right - inter.left) >= 48
+                && (inter.bottom - inter.top) >= 32
+                && want.top >= mi.rcWork.top) {
+                visible = true;
+            }
+        }
+    }
+    if (!visible) {
+        HMONITOR near_mon = MonitorFromRect(&want, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi = { .cbSize = sizeof(mi) };
+        if (near_mon && GetMonitorInfoW(near_mon, &mi)) {
+            LONG max_x = mi.rcWork.right - w;
+            LONG max_y = mi.rcWork.bottom - h;
+            if (max_x < mi.rcWork.left) max_x = mi.rcWork.left;
+            if (max_y < mi.rcWork.top) max_y = mi.rcWork.top;
+            if ((LONG)x < mi.rcWork.left) x = (int32_t)mi.rcWork.left;
+            else if ((LONG)x > max_x) x = (int32_t)max_x;
+            if ((LONG)y < mi.rcWork.top) y = (int32_t)mi.rcWork.top;
+            else if ((LONG)y > max_y) y = (int32_t)max_y;
+        }
+    }
+    (void)SetWindowPos(hwnd, NULL, (int)x, (int)y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
 void blood_ui_desktop_window_activate(uint64_t window) {
     HWND hwnd = (HWND)(uintptr_t)window;
     if (IsIconic(hwnd)) (void)ShowWindow(hwnd, SW_RESTORE);

@@ -108,6 +108,8 @@ pub service Host {
     fn minimize_window(window: u64)
     /// Maximizes a window from `adopt_window`, or restores it when it already is.
     fn maximize_window(window: u64)
+    /// Places a window from `adopt_window` at `(x, y)` in screen pixels, clamping onto the nearest screen if off-screen.
+    fn set_window_position(window: u64, x: i32, y: i32)
     /// Brings a window from `adopt_window` to the front.
     fn activate_window(window: u64)
     /// Shows `progress` on the taskbar button of a window from `adopt_window`.

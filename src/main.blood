@@ -755,6 +755,7 @@ priv struct BtWin {
     bg_img_cap_h: u32 = 0u32,
     bg_img_cover: bool = false,
     bg_img_failed_key: str = "",
+    always_on_top: bool = false,
     mx: BtWinMux = BtWinMux {},
 }
 
@@ -801,6 +802,7 @@ priv struct BtApp {
     /// The configured values while `toggle_background_opacity` and `toggle_tab_bar` override them.
     opacity_before: Option<f32> = .None,
     tab_bar_before: Option<BtTabBar> = .None,
+    positioned_first_win: bool = false,
 }
 
 /// Records the first natural exit code of the initial `--cmd` pane (ignoring interactive shells
@@ -2718,6 +2720,12 @@ priv fn bt_open_window_opt(
             win.model.frame = desktop.Host.adopt_window()
             bt_sync_window_frame(mut win)
         }
+        if !app.positioned_first_win {
+            app.positioned_first_win = true
+            if app.cfg.look.window_position is .Some((x, y)) {
+                desktop.Host.set_window_position(win.model.frame, x, y)
+            }
+        }
         win.scene.input_with(
             mut win.model,
             ui.Input.Resize { width: win.model.win_w, height: win.model.win_h },
@@ -2765,10 +2773,16 @@ priv fn bt_open_window_opt(
         return .None
     }
     if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-        if !app.is_headless && !is_quick && !app.wins[wi].pending_show {
-            app.wins[wi].sh.set_visible(true)
-            app.wins[wi].visible = true
-            if app.cfg.window_maximized { desktop.Host.maximize_window(app.wins[wi].model.frame) }
+        if !app.is_headless && !is_quick {
+            if !app.wins[wi].pending_show {
+                app.wins[wi].sh.set_visible(true)
+                app.wins[wi].visible = true
+            }
+            if app.cfg.look.window_fullscreen {
+                ui.engine.Backend.fullscreen(mut app.wins[wi].sh)
+            } else if !app.wins[wi].pending_show && app.cfg.window_maximized {
+                desktop.Host.maximize_window(app.wins[wi].model.frame)
+            }
         }
     }
     if !is_quick {
@@ -4232,6 +4246,15 @@ priv fn bt_exec_action(
                 app.cfg.look.tab_bar = if app.cfg.look.tab_bar is BtTabBar.Never { .Always } else { .Never }
             }
             bt_apply_config_all(mut app, mux, now_ns, false)
+        }
+        .ToggleAlwaysOnTop => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                let next: bool = !app.wins[wi].always_on_top
+                let level: ui.WindowLevel = if next { ui.WindowLevel.Floating } else { ui.WindowLevel.Normal }
+                if app.wins[wi].sh.set_window_level(level) {
+                    app.wins[wi].always_on_top = next
+                }
+            }
         }
         .RenameTab => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {

@@ -138,6 +138,8 @@ priv struct BtLook {
     background_image_fit: BtImageFit = .Cover,
     background_image_position: BtImagePos = .Center,
     background_image_repeat: bool = false,
+    window_fullscreen: bool = false,
+    window_position: Option<(i32, i32)> = .None,
 }
 
 @derive(Eq, Show)
@@ -420,6 +422,28 @@ priv fn cfg_parse_toml_image_pos(val: toml.Value, key: str, mut warnings: Vec<st
     .None
 }
 
+/// Parses `window_position`: `[]` for default placement, or `[x, y]` in screen pixels.
+priv fn cfg_parse_toml_position(val: toml.Value, key: str, mut warnings: Vec<str>) -> Option<Option<(i32, i32)>> {
+    let .Array(items) = val else {
+        warnings.push("invalid value for ${key}: expected [] or [x, y]")
+        return .None
+    }
+    if items.is_empty() { return .Some(.None) }
+    if items.len() != 2u64 {
+        warnings.push("invalid value for ${key}: expected [] or [x, y]")
+        return .None
+    }
+    match (items[0u64], items[1u64]) {
+        (.Int(x), .Int(y)) if x >= -32768i64 && x <= 32767i64 && y >= -32768i64 && y <= 32767i64 => {
+            .Some(.Some((x.to_i32(), y.to_i32())))
+        },
+        _ => {
+            warnings.push("invalid value for ${key}: expected [] or [x, y]")
+            .None
+        },
+    }
+}
+
 /// Reads padding: one number for both sides, or a list of two.
 priv fn cfg_parse_toml_sides(val: toml.Value, key: str, mut warnings: Vec<str>) -> Option<(f32, Option<f32>)> {
     let .Array(items) = val else {
@@ -617,6 +641,8 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
         "background_image_fit" => if cfg_parse_toml_name(val, key, CFG_IMAGE_FITS, mut warnings) is .Some(v) { cfg.look.background_image_fit = v },
         "background_image_position" => if cfg_parse_toml_image_pos(val, key, mut warnings) is .Some(v) { cfg.look.background_image_position = v },
         "background_image_repeat" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg.look.background_image_repeat = v },
+        "window_fullscreen" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg.look.window_fullscreen = v },
+        "window_position" => if cfg_parse_toml_position(val, key, mut warnings) is .Some(v) { cfg.look.window_position = v },
         "background_opacity" => if cfg_parse_toml_f32(val, key, 0.1, 1.0, mut warnings) is .Some(v) {
             cfg.background_opacity = v
         },
@@ -1368,6 +1394,13 @@ priv fn cfg_push_look(mut out: std.bytes.Bytes, look: BtLook, own: BtLook, all: 
     if all || look.background_image_fit != own.background_image_fit { cfg_push_kv_str(mut out, "background_image_fit", cfg_name_of(CFG_IMAGE_FITS, look.background_image_fit)) }
     if all || look.background_image_position != own.background_image_position { cfg_push_kv_str(mut out, "background_image_position", cfg_name_of(CFG_IMAGE_POSITIONS, look.background_image_position)) }
     if all || look.background_image_repeat != own.background_image_repeat { cfg_push_kv_bool(mut out, "background_image_repeat", look.background_image_repeat) }
+    if all || look.window_fullscreen != own.window_fullscreen { cfg_push_kv_bool(mut out, "window_fullscreen", look.window_fullscreen) }
+    if all || look.window_position != own.window_position {
+        match look.window_position {
+            .Some((x, y)) => out.push_str("window_position = [${x}, ${y}]\n"),
+            .None => out.push_str("window_position = []\n"),
+        }
+    }
 }
 
 priv fn cfg_push_colors_table(mut out: std.bytes.Bytes, colors: BtColors) {
