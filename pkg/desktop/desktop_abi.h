@@ -53,6 +53,8 @@ void blood_ui_desktop_use_app_icon(void);
  */
 uint64_t blood_ui_desktop_adopt_window(void);
 void blood_ui_desktop_window_frame(uint64_t window, uint32_t title_bar, uint32_t see_through, uint32_t light, float bar_h, float drag_left, float drag_right);
+/* Windows 11 only (DWM attributes). `corners`: 0 round, 1 small, 2 square. `border_rgb`: 0xRRGGBB when `has_border != 0`. Ignored elsewhere. */
+void blood_ui_desktop_window_style(uint64_t window, uint32_t corners, uint32_t has_border, uint32_t border_rgb);
 void blood_ui_desktop_window_minimize(uint64_t window);
 /* Maximizes the window, or restores it when it already is. */
 void blood_ui_desktop_window_maximize(uint64_t window);

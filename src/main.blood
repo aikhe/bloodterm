@@ -2136,6 +2136,11 @@ priv fn bt_ws_bounds(m: BtWinModel) -> session.LyRect {
 /// window lined up with the free space beside the tabs.
 priv fn bt_sync_window_frame(mut win: BtWin) needs { desktop.Host } {
     if win.model.frame == 0u64 { return }
+    let border_rgb: Option<u32> = match win.model.colors.window_border {
+        .Some(c) => .Some((c.r.to_u32() << 16u32) | (c.g.to_u32() << 8u32) | c.b.to_u32()),
+        .None => .None,
+    }
+    let corners: desktop.WindowCorners = win.model.cfg.look.window_corners
     let next: desktop.WindowFrame = match win.scene.rect_of(bt_drag_area_id()) {
         .Some(area) => desktop.WindowFrame {
             title_bar: win.model.cfg.title_bar,
@@ -2144,9 +2149,16 @@ priv fn bt_sync_window_frame(mut win: BtWin) needs { desktop.Host } {
             bar_h: bt_chrome_bar_height(win.model),
             drag_left: area.x,
             drag_right: win.model.win_w - area.x - area.w,
+            corners,
+            border_rgb,
         },
         // Without a bar there is no place for Windows' buttons, so it must not react to clicks there.
-        .None => desktop.WindowFrame { title_bar: win.model.cfg.title_bar, see_through: bt_hides_bar(win.model) },
+        .None => desktop.WindowFrame {
+            title_bar: win.model.cfg.title_bar,
+            see_through: bt_hides_bar(win.model),
+            corners,
+            border_rgb,
+        },
     }
     if next != win.applied_frame {
         desktop.Host.set_window_frame(win.model.frame, next)

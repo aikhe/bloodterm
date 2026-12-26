@@ -41,6 +41,17 @@
 #ifndef MB_ERR_INVALID_CHARS
 #define MB_ERR_INVALID_CHARS 0x00000008u
 #endif
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#endif
+#ifndef DWMWA_BORDER_COLOR
+#define DWMWA_BORDER_COLOR 34
+#endif
+#ifndef DWMWCP_DONOTROUND
+#define DWMWCP_DONOTROUND 1
+#define DWMWCP_ROUND      2
+#define DWMWCP_ROUNDSMALL 3
+#endif
 
 // ---- Bounded SRWLOCK-guarded result token table ----
 
@@ -595,6 +606,10 @@ typedef struct {
     float bar_h, drag_left, drag_right;
     desktop_click_t clicks[DESKTOP_MAX_CLICKS];
     uint32_t click_count;
+    bool style_set;
+    uint32_t corners;
+    uint32_t has_border;
+    uint32_t border_rgb;
 } desktop_frame_t;
 
 static UINT desktop_window_dpi(HWND hwnd) {
@@ -778,6 +793,30 @@ void blood_ui_desktop_window_frame(uint64_t window, uint32_t title_bar, uint32_t
     }
     LONG bar = show ? -frame.top : frame.top;
     (void)SetWindowPos(hwnd, NULL, 0, 0, outer.right - outer.left, outer.bottom - outer.top + bar, flags);
+}
+
+// Applies Windows 11 corner rounding and border color via DWM; Windows 10 ignores both silently.
+void blood_ui_desktop_window_style(uint64_t window, uint32_t corners, uint32_t has_border, uint32_t border_rgb) {
+    HWND hwnd = (HWND)(uintptr_t)window;
+    desktop_frame_t *f = hwnd ? (desktop_frame_t *)GetPropW(hwnd, DESKTOP_FRAME_PROP) : NULL;
+    if (!hwnd) return;
+    if (f && f->style_set && f->corners == corners && f->has_border == has_border && f->border_rgb == border_rgb) {
+        return;
+    }
+    DWORD pref = corners == 1u ? (DWORD)DWMWCP_ROUNDSMALL
+        : corners == 2u ? (DWORD)DWMWCP_DONOTROUND
+        : (DWORD)DWMWCP_ROUND;
+    (void)DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref, sizeof(pref));
+    COLORREF border = has_border
+        ? RGB((border_rgb >> 16u) & 0xFFu, (border_rgb >> 8u) & 0xFFu, border_rgb & 0xFFu)
+        : DWMWA_COLOR_DEFAULT;
+    (void)DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border, sizeof(border));
+    if (f) {
+        f->style_set = true;
+        f->corners = corners;
+        f->has_border = has_border;
+        f->border_rgb = border_rgb;
+    }
 }
 
 void blood_ui_desktop_window_minimize(uint64_t window) {

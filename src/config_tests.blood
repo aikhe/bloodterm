@@ -526,3 +526,23 @@ test "window_fullscreen and window_position parse, round-trip, and reject bad va
     ]
     assert bad.config == cfg_default()
 }
+
+test "window_corners and colors.window_border parse, merge, round-trip, and warn on bad values" {
+    let .Ok(load) = cfg_parse_toml("window_corners = \"small\"\n[colors]\nwindow_border = \"#dc1f3a\"\n") else { assert false; return }
+    assert load.warnings.is_empty()
+    assert load.config.look.window_corners == desktop.WindowCorners.Small
+    assert load.config.colors.window_border == .Some(bt_hex(0xDC1F3A))
+    let merged = bt_merge_colors(BtColors { window_border: .Some(bt_hex(0x112233)) }, BtColors {})
+    assert merged.window_border == .Some(bt_hex(0x112233))
+    let over = bt_merge_colors(merged, load.config.colors)
+    assert over.window_border == .Some(bt_hex(0xDC1F3A))
+    let .Ok(again) = cfg_parse_toml(cfg_render_toml(load.config)) else { assert false; return }
+    assert again.warnings.is_empty() && again.config == load.config
+
+    let .Ok(bad) = cfg_parse_toml("window_corners = \"pill\"\n[colors]\nwindow_border = \"blue\"\n") else { assert false; return }
+    assert bad.warnings == [
+        "invalid value for window_corners: expected one of round, small, square",
+        "invalid value for colors.window_border: expected a color such as #1e1e2e",
+    ]
+    assert bad.config == cfg_default()
+}

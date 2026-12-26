@@ -60,6 +60,7 @@ priv const CFG_BAR_SIDES: [(str, BtBarSide); 2] = [("top", .Top), ("bottom", .Bo
 priv const CFG_TAB_ALIGNS: [(str, BtTabAlign); 2] = [("left", .Left), ("center", .Center)]
 priv const CFG_SCROLLBARS: [(str, ui.terminal.ScrollbarMode); 3] = [("auto", .Auto), ("always", .Always), ("never", .Never)]
 priv const CFG_IMAGE_FITS: [(str, BtImageFit); 4] = [("cover", .Cover), ("contain", .Contain), ("stretch", .Stretch), ("none", .None)]
+priv const CFG_WINDOW_CORNERS: [(str, desktop.WindowCorners); 3] = [("round", .Round), ("small", .Small), ("square", .Square)]
 priv const CFG_IMAGE_POSITIONS: [(str, BtImagePos); 9] = [
     ("top left", .TopLeft),
     ("top", .Top),
@@ -93,6 +94,7 @@ priv struct BtColors {
     split_active: Option<ui.terminal.Srgb> = .None,
     unfocused_split: Option<ui.terminal.Srgb> = .None,
     scrollbar: Option<ui.terminal.Srgb> = .None,
+    window_border: Option<ui.terminal.Srgb> = .None,
     palette: [Option<ui.terminal.Srgb>; 16] = [.None; 16],
 }
 
@@ -140,6 +142,7 @@ priv struct BtLook {
     background_image_repeat: bool = false,
     window_fullscreen: bool = false,
     window_position: Option<(i32, i32)> = .None,
+    window_corners: desktop.WindowCorners = .Round,
 }
 
 @derive(Eq, Show)
@@ -492,6 +495,7 @@ priv fn cfg_apply_color(mut colors: BtColors, mut warnings: Vec<str>, name: str,
         "split_active" => colors.split_active = cfg_parse_toml_color(val, key, mut warnings),
         "unfocused_split" => colors.unfocused_split = cfg_parse_toml_color(val, key, mut warnings),
         "scrollbar" => colors.scrollbar = cfg_parse_toml_color(val, key, mut warnings),
+        "window_border" => colors.window_border = cfg_parse_toml_color(val, key, mut warnings),
         "palette" => match val {
             .Array(items) => {
                 if items.len() > 16u64 { warnings.push("colors.palette has more than 16 colors; extra ones ignored") }
@@ -643,6 +647,7 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
         "background_image_repeat" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg.look.background_image_repeat = v },
         "window_fullscreen" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg.look.window_fullscreen = v },
         "window_position" => if cfg_parse_toml_position(val, key, mut warnings) is .Some(v) { cfg.look.window_position = v },
+        "window_corners" => if cfg_parse_toml_name(val, key, CFG_WINDOW_CORNERS, mut warnings) is .Some(v) { cfg.look.window_corners = v },
         "background_opacity" => if cfg_parse_toml_f32(val, key, 0.1, 1.0, mut warnings) is .Some(v) {
             cfg.background_opacity = v
         },
@@ -1401,6 +1406,7 @@ priv fn cfg_push_look(mut out: std.bytes.Bytes, look: BtLook, own: BtLook, all: 
             .None => out.push_str("window_position = []\n"),
         }
     }
+    if all || look.window_corners != own.window_corners { cfg_push_kv_str(mut out, "window_corners", cfg_name_of(CFG_WINDOW_CORNERS, look.window_corners)) }
 }
 
 priv fn cfg_push_colors_table(mut out: std.bytes.Bytes, colors: BtColors) {
@@ -1423,6 +1429,7 @@ priv fn cfg_push_colors_table(mut out: std.bytes.Bytes, colors: BtColors) {
     cfg_push_color(mut out, "split_active", colors.split_active)
     cfg_push_color(mut out, "unfocused_split", colors.unfocused_split)
     cfg_push_color(mut out, "scrollbar", colors.scrollbar)
+    cfg_push_color(mut out, "window_border", colors.window_border)
     if colors.palette == [.None; 16] { return }
     out.push_str("palette = [")
     for i in 0u64..16u64 {

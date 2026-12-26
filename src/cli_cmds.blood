@@ -123,6 +123,7 @@ priv fn bt_fmt_cli_colors(own: BtColors) -> str {
         search: .Some(theme.match_bg),
         search_active: .Some(theme.active_match_bg),
         split: own.split,
+        window_border: own.window_border,
         palette,
     })
     out.into_str_lossy().trim_start()
