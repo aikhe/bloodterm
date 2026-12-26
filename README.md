@@ -1,55 +1,70 @@
 # Bloodterm
 
-A Windows-first terminal with sessions that outlive the window. Written in [Blood](https://github.com/anomalyco/blood).
+A terminal for Windows with tabs, splits, and shells that keep running after you close the window. Written in [Blood](https://github.com/anomalyco/blood).
 
-Early development, tested on Windows 10 and 11. The app started from Blood's own terminal, bterm.
-
-## What works
-
-- Shells keep running when the window closes or crashes. Open bloodterm again to get back your tabs, splits and history.
-- Tabs, splits, multiple windows, and shortcuts to switch, rename and close sessions.
-- PowerShell, cmd, or any other shell. New splits open in the current folder in PowerShell.
-- One box to go anywhere (`Ctrl+Shift+P`): open tabs, Git projects and commands.
-- Notifications from programs, such as a coding agent that needs you. Click one to jump to its split.
-- Progress of long tasks next to the tab name and on the taskbar button.
-- Search in the output (`Ctrl+Shift+F`) and settings in a tab (`Ctrl+,`).
-- A look of your own: fonts, colors, background image, padding, tabs, splits and cursor, all in a [config file](docs/config.md) that reloads as you save it. [Themes](docs/themes.md) are small files too. It starts in the colors of [blood-lang.org](https://blood-lang.org).
-
-On the test PC, Bloodterm starts twice as fast as Windows Terminal and matches it on typing, output speed and memory. All its files together take 5.7 MB. Typed characters appear 62% sooner than in bterm. [All results, with WezTerm and Noctty, and how they are measured](bench/README.md).
-
-## bmux
-
-A tmux for Windows, in the same repo. It runs in any terminal and keeps your shells going after you close it.
-
-```powershell
-bmux              # open your last session, or start one here
-bmux pick         # pick a session or a Git project
-bmux --help       # everything else, including commands for scripts and agents
-```
-
-`Ctrl+B` starts every shortcut: `s` picks a project, `c` opens a tab, `"` and `%` split, `d` leaves, `?` lists the rest. [More about bmux](docs/bmux.md).
-
-Bloodterm and bmux share their sessions. Start one in Bloodterm, close the window, and `bmux` brings it back in any terminal with its tabs and splits. In Bloodterm, `bmux attach` and `Ctrl+Shift+P` open sessions in its own tabs and splits.
-
-## Planned
-
-- Branches and saved sessions in the project switcher.
-- Status for coding agents, and a jump to the one waiting for you.
-- Plugins.
+> Comes with [bmux](#bmux), a tmux for Windows that shares its sessions.
 
 ## Install
 
-Download the zip from [the latest release](https://github.com/aikhe/bloodterm/releases/latest) and unpack it. `bloodterm.exe` runs from any folder. To add it to the Start menu and get the `bloodterm` and `bmux` commands in new terminals, run this in that folder:
+Download the zip from the [latest release](https://github.com/aikhe/bloodterm/releases/latest), unpack it, and run this in the folder:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
-The files are not signed yet, so Windows may warn before the first start.
+It adds Bloodterm to the Start menu and the `bloodterm` and `bmux` commands to new terminals. `bloodterm.exe` also runs without installing. The files are unsigned, so Windows may warn before the first start. Uninstall from Windows Settings > Apps.
 
-To remove it, open Windows Settings > Apps, or run `uninstall.ps1`. Your settings stay in `%APPDATA%\bloodterm`.
+## How it works
 
-### Build it yourself
+1. **Host.** A [background process](pkg/session/mux_host.blood) owns every shell, tab, and split. Windows are clients that connect to it over a [private pipe](pkg/pipe/win_pipe.blood), so closing or crashing one leaves the shells running.
+2. **Shells.** Each split runs in Microsoft's [ConPTY](pkg/session/console_win.c). PowerShell reports its folder and prompts, so new splits open where you are.
+3. **Terminal.** Blood's terminal engine parses the output, and its Direct3D renderer draws the text. Both come from a [fork](https://github.com/aikhe/blood/tree/fast-windows) with a faster Windows renderer.
+4. **Window.** [Tabs, splits, and settings](src/chrome.blood) are drawn by the app. Windows still draws its own minimize, maximize, and close buttons.
+
+## Settings
+
+`Ctrl+,` opens the settings. They live in `%APPDATA%\bloodterm\config.toml`, which reloads when you save it.
+
+```toml
+font_family = "JetBrainsMono Nerd Font"
+background_opacity = 0.9
+background_blur = "acrylic"
+tab_bar_position = "left"
+window_padding_x = 8
+
+[colors]
+background = "#101010"
+
+[keys]
+"ctrl+alt+right" = "next_tab"
+```
+
+[All settings](docs/config.md) · [Layouts and themes](docs/config.md#layouts)
+
+## Keys
+
+| Keys | Action |
+| --- | --- |
+| `Ctrl+Shift+P` | Find tabs, sessions, Git projects, and commands |
+| `Ctrl+Shift+T`, `Ctrl+Shift+W` | Open a tab, close a split or tab |
+| `Ctrl+Tab`, `Alt+1` to `Alt+9` | Switch tabs |
+| `Ctrl+Shift+O`, `Ctrl+Shift+E` | Split to the right, split down |
+| `Ctrl+Shift+arrows` | Move between splits |
+| `Ctrl+Shift+F` | Search the output |
+
+`bloodterm +list-keybinds` prints the rest. Change them in the settings or the config file.
+
+## bmux
+
+```powershell
+bmux              # open the last session, or start one here
+bmux pick         # pick a session or Git project
+bmux split -h     # split the current pane
+```
+
+`Ctrl+B` starts every shortcut, and `Ctrl+B ?` lists them. A session started in Bloodterm opens in bmux with the same tabs and splits, and the other way around. [Commands and settings](docs/bmux.md)
+
+## Build
 
 Needs Blood 0.0.23, Clang 16 or newer, and the Visual Studio C++ build tools.
 
@@ -57,43 +72,12 @@ Needs Blood 0.0.23, Clang 16 or newer, and the Visual Studio C++ build tools.
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 ```
 
-This downloads Blood's libraries, builds bloodterm (about 5 minutes the first time) and installs it. Run it again to update. It also downloads Microsoft's newer console (about 2 MB), so shells behave the same on every Windows version.
+This builds and installs Bloodterm. [Development](docs/development.md) covers tests and faster builds.
 
-To build without installing, for example while changing the code (`--dev` builds faster, but the result prints output about three times slower):
+## Feedback & Bug Reports
 
-```powershell
-blood pkg fetch
-blood build --dev bloodterm.main -o build\bloodterm.exe
-blood build launcher.main -o build\bmux.exe
-```
-
-## Settings
-
-Settings live in `%APPDATA%\bloodterm\config.toml`. [docs/config.md](docs/config.md) lists all of them, and [docs/themes.md](docs/themes.md) shows a few complete looks.
-
-```toml
-font_family = "JetBrainsMono Nerd Font"
-cursor_style = "bar"
-right_click = "copy_or_paste"
-projects = "~/code"
-
-[colors]
-background = "#101010"
-```
-
-## Keys
-
-Change any shortcut in Settings > Keys. The `[keys]` table of the config file does the same, and can also add shortcuts that type text:
-
-```toml
-[keys]
-"ctrl+alt+right" = "next_tab"
-"ctrl+shift+g" = 'text:git status\r' # \r presses Enter
-"ctrl+shift+q" = "unbind"            # switches a default shortcut off
-```
-
-`bloodterm +list-actions` prints every action name.
+[Open an issue](https://github.com/aikhe/bloodterm/issues/new) with your Windows version, `bloodterm --version`, and the steps to reproduce it.
 
 ## License
 
-[MIT](LICENSE). See [NOTICE](NOTICE.md) for the work it builds on.
+[MIT](LICENSE). Bloodterm started from Blood's terminal, bterm. [Notices](licenses/NOTICE.md)

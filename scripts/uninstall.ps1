@@ -98,7 +98,7 @@ if (Test-Path -LiteralPath $InstallDir) {
         Where-Object { $_.Name -match $programs -or $_.Name -match $others } |
         Remove-Item -Force -ErrorAction SilentlyContinue
     $licenses = Join-Path $InstallDir "licenses"
-    foreach ($name in "UNICODE-LICENSE.txt", "blood-LICENSE.txt", "blood-THIRD-PARTY-NOTICES.md", "microsoft-terminal-LICENSE.txt") {
+    foreach ($name in "NOTICE.md", "UNICODE-LICENSE.txt", "blood-LICENSE.txt", "blood-THIRD-PARTY-NOTICES.md", "microsoft-terminal-LICENSE.txt") {
         Remove-Item -LiteralPath (Join-Path $licenses $name) -Force -ErrorAction SilentlyContinue
     }
     foreach ($dir in $licenses, $InstallDir) {

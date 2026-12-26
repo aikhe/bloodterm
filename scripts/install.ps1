@@ -275,7 +275,7 @@ function Install-BloodtermConpty {
     }
 }
 
-# Copies LICENSE, NOTICE.md, and licenses\ into the destination folder.
+# Copies LICENSE and licenses\ into the destination folder.
 function Copy-BloodtermLicenses {
     param(
         [string]$SourceRoot,
@@ -284,15 +284,10 @@ function Copy-BloodtermLicenses {
     if (-not $SourceRoot) { return }
     New-Item -ItemType Directory -Force $DestDir | Out-Null
     $destFullDir = (Resolve-Path -LiteralPath $DestDir).ProviderPath
-    foreach ($name in "LICENSE", "NOTICE.md") {
-        $src = Join-Path $SourceRoot $name
-        if (Test-Path -LiteralPath $src) {
-            $srcFull = (Resolve-Path -LiteralPath $src).ProviderPath
-            $dstFull = Join-Path $destFullDir $name
-            if (-not $srcFull.Equals($dstFull, [StringComparison]::OrdinalIgnoreCase)) {
-                Copy-Item -LiteralPath $srcFull -Destination $dstFull -Force
-            }
-        }
+    $src = Join-Path $SourceRoot "LICENSE"
+    $dst = Join-Path $destFullDir "LICENSE"
+    if ((Test-Path -LiteralPath $src) -and -not $dst.Equals((Resolve-Path -LiteralPath $src).ProviderPath, [StringComparison]::OrdinalIgnoreCase)) {
+        Copy-Item -LiteralPath $src -Destination $dst -Force
     }
     $srcLicenses = Join-Path $SourceRoot "licenses"
     if (Test-Path -LiteralPath $srcLicenses) {

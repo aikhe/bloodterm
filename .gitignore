@@ -1,6 +1,7 @@
 .blood/
 build/
-bench/results/
+__pycache__/
 *.exe
 *.pdb
-__pycache__/
+/AGENTS.md
+/CLAUDE.md

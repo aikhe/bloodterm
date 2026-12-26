@@ -1,33 +1,8 @@
 # Settings
 
-Settings live in `%APPDATA%\bloodterm\config.toml`. The file reloads when you save it, and `Ctrl+,` changes the most common ones without editing it. A misspelled name or a bad value shows a message and keeps the default.
+Settings live in `%APPDATA%\bloodterm\config.toml`, which reloads when you save it. `Ctrl+,` changes the common ones without the file. A misspelled name or bad value shows a message and keeps the default.
 
-`bloodterm +show-config` prints every setting with its current value.
-
-Plain settings go at the top of the file, above tables such as `[colors]`.
-
-## Example
-
-```toml
-font_family = "JetBrainsMono Nerd Font"
-font_size = 12
-padding_x = 8
-padding_y = 8
-cursor_style = "bar"
-right_click = "copy_or_paste"
-projects = "~/code"
-
-[colors]
-background = "#101010"
-foreground = "#b7b7b7"
-split = "#191919"
-
-[env]
-EDITOR = "nvim"
-
-[keys]
-"ctrl+alt+right" = "next_tab"
-```
+Plain settings go above tables such as `[colors]`. `bloodterm +show-config` prints every setting with its current value.
 
 ## Text
 
@@ -57,16 +32,7 @@ EDITOR = "nvim"
 | `background_image_position` | `"center"` | `"center"`, `"top"`, `"bottom"`, `"left"`, `"right"`, or a corner such as `"top left"`. |
 | `background_image_repeat` | `false` | Repeats an image that is smaller than the window. |
 
-Bloodterm includes one built-in theme, Blood (in the colors of [blood-lang.org](https://blood-lang.org)), and loads extra themes from `themes/<name>.toml` beside `config.toml` using the same keys as `[colors]`. The `[colors]` table overrides the active theme:
-
-```toml
-[colors]
-background = "#101010"
-cursor = "#ffffff"
-palette = ["", "#ff4258"]
-```
-
-A light background also turns the tabs and settings light. `bloodterm +list-colors` prints every color in use as a table you can copy:
+The `[colors]` table overrides the theme. A light background also turns the tabs and settings light. `bloodterm +list-colors` prints every color in use as a table you can copy:
 
 - `foreground`, `background`
 - `cursor`, `cursor_text`
@@ -78,11 +44,31 @@ A light background also turns the tabs and settings light. `bloodterm +list-colo
 - `split`: the line between splits
 - `split_active`: the lines around the split you are in
 - `unfocused_split`: what the other splits fade toward
+- `gap`: the space around and between splits
 - `scrollbar`
 - `window_border`: the border of the window. Windows 11 only
 - `palette`: up to 16 colors in the usual terminal order. An empty `""` keeps Blood's color.
 
-[themes.md](themes.md) shows how to make a theme, with examples of different looks.
+### Themes
+
+A theme is a file with the same names as `[colors]`, without the table. Save it as `%APPDATA%\bloodterm\themes\moss.toml` and set `theme = "moss"`. It reloads when you save it, and colors you leave out stay Blood's.
+
+```toml
+foreground = "#d5dccb"
+background = "#12160f"
+cursor = "#a3c76d"
+selection = "#38482a"
+split = "#262e1f"
+split_active = "#a3c76d"
+tab_bar = "#0c0f0a"
+tab_text = "#7d8a70"
+tab_active_text = "#eef3e6"
+
+palette = [
+    "#262e1f", "#d9705f", "#a3c76d", "#d9b451", "#7fa7c4", "#b98fc0", "#78bba6", "#c3cbb7",
+    "#5d6952", "#ee8c7b", "#bfe08a", "#f0d07a", "#9fc3dd", "#d2abd8", "#97d6c2", "#eef3e6",
+]
+```
 
 ## Cursor
 
@@ -104,10 +90,13 @@ A light background also turns the tabs and settings light. `bloodterm +list-colo
 | `window_fullscreen` | `false` | Opens windows in fullscreen. |
 | `window_position` | `[]` | `[x, y]` in screen pixels for the first window. |
 | `window_corners` | `"round"` | `"round"`, `"small"` or `"square"`. Windows 11 only. |
-| `padding_x`, `padding_y` | `0` | Extra space around the text, 0 to 64. A list sets each side: `padding_x = [left, right]`, `padding_y = [top, bottom]`. |
+| `padding_x`, `padding_y` | `0` | Extra space around the text in each split, 0 to 64. |
+| `window_padding_x`, `window_padding_y` | `0` | Space around all splits together, 0 to 64. |
 | `padding_balance` | `false` | Shares the space that is left over around the text evenly between the sides. |
 | `scrollbar` | `"auto"` | `"auto"` shows it while you scroll, `"always"` whenever there is history, `"never"` not at all. |
 | `prompt_marks` | `false` | Shows a dot beside each prompt: green when the command worked, red when it failed. |
+
+A list sets each side of a padding: `padding_x = [left, right]`, `padding_y = [top, bottom]`.
 
 `F11` switches fullscreen, and the action `toggle_always_on_top` keeps a window above the others.
 
@@ -116,11 +105,16 @@ A light background also turns the tabs and settings light. `bloodterm +list-colo
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `tab_bar` | `"auto"` | `"always"` also shows a single tab. `"never"` hides the bar. |
-| `tab_bar_position` | `"top"` | `"top"` or `"bottom"`. |
-| `tab_bar_height` | `0` | Height of the bar, up to 100. `0` picks the usual height. With the window buttons in it, it is at least 32. |
+| `tab_bar_position` | `"top"` | `"top"`, `"bottom"`, `"left"` or `"right"`. On the left and right, tabs are below each other. |
+| `tab_bar_height` | `0` | Height of the bar, up to 100. `0` picks the usual height. With the window buttons in it, it is at least 32. On the left and right, this is the height of each tab. |
+| `tab_bar_width` | `200` | Width of the bar on the left or right, 60 to 600. |
+| `tab_bar_padding_x`, `tab_bar_padding_y` | `7`, `0` | Space around the tabs in the bar, 0 to 64. A list sets each side. |
 | `tab_title` | `"{title}"` | Text on a tab, from `{index}`, `{title}` and `{folder}`, such as `"{index}: {folder}"`. |
 | `tab_width` | `220` | The widest a tab gets, 60 to 1000. |
-| `tab_align` | `"left"` | `"left"` or `"center"`. |
+| `tab_align` | `"left"` | `"left"`, `"center"`, or `"fill"` to share the whole bar. |
+| `tab_padding` | `11` | Space beside the name inside a tab, 0 to 64. |
+| `tab_gap` | `0` | Space between tabs, 0 to 64. |
+| `tab_radius` | `0` | Rounds the corners of the open tab, 0 to 32. |
 | `tab_font_size` | `13` | 8 to 32. |
 | `tab_close_button` | `true` | Shows a close button on the tab under the pointer. |
 | `new_tab_button` | `true` | Shows the button that opens a tab. |
@@ -194,6 +188,73 @@ A few have no shortcut until you give them one:
 | `rename_session`, `rename_tab` | Asks for a new name. |
 | `close_session` | Closes the session and everything in it. |
 | `toggle_tab_bar`, `toggle_background_opacity` | Switches until the config changes or Bloodterm closes. |
+
+## Layouts
+
+Starting points to copy and change.
+
+Compact, with small tabs below the text:
+
+```toml
+font_size = 11
+tab_bar_position = "bottom"
+tab_bar_height = 24
+tab_font_size = 12
+tab_title = "{index} {title}"
+tab_close_button = false
+new_tab_button = false
+scrollbar = "never"
+```
+
+Tabs on the left, with splits that stand apart:
+
+```toml
+tab_bar = "always"
+tab_bar_position = "left"
+tab_radius = 6
+tab_gap = 2
+window_padding_x = 8
+window_padding_y = 8
+split_width = 0
+split_gap = 8
+padding_x = 8
+padding_y = 6
+
+[colors]
+gap = "#1c1c1c"
+tab_bar = "#1c1c1c"
+```
+
+Round tabs that share the whole bar:
+
+```toml
+tab_bar = "always"
+tab_align = "fill"
+tab_radius = 8
+tab_gap = 4
+tab_bar_height = 40
+tab_bar_padding_y = 6
+```
+
+Only the terminal. `Win` with the arrow keys moves the window:
+
+```toml
+tab_bar = "never"
+padding_x = 12
+padding_y = 12
+
+[keys]
+"ctrl+alt+b" = "toggle_tab_bar"
+```
+
+Glass over a faint picture:
+
+```toml
+background_image = "~/Pictures/wallpaper.jpg"
+background_image_opacity = 0.2
+background_opacity = 0.9
+background_blur = "acrylic"
+```
 
 ## Not on Windows yet
 
