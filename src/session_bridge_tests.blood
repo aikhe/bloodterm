@@ -586,3 +586,20 @@ test "bt_mx_search_entries_from_items orders tabs, other sessions, projects, and
     let entries_np: Vec<BtPaletteEntry> = bt_mx_search_entries_from_items(m, 10u64, items.view_of(), km)
     assert entries_np[2u64].place == .Folder("C:\\code\\myrepo")
 }
+
+test "session shortcuts go by name, wrap around and skip sessions in use after a close" {
+    let sessions: Vec<session.MxSessionSummary> = [
+        sbt_mx_summary(1u64, "web", true, true, 900u64),
+        sbt_mx_summary(2u64, "API", true, false, 800u64),
+        sbt_mx_summary(3u64, "notes", false, false, 700u64),
+    ]
+    let view_all: [session.MxSessionSummary] = sessions.view_of()
+    assert bt_mx_session_order(view_all) == [2u64, 3u64, 1u64]
+    assert bt_mx_session_target(view_all, 1u64, .NextSession) == .Some(2u64)
+    assert bt_mx_session_target(view_all, 2u64, .PrevSession) == .Some(1u64)
+    assert bt_mx_session_target(view_all, 1u64, .SelectSession(1u64)) == .Some(3u64)
+    assert bt_mx_session_target(view_all, 1u64, .SelectSession(3u64)) is .None
+    assert bt_mx_session_target(sessions.view_of()[0u64..1u64], 1u64, .NextSession) is .None
+    assert bt_mx_session_after_close(view_all, 1u64) == .Some(3u64)
+    assert bt_mx_session_after_close(sessions.view_of()[0u64..2u64], 1u64) is .None
+}

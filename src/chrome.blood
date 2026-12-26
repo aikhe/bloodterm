@@ -73,6 +73,14 @@ priv enum BtConfirmKind {
     QuitApp,
     ImportGhostty,
     ClipboardWrite,
+    CloseSession(u64),
+}
+
+/// What the rename box names: a session or a tab, by id.
+@derive(Copy, Eq, Show)
+priv enum BtRenameTarget {
+    Session(u64),
+    Tab(u64),
 }
 
 @derive(Eq, Show)
@@ -81,6 +89,7 @@ priv enum BtOverlay {
     Palette { query: str, selected: u64 },
     Settings { tab: BtSettingsTab },
     Confirm { kind: BtConfirmKind, running_count: u64, title: str },
+    Rename { target: BtRenameTarget, old_name: str, text: str },
 }
 
 @derive(Copy, Eq, Show)
@@ -1008,7 +1017,7 @@ priv fn bt_draw_toasts(m: BtWinModel, pal: ChPalette, bar_h: f32, mut v: ui.View
     }
 }
 
-priv fn ch_find_input(mut v: ui.View<BtMsg>, pal: ChPalette, query: str, card_w: f32) {
+priv fn ch_find_input(mut v: ui.View<BtMsg>, pal: ChPalette, query: str, hint: str, card_w: f32) {
     v.row("input", ui.Box {
         h: .Fixed { pt: 40.0 }, align: .Center, gap: 1.0, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 4.0 },
         style: v.style(ui.Style { clip_children: true }),
@@ -1020,7 +1029,7 @@ priv fn ch_find_input(mut v: ui.View<BtMsg>, pal: ChPalette, query: str, card_w:
         })
         v.decorative()
         if query.is_empty() {
-            v.text("placeholder", "Go to a project or run a command", ch_text_style(mut v, ch_quiet(pal), 15.0, ui.FACE_REGULAR))
+            v.text("placeholder", ui.tokens.fit(hint, cells, .Right), ch_text_style(mut v, ch_quiet(pal), 15.0, ui.FACE_REGULAR))
         }
     }
 }
@@ -1069,7 +1078,7 @@ priv fn bt_draw_palette(
             }) { mut v =>
                 v.describe_dialog()
                 v.describe(0u8, "Search")
-                ch_find_input(mut v, pal, query, card_w)
+                ch_find_input(mut v, pal, query, "Go to a project or run a command", card_w)
                 if shown == 0u64 {
                     v.row("empty", ui.Box { h: .Fixed { pt: CH_FIND_ROW_H_PT }, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
                         v.text("label", "Nothing found", ch_text_style(mut v, ch_quiet(pal), 13.0, ui.FACE_REGULAR))
@@ -1081,6 +1090,34 @@ priv fn bt_draw_palette(
                         ch_find_row(mut v, pal, m.palette_entries[ei], i, i == sel, card_w)
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Draws the box that renames a session or tab, with the current name as its hint.
+priv fn bt_draw_rename(
+    m: BtWinModel,
+    pal: ChPalette,
+    target: BtRenameTarget,
+    old_name: str,
+    text: str,
+    mut v: ui.View<BtMsg>,
+) {
+    let card_w = ch_clamp_dim(m.win_w, 460.0)
+    let top: f32 = bt_chrome_bar_height(m) + ch_clamp_f32(m.win_h * 0.06, 8.0, 64.0)
+    let what = if target is .Session(_) { "session" } else { "tab" }
+    v.stack("bt_rename_overlay", ch_scrim_box(mut v, pal)) { mut v =>
+        ch_backdrop(mut v, .CloseOverlay)
+        v.col("anchor", ui.Box {
+            h: .Fill, align: .Center, pad: ui.Insets { left: 0.0, top, right: 0.0, bottom: 0.0 },
+        }) { mut v =>
+            v.col("card", ui.Box {
+                w: .Fixed { pt: card_w }, h: .Hug, pad: ui.Insets.xy(8.0, 6.0), style: ch_sheet_style(mut v, pal),
+            }) { mut v =>
+                v.describe_dialog()
+                v.describe(0u8, "Rename ${what}")
+                ch_find_input(mut v, pal, text, "Rename ${what} “${old_name}”", card_w)
             }
         }
     }
@@ -1376,7 +1413,7 @@ priv fn ch_confirm_detail(kind: BtConfirmKind, running_count: u64, title: str) -
             let preview = ch_truncate_utf8(clean, 96u64)
             "A terminal program wants to copy this text to your clipboard: “${preview}”"
         }
-        .ClosePane(_) | .CloseTab(_) | .CloseWindow | .QuitApp => {
+        .ClosePane(_) | .CloseTab(_) | .CloseWindow | .QuitApp | .CloseSession(_) => {
             let name = ch_truncate_utf8(clean, CH_TAB_LABEL_CHARS)
             let location = if name.is_empty() { "" } else { " in “${name}”" }
             if running_count == 1 { return "This will end the running session${location}." }
@@ -1411,12 +1448,13 @@ priv fn bt_draw_confirm(
         .QuitApp => "Quit Bloodterm?",
         .ImportGhostty => "Replace existing config?",
         .ClipboardWrite => "Allow clipboard write?",
+        .CloseSession(_) => "Close session?",
     }
     let action: str = match kind {
         .QuitApp => "Quit",
         .ImportGhostty => "Replace",
         .ClipboardWrite => "Allow",
-        .ClosePane(_) | .CloseTab(_) | .CloseWindow => "Close",
+        .ClosePane(_) | .CloseTab(_) | .CloseWindow | .CloseSession(_) => "Close",
     }
     let detail = ch_confirm_detail(kind, running_count, title)
     let card_w = ch_clamp_dim(m.win_w, 360.0)
@@ -1488,6 +1526,7 @@ priv fn bt_draw_window(m: BtWinModel, mut v: ui.View<BtMsg>) {
             .Confirm { kind, running_count, title } => {
                 bt_draw_confirm(m, pal, kind, running_count, title, mut v)
             }
+            .Rename { target, old_name, text } => bt_draw_rename(m, pal, target, old_name, text, mut v),
         }
     }
 }

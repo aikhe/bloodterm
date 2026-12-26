@@ -48,6 +48,12 @@ priv enum BtAction {
     ScrollToTop,
     ScrollToBottom,
     ToggleMaximize,
+    RenameTab,
+    NextSession,
+    PrevSession,
+    SelectSession(u64),
+    RenameSession,
+    CloseSession,
     SendText(u64),
 }
 
@@ -127,7 +133,7 @@ priv fn km_has_ascii_prefix_ci(s: str, prefix: str) -> bool {
 
 /// Single source of truth for canonical Ghostty-compatible action names, shared across
 /// `km_parse_action`, `bt_action_name`, and `bt_fmt_cli_actions`.
-priv const BT_CLI_ACTIONS: [(BtAction, str); 51] = [
+priv const BT_CLI_ACTIONS: [(BtAction, str); 65] = [
     (BtAction.Unbound, "unbind"),
     (BtAction.NewTab, "new_tab"),
     (BtAction.CloseTab, "close_tab"),
@@ -178,6 +184,20 @@ priv const BT_CLI_ACTIONS: [(BtAction, str); 51] = [
     (BtAction.ScrollToTop, "scroll_to_top"),
     (BtAction.ScrollToBottom, "scroll_to_bottom"),
     (BtAction.ToggleMaximize, "toggle_maximize"),
+    (BtAction.RenameTab, "rename_tab"),
+    (BtAction.NextSession, "next_session"),
+    (BtAction.PrevSession, "previous_session"),
+    (BtAction.SelectSession(0u64), "goto_session:1"),
+    (BtAction.SelectSession(1u64), "goto_session:2"),
+    (BtAction.SelectSession(2u64), "goto_session:3"),
+    (BtAction.SelectSession(3u64), "goto_session:4"),
+    (BtAction.SelectSession(4u64), "goto_session:5"),
+    (BtAction.SelectSession(5u64), "goto_session:6"),
+    (BtAction.SelectSession(6u64), "goto_session:7"),
+    (BtAction.SelectSession(7u64), "goto_session:8"),
+    (BtAction.SelectSession(8u64), "goto_session:9"),
+    (BtAction.RenameSession, "rename_session"),
+    (BtAction.CloseSession, "close_session"),
     (BtAction.SendText(0u64), "text:..."),
 ]
 
@@ -647,6 +667,12 @@ priv fn km_action_allows_repeat(action: BtAction) -> bool {
         | .ScrollToTop
         | .ScrollToBottom
         | .ToggleMaximize
+        | .RenameTab
+        | .NextSession
+        | .PrevSession
+        | .SelectSession(_)
+        | .RenameSession
+        | .CloseSession
         | .SendText(_) => false,
     }
 }
@@ -964,7 +990,7 @@ priv fn km_palette_entries_for(
     km: BtKeymap,
 ) -> Vec<BtPaletteEntry> {
     let bindings = km.bindings.view_of()
-    let out: Vec<BtPaletteEntry> = Vec.with_capacity(39)
+    let out: Vec<BtPaletteEntry> = Vec.with_capacity(44)
 
     km_push_palette_cmd(mut out, bindings, platform, "New tab", "Tabs", .NewTab)
     km_push_palette_cmd(mut out, bindings, platform, "Close tab", "Tabs", .CloseTab)
@@ -972,6 +998,12 @@ priv fn km_palette_entries_for(
     km_push_palette_cmd(mut out, bindings, platform, "Previous tab", "Tabs", .PrevTab)
     km_push_palette_cmd(mut out, bindings, platform, "Move tab left", "Tabs", .MoveTabLeft)
     km_push_palette_cmd(mut out, bindings, platform, "Move tab right", "Tabs", .MoveTabRight)
+    km_push_palette_cmd(mut out, bindings, platform, "Rename tab", "Tabs", .RenameTab)
+
+    km_push_palette_cmd(mut out, bindings, platform, "Next session", "Sessions", .NextSession)
+    km_push_palette_cmd(mut out, bindings, platform, "Previous session", "Sessions", .PrevSession)
+    km_push_palette_cmd(mut out, bindings, platform, "Rename session", "Sessions", .RenameSession)
+    km_push_palette_cmd(mut out, bindings, platform, "Close session", "Sessions", .CloseSession)
 
     km_push_palette_cmd(mut out, bindings, platform, "Split right", "Panes", .SplitRight)
     km_push_palette_cmd(mut out, bindings, platform, "Split down", "Panes", .SplitDown)

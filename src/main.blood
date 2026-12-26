@@ -203,7 +203,12 @@ priv fn bt_should_notify_pane(m: BtWinModel, pane_id: session.PaneId) -> bool {
     !in_use
 }
 
-/// Closes Settings or the command palette so a split targeted by a notification click is visible.
+/// Reports whether `overlay` has a text box, such as the search or the rename box.
+priv fn bt_overlay_takes_text(overlay: BtOverlay) -> bool {
+    (overlay is .Palette { .. }) || (overlay is .Rename { .. })
+}
+
+/// Closes Settings, the search or the rename box so a split targeted by a notification click is visible.
 priv fn bt_dismiss_for_notif(mut m: BtWinModel) -> bool {
     if bt_shows_settings(m) {
         m.overlay = BtOverlay.None
@@ -211,7 +216,7 @@ priv fn bt_dismiss_for_notif(mut m: BtWinModel) -> bool {
         m.dirty = true
         return true
     }
-    if m.overlay is BtOverlay.Palette { .. } {
+    if bt_overlay_takes_text(m.overlay) {
         m.overlay = BtOverlay.None
         m.dirty = true
         return true
@@ -507,6 +512,8 @@ priv const bt_RESIZE_FLUSH_NS: u64 = 100_000_000u64
 priv const bt_TIDY_DELAY_NS: u64 = 50_000_000u64
 priv const bt_TIDY_BUDGET_NS: u64 = 2_000_000u64
 priv const bt_IDLE_POLL_MS: u64 = 250u64
+/// Longest session or tab name the rename box takes.
+priv const bt_NAME_MAX_BYTES: u64 = 64u64
 priv const bt_PALETTE_MAX_QUERY_BYTES: u64 = 128u64
 priv const bt_ECHO_WAIT_NS: u64 = 6_000_000u64
 
@@ -783,6 +790,7 @@ priv struct BtApp {
     mx_session: Option<session.MxClientHandle> = .None,
     mx_ready: bool = false,
     mx_sessions: Vec<session.MxSessionSummary> = [],
+    session_action: Option<(u64, BtAction)> = .None,
 }
 
 /// Records the first natural exit code of the initial `--cmd` pane (ignoring interactive shells
@@ -3634,7 +3642,8 @@ priv fn bt_clipboard_preview(text: str) -> str {
     }
 }
 
-priv fn bt_palette_append(mut win: BtWin, extra: str) {
+/// Types `extra` into the open search or rename box.
+priv fn bt_overlay_append(mut win: BtWin, extra: str) {
     let prev: BtOverlay = std.mem.replace(mut win.model.overlay, BtOverlay.None)
     match move prev {
         .Palette { query, .. } => {
@@ -3647,6 +3656,11 @@ priv fn bt_palette_append(mut win: BtWin, extra: str) {
             let next_q: str = if clean.len() > 0u64 { std.text.concat(query, clean) } else { move query }
             win.model.palette_filtered = km_filter_palette(win.model.palette_entries.view_of(), next_q)
             win.model.overlay = BtOverlay.Palette { query: move next_q, selected: 0u64 }
+            win.model.dirty = true
+        }
+        .Rename { target, old_name, text } => {
+            let clean: str = bt_sanitize_single_line(extra, bt_NAME_MAX_BYTES.saturating_sub(text.len()))
+            win.model.overlay = BtOverlay.Rename { target, old_name: move old_name, text: std.text.concat(text, clean) }
             win.model.dirty = true
         }
         other => {
@@ -3936,6 +3950,24 @@ priv fn bt_exec_action(
                 bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
             }
         }
+        .RenameTab => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                let at: u64 = app.wins[wi].model.ws.active
+                if at < app.wins[wi].model.ws.tabs.len() {
+                    let tab_id: u64 = session.ly_tab_raw(app.wins[wi].model.ws.tabs[at].id)
+                    let label: str = bt_tab_label(app.wins[wi].model, app.wins[wi].model.ws.tabs[at], at)
+                    bt_open_rename(mut app, wi, .Tab(tab_id), label)
+                }
+            }
+        }
+        .NextSession | .PrevSession | .SelectSession(_) | .RenameSession | .CloseSession => {
+            if app.mx_session is .None {
+                bt_set_toast(mut app, win_id, "Turn on persist_sessions to use sessions", now_ns)
+            } else {
+                app.session_action = .Some((win_id, action))
+                bt_mx_request_session_list(app)
+            }
+        }
         .OpenPalette => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 bt_clear_pending_clipboard_if_overlay(mut app, wi)
@@ -3959,8 +3991,8 @@ priv fn bt_exec_action(
         .Paste => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 if app.wins[wi].sh.clipboard_read() is .Some(clip) && clip.len() > 0u64 {
-                    if app.wins[wi].model.overlay is BtOverlay.Palette { .. } {
-                        bt_palette_append(mut app.wins[wi], clip)
+                    if bt_overlay_takes_text(app.wins[wi].model.overlay) {
+                        bt_overlay_append(mut app.wins[wi], clip)
                     } else if app.wins[wi].model.overlay is BtOverlay.None {
                         bt_send_focused_input(mut app, win_id, ui.terminal.PaneInput.Paste(clip), mux, now_ns)
                     }
@@ -4453,6 +4485,7 @@ priv fn bt_handle_msg(
                         }
                     }
                     .CloseWindow => bt_close_window_force(mut app, win_id, mux),
+                    .CloseSession(sid) => bt_close_session_force(mut app, win_id, sid, mux, now_ns),
                     .QuitApp => { app.quitting = true }
                     .ImportGhostty => {
                         if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
@@ -4491,7 +4524,7 @@ priv fn bt_handle_msg(
                         .ClipboardWrite => {
                             app.wins[wi].pending_clipboard = ""
                         }
-                        .ClosePane(_) | .CloseTab(_) | .CloseWindow | .QuitApp => {}
+                        .ClosePane(_) | .CloseTab(_) | .CloseWindow | .QuitApp | .CloseSession(_) => {}
                     }
                 }
                 app.wins[wi].model.dirty = true
@@ -4811,7 +4844,7 @@ priv fn bt_handle_overlay_event(
                         return
                     }
                     .Paste => {
-                        if app.wins[wi].model.overlay is BtOverlay.Palette { .. } {
+                        if bt_overlay_takes_text(app.wins[wi].model.overlay) {
                             bt_exec_action(mut app, win_id, BtAction.Paste, mux, now_ns)
                             return
                         }
@@ -4907,7 +4940,21 @@ priv fn bt_handle_overlay_event(
                 return
             }
             if no_chord && ev.a == ui.engine.HOST_KEY_SPACE {
-                bt_palette_append(mut app.wins[wi], " ")
+                bt_overlay_append(mut app.wins[wi], " ")
+            }
+        } else if app.wins[wi].model.overlay is BtOverlay.Rename { target, old_name, text } {
+            if ev.a == ui.engine.HOST_KEY_ESCAPE {
+                bt_handle_msg(mut app, win_id, BtMsg.CloseOverlay, mux, now_ns)
+            } else if ev.a == ui.engine.HOST_KEY_ENTER && (ev.mods & ui.engine.MOD_REPEAT) == 0u32 {
+                let new_name: str = text.trim().clone()
+                app.wins[wi].model.overlay = BtOverlay.None
+                app.wins[wi].model.dirty = true
+                bt_rename(mut app, win_id, target, new_name)
+            } else if ev.a == ui.engine.HOST_KEY_BACKSPACE {
+                app.wins[wi].model.overlay = BtOverlay.Rename { target, old_name: old_name.clone(), text: bt_pop_utf8_scalar(text) }
+                app.wins[wi].model.dirty = true
+            } else if no_chord && ev.a == ui.engine.HOST_KEY_SPACE {
+                bt_overlay_append(mut app.wins[wi], " ")
             }
         } else if app.wins[wi].model.overlay is BtOverlay.Settings { .. } {
             if ev.a == ui.engine.HOST_KEY_ESCAPE {
@@ -4922,7 +4969,7 @@ priv fn bt_handle_overlay_event(
         }
         return
     }
-    if ev.kind == ui.engine.EV_TEXT && (app.wins[wi].model.overlay is BtOverlay.Palette { .. }) {
+    if ev.kind == ui.engine.EV_TEXT && bt_overlay_takes_text(app.wins[wi].model.overlay) {
         let mods: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods, app.platform)
         if !mods.ctrl && !mods.super_key
             && ev.b >= 32i32 && ev.b != 127i32
@@ -4930,12 +4977,12 @@ priv fn bt_handle_overlay_event(
             && !(ev.b >= 0xF700i32 && ev.b <= 0xF8FFi32)
             && ev.b <= 0x10FFFFi32
         {
-            bt_palette_append(mut app.wins[wi], std.text.from_scalar(ev.b.to_u32()))
+            bt_overlay_append(mut app.wins[wi], std.text.from_scalar(ev.b.to_u32()))
         }
         return
     }
-    if ev.kind == ui.engine.EV_COMMIT && (app.wins[wi].model.overlay is BtOverlay.Palette { .. }) && ime_text.len() > 0u64 {
-        bt_palette_append(mut app.wins[wi], ime_text)
+    if ev.kind == ui.engine.EV_COMMIT && bt_overlay_takes_text(app.wins[wi].model.overlay) && ime_text.len() > 0u64 {
+        bt_overlay_append(mut app.wins[wi], ime_text)
     }
 }
 
@@ -6607,6 +6654,102 @@ priv fn bt_mx_switch_window_to_session(
     }
 }
 
+priv fn bt_open_rename(mut app: BtApp, wi: u64, target: BtRenameTarget, old_name: str) needs { ui.WindowHost } {
+    bt_clear_pending_clipboard_if_overlay(mut app, wi)
+    bt_clear_win_pointer_state(mut app.wins[wi])
+    app.wins[wi].model.overlay = BtOverlay.Rename { target, old_name: old_name.clone(), text: "" }
+    app.wins[wi].model.dirty = true
+}
+
+/// Renames a session or tab. An empty name keeps the session's name, and gives the tab its automatic one.
+priv fn bt_rename(mut app: BtApp, win_id: u64, target: BtRenameTarget, name: str) needs { pipe.Sys } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    match target {
+        .Tab(tab_id) => {
+            let title: Option<str> = if name.is_empty() { .None } else { .Some(name.clone()) }
+            if bt_find_tab_by_raw(app.wins[wi].model.ws.tabs.view_of(), tab_id) is .Some(at) {
+                let _ = session.ly_rename_tab(mut app.wins[wi].model.ws, at, title)
+                bt_mx_send_layout_op(mut app, win_id, .RenameTab { tab_id, title: move title })
+            }
+        }
+        .Session(session_id) => {
+            if name.is_empty() {
+                return
+            }
+            let request_id: u64 = session.sc_alloc_req_id()
+            app.wins[wi].mx.pending_ops.push(BtMxPendingOp { request_id, kind: .RenameSession })
+            if app.mx_session is .Some(mx) {
+                session.mx_push_cmd(mx, .RenameSession { request_id, session_id, name: name.clone() })
+            }
+        }
+    }
+}
+
+/// Runs a session shortcut with the list of sessions the host just sent.
+priv fn bt_run_session_action(
+    mut app: BtApp,
+    win_id: u64,
+    action: BtAction,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { ui.WindowHost, desktop.Host, pipe.Sys, std.sys.Fs } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let current: u64 = app.wins[wi].mx.session_id
+    if current == 0u64 {
+        return
+    }
+    let name: str = ""
+    for s in app.mx_sessions {
+        if s.session_id == current {
+            name = s.name.clone()
+        }
+    }
+    match action {
+        .RenameSession => bt_open_rename(mut app, wi, .Session(current), name),
+        .CloseSession => {
+            let running: u64 = bt_count_running_in_win(app.wins[wi].model, false)
+            if app.cfg.confirm_close && running > 0u64 {
+                bt_clear_pending_clipboard_if_overlay(mut app, wi)
+                bt_clear_win_pointer_state(mut app.wins[wi])
+                app.wins[wi].model.overlay = BtOverlay.Confirm {
+                    kind: BtConfirmKind.CloseSession(current),
+                    running_count: running,
+                    title: move name,
+                }
+                app.wins[wi].model.dirty = true
+            } else {
+                bt_close_session_force(mut app, win_id, current, mux, now_ns)
+            }
+        }
+        _ => {
+            if bt_mx_session_target(app.mx_sessions.view_of(), current, action) is .Some(target) {
+                bt_mx_switch_window_to_session(mut app, win_id, target, mux, now_ns)
+            } else {
+                bt_set_toast(mut app, win_id, "No other session", now_ns)
+            }
+        }
+    }
+}
+
+/// Ends a session. Its window moves on to the next free session, or closes when there is none.
+priv fn bt_close_session_force(
+    mut app: BtApp,
+    win_id: u64,
+    session_id: u64,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { ui.WindowHost, desktop.Host, pipe.Sys, std.sys.Fs } {
+    if bt_mx_session_after_close(app.mx_sessions.view_of(), session_id) is .Some(next) {
+        bt_mx_switch_window_to_session(mut app, win_id, next, mux, now_ns)
+        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+            app.wins[wi].mx.switching_from_session_id = 0u64
+        }
+    }
+    if app.mx_session is .Some(mx) {
+        session.mx_push_cmd(mx, .KillSession { request_id: session.sc_alloc_req_id(), session_id })
+    }
+}
+
 priv fn bt_mx_switch_window_to_project(
     mut app: BtApp,
     win_id: u64,
@@ -7156,6 +7299,10 @@ priv fn bt_apply_mx_events(
                 },
                 .SessionList { sessions, .. } => {
                     app.mx_sessions = move sessions
+                    if app.session_action is .Some((win_id, action)) {
+                        app.session_action = .None
+                        bt_run_session_action(mut app, win_id, action, mux, now_ns)
+                    }
                     bt_refresh_palette_entries_all(mut app)
                     let wi: u64 = 0u64
                     while wi < app.wins.len() {
