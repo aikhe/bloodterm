@@ -87,6 +87,12 @@ namespace BloodtermBench {
         public static extern bool AssignProcessToJobObject(IntPtr hJob, IntPtr hProcess);
 
         [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool QueryInformationJobObject(IntPtr hJob, int infoClass, [Out] ulong[] info, uint length, IntPtr returnLength);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool TerminateProcess(IntPtr hProcess, uint exitCode);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool TerminateJobObject(IntPtr hJob, uint exitCode);
 
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
@@ -110,9 +116,6 @@ namespace BloodtermBench {
 
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool CloseHandle(IntPtr hObject);
-
-        [DllImport("psapi.dll", SetLastError = true)]
-        public static extern bool GetProcessMemoryInfo(IntPtr hProcess, out PROCESS_MEMORY_COUNTERS_EX counters, uint cb);
 
         [DllImport("user32.dll")]
         public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
@@ -193,9 +196,11 @@ namespace BloodtermBench {
         public static extern bool BitBlt(IntPtr hdcDest, int xDest, int yDest, int w, int h, IntPtr hdcSrc, int xSrc, int ySrc, uint rop);
 
         public const uint CREATE_SUSPENDED = 0x00000004;
+        public const uint DETACHED_PROCESS = 0x00000008;
         public const uint CREATE_UNICODE_ENVIRONMENT = 0x00000400;
         public const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
         public const int JobObjectExtendedLimitInformation = 9;
+        public const int JobObjectBasicProcessIdList = 3;
         public const uint WM_CLOSE = 0x0010;
         public const uint SRCCOPY = 0x00CC0020;
 
@@ -251,21 +256,6 @@ namespace BloodtermBench {
             public IntPtr hThread;
             public uint dwProcessId;
             public uint dwThreadId;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        public struct PROCESS_MEMORY_COUNTERS_EX {
-            public uint cb;
-            public uint PageFaultCount;
-            public UIntPtr PeakWorkingSetSize;
-            public UIntPtr WorkingSetSize;
-            public UIntPtr QuotaPeakPagedPoolUsage;
-            public UIntPtr QuotaPagedPoolUsage;
-            public UIntPtr QuotaPeakNonPagedPoolUsage;
-            public UIntPtr QuotaNonPagedPoolUsage;
-            public UIntPtr PagefileUsage;
-            public UIntPtr PeakPagefileUsage;
-            public UIntPtr PrivateUsage;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -407,14 +397,24 @@ namespace BloodtermBench {
         /// started first, inside the job.
         /// </summary>
         private static void StartSessionHost(IntPtr job, string exePath, string pipeName, string workDir) {
-            var host = Process.Start(new ProcessStartInfo(exePath, "--session-host --session-pipe " + pipeName) {
-                UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = workDir
-            });
-            if (!Win32.AssignProcessToJobObject(job, host.Handle)) throw new InvalidOperationException("The session host could not join the job.");
+            string bmux = Path.Combine(Path.GetDirectoryName(exePath), "bmux.exe");
+            string program = File.Exists(bmux) ? bmux : exePath;
+            var si = new Win32.STARTUPINFO();
+            si.cb = (uint)Marshal.SizeOf(si);
+            Win32.PROCESS_INFORMATION host;
+            if (!Win32.CreateProcessW(program, new StringBuilder("\"" + program + "\" --session-host --session-pipe " + pipeName),
+                IntPtr.Zero, IntPtr.Zero, false, Win32.CREATE_SUSPENDED | Win32.DETACHED_PROCESS, IntPtr.Zero, workDir, ref si, out host)) {
+                throw new InvalidOperationException("The session host did not start: " + Marshal.GetLastWin32Error());
+            }
+            bool joined = Win32.AssignProcessToJobObject(job, host.hProcess);
+            if (joined) Win32.ResumeThread(host.hThread); else Win32.TerminateProcess(host.hProcess, 1);
+            Win32.CloseHandle(host.hThread);
+            Win32.CloseHandle(host.hProcess);
+            if (!joined) throw new InvalidOperationException("The session host could not join the job.");
             var ready = Stopwatch.StartNew();
             while (!File.Exists(pipeName)) {
-                if (host.HasExited || ready.ElapsedMilliseconds > 5000) throw new InvalidOperationException("The session host did not start.");
-                Thread.Sleep(5);
+                if (ready.ElapsedMilliseconds > 5000) throw new InvalidOperationException("The session host did not start.");
+                Thread.Sleep(1);
             }
         }
 
@@ -429,6 +429,7 @@ namespace BloodtermBench {
                 throw new InvalidOperationException("SetInformationJobObject failed: " + Marshal.GetLastWin32Error());
             }
 
+            long launchQpc = Stopwatch.GetTimestamp();
             Match pipe = Regex.Match(arguments, @"--session-pipe (\S+)");
             if (pipe.Success) StartSessionHost(job, exePath, pipe.Groups[1].Value, workDir);
             var si = new Win32.STARTUPINFO();
@@ -436,7 +437,6 @@ namespace BloodtermBench {
             var cmdLine = new StringBuilder("\"" + exePath + "\" " + arguments);
             IntPtr envBlock = BuildUnicodeEnvBlock(envOverrides);
             Win32.PROCESS_INFORMATION pi;
-            long launchQpc = Stopwatch.GetTimestamp();
             bool ok;
             int err = 0;
             try {
@@ -489,16 +489,24 @@ namespace BloodtermBench {
             }
         }
 
+        /// <summary>
+        /// Adds up every process the terminal started, such as consoles and background hosts, but
+        /// not the shell and the helper that run inside it.
+        /// </summary>
         public bool TryReadMemory(out long privateBytes, out long workingSetBytes) {
             privateBytes = 0;
             workingSetBytes = 0;
-            if (ProcessHandle == IntPtr.Zero) return false;
-            var pmc = new Win32.PROCESS_MEMORY_COUNTERS_EX();
-            pmc.cb = (uint)Marshal.SizeOf(pmc);
-            if (!Win32.GetProcessMemoryInfo(ProcessHandle, out pmc, pmc.cb)) return false;
-            privateBytes = (long)pmc.PrivateUsage.ToUInt64();
-            workingSetBytes = (long)pmc.WorkingSetSize.ToUInt64();
-            return true;
+            var ids = new ulong[1 + 64];
+            if (!Win32.QueryInformationJobObject(JobHandle, Win32.JobObjectBasicProcessIdList, ids, (uint)(ids.Length * 8), IntPtr.Zero)) return false;
+            int count = (int)(ids[0] >> 32);
+            for (int i = 1; i <= count; i++) {
+                using (var p = Process.GetProcessById((int)ids[i])) {
+                    if (p.ProcessName == "cmd" || p.ProcessName == "BenchHelper") continue;
+                    privateBytes += p.PrivateMemorySize64;
+                    workingSetBytes += p.WorkingSet64;
+                }
+            }
+            return count > 0;
         }
 
         public void CloseAndKill(int gracefulWaitMs) {
@@ -1155,7 +1163,7 @@ namespace BloodtermBench {
                         res.PrivateBytes = priv;
                         res.WorkingSetBytes = ws;
                     } else {
-                        res.Error = "GetProcessMemoryInfo failed";
+                        res.Error = "Could not read the terminal's memory";
                     }
                 } finally {
                     term.CloseAndKill(1000);

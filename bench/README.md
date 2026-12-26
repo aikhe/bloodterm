@@ -52,12 +52,12 @@ Options:
 - `-IdleWaitMs`: idle settle duration for idle memory (default: `5000`).
 - `-Out`: custom JSON output path (defaults to `bench\results\bench-<mode>-<timestamp>.json`, gitignored).
 
-Every run passes a fresh temporary `--config` (`theme = "Blood Dark"`, `cursor_blink = false`, `confirm_close = false`, `shell_integration = false`, `persist_sessions = false`), forces `SHELL=C:\Windows\System32\cmd.exe`, and owns its launched process tree inside a per-run Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`). Existing user configs (`%APPDATA%`) and unrelated processes are never touched.
+Every run passes a fresh temporary `--config` (`theme = "Blood Dark"`, `cursor_blink = false`, `confirm_close = false`, `shell_integration = false`) with saved sessions on, their default, over a private pipe, forces `SHELL=C:\Windows\System32\cmd.exe`, and owns its launched process tree inside a per-run Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`). Existing user configs (`%APPDATA%`) and unrelated processes are never touched.
 
 ## What Each Number Means (and Does Not Include)
 
 ### 1. Startup (`startup_prompt_ms`, `startup_visible_ms`)
-- **Measures**: Wall-clock QPC time from immediately before `CreateProcessW` until:
+- **Measures**: Wall-clock QPC time from immediately before the terminal starts (for Bloodterm, before its background host starts) until:
   - `startup_visible_ms`: the terminal's top-level window is visible with a non-empty client rect.
   - `startup_prompt_ms`: the first DWM-composited desktop frame (DXGI Desktop Duplication `LastPresentTime`, or GDI `BitBlt` fallback) showing rendered `cmd.exe` banner/prompt text spanning > 120 px on a uniform dark terminal background (not a blank window and not just a single cursor cell).
 - **Does not include**: Cold-boot OS disk cache misses after reboot (executables are typically warm in the filesystem cache after run 1) or shell rc/profile scripts (`cmd.exe` only, `shell_integration = false`).
@@ -80,8 +80,8 @@ Every run passes a fresh temporary `--config` (`theme = "Blood Dark"`, `cursor_b
 - **Weaknesses**: Needs an unobstructed foreground window on a quiet desktop (user clicks or focus changes abort the run). Loaded mode assumes `Ctrl+Shift+O` splits right and focuses the new pane (default Windows keymap).
 
 ### 4. Memory (`mem_idle_private_mb`, `mem_idle_ws_mb`, `mem_corpus_private_mb`, `mem_corpus_ws_mb`)
-- **Measures**: `GetProcessMemoryInfo` (`PrivateUsage` and `WorkingSetSize`) on the terminal process PID only—once after 5 s idle at the shell prompt, and once right after the 20 MiB throughput corpus is consumed while the terminal is still alive with scrollback populated (10,000 lines).
-- **Does not include**: Child `cmd.exe` or `conhost.exe` memory, or GPU-only VRAM allocations not mapped into the process's private commit/working set.
+- **Measures**: Private bytes and working set of every process the terminal started, added up: its windows, console processes (`OpenConsole.exe`, `conhost.exe`) and background hosts—once after 5 s idle at the shell prompt, and once right after the 20 MiB throughput corpus is consumed while the terminal is still alive with scrollback populated (10,000 lines).
+- **Does not include**: The shell (`cmd.exe`) and `BenchHelper.exe`, which are the same for every terminal, or GPU-only VRAM allocations not mapped into the process's private commit/working set.
 
 ## Noise Floor and Verdicts
 
