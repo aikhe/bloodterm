@@ -13,9 +13,9 @@ Early development, tested on Windows 10 and 11. The app started from Blood's own
 - Notifications from programs, such as a coding agent that needs you. Click one to jump to its split.
 - Progress of long tasks next to the tab name and on the taskbar button.
 - Search in the output (`Ctrl+Shift+F`) and settings in a tab (`Ctrl+,`).
-- A look of your own: fonts, colors, padding, tabs, splits and cursor, all in a [config file](docs/config.md) that reloads as you save it. [Themes](docs/themes.md) are small files too. It starts in the colors of [blood-lang.org](https://blood-lang.org).
+- A look of your own: fonts, colors, background image, padding, tabs, splits and cursor, all in a [config file](docs/config.md) that reloads as you save it. [Themes](docs/themes.md) are small files too. It starts in the colors of [blood-lang.org](https://blood-lang.org).
 
-On the test PC, Bloodterm starts twice as fast as Windows Terminal and matches it on typing, output speed and memory. All its files together take 5.6 MB. Typed characters appear 62% sooner than in bterm. [All results, with WezTerm and Noctty, and how they are measured](bench/README.md).
+On the test PC, Bloodterm starts twice as fast as Windows Terminal and matches it on typing, output speed and memory. All its files together take 5.7 MB. Typed characters appear 62% sooner than in bterm. [All results, with WezTerm and Noctty, and how they are measured](bench/README.md).
 
 ## bmux
 
