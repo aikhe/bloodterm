@@ -56,6 +56,7 @@ priv enum BtAction {
     CloseSession,
     ToggleOpacity,
     ToggleTabBar,
+    ToggleAlwaysOnTop,
     SendText(u64),
 }
 
@@ -135,7 +136,7 @@ priv fn km_has_ascii_prefix_ci(s: str, prefix: str) -> bool {
 
 /// Single source of truth for canonical Ghostty-compatible action names, shared across
 /// `km_parse_action`, `bt_action_name`, and `bt_fmt_cli_actions`.
-priv const BT_CLI_ACTIONS: [(BtAction, str); 67] = [
+priv const BT_CLI_ACTIONS: [(BtAction, str); 68] = [
     (BtAction.Unbound, "unbind"),
     (BtAction.NewTab, "new_tab"),
     (BtAction.CloseTab, "close_tab"),
@@ -202,6 +203,7 @@ priv const BT_CLI_ACTIONS: [(BtAction, str); 67] = [
     (BtAction.CloseSession, "close_session"),
     (BtAction.ToggleOpacity, "toggle_background_opacity"),
     (BtAction.ToggleTabBar, "toggle_tab_bar"),
+    (BtAction.ToggleAlwaysOnTop, "toggle_always_on_top"),
     (BtAction.SendText(0u64), "text:..."),
 ]
 
@@ -679,6 +681,7 @@ priv fn km_action_allows_repeat(action: BtAction) -> bool {
         | .CloseSession
         | .ToggleOpacity
         | .ToggleTabBar
+        | .ToggleAlwaysOnTop
         | .SendText(_) => false,
     }
 }
@@ -1028,6 +1031,7 @@ priv fn km_palette_entries_for(
     km_push_palette_cmd(mut out, bindings, platform, "New window", "Window", .NewWindow)
     km_push_palette_cmd(mut out, bindings, platform, "Close window", "Window", .CloseWindow)
     km_push_palette_cmd(mut out, bindings, platform, "Maximize window", "Window", .ToggleMaximize)
+    km_push_palette_cmd(mut out, bindings, platform, "Toggle always on top", "Window", .ToggleAlwaysOnTop)
     if platform is ui.terminal.HostPlatform.MacOs {
         km_push_palette_cmd(mut out, bindings, platform, "Toggle quick terminal", "Window", .ToggleQuickTerminal)
     }

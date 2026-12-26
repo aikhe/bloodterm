@@ -476,3 +476,85 @@ test "balanced padding centers the text without changing how much fits" {
         assert bt_balance(even, pad, w, 400.0) == even
     }
 }
+
+test "background image settings parse, round-trip, clone, and warn on bad values" {
+    let src: str = r##"background_image = "~/Pictures/wall.png"
+background_image_opacity = 0.35
+background_image_fit = "contain"
+background_image_position = "top left"
+background_image_repeat = true
+"##
+    let .Ok(load) = cfg_parse_toml(src) else { assert false; return }
+    assert load.warnings.is_empty()
+    let look = load.config.look
+    assert look.background_image == "~/Pictures/wall.png"
+    assert look.background_image_opacity == 0.35
+    assert look.background_image_fit == BtImageFit.Contain
+    assert look.background_image_position == BtImagePos.TopLeft
+    assert look.background_image_repeat
+    let .Ok(again) = cfg_parse_toml(cfg_render_toml(load.config)) else { assert false; return }
+    assert again.warnings.is_empty() && again.config == load.config && cfg_clone(load.config) == load.config
+
+    assert cfg_parse_image_pos("left top") == .Some(.TopLeft)
+    assert cfg_parse_image_pos("bottom-right") == .Some(.BottomRight)
+    assert cfg_parse_image_pos("center top") == .Some(.Top)
+    assert cfg_parse_image_pos("top bottom") is .None
+
+    let .Ok(bad) = cfg_parse_toml("background_image_fit = \"tile\"\nbackground_image_position = \"middle\"\n") else { assert false; return }
+    assert bad.warnings == [
+        "invalid value for background_image_fit: expected one of cover, contain, stretch, none",
+        "invalid value for background_image_position: expected one of top left, top, top right, left, center, right, bottom left, bottom, bottom right",
+    ]
+    assert bad.config == cfg_default()
+}
+
+test "window_fullscreen and window_position parse, round-trip, and reject bad values" {
+    let .Ok(load) = cfg_parse_toml("window_fullscreen = true\nwindow_position = [-120, 80]\n") else { assert false; return }
+    assert load.warnings.is_empty()
+    assert load.config.look.window_fullscreen
+    assert load.config.look.window_position == .Some((-120i32, 80i32))
+    let .Ok(again) = cfg_parse_toml(cfg_render_toml(load.config)) else { assert false; return }
+    assert again.warnings.is_empty() && again.config == load.config
+
+    let .Ok(empty) = cfg_parse_toml("window_position = []\n") else { assert false; return }
+    assert empty.warnings.is_empty() && (empty.config.look.window_position is .None)
+
+    let .Ok(bad) = cfg_parse_toml("window_position = [100]\nwindow_fullscreen = \"yes\"\n") else { assert false; return }
+    assert bad.warnings == [
+        "invalid value for window_position: expected [] or [x, y]",
+        "invalid value for window_fullscreen: expected boolean",
+    ]
+    assert bad.config == cfg_default()
+}
+
+test "window_corners and colors.window_border parse, merge, round-trip, and warn on bad values" {
+    let .Ok(load) = cfg_parse_toml("window_corners = \"small\"\n[colors]\nwindow_border = \"#dc1f3a\"\n") else { assert false; return }
+    assert load.warnings.is_empty()
+    assert load.config.look.window_corners == desktop.WindowCorners.Small
+    assert load.config.colors.window_border == .Some(bt_hex(0xDC1F3A))
+    let merged = bt_merge_colors(BtColors { window_border: .Some(bt_hex(0x112233)) }, BtColors {})
+    assert merged.window_border == .Some(bt_hex(0x112233))
+    let over = bt_merge_colors(merged, load.config.colors)
+    assert over.window_border == .Some(bt_hex(0xDC1F3A))
+    let .Ok(again) = cfg_parse_toml(cfg_render_toml(load.config)) else { assert false; return }
+    assert again.warnings.is_empty() && again.config == load.config
+
+    let .Ok(bad) = cfg_parse_toml("window_corners = \"pill\"\n[colors]\nwindow_border = \"blue\"\n") else { assert false; return }
+    assert bad.warnings == [
+        "invalid value for window_corners: expected one of round, small, square",
+        "invalid value for colors.window_border: expected a color such as #1e1e2e",
+    ]
+    assert bad.config == cfg_default()
+}
+
+test "background_blur parses allowed modes, preserves glass, and warns on bad values" {
+    for (name, want) in [("none", desktop.WindowBlur.None), ("blur", .Blur), ("acrylic", .Acrylic), ("mica", .Mica)] {
+        let .Ok(load) = cfg_parse_toml("background_blur = \"${name}\"\nglass = true\n") else { assert false; return }
+        assert load.warnings.is_empty() && load.config.look.background_blur == want && load.config.glass
+        let .Ok(again) = cfg_parse_toml(cfg_render_toml(load.config)) else { assert false; return }
+        assert again.warnings.is_empty() && again.config == load.config
+    }
+    let .Ok(bad) = cfg_parse_toml("background_blur = \"glass\"\n") else { assert false; return }
+    assert bad.warnings == ["invalid value for background_blur: expected one of none, blur, acrylic, mica"]
+    assert bad.config == cfg_default()
+}

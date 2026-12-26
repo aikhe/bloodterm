@@ -619,6 +619,7 @@ test "bt_apply_pane_config restores cursor visibility when cursor_blink turns of
         13.0,
         false,
         true,
+        false,
         5_000u64,
     )
     pane.state.flush_snapshot()

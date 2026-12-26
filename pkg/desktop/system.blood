@@ -54,10 +54,16 @@ pub extern service DesktopSys {
     fn window_frame(window: u64, title_bar: u32, see_through: u32, light: u32, bar_h: f32, drag_left: f32, drag_right: f32) = "blood_ui_desktop_window_frame"
 
     @target(os = "windows")
+    fn window_style(window: u64, corners: u32, has_border: u32, border_rgb: u32, blur: u32) = "blood_ui_desktop_window_style"
+
+    @target(os = "windows")
     fn window_minimize(window: u64) = "blood_ui_desktop_window_minimize"
 
     @target(os = "windows")
     fn window_maximize(window: u64) = "blood_ui_desktop_window_maximize"
+
+    @target(os = "windows")
+    fn window_position(window: u64, x: i32, y: i32) = "blood_ui_desktop_window_position"
 
     @target(os = "windows")
     fn window_activate(window: u64) = "blood_ui_desktop_window_activate"
@@ -76,6 +82,14 @@ pub extern service DesktopSys {
 
     @target(os = "windows")
     fn font_file(family: [u8], weight: u32, italic: u32, mut out: [u8]) -> u64 = "blood_ui_desktop_font_file"
+
+    @target(os = "windows")
+    fn decode_image(
+        path: [u8], max_w: u32, max_h: u32, cover: u32,
+        mut out_token: u64, mut out_len: u64,
+        mut out_w: u32, mut out_h: u32,
+        mut out_src_w: u32, mut out_src_h: u32,
+    ) -> i32 = "blood_ui_desktop_decode_image"
 }
 
 priv fn status_to_error(code: i32) -> Error {
@@ -244,6 +258,10 @@ pub layer Host.Live: Host needs { DesktopSys } {
         if std.os.target() is .Windows { DesktopSys.window_maximize(window) }
     }
 
+    fn set_window_position(window: u64, x: i32, y: i32) {
+        if std.os.target() is .Windows { DesktopSys.window_position(window, x, y) }
+    }
+
     fn activate_window(window: u64) {
         if std.os.target() is .Windows { DesktopSys.window_activate(window) }
     }
@@ -269,6 +287,39 @@ pub layer Host.Live: Host needs { DesktopSys } {
         if std.os.target() is .Windows {
             DesktopSys.window_frame(window, if frame.title_bar { 1u32 } else { 0u32 },
                 if frame.see_through { 1u32 } else { 0u32 }, if frame.light { 1u32 } else { 0u32 }, frame.bar_h, frame.drag_left, frame.drag_right)
+            let corners: u32 = match frame.corners { .Round => 0u32, .Small => 1u32, .Square => 2u32 }
+            let (has_border, border_rgb): (u32, u32) = match frame.border_rgb {
+                .Some(rgb) => (1u32, rgb),
+                .None => (0u32, 0u32),
+            }
+            let blur: u32 = match frame.blur { .None => 0u32, .Blur => 1u32, .Acrylic => 2u32, .Mica => 3u32 }
+            DesktopSys.window_style(window, corners, has_border, border_rgb, blur)
         }
+    }
+
+    fn decode_image(path: str, max_w: u32, max_h: u32, cover: bool) -> DecodedImage fails { Error } {
+        if path.is_empty() { fail .InvalidInput { message: "path must not be empty" } }
+        validate_text("path", path)?
+        if !(std.os.target() is .Windows) { fail .Unsupported }
+        let token: u64 = 0u64
+        let n: u64 = 0u64
+        let (w, h, src_w, src_h): (u32, u32, u32, u32) = (0u32, 0u32, 0u32, 0u32)
+        let rc: i32 = DesktopSys.decode_image(
+            path, max_w, max_h, if cover { 1u32 } else { 0u32 },
+            mut token, mut n, mut w, mut h, mut src_w, mut src_h,
+        )
+        defer DesktopSys.result_free(token)
+        if rc != DESKTOP_OK { fail status_to_error(rc) }
+        let expect: u64 = w.to_u64() * h.to_u64() * 4u64
+        if w == 0u32 || h == 0u32 || n != expect || n > 67_108_864u64 {
+            fail .Failed { message: "decoded image dimensions are invalid" }
+        }
+        let raw = std.bytes.Bytes.zeroed(n)
+        let dst: [u8] = raw.slice_mut(0u64, n)
+        let got: u64 = DesktopSys.result_copy(token, mut dst)
+        if got != n {
+            fail .Failed { message: "decoded image copy failed" }
+        }
+        DecodedImage { rgba: raw.into_vec(), w, h, src_w, src_h }
     }
 }

@@ -45,10 +45,34 @@ priv enum BtBarSide { Top, Bottom }
 @derive(Copy, Eq, Show)
 priv enum BtTabAlign { Left, Center }
 
+@derive(Copy, Eq, Show)
+priv enum BtImageFit { Cover, Contain, Stretch, None }
+
+@derive(Copy, Eq, Show)
+priv enum BtImagePos {
+    TopLeft, Top, TopRight,
+    Left, Center, Right,
+    BottomLeft, Bottom, BottomRight,
+}
+
 priv const CFG_TAB_BARS: [(str, BtTabBar); 3] = [("auto", .Auto), ("always", .Always), ("never", .Never)]
 priv const CFG_BAR_SIDES: [(str, BtBarSide); 2] = [("top", .Top), ("bottom", .Bottom)]
 priv const CFG_TAB_ALIGNS: [(str, BtTabAlign); 2] = [("left", .Left), ("center", .Center)]
 priv const CFG_SCROLLBARS: [(str, ui.terminal.ScrollbarMode); 3] = [("auto", .Auto), ("always", .Always), ("never", .Never)]
+priv const CFG_IMAGE_FITS: [(str, BtImageFit); 4] = [("cover", .Cover), ("contain", .Contain), ("stretch", .Stretch), ("none", .None)]
+priv const CFG_WINDOW_CORNERS: [(str, desktop.WindowCorners); 3] = [("round", .Round), ("small", .Small), ("square", .Square)]
+priv const CFG_BG_BLURS: [(str, desktop.WindowBlur); 4] = [("none", .None), ("blur", .Blur), ("acrylic", .Acrylic), ("mica", .Mica)]
+priv const CFG_IMAGE_POSITIONS: [(str, BtImagePos); 9] = [
+    ("top left", .TopLeft),
+    ("top", .Top),
+    ("top right", .TopRight),
+    ("left", .Left),
+    ("center", .Center),
+    ("right", .Right),
+    ("bottom left", .BottomLeft),
+    ("bottom", .Bottom),
+    ("bottom right", .BottomRight),
+]
 
 /// Colors from `[colors]`. Each one replaces the theme's own color.
 @derive(Copy, Eq, Show)
@@ -71,6 +95,7 @@ priv struct BtColors {
     split_active: Option<ui.terminal.Srgb> = .None,
     unfocused_split: Option<ui.terminal.Srgb> = .None,
     scrollbar: Option<ui.terminal.Srgb> = .None,
+    window_border: Option<ui.terminal.Srgb> = .None,
     palette: [Option<ui.terminal.Srgb>; 16] = [.None; 16],
 }
 
@@ -111,6 +136,15 @@ priv struct BtLook {
     tab_close_button: bool = true,
     new_tab_button: bool = true,
     ui_font_family: str = "",
+    background_image: str = "",
+    background_image_opacity: f32 = 1.0,
+    background_image_fit: BtImageFit = .Cover,
+    background_image_position: BtImagePos = .Center,
+    background_image_repeat: bool = false,
+    window_fullscreen: bool = false,
+    window_position: Option<(i32, i32)> = .None,
+    window_corners: desktop.WindowCorners = .Round,
+    background_blur: desktop.WindowBlur = .None,
 }
 
 @derive(Eq, Show)
@@ -332,6 +366,89 @@ priv fn cfg_parse_toml_str(val: toml.Value, key: str, mut warnings: Vec<str>) ->
     .None
 }
 
+/// Parses an image anchor such as `"center"`, `"top left"`, `"left top"`, or `"bottom-right"`.
+priv fn cfg_parse_image_pos(raw: str) -> Option<BtImagePos> {
+    let words: Vec<str> = Vec.new<str>()
+    let cur = std.bytes.Bytes.new()
+    for i in 0u64..raw.len() {
+        let b: u8 = raw.byte(i)
+        if std.text.is_ascii_space(b) || b == '-' || b == '_' {
+            if cur.len() > 0u64 {
+                words.push(cur.into_str_lossy())
+                cur = std.bytes.Bytes.new()
+            }
+        } else {
+            cur.push_byte(std.text.ascii_lower(b))
+        }
+    }
+    if cur.len() > 0u64 { words.push(cur.into_str_lossy()) }
+    if words.len() == 1u64 {
+        return match words[0u64] {
+            "center" => .Some(.Center),
+            "top" => .Some(.Top),
+            "bottom" => .Some(.Bottom),
+            "left" => .Some(.Left),
+            "right" => .Some(.Right),
+            _ => .None,
+        }
+    }
+    if words.len() != 2u64 { return .None }
+    let (h, v): (i32, i32) = (0i32, 0i32)
+    let (has_h, has_v): (bool, bool) = (false, false)
+    let centers: u64 = 0u64
+    for i in 0u64..2u64 {
+        match words[i] {
+            "left" => { if has_h { return .None }; h = -1i32; has_h = true }
+            "right" => { if has_h { return .None }; h = 1i32; has_h = true }
+            "top" => { if has_v { return .None }; v = -1i32; has_v = true }
+            "bottom" => { if has_v { return .None }; v = 1i32; has_v = true }
+            "center" => centers += 1u64
+            _ => return .None,
+        }
+    }
+    if has_h && has_v && centers > 0u64 { return .None }
+    match (v, h) {
+        (-1i32, -1i32) => .Some(.TopLeft),
+        (-1i32, 0i32) => .Some(.Top),
+        (-1i32, 1i32) => .Some(.TopRight),
+        (0i32, -1i32) => .Some(.Left),
+        (0i32, 0i32) => .Some(.Center),
+        (0i32, 1i32) => .Some(.Right),
+        (1i32, -1i32) => .Some(.BottomLeft),
+        (1i32, 0i32) => .Some(.Bottom),
+        (1i32, 1i32) => .Some(.BottomRight),
+        _ => .None,
+    }
+}
+
+priv fn cfg_parse_toml_image_pos(val: toml.Value, key: str, mut warnings: Vec<str>) -> Option<BtImagePos> {
+    if val is .Str(raw) && cfg_parse_image_pos(raw) is .Some(pos) { return .Some(pos) }
+    warnings.push("invalid value for ${key}: expected one of top left, top, top right, left, center, right, bottom left, bottom, bottom right")
+    .None
+}
+
+/// Parses `window_position`: `[]` for default placement, or `[x, y]` in screen pixels.
+priv fn cfg_parse_toml_position(val: toml.Value, key: str, mut warnings: Vec<str>) -> Option<Option<(i32, i32)>> {
+    let .Array(items) = val else {
+        warnings.push("invalid value for ${key}: expected [] or [x, y]")
+        return .None
+    }
+    if items.is_empty() { return .Some(.None) }
+    if items.len() != 2u64 {
+        warnings.push("invalid value for ${key}: expected [] or [x, y]")
+        return .None
+    }
+    match (items[0u64], items[1u64]) {
+        (.Int(x), .Int(y)) if x >= -32768i64 && x <= 32767i64 && y >= -32768i64 && y <= 32767i64 => {
+            .Some(.Some((x.to_i32(), y.to_i32())))
+        },
+        _ => {
+            warnings.push("invalid value for ${key}: expected [] or [x, y]")
+            .None
+        },
+    }
+}
+
 /// Reads padding: one number for both sides, or a list of two.
 priv fn cfg_parse_toml_sides(val: toml.Value, key: str, mut warnings: Vec<str>) -> Option<(f32, Option<f32>)> {
     let .Array(items) = val else {
@@ -380,6 +497,7 @@ priv fn cfg_apply_color(mut colors: BtColors, mut warnings: Vec<str>, name: str,
         "split_active" => colors.split_active = cfg_parse_toml_color(val, key, mut warnings),
         "unfocused_split" => colors.unfocused_split = cfg_parse_toml_color(val, key, mut warnings),
         "scrollbar" => colors.scrollbar = cfg_parse_toml_color(val, key, mut warnings),
+        "window_border" => colors.window_border = cfg_parse_toml_color(val, key, mut warnings),
         "palette" => match val {
             .Array(items) => {
                 if items.len() > 16u64 { warnings.push("colors.palette has more than 16 colors; extra ones ignored") }
@@ -524,6 +642,15 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
         "tab_close_button" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg.look.tab_close_button = v },
         "new_tab_button" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg.look.new_tab_button = v },
         "ui_font_family" => if cfg_parse_toml_str(val, key, mut warnings) is .Some(v) { cfg.look.ui_font_family = v },
+        "background_image" => if cfg_parse_toml_str(val, key, mut warnings) is .Some(v) { cfg.look.background_image = v },
+        "background_image_opacity" => if cfg_parse_toml_f32(val, key, 0.0, 1.0, mut warnings) is .Some(v) { cfg.look.background_image_opacity = v },
+        "background_image_fit" => if cfg_parse_toml_name(val, key, CFG_IMAGE_FITS, mut warnings) is .Some(v) { cfg.look.background_image_fit = v },
+        "background_image_position" => if cfg_parse_toml_image_pos(val, key, mut warnings) is .Some(v) { cfg.look.background_image_position = v },
+        "background_image_repeat" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg.look.background_image_repeat = v },
+        "window_fullscreen" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg.look.window_fullscreen = v },
+        "window_position" => if cfg_parse_toml_position(val, key, mut warnings) is .Some(v) { cfg.look.window_position = v },
+        "window_corners" => if cfg_parse_toml_name(val, key, CFG_WINDOW_CORNERS, mut warnings) is .Some(v) { cfg.look.window_corners = v },
+        "background_blur" => if cfg_parse_toml_name(val, key, CFG_BG_BLURS, mut warnings) is .Some(v) { cfg.look.background_blur = v },
         "background_opacity" => if cfg_parse_toml_f32(val, key, 0.1, 1.0, mut warnings) is .Some(v) {
             cfg.background_opacity = v
         },
@@ -1270,6 +1397,20 @@ priv fn cfg_push_look(mut out: std.bytes.Bytes, look: BtLook, own: BtLook, all: 
     if all || look.tab_close_button != own.tab_close_button { cfg_push_kv_bool(mut out, "tab_close_button", look.tab_close_button) }
     if all || look.new_tab_button != own.new_tab_button { cfg_push_kv_bool(mut out, "new_tab_button", look.new_tab_button) }
     if all || look.ui_font_family != own.ui_font_family { cfg_push_kv_str(mut out, "ui_font_family", look.ui_font_family) }
+    if all || look.background_image != own.background_image { cfg_push_kv_str(mut out, "background_image", look.background_image) }
+    if all || !cfg_f32_eq(look.background_image_opacity, own.background_image_opacity) { cfg_push_kv_f32(mut out, "background_image_opacity", look.background_image_opacity) }
+    if all || look.background_image_fit != own.background_image_fit { cfg_push_kv_str(mut out, "background_image_fit", cfg_name_of(CFG_IMAGE_FITS, look.background_image_fit)) }
+    if all || look.background_image_position != own.background_image_position { cfg_push_kv_str(mut out, "background_image_position", cfg_name_of(CFG_IMAGE_POSITIONS, look.background_image_position)) }
+    if all || look.background_image_repeat != own.background_image_repeat { cfg_push_kv_bool(mut out, "background_image_repeat", look.background_image_repeat) }
+    if all || look.window_fullscreen != own.window_fullscreen { cfg_push_kv_bool(mut out, "window_fullscreen", look.window_fullscreen) }
+    if all || look.window_position != own.window_position {
+        match look.window_position {
+            .Some((x, y)) => out.push_str("window_position = [${x}, ${y}]\n"),
+            .None => out.push_str("window_position = []\n"),
+        }
+    }
+    if all || look.window_corners != own.window_corners { cfg_push_kv_str(mut out, "window_corners", cfg_name_of(CFG_WINDOW_CORNERS, look.window_corners)) }
+    if all || look.background_blur != own.background_blur { cfg_push_kv_str(mut out, "background_blur", cfg_name_of(CFG_BG_BLURS, look.background_blur)) }
 }
 
 priv fn cfg_push_colors_table(mut out: std.bytes.Bytes, colors: BtColors) {
@@ -1292,6 +1433,7 @@ priv fn cfg_push_colors_table(mut out: std.bytes.Bytes, colors: BtColors) {
     cfg_push_color(mut out, "split_active", colors.split_active)
     cfg_push_color(mut out, "unfocused_split", colors.unfocused_split)
     cfg_push_color(mut out, "scrollbar", colors.scrollbar)
+    cfg_push_color(mut out, "window_border", colors.window_border)
     if colors.palette == [.None; 16] { return }
     out.push_str("palette = [")
     for i in 0u64..16u64 {

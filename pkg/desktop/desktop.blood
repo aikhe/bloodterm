@@ -52,6 +52,23 @@ pub struct Notification {
     identifier: Option<str> = .None,
 }
 
+/// Corner preference on Windows 11 (`DWMWA_WINDOW_CORNER_PREFERENCE`). Ignored elsewhere.
+@derive(Copy, Eq, Show)
+pub enum WindowCorners {
+    Round,
+    Small,
+    Square,
+}
+
+/// Behind-window backdrop blur when the window is translucent.
+@derive(Copy, Eq, Show)
+pub enum WindowBlur {
+    None,
+    Blur,
+    Acrylic,
+    Mica,
+}
+
 /// How a window's top edge behaves. Without the system title bar, Windows still draws its buttons in
 /// the top right corner, which the app must leave transparent, and the top `bar_h` points between
 /// `drag_left` (from the left edge) and `drag_right` (from the right edge) move the window. Windows
@@ -65,6 +82,19 @@ pub struct WindowFrame {
     bar_h: f32 = 0.0,
     drag_left: f32 = 0.0,
     drag_right: f32 = 0.0,
+    corners: WindowCorners = .Round,
+    /// Packed `0xRRGGBB` border color on Windows 11 (`DWMWA_BORDER_COLOR`), or `.None` for the default.
+    border_rgb: Option<u32> = .None,
+    blur: WindowBlur = .None,
+}
+
+/// A decoded straight-alpha RGBA8 image along with its decoded and original pixel sizes.
+pub struct DecodedImage {
+    pub rgba: Vec<u8>,
+    pub w: u32,
+    pub h: u32,
+    pub src_w: u32,
+    pub src_h: u32,
 }
 
 /// Capability-gated host service for optional desktop integrations.
@@ -99,6 +129,8 @@ pub service Host {
     fn minimize_window(window: u64)
     /// Maximizes a window from `adopt_window`, or restores it when it already is.
     fn maximize_window(window: u64)
+    /// Places a window from `adopt_window` at `(x, y)` in screen pixels, clamping onto the nearest screen if off-screen.
+    fn set_window_position(window: u64, x: i32, y: i32)
     /// Brings a window from `adopt_window` to the front.
     fn activate_window(window: u64)
     /// Shows `progress` on the taskbar button of a window from `adopt_window`.
@@ -114,6 +146,9 @@ pub service Host {
     /// Returns the file of the installed font closest to `weight` (100 to 900), or `.None` when the
     /// family is missing or has no real italic. Only Windows supports it.
     fn font_file(family: str, weight: u32, italic: bool) -> Option<str>
+    /// Decodes a PNG or JPEG file to RGBA8, scaled down to at most `max_w` x `max_h` (or covering it
+    /// when `cover` is true). Only Windows supports it.
+    fn decode_image(path: str, max_w: u32, max_h: u32, cover: bool) -> DecodedImage fails { Error }
 }
 
 /// Sets or clears the application dock badge through the active `Host`.

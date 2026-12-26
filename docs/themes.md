@@ -85,3 +85,20 @@ split_active = "#dc1f3a"
 [keys]
 "ctrl+alt+b" = "toggle_tab_bar"
 ```
+
+## Picture behind the text
+
+One picture behind every split, faint enough to read over, in a window that blurs what is behind it.
+
+```toml
+background_image = "~/Pictures/wallpaper.jpg"
+background_image_opacity = 0.2
+background_opacity = 0.9
+background_blur = "acrylic"
+
+# Windows 11
+window_corners = "small"
+
+[colors]
+window_border = "#dc1f3a"
+```

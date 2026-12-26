@@ -220,6 +220,8 @@ pub layer Host.Memory: Host, MemoryDesktopCtrl {
 
     fn maximize_window(_window: u64) {}
 
+    fn set_window_position(_window: u64, _x: i32, _y: i32) {}
+
     fn activate_window(_window: u64) {}
 
     fn set_window_progress(_window: u64, _progress: WindowProgress) {}
@@ -231,4 +233,10 @@ pub layer Host.Memory: Host, MemoryDesktopCtrl {
     fn font_families() -> Vec<str> { [] }
 
     fn font_file(_family: str, _weight: u32, _italic: bool) -> Option<str> { .None }
+
+    fn decode_image(path: str, _max_w: u32, _max_h: u32, _cover: bool) -> DecodedImage fails { Error } {
+        if path.is_empty() { fail .InvalidInput { message: "path must not be empty" } }
+        validate_text("path", path)?
+        fail .Unsupported
+    }
 }

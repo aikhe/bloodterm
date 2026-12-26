@@ -50,6 +50,12 @@ EDITOR = "nvim"
 | --- | --- | --- |
 | `theme` | `"Blood"` | Built-in `"Blood"`, or the name of a `themes/<name>.toml` file next to `config.toml`. `bloodterm +list-themes` lists them. |
 | `background_opacity` | `1.0` | 0.1 to 1. Lower values let the desktop show through. |
+| `background_blur` | `"none"` | Blurs what is behind a see-through window: `"blur"`, `"acrylic"` or `"mica"`. Windows 10 has no `"mica"`. |
+| `background_image` | `""` | A PNG or JPEG behind all splits. `~` is your home folder, and other paths start at the config folder. |
+| `background_image_opacity` | `1.0` | 0 to 1. Lower values keep text readable. |
+| `background_image_fit` | `"cover"` | `"cover"`, `"contain"`, `"stretch"` or `"none"` for its own size. |
+| `background_image_position` | `"center"` | `"center"`, `"top"`, `"bottom"`, `"left"`, `"right"`, or a corner such as `"top left"`. |
+| `background_image_repeat` | `false` | Repeats an image that is smaller than the window. |
 
 Bloodterm includes one built-in theme, Blood (in the colors of [blood-lang.org](https://blood-lang.org)), and loads extra themes from `themes/<name>.toml` beside `config.toml` using the same keys as `[colors]`. The `[colors]` table overrides the active theme:
 
@@ -73,6 +79,7 @@ A light background also turns the tabs and settings light. `bloodterm +list-colo
 - `split_active`: the lines around the split you are in
 - `unfocused_split`: what the other splits fade toward
 - `scrollbar`
+- `window_border`: the border of the window. Windows 11 only
 - `palette`: up to 16 colors in the usual terminal order. An empty `""` keeps Blood's color.
 
 [themes.md](themes.md) shows how to make a theme, with examples of different looks.
@@ -94,12 +101,15 @@ A light background also turns the tabs and settings light. `bloodterm +list-colo
 | `title_bar` | `false` | Shows the Windows title bar above the tabs. |
 | `window_columns`, `window_rows` | `100`, `30` | Size of a new window. |
 | `window_maximized` | `false` | Opens windows maximized. |
+| `window_fullscreen` | `false` | Opens windows in fullscreen. |
+| `window_position` | `[]` | `[x, y]` in screen pixels for the first window. |
+| `window_corners` | `"round"` | `"round"`, `"small"` or `"square"`. Windows 11 only. |
 | `padding_x`, `padding_y` | `0` | Extra space around the text, 0 to 64. A list sets each side: `padding_x = [left, right]`, `padding_y = [top, bottom]`. |
 | `padding_balance` | `false` | Shares the space that is left over around the text evenly between the sides. |
 | `scrollbar` | `"auto"` | `"auto"` shows it while you scroll, `"always"` whenever there is history, `"never"` not at all. |
 | `prompt_marks` | `false` | Shows a dot beside each prompt: green when the command worked, red when it failed. |
 
-`F11` switches fullscreen.
+`F11` switches fullscreen, and the action `toggle_always_on_top` keeps a window above the others.
 
 ## Tabs
 

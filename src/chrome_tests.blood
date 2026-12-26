@@ -489,3 +489,33 @@ test "chrome tab titles follow the template" {
     m.cfg.look.tab_title = " "
     assert bt_tab_text(m, m.ws.tabs[0], 0) == "vim"
 }
+
+test "background image sizing, tiling, and fill alpha match fit modes" {
+    let m = cht_model()
+    m.win_w = 800.0
+    m.win_h = 400.0
+    m.bg_image = ui.ImageId { raw: 1u32 }
+    m.bg_image_w = 200u32
+    m.bg_image_h = 200u32
+    m.bg_image_src_w = 200u32
+    m.bg_image_src_h = 200u32
+    m.bg_image_scale = 1.0
+    assert bt_has_bg_image(m)
+    m.cfg.look.background_image_fit = .Cover
+    assert bt_bg_image_draw_size(m, 800.0, 400.0) == (800.0, 800.0)
+    m.cfg.look.background_image_fit = .Contain
+    assert bt_bg_image_draw_size(m, 800.0, 400.0) == (400.0, 400.0)
+    m.cfg.look.background_image_fit = .Stretch
+    assert bt_bg_image_draw_size(m, 800.0, 400.0) == (800.0, 400.0)
+    m.cfg.look.background_image_fit = .None
+    assert bt_bg_image_draw_size(m, 800.0, 400.0) == (200.0, 200.0)
+    assert bt_bg_tile_count(800.0, 200.0, false) == 4u64
+    assert bt_bg_tile_count(800.0, 200.0, true) == 5u64
+    m.cfg.background_opacity = 1.0
+    m.cfg.look.background_image_opacity = 0.3
+    assert bt_bg_fill_alpha(m) == 1.0
+    m.cfg.background_opacity = 0.5
+    m.cfg.look.background_image_fit = .Cover
+    m.cfg.look.background_image_opacity = 1.0
+    assert bt_bg_fill_alpha(m) == 0.0
+}

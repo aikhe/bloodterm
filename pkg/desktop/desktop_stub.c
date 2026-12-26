@@ -61,3 +61,27 @@ int32_t blood_ui_desktop_poll_notification_click(uint64_t *out_token, uint64_t *
     stub_clear_out(out_token, out_len);
     return BLOOD_DESKTOP_ERR_UNSUPPORTED;
 }
+
+void blood_ui_desktop_window_position(uint64_t window, int32_t x, int32_t y) {
+    (void)window; (void)x; (void)y;
+}
+
+void blood_ui_desktop_window_style(uint64_t window, uint32_t corners, uint32_t has_border, uint32_t border_rgb, uint32_t blur) {
+    (void)window; (void)corners; (void)has_border; (void)border_rgb; (void)blur;
+}
+
+int32_t blood_ui_desktop_decode_image(
+    const uint8_t *path, uint64_t path_len,
+    uint32_t max_w, uint32_t max_h, uint32_t cover,
+    uint64_t *out_token, uint64_t *out_len,
+    uint32_t *out_w, uint32_t *out_h,
+    uint32_t *out_src_w, uint32_t *out_src_h
+) {
+    (void)path; (void)path_len; (void)max_w; (void)max_h; (void)cover;
+    stub_clear_out(out_token, out_len);
+    if (out_w != NULL) *out_w = 0u;
+    if (out_h != NULL) *out_h = 0u;
+    if (out_src_w != NULL) *out_src_w = 0u;
+    if (out_src_h != NULL) *out_src_h = 0u;
+    return BLOOD_DESKTOP_ERR_UNSUPPORTED;
+}

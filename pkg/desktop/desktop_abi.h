@@ -53,9 +53,14 @@ void blood_ui_desktop_use_app_icon(void);
  */
 uint64_t blood_ui_desktop_adopt_window(void);
 void blood_ui_desktop_window_frame(uint64_t window, uint32_t title_bar, uint32_t see_through, uint32_t light, float bar_h, float drag_left, float drag_right);
+/* Windows 11 DWM corners/border (`corners`: 0 round, 1 small, 2 square; `border_rgb`: 0xRRGGBB)
+ * and behind-window blur (`blur`: 0 none, 1 blur, 2 acrylic, 3 mica). Unsupported attributes are ignored. */
+void blood_ui_desktop_window_style(uint64_t window, uint32_t corners, uint32_t has_border, uint32_t border_rgb, uint32_t blur);
 void blood_ui_desktop_window_minimize(uint64_t window);
 /* Maximizes the window, or restores it when it already is. */
 void blood_ui_desktop_window_maximize(uint64_t window);
+/* Moves the window to `(x, y)` in screen pixels, clamping onto the nearest monitor if off-screen. */
+void blood_ui_desktop_window_position(uint64_t window, int32_t x, int32_t y);
 /* Brings a window to the front, or blinks its taskbar button when Windows does not allow that. */
 void blood_ui_desktop_window_activate(uint64_t window);
 /* Shows progress on the taskbar button. `state`: 0 none, 1 normal, 2 busy, 3 paused, 4 error. */
@@ -76,6 +81,17 @@ uint64_t blood_ui_desktop_font_families(uint8_t *out, uint64_t cap);
  * installed, has no real italic, or shares its file with other fonts. Windows only. */
 uint64_t blood_ui_desktop_font_file(
     const uint8_t *family, uint64_t family_len, uint32_t weight, uint32_t italic, uint8_t *out, uint64_t cap
+);
+
+/* Decodes a PNG or JPEG image to straight-alpha RGBA8 bytes, scaled down while decoding to at most
+ * `max_w` x `max_h` (or covering it when `cover != 0`, capped at 4096). Returns `BLOOD_DESKTOP_OK`
+ * with a token for `blood_ui_desktop_result_copy`/`free`, byte length, decoded and source sizes. Windows only. */
+int32_t blood_ui_desktop_decode_image(
+    const uint8_t *path, uint64_t path_len,
+    uint32_t max_w, uint32_t max_h, uint32_t cover,
+    uint64_t *out_token, uint64_t *out_len,
+    uint32_t *out_w, uint32_t *out_h,
+    uint32_t *out_src_w, uint32_t *out_src_h
 );
 
 int32_t blood_ui_desktop_set_dock_badge(uint32_t has_label, const uint8_t *label, uint64_t label_len);
