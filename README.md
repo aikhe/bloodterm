@@ -2,18 +2,18 @@
 
 A Windows-first terminal with sessions that outlive the window. Written in [Blood](https://github.com/anomalyco/blood).
 
-Early development, tested on Windows 10 so far. The app started from Blood's own terminal, bterm.
+Early development, tested on Windows 10 and 11. The app started from Blood's own terminal, bterm.
 
 ## What works
 
 - Shells keep running when the window closes or crashes. Open bloodterm again to get back your tabs, splits and history.
-- Tabs, splits and multiple windows.
+- Tabs, splits, multiple windows, and shortcuts to switch, rename and close sessions.
 - PowerShell, cmd, or any other shell. New splits open in the current folder in PowerShell.
 - One box to go anywhere (`Ctrl+Shift+P`): open tabs, Git projects and commands.
 - Notifications from programs, such as a coding agent that needs you. Click one to jump to its split.
 - Progress of long tasks next to the tab name and on the taskbar button.
 - Search in the output (`Ctrl+Shift+F`) and settings in a tab (`Ctrl+,`).
-- One theme in the colors of [blood-lang.org](https://blood-lang.org), with your own colors, fonts and keys on top, and a [config file](docs/config.md) that reloads as you save it.
+- A look of your own: fonts, colors, padding, tabs, splits and cursor, all in a [config file](docs/config.md) that reloads as you save it. [Themes](docs/themes.md) are small files too. It starts in the colors of [blood-lang.org](https://blood-lang.org).
 
 On the test PC, Bloodterm starts twice as fast as Windows Terminal and matches it on typing, output speed and memory. All its files together take 5.6 MB. Typed characters appear 62% sooner than in bterm. [All results, with WezTerm and Noctty, and how they are measured](bench/README.md).
 
@@ -69,7 +69,7 @@ blood build launcher.main -o build\bmux.exe
 
 ## Settings
 
-Settings live in `%APPDATA%\bloodterm\config.toml`. [docs/config.md](docs/config.md) lists all of them: fonts, colors, cursor, window, mouse, shell, environment variables and shortcuts.
+Settings live in `%APPDATA%\bloodterm\config.toml`. [docs/config.md](docs/config.md) lists all of them, and [docs/themes.md](docs/themes.md) shows a few complete looks.
 
 ```toml
 font_family = "JetBrainsMono Nerd Font"
