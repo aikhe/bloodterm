@@ -3345,7 +3345,7 @@ priv fn bt_zoom_font_size(
         return
     }
     app.wins[wi].font_size_override = normalized
-    let (theme, theme_kind, is_dark) = bt_active_theme(app.cfg)
+    let (theme, theme_kind, is_dark) = bt_active_theme(bt_effective_colors(app.cfg, app.cfg_store.theme_colors))
     let _ = bt_apply_config_to_win(
         mut app.wins[wi],
         app.cfg,

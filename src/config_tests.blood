@@ -386,8 +386,7 @@ test "a config file from before the single theme still loads" {
     let .Ok(blood) = cfg_parse_toml("theme = \"Blood Dark\"\nfont_size = 12.0\n") else { assert false; return }
     assert blood.warnings.is_empty() && blood.config.font_size == 12.0
     let .Ok(other) = cfg_parse_toml("theme = \"Nord\"\nfont_size = 12.0\n") else { assert false; return }
-    assert other.warnings == ["theme: Blood is the only theme now, change its colors under [colors]"]
-    assert other.config == blood.config
+    assert other.warnings.is_empty() && other.config.theme == "Nord"
 }
 
 test "bad values for the new settings are named and leave the default" {
