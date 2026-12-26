@@ -1814,15 +1814,19 @@ priv fn run_new_tab(cmd: NewTabCmd) -> Result<str, CmdFail> needs { pipe.Sys, st
     if state.panes.len() > 0u64 {
         size = state.panes[0u64].size
     }
-    let program: str = if cmd.program.is_empty() { load_command_shell(cmd.config_path) } else { cmd.program.clone() }
+    let shell: session.Shell = if cmd.program.is_empty() {
+        load_command_shell(cmd.config_path)
+    } else {
+        session.Shell.new(cmd.program, cmd.args.clone())
+    }
     let rid: u64 = client.alloc_req_id()
     let reply: session.MxHostMsg = ask(mut client, rid, .NewTab(session.MxNewTabReq {
         request_id: rid,
         session_id,
         title: clone_opt_str(cmd.title),
         folder: start_folder(cmd.dir_folder),
-        program,
-        args: cmd.args.clone(),
+        program: shell.program,
+        args: shell.args,
         env: capture_spawn_env(),
         size,
     }))?

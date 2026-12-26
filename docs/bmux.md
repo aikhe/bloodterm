@@ -101,6 +101,8 @@ Every shell spawned by the host receives `BMUX_PANE=<pane_id>`, `BMUX_SESSION=<s
 | --- | --- | --- | --- |
 | `bmux [attach] [name]` | `[name]`, `--pipe <p>` | Attaches TUI or switches Bloodterm | n/a |
 | `bmux new [name]` | `-d`, `-c <dir>`, `--cols N`, `--rows N`, `--json`, `--pipe <p>`, `[-- cmd...]` | With `-d`: `<session_id> <pane_id>` | `{"session_id","name","tab_id","pane_id"}` |
+| `bmux new-tab` | `-t <session>`, `-n <title>`, `-c <dir>`, `--json`, `--pipe <p>`, `[-- cmd...]` | `<pane_id>` | `{"session_id","tab_id","pane_id"}` |
+| `bmux rename` | `-t <t>`, `--tab`, `--json`, `--pipe <p>`, `<name>`. With `--tab`, an empty name brings back the automatic title | (none) | `{"session_id","name"}` or `{"session_id","tab_id","title"}` |
 | `bmux split` | `-t <t>`, `-h`/`--right`, `-v`/`--down` (default `-v`), `-c <dir>`, `-p <10..90>` (new pane %, default `50`), `--json`, `--pipe <p>`, `[-- cmd...]` | `<pane_id>` | `{"session_id","tab_id","pane_id"}` |
 | `bmux send` | `-t <t>`, `-e`/`--enter`, `--key <name>`, `--json`, `--pipe <p>`, `<text \| ->` | (none) | `{"pane_id","bytes"}` |
 | `bmux read` | `-t <t>`, `-n <lines>`, `--scrollback`, `--vt`, `--wait-exit`, `--wait-command`, `--wait-idle <ms>`, `--timeout <ms>`, `--json`, `--pipe <p>` | Plain UTF-8 text (or VT with `--vt`) | `{"pane_id","state","exit_code","alt_screen","text"}` |
@@ -109,7 +111,7 @@ Every shell spawned by the host receives `BMUX_PANE=<pane_id>`, `BMUX_SESSION=<s
 | `bmux detach` | `-t <session>`, `--json`, `--pipe <p>` | (none) | `{"session_id"}` |
 | `bmux pick` | `--pipe <p>`, `--config <f>` | Interactive picker (or triggers outer picker inside `bmux`/Bloodterm) | n/a |
 
-**`send` and Enter**: `bmux send` sends UTF-8 bytes verbatim; `-e`/`--enter` appends `\r` (`0x0D`, matching ConPTY/PSReadLine and `wezterm-sessionizer/plugin/restore.lua:34`, not `\n`). `--key <name>` maps `Enter`, `C-c`, `C-d`, `C-z`, `Esc`, `Tab`, `BSpace`, `Up/Down/Left/Right` to bytes so scripts never guess escapes. Stdin is read when `<text>` is `-` or omitted on a pipe (4 MiB cap).
+**`send` and Enter**: `bmux send` sends UTF-8 bytes verbatim; `-e`/`--enter` appends `\r` (`0x0D`, matching ConPTY/PSReadLine and `wezterm-sessionizer/plugin/restore.lua:34`, not `\n`). `--key <name>` maps `Enter`, `C-a` to `C-z`, `Esc`, `Tab`, `BSpace`, `Space`, `Delete`, `Home`, `End`, `PageUp`, `PageDown`, the arrows and `F1` to `F12` to bytes so scripts never guess escapes. Stdin is read when `<text>` is `-`, or on a pipe when there is no text, `--key` or `--enter` (4 MiB cap).
 
 **`read` and agent workflow**: Uses `vt.format_terminal_plain(term, max_sb)` (`blood/pkg/vt/format.blood:1238`), which unwraps soft-wrapped rows and strips trailing spaces (or `vt.format_terminal_vt` with `--vt`). Default returns the visible viewport (trailing empty rows trimmed); `-n N` returns the last `N` lines across scrollback + screen; `--scrollback` returns all retained history. For coding agents:
 - One-shot split: `id=$(bmux split -h -- blood test)` then `bmux read -t $id --wait-exit --timeout 60000 --json`.
@@ -136,11 +138,27 @@ Move `src/projects.blood` into `pkg/session/projects.blood` and add `build_sessi
 - **`bmux` TUI picker**: `Ctrl+B s` (or `bmux pick`) opens a compact monochrome fuzzy picker over `ListSessions` + `build_sessionizer_items`: open sessions appear at once (most recent first, current session marked `*`), while project discovery runs off the event loop and merges unopen Git repositories as soon as the scan completes. Each row shows the name followed by the dimmed folder. Typing filters fuzzily (best match first); `Up`/`Down` and `Ctrl+N`/`Ctrl+P` move; `Enter` picks; `Esc` or `Ctrl+C` closes (leaving with exit `0` and a clean screen for standalone `bmux pick`); mouse click picks a row (or closes outside the box) and mouse wheel moves selection. Picking an open session switches in place; picking a project creates a session with that name and folder (using the configured `shell`) and switches to it. Switch failures stay in the current session and show the reason in the status row.
 - **`bmux` config file (`%APPDATA%\bmux\config.toml`)**: Optional, never created by `bmux` (override via `--config <file>` or `$BMUX_CONFIG`; on POSIX uses `$XDG_CONFIG_HOME/bmux/config.toml` or `~/.config/bmux/config.toml`). Supports only four settings:
   - `prefix` (string, default `"ctrl+b"`): prefix key chord (e.g. `"ctrl+a"`, `"alt+a"`, `"ctrl+space"`).
-  - `shell` (string, default Windows PowerShell): program for new sessions, tabs, and splits when `--` / `--cmd` is not given.
+  - `shell` (string or list, default Windows PowerShell): program for new sessions, tabs, and splits when `--` / `--cmd` is not given. A list adds arguments: `["pwsh", "-NoLogo"]`.
   - `projects` (string or list of folder strings): project roots scanned by the picker. When missing or empty, `bmux` falls back read-only to `projects` in `%APPDATA%\bloodterm\config.toml`.
-  - `[keys]` (table): adds, replaces, or removes (`"none"`) bindings after the prefix using snake_case action names (`new_tab`, `next_tab`, `prev_tab`, `select_tab_1`..`select_tab_9`, `split_down`, `split_right`, `focus_left`, `focus_right`, `focus_up`, `focus_down`, `resize_left`, `resize_right`, `resize_up`, `resize_down`, `toggle_zoom`, `close_pane`, `close_tab`, `rename_tab`, `rename_session`, `detach`, `send_prefix`, `open_picker`, `show_help`, `none`).
+  - `[keys]` (table): adds, replaces, or removes (`"none"`) bindings after the prefix using snake_case action names (`new_tab`, `next_tab`, `prev_tab`, `select_tab_1`..`select_tab_9`, `split_down`, `split_right`, `focus_left`, `focus_right`, `focus_up`, `focus_down`, `resize_left`, `resize_right`, `resize_up`, `resize_down`, `toggle_zoom`, `copy_mode`, `copy_mode_page_up`, `close_pane`, `close_tab`, `rename_tab`, `rename_session`, `detach`, `send_prefix`, `open_picker`, `show_help`, `none`).
   Saving the file reloads it while `bmux` runs, updating keys, the prefix label in the status row, and the `?` help list live. Any syntax or setting mistake keeps the last good settings and shows one short error line with the line number in the status row; CLI commands ignore unrelated mistakes.
 - **Bloodterm `Ctrl+Shift+P`**: `bt_search_entries_for_win` (`src/main.blood`) lists the window's other tabs, other open sessions (`BtPlace.Session`), Git projects that are not open yet (`BtPlace.Project`, from `session.build_sessionizer_items`), then commands. Picking a session or project opens it in the current window, or focuses the window that already has it open. With `persist_sessions = false`, picking a project opens a new tab in its folder.
+
+## Scrolling, searching and copying
+
+`Ctrl+B [` stops the pane on screen while its program keeps running, and `Ctrl+B PgUp` does the same one page up. The mouse wheel scrolls without it, and dragging over text copies it.
+
+| Key | |
+| --- | --- |
+| Arrows, `h` `j` `k` `l` | Move |
+| `w` `b`, `0` `$`, `g` `G` | Jump by word, in the line, in the history |
+| `PgUp` `PgDn`, `Ctrl+U` `Ctrl+D` | Scroll |
+| `/` `?`, then `n` `N` | Search down or up, then the next or previous match |
+| `v` or `Space` | Start or stop selecting |
+| `y` or `Enter` | Copy and leave. `y` without a selection copies the line |
+| `q` or `Esc` | Leave |
+
+`Ctrl+B x` and `Ctrl+B &` ask before closing a pane or tab with a running program: `y` closes, any other key keeps it. After `Ctrl+B` and a resize key, more resize keys work without the prefix for a moment.
 
 ## 6. Running bmux inside Bloodterm and bmux
 

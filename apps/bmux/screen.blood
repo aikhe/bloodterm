@@ -385,7 +385,7 @@ priv fn confirm_picker_selection(
             }
         },
         .Project => {
-            let shell: session.Shell = resolve_configured_shell(session.Shell.from_program(st.config.shell))
+            let shell: session.Shell = resolve_configured_shell(st.config.shell)
             let creq: u64 = alloc_req(mut st)
             let attach_direct: bool = st.session_id == 0u64
             if attach_direct {
@@ -1042,7 +1042,7 @@ priv fn handle_prefix_action(
         .NewTab => {
             let rid: u64 = alloc_req(mut st)
             let folder: str = focused_pane_folder(st)
-            let shell: session.Shell = resolve_configured_shell(session.Shell.from_program(st.config.shell))
+            let shell: session.Shell = resolve_configured_shell(st.config.shell)
             session.mx_push_cmd(client, .NewTab(session.MxNewTabReq {
                 request_id: rid,
                 session_id: st.session_id,
@@ -1090,7 +1090,7 @@ priv fn handle_prefix_action(
                 let child_size: session.SpTermSize = compute_split_child_size(parent_rect, dir)
                 let rid: u64 = alloc_req(mut st)
                 let folder: str = focused_pane_folder(st)
-                let shell: session.Shell = resolve_configured_shell(session.Shell.from_program(st.config.shell))
+                let shell: session.Shell = resolve_configured_shell(st.config.shell)
                 session.mx_push_cmd(client, .SplitPane(session.MxSplitPaneReq {
                     request_id: rid,
                     session_id: st.session_id,
@@ -2447,7 +2447,7 @@ pub fn run_attach(
                                             _ => (.None, .None, "", Vec.new<str>(), true),
                                         }
                                         let eff_shell: session.Shell = if cprog.is_empty() {
-                                            resolve_configured_shell(session.Shell.from_program(st.config.shell))
+                                            resolve_configured_shell(st.config.shell)
                                         } else {
                                             session.Shell.new(cprog, cargs)
                                         }

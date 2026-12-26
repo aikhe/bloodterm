@@ -431,7 +431,7 @@ test "config parsing, exact error line numbers, Bloodterm fallback, and live rel
     let valid_toml: str = "prefix = \"ctrl+a\"\nshell = \"cmd.exe\"\nprojects = [\"~/code\", \"D:\\\\work\"]\n\n[keys]\n\"|\" = \"split_right\"\n\"-\" = \"split_down\"\n\"x\" = \"none\"\n"
     let .Ok(cfg) = parse_bmux_config(valid_toml) else { assert false; return }
     assert cfg.prefix == KeySpec { code: 'a', mods: terminal.MOD_CTRL }
-    assert cfg.shell == "cmd.exe"
+    assert cfg.shell == session.Shell.from_program("cmd.exe")
     assert cfg.has_projects && cfg.projects == ["~/code", "D:\\work"]
     assert lookup_prefix_binding(cfg.bindings.view_of(), '|', 0u8, '|') == .Some(.SplitHorizontal)
     assert lookup_prefix_binding(cfg.bindings.view_of(), 'x', 0u8, 'x') is .None
@@ -449,8 +449,10 @@ test "config parsing, exact error line numbers, Bloodterm fallback, and live rel
     assert cfg_empty.projects == ["~/bt-projects"]
 
     // Unrelated mistakes do not stop parse_shell_only (used by CLI commands).
-    assert parse_shell_only("shell = \"pwsh.exe\"\nprefix = \"bogus\"\nunknown = 123\n") == "pwsh.exe"
-    assert parse_shell_only("broken = [") == ""
+    assert parse_shell_only("shell = \"pwsh.exe\"\nprefix = \"bogus\"\nunknown = 123\n") == session.Shell.from_program("pwsh.exe")
+    assert parse_shell_only("shell = [\"pwsh.exe\", \"-NoLogo\"]\n") == session.Shell.new("pwsh.exe", ["-NoLogo"])
+    assert parse_shell_only("shell = [1]\n").is_empty()
+    assert parse_shell_only("broken = [").is_empty()
 
     // Exact 1-based line numbers for syntax and semantic errors.
     let .Err(e_syn) = parse_bmux_config("prefix = \"ctrl+b\"\nbroken = [1 2]\n") else { assert false; return }
