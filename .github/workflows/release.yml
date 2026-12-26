@@ -1,0 +1,91 @@
+name: Release
+
+# A pushed tag such as v0.1.0 builds the download and attaches it to a draft release.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "0.0.23"
+  # Commit SHA of anomalyco/blood tag v0.0.23 so installer scripts are pinned.
+  BLOOD_INSTALLER_REF: "cbdf291834936b5fe4bf66d1ed060ae0909098a9"
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Cache Blood toolchain
+        id: cache-toolchain
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/AppData/Local/Blood/toolchains/v${{ env.BLOOD_VERSION }}
+          key: blood-toolchain-win-x64-${{ env.BLOOD_VERSION }}-v1
+
+      - name: Cache Blood packages
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/AppData/Local/blood/cache/v1/pkgs
+          key: blood-pkgs-win-x64-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-pkgs-win-x64-${{ env.BLOOD_VERSION }}-
+
+      - name: Ensure LLVM is on PATH
+        shell: pwsh
+        run: |
+          $llvmBin = Join-Path $env:ProgramFiles "LLVM\bin"
+          if (Test-Path -LiteralPath (Join-Path $llvmBin "clang.exe")) {
+            $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            $env:PATH = "$llvmBin;$env:PATH"
+          }
+          clang --version
+          if ($LASTEXITCODE -ne 0) { throw "clang --version failed ($LASTEXITCODE)" }
+          lld-link --version
+          if ($LASTEXITCODE -ne 0) { throw "lld-link --version failed ($LASTEXITCODE)" }
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $installRoot = Join-Path $env:LOCALAPPDATA "Blood\toolchains\v$($env:BLOOD_VERSION)"
+          $bloodExe = Join-Path $installRoot "bin\blood.exe"
+          if (-not (Test-Path -LiteralPath $bloodExe)) {
+            $installer = Join-Path $env:RUNNER_TEMP "install-blood.ps1"
+            $url = "https://raw.githubusercontent.com/anomalyco/blood/$($env:BLOOD_INSTALLER_REF)/tools/install/install.ps1"
+            Invoke-WebRequest -Uri $url -OutFile $installer
+            pwsh -NoProfile -File $installer `
+              -Version $env:BLOOD_VERSION `
+              -InstallRoot $installRoot `
+              -NoPathUpdate `
+              -SkipDoctor
+            if ($LASTEXITCODE -ne 0) { throw "Blood installer failed ($LASTEXITCODE)" }
+          }
+          (Join-Path $installRoot "bin") | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & $bloodExe --version
+          if ($LASTEXITCODE -ne 0) { throw "blood --version failed ($LASTEXITCODE)" }
+
+      - name: Check the tag matches the version
+        shell: pwsh
+        run: |
+          $source = Get-Content -Raw pkg/session/shell_env.blood
+          if ($source -notmatch 'VERSION_TRIPLE: str = "([^"]+)"') { throw "No version found." }
+          if ("v$($Matches[1])" -ne $env:GITHUB_REF_NAME) { throw "Tag $env:GITHUB_REF_NAME does not match version $($Matches[1])." }
+
+      - name: Build the download
+        shell: pwsh
+        run: ./scripts/package.ps1
+
+      - name: Create a draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME (Get-ChildItem build/*.zip, build/*.sha256) --draft --verify-tag --generate-notes --title "Bloodterm $env:GITHUB_REF_NAME"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

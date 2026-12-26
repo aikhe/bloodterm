@@ -382,9 +382,18 @@ if ($MyInvocation.InvocationName -ne '.') {
     $cacheDir = if ($isPortable) { $env:TEMP } else { Join-Path $root "build" }
     Install-BloodtermConpty -DestDir $InstallDir -CacheDir $cacheDir -SiblingDir $exeDir
 
-    # Put license files in the installed folder.
+    # Put license files and the uninstaller in the installed folder.
     $licenseRoot = if (Test-Path -LiteralPath (Join-Path $exeDir "LICENSE")) { $exeDir } else { $root }
     Copy-BloodtermLicenses -SourceRoot $licenseRoot -DestDir $InstallDir
+    $uninstallerSrc = Join-Path $PSScriptRoot "uninstall.ps1"
+    $installedUninstaller = Join-Path $InstallDir "uninstall.ps1"
+    if (Test-Path -LiteralPath $uninstallerSrc) {
+        $uSrcFull = (Resolve-Path -LiteralPath $uninstallerSrc).ProviderPath
+        $uDstFull = [IO.Path]::GetFullPath($installedUninstaller)
+        if (-not $uSrcFull.Equals($uDstFull, [StringComparison]::OrdinalIgnoreCase)) {
+            Copy-Item -LiteralPath $uSrcFull -Destination $uDstFull -Force
+        }
+    }
 
     # The taskbar remembers a shortcut's picture by the name of its icon file, so a new icon gets a new name.
     $icon = $null
@@ -416,6 +425,25 @@ if ($MyInvocation.InvocationName -ne '.') {
         New-Item $notifications -Force | Out-Null
         Set-ItemProperty $notifications DisplayName "Bloodterm"
         if ($icon) { Set-ItemProperty $notifications IconUri $icon }
+
+        # Register in Windows "Installed apps" for the current user.
+        $uninstallReg = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Bloodterm"
+        New-Item $uninstallReg -Force | Out-Null
+        $version = Get-BloodtermVersion -RootDir $root -ExeDir $exeDir
+        $uninstallCmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$installedUninstaller`" -InstallDir `"$InstallDir`""
+        if ($StartMenu) { $uninstallCmd += " -StartMenu `"$StartMenu`"" }
+        $sizeBytes = 0L
+        Get-ChildItem -LiteralPath $InstallDir -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { $sizeBytes += $_.Length }
+        $sizeKb = [int][Math]::Ceiling($sizeBytes / 1024.0)
+        Set-ItemProperty $uninstallReg DisplayName "Bloodterm"
+        if ($version) { Set-ItemProperty $uninstallReg DisplayVersion $version }
+        Set-ItemProperty $uninstallReg Publisher "Bloodterm"
+        Set-ItemProperty $uninstallReg DisplayIcon "$target,0"
+        Set-ItemProperty $uninstallReg InstallLocation $InstallDir
+        Set-ItemProperty $uninstallReg UninstallString $uninstallCmd
+        New-ItemProperty -Path $uninstallReg -Name NoModify -Value 1 -PropertyType DWord -Force | Out-Null
+        New-ItemProperty -Path $uninstallReg -Name NoRepair -Value 1 -PropertyType DWord -Force | Out-Null
+        New-ItemProperty -Path $uninstallReg -Name EstimatedSize -Value $sizeKb -PropertyType DWord -Force | Out-Null
 
         Ensure-BloodtermTypes
         $itemChanged, $byPath = 0x2000, 0x0005
