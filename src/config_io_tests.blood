@@ -436,9 +436,11 @@ test "cio_import_ghostty reads Ghostty config and persists valid TOML" {
         assert (cio_import_ghostty(mut store, false) is .Err(_))
 
         store.ghostty_path = .Some(ghostty_path)
+        store.theme_name = "Leftover"
         match cio_import_ghostty(mut store, false) {
             .Ok(imported) => {
                 assert imported.font_family == "JetBrains Mono"
+                assert store.theme_name == imported.theme
                 assert imported.font_size == 14.0
                 assert imported.option_as_alt == vt.OptionAsAlt.Both
                 assert imported.keys.len() == 1u64

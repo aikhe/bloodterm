@@ -1065,5 +1065,6 @@ priv fn cio_import_ghostty(mut store: BtConfigStore, allow_overwrite: bool) -> R
         }
     }
     store.warnings = move warnings
+    cio_sync_theme(mut store, config.theme)
     .Ok(move config)
 }

@@ -2562,7 +2562,9 @@ priv fn bt_open_window_opt(
     let metrics: ui.terminal.CellMetrics = bt_measure_metrics(win.sh, app.cfg, win.reg_face, app.is_headless)
     if !app.is_headless && !is_quick {
         let want_w_u32: u32 = dm_ceil_u32(cols.to_f32() * metrics.cell_w + pad.left + pad.right)
-        let want_h_u32: u32 = dm_ceil_u32(rows.to_f32() * metrics.cell_h + pad.top + pad.bottom + init_bar_h)
+        let top_bar_h: f32 = if can_own_bar && !app.cfg.title_bar { init_bar_h } else { bt_chrome_bar_height(win.model) }
+        let bars_h: f32 = top_bar_h + bt_bottom_bar_height(win.model)
+        let want_h_u32: u32 = dm_ceil_u32(rows.to_f32() * metrics.cell_h + pad.top + pad.bottom + bars_h)
         win.sh.set_logical_size(want_w_u32, want_h_u32)
         win.model.win_w = want_w_u32.to_f32()
         win.model.win_h = want_h_u32.to_f32()
@@ -3331,7 +3333,7 @@ priv fn bt_persist_field(
     if app.cfg_store.path.is_empty() {
         return true
     }
-    let saved: bool = match cio_save_field(mut app.cfg_store, app.cfg, key_path, raw_value, as_string) {
+    let saved: bool = match cio_save_field(mut app.cfg_store, bt_cfg_to_save(app), key_path, raw_value, as_string) {
         .Ok(()) => true,
         .Err(msg) => {
             std.Log.log(.Warn, "bloodterm", "failed to save config", [.Str("error", msg)])
@@ -3343,12 +3345,20 @@ priv fn bt_persist_field(
     saved
 }
 
+/// The config to write to a new file, without what the toggle shortcuts changed for now.
+priv fn bt_cfg_to_save(app: BtApp) -> BtConfig {
+    let cfg: BtConfig = app.cfg.clone()
+    if app.opacity_before is .Some(before) { cfg.background_opacity = before }
+    if app.tab_bar_before is .Some(before) { cfg.look.tab_bar = before }
+    cfg
+}
+
 /// Saves the only shortcut of `action`, or none, and says which action it was taken from.
 priv fn bt_set_shortcut(mut app: BtApp, win_id: u64, action: BtAction, chord: Option<BtChord>, now_ns: u64) needs { std.sys.Fs, std.Log } {
     let next = sk_rebind(app.cfg.keys.view_of(), app.platform, action, chord)
     let ops = sk_edits(app.cfg.keys.view_of(), next.view_of())
     let prev = std.mem.replace(mut app.cfg.keys, move next)
-    if !app.cfg_store.path.is_empty() && cio_save_edits(mut app.cfg_store, app.cfg, ops.view_of()) is .Err(msg) {
+    if !app.cfg_store.path.is_empty() && cio_save_edits(mut app.cfg_store, bt_cfg_to_save(app), ops.view_of()) is .Err(msg) {
         std.Log.log(.Warn, "bloodterm", "failed to save a shortcut", [.Str("error", msg)])
         app.cfg.keys = move prev
         bt_set_toast(mut app, win_id, msg, now_ns)
@@ -3472,6 +3482,8 @@ priv fn bt_apply_imported_config(
     now_ns: u64,
 ) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Poll, std.sys.Clock } {
     app.cfg = move next_cfg
+    app.opacity_before = .None
+    app.tab_bar_before = .None
     bt_clear_font_size_overrides(mut app.wins)
     bt_sync_window_defaults(mut app)
     app.keymap = km_build(app.platform, app.cfg.keys.view_of())
@@ -4286,11 +4298,13 @@ priv fn bt_handle_msg(
             let next: f32 = bt_round_2(ch_clamp_f32(app.cfg.background_opacity + dir.to_f32() * 0.05, 0.1, 1.0))
             if next != app.cfg.background_opacity {
                 let prev: f32 = app.cfg.background_opacity
+                let toggled: Option<f32> = std.mem.replace(mut app.opacity_before, .None)
                 app.cfg.background_opacity = next
                 if bt_persist_field(mut app, win_id, "background_opacity", bt_fmt_f32_toml(next), false, now_ns) {
                     bt_apply_config_all(mut app, mux, now_ns, false)
                 } else {
                     app.cfg.background_opacity = prev
+                    app.opacity_before = toggled
                 }
             }
         }
@@ -4530,7 +4544,7 @@ priv fn bt_handle_msg(
                 return
             }
             if cio_stat_checked(path) is .Missing {
-                let _ = cio_save_config(mut app.cfg_store, app.cfg)
+                let _ = cio_save_config(mut app.cfg_store, bt_cfg_to_save(app))
                 bt_sync_config_meta(mut app)
             }
             let norm: str = session.normalize_reveal_path(path, std.os.target() is .Windows)
@@ -6790,7 +6804,7 @@ priv fn bt_open_rename(mut app: BtApp, wi: u64, target: BtRenameTarget, old_name
 }
 
 /// Renames a session or tab. An empty name keeps the session's name, and gives the tab its automatic one.
-priv fn bt_rename(mut app: BtApp, win_id: u64, target: BtRenameTarget, name: str) needs { pipe.Sys } {
+priv fn bt_rename(mut app: BtApp, win_id: u64, target: BtRenameTarget, name: str) needs { ui.WindowHost, pipe.Sys } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     match target {
         .Tab(tab_id) => {
@@ -6798,6 +6812,7 @@ priv fn bt_rename(mut app: BtApp, win_id: u64, target: BtRenameTarget, name: str
             if bt_find_tab_by_raw(app.wins[wi].model.ws.tabs.view_of(), tab_id) is .Some(at) {
                 let _ = session.ly_rename_tab(mut app.wins[wi].model.ws, at, title)
                 bt_mx_send_layout_op(mut app, win_id, .RenameTab { tab_id, title: move title })
+                bt_sync_native_title(mut app.wins[wi])
             }
         }
         .Session(session_id) => {
@@ -7303,9 +7318,11 @@ priv fn bt_apply_mx_events(
                 }
             },
             .Fallback { notice } => {
+                app.session_action = .None
                 bt_mx_fallback_to_local(mut app, notice, mux, now_ns)
             },
             .Reattached { session_id } => {
+                app.session_action = .None
                 if bt_mx_find_win_by_session(app.wins.view_of(), session_id) is .Some(wid) {
                     if bt_find_win_idx(app.wins.view_of(), wid) is .Some(wi) {
                         app.wins[wi].mx.expecting_reattach_snapshots = true
@@ -7324,6 +7341,7 @@ priv fn bt_apply_mx_events(
             },
             .HostDied => {
                 app.mx_ready = false
+                app.session_action = .None
                 app.mx_sessions.clear()
                 let wi: u64 = 0u64
                 while wi < app.wins.len() {
@@ -7345,6 +7363,7 @@ priv fn bt_apply_mx_events(
             },
             .HostRestarted { sessions, .. } => {
                 app.mx_ready = true
+                app.session_action = .None
                 app.mx_sessions = move sessions
             },
             .Snapshot { pane_id, is_first, more, data } => {

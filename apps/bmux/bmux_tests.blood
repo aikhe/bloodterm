@@ -582,6 +582,27 @@ test "picker fuzzy filtering, ordering, selection persistence, hit testing, and 
     assert !terminal.attr_has(terminal.cell_style(g, pbox.x + 2u64, pbox.list_y).attr, terminal.ATTR_REVERSE)
 }
 
+test "copy mode stays inside a pane that got smaller" {
+    let t: vt.Terminal = vt.Terminal.with_config(vt.Config {
+        size: vt.GridSize.new(10u64, 40u64),
+        scrollback: .Lines(100u64),
+        color_scheme: .Dark,
+    })
+    for i in 0u64..30u64 {
+        t.feed(std.bytes.of_str("line ${i}\r\n").view_of())
+    }
+    let cm: CopyModeState = copy_mode_enter(1u64, mut t, false)
+    cm.cursor_col = 39u64
+    cm.anchor = .Some(vt.AbsPoint.new(t.total_rows() - 1u64, 39u64))
+    t.resize_with_pixels(vt.GridSize.new(3u64, 10u64), .None)
+    copy_mode_after_resize(mut cm, mut t)
+
+    assert cm.cursor_col < 10u64 && cm.cursor_abs < t.total_rows()
+    assert cm.anchor is .Some(anc) && anc.col < 10u64 && anc.abs_row < t.total_rows()
+    let top: u64 = t.scrollback_len() - t.viewport_offset()
+    assert cm.cursor_abs >= top && cm.cursor_abs < top + 3u64
+}
+
 test "copy mode navigation, word motion, search, selection, output freeze, and status rendering" {
     let t: vt.Terminal = vt.Terminal.with_config(vt.Config {
         size: vt.GridSize.new(5u64, 30u64),

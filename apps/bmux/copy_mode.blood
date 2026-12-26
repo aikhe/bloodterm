@@ -260,6 +260,20 @@ pub fn copy_mode_scroll(mut cm: CopyModeState, mut t: vt.Terminal, delta_up: i64
     copy_mode_sync_selection(cm, mut t)
 }
 
+/// Keeps the cursor, selection and matches inside a pane that got a new size.
+pub fn copy_mode_after_resize(mut cm: CopyModeState, mut t: vt.Terminal) {
+    copy_mode_ensure_visible(mut cm, mut t)
+    let total: u64 = t.total_rows()
+    let cols: u64 = t.cols()
+    if total == 0u64 || cols == 0u64 { return }
+    if cm.anchor is .Some(anc) {
+        cm.anchor = .Some(vt.AbsPoint.new(std.num.min<u64>(anc.abs_row, total - 1u64), std.num.min<u64>(anc.col, cols - 1u64)))
+        copy_mode_sync_selection(cm, mut t)
+    }
+    cm.matches.clear()
+    refresh_search_matches(mut cm, t)
+}
+
 /// Anchors copy-mode scrollback and cursor coordinates after `t.feed(...)` adds new lines
 /// underneath while the user is reading history.
 pub fn copy_mode_after_feed(

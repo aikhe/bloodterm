@@ -19,8 +19,8 @@ if (-not $PSBoundParameters.ContainsKey("InstallDir") -and -not $SkipRegistry -a
     if ($recorded) { $InstallDir = $recorded }
 }
 
-$InstallDir = [IO.Path]::GetFullPath($InstallDir)
-if ($StartMenu) { $StartMenu = [IO.Path]::GetFullPath($StartMenu) }
+$InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd("\")
+if ($StartMenu) { $StartMenu = [IO.Path]::GetFullPath($StartMenu).TrimEnd("\") }
 
 # Checks whether Bloodterm or bmux shells are still running without stopping anything.
 function Test-BloodtermRunning {
@@ -92,13 +92,20 @@ if (Test-Path -LiteralPath $InstallDir) {
     }
 
     # Only what the installer put there, in case the folder holds anything else.
-    $installed = "bloodterm.exe", "bloodterm.com", "bmux.exe", "OpenConsole.exe", "conpty.dll", "bloodterm-*.ico",
-        "*.old-*", "bloodterm.*.new", "bmux.exe.new", "OpenConsole.exe.new", "conpty.dll.new",
-        "LICENSE", "NOTICE.md", "licenses", "uninstall.ps1"
-    foreach ($name in $installed) {
-        Remove-Item (Join-Path ([WildcardPattern]::Escape($InstallDir)) $name) -Recurse -Force -ErrorAction SilentlyContinue
+    $programs = "^(bloodterm\.exe|bloodterm\.com|bmux\.exe|OpenConsole\.exe|conpty\.dll)(\.new|\.old-[0-9a-f]{32})?$"
+    $others = "^(bloodterm-[0-9a-f]{8}\.ico|LICENSE|NOTICE\.md|uninstall\.ps1)$"
+    Get-ChildItem -LiteralPath $InstallDir -File -Force |
+        Where-Object { $_.Name -match $programs -or $_.Name -match $others } |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+    $licenses = Join-Path $InstallDir "licenses"
+    foreach ($name in "UNICODE-LICENSE.txt", "blood-LICENSE.txt", "blood-THIRD-PARTY-NOTICES.md", "microsoft-terminal-LICENSE.txt") {
+        Remove-Item -LiteralPath (Join-Path $licenses $name) -Force -ErrorAction SilentlyContinue
     }
-    if (-not (Get-ChildItem -LiteralPath $InstallDir -Force)) { Remove-Item -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue }
+    foreach ($dir in $licenses, $InstallDir) {
+        if ((Test-Path -LiteralPath $dir) -and -not (Get-ChildItem -LiteralPath $dir -Force)) {
+            Remove-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
+        }
+    }
 
     if (Test-Path -LiteralPath $InstallDir) {
         Write-Warning "Some files in $InstallDir are still in use or are not from Bloodterm, and were left there. Close Bloodterm and bmux, then delete the folder if you no longer need it."

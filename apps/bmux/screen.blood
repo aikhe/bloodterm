@@ -689,6 +689,12 @@ priv fn sync_pane_sizes(mut st: ScreenState, client: view session.MxClientHandle
                             }
                             ei += 1u64
                         }
+                        if (st.copy_mode is .Some(cm_ref)) && cm_ref.pane_id == pr.pane_id {
+                            if std.mem.replace(mut st.copy_mode, .None) is .Some(cm) {
+                                copy_mode_after_resize(mut cm, mut st.pane_terms[pti].term)
+                                st.copy_mode = .Some(move cm)
+                            }
+                        }
                         st.pane_terms[pti].force_redraw = true
                         session.mx_push_cmd(client, .Resize {
                             pane_id: pr.pane_id,

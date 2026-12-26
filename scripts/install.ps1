@@ -342,15 +342,17 @@ if ($MyInvocation.InvocationName -ne '.') {
     $assetIco = Join-Path $root "assets\bloodterm.ico"
     $hasAssetIco = Test-Path -LiteralPath $assetIco
 
-    $InstallDir = [IO.Path]::GetFullPath($InstallDir)
-    if ($StartMenu) { $StartMenu = [IO.Path]::GetFullPath($StartMenu) }
+    $InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd("\")
+    if ($StartMenu) { $StartMenu = [IO.Path]::GetFullPath($StartMenu).TrimEnd("\") }
 
     $target = Join-Path $InstallDir "bloodterm.exe"
     $new = "$target.new"
     New-Item -ItemType Directory -Force $InstallDir | Out-Null
 
     # Clean up tombstones left behind by earlier updates.
-    Get-ChildItem $InstallDir -Filter "*.old-*" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+    Get-ChildItem -LiteralPath $InstallDir -File -ErrorAction SilentlyContinue |
+        Where-Object Name -match "^(bloodterm\.exe|bloodterm\.com|bmux\.exe|OpenConsole\.exe|conpty\.dll)\.old-[0-9a-f]{32}$" |
+        Remove-Item -Force -ErrorAction SilentlyContinue
 
     $hadPreviousExe = Test-Path -LiteralPath $target
     $exeUpdated = $false
