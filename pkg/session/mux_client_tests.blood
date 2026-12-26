@@ -272,3 +272,55 @@ test "mx_capture_client_env filters BMUX_* and sets or preserves TERM_PROGRAM" {
         assert saw_tp && saw_tpv
     }
 }
+
+test "mx worker helpers: lost creates fail, default pipe omits --session-pipe, acks prune, queue cap rejects" {
+    // Lost pending CreateSession entries emit Failed(Internal) and clear.
+    let pending: Vec<(u64, bool)> = [(11u64, true), (12u64, false)]
+    let evs: Vec<MxClientEvent> = Vec.new<MxClientEvent>()
+    mx_drain_lost_creates(mut pending, mut evs)
+    assert pending.is_empty()
+    assert evs.len() == 2u64
+    assert evs[0u64] is .HostMsg(.Failed { request_id: 11u64, code: .Internal, message: "connection reset" })
+    assert evs[1u64] is .HostMsg(.Failed { request_id: 12u64, code: .Internal, message: "connection reset" })
+
+    // Default pipe omits --session-pipe (case-insensitive); custom pipe keeps it.
+    let def: str = "\\\\.\\pipe\\bmux-S-1-5-21-1-8192-v2"
+    assert sc_host_spawn_args(def, .Some(def.clone())) == ["--session-host"]
+    assert sc_host_spawn_args("\\\\.\\PIPE\\BMUX-S-1-5-21-1-8192-V2", .Some(def.clone())) == ["--session-host"]
+    assert sc_host_spawn_args("\\\\.\\pipe\\custom", .Some(def.clone())) == ["--session-host", "--session-pipe", "\\\\.\\pipe\\custom"]
+    assert sc_host_spawn_args(def, .None) == ["--session-host", "--session-pipe", def.clone()]
+
+    // Acknowledged exits are pruned once removed from SessionState or when the session detaches.
+    let pane_sessions: Vec<(u64, u64)> = [(100u64, 1u64), (101u64, 1u64), (200u64, 2u64)]
+    let durable_acks: Vec<u64> = [100u64, 101u64, 200u64]
+    let st1: MxSessionState = MxSessionState {
+        request_id: 0u64,
+        session_id: 1u64,
+        name: "s1",
+        folder: "",
+        active_tab: 1u64,
+        tabs: Vec.new<MxTabState>(),
+        panes: [MxPaneInfo {
+            pane_id: 101u64,
+            cwd: "",
+            title: "",
+            size: SpTermSize { rows: 24u16, cols: 80u16 },
+            state: .Running,
+            exit_acked: false,
+            password_hidden: false,
+            last_output_ns: 0u64,
+            cmd_seq: 0u64,
+        }],
+    }
+    mx_prune_acked_exits_for_state(mut pane_sessions, mut durable_acks, st1)
+    assert durable_acks == [101u64, 200u64]
+    mx_clear_session_panes(mut pane_sessions, mut durable_acks, 1u64)
+    assert durable_acks == [200u64]
+    mx_clear_session_panes(mut pane_sessions, mut durable_acks, 2u64)
+    assert durable_acks.is_empty() && pane_sessions.is_empty()
+
+    // Outbound queue rejects frames that would exceed SC_MAX_OUTBOUND_BYTES.
+    let q: ScOutboundQueue = sc_outbound_queue_new()
+    assert sc_outbound_queue_push(mut q, Vec.filled<u8>(SC_MAX_OUTBOUND_BYTES, 1u8))
+    assert !sc_outbound_queue_push(mut q, [1u8])
+}

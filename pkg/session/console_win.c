@@ -6,6 +6,7 @@
 #define ResizePseudoConsole system_ResizePseudoConsole
 #define ClosePseudoConsole system_ClosePseudoConsole
 #include <stdbool.h>
+#include <stdint.h>
 #include <windows.h>
 #undef CreatePseudoConsole
 #undef ResizePseudoConsole
@@ -20,6 +21,7 @@ static struct {
     create_fn create;
     resize_fn resize;
     close_fn close;
+    bool bundled;
 } console;
 
 static bool use_console(HMODULE from, const char *create, const char *resize, const char *close) {
@@ -46,8 +48,10 @@ static BOOL CALLBACK pick_console(PINIT_ONCE once, void *param, void **out) {
     if (beside_app(L"OpenConsole.exe", path, ARRAYSIZE(path)) && beside_app(L"conpty.dll", path, ARRAYSIZE(path)) &&
         use_console(LoadLibraryExW(path, NULL, LOAD_LIBRARY_SEARCH_SYSTEM32), "ConptyCreatePseudoConsole",
                     "ConptyResizePseudoConsole", "ConptyClosePseudoConsole")) {
+        console.bundled = true;
         return TRUE;
     }
+    console.bundled = false;
     if (!use_console(GetModuleHandleW(L"kernel32.dll"), "CreatePseudoConsole", "ResizePseudoConsole", "ClosePseudoConsole")) {
         console.create = NULL;
     }
@@ -76,17 +80,26 @@ __attribute__((constructor)) static void run_self_at_full_speed(void) {
     run_at_full_speed(GetCurrentProcess());
 }
 
-// The console is a program of its own. Its handle points at three handles, the last one being that program,
-// in Windows and in conpty.dll alike. Should that ever change, GetProcessId turns the wrong handle down.
+// Bundled conpty.dll's HPCON points at three handles whose last entry is OpenConsole.exe.
+// Read it through ReadProcessMemory so an unexpected layout can never crash the host, and skip
+// Windows' own kernel32.dll ConPTY (without bundled conpty.dll, Windows 11 laptops lose the
+// EcoQoS opt-out on inbox conhost.exe).
 static void run_console_at_full_speed(HPCON pc) {
-    HANDLE process = ((HANDLE *)pc)[2];
-    if (GetProcessId(process)) run_at_full_speed(process);
+    if (!console.bundled || !pc || pc == INVALID_HANDLE_VALUE) return;
+    uintptr_t addr = (uintptr_t)pc;
+    if (addr < 0x10000 || addr > UINTPTR_MAX - 3 * sizeof(HANDLE) || (addr % _Alignof(HANDLE)) != 0) return;
+    HANDLE process = NULL;
+    SIZE_T got = 0;
+    if (!ReadProcessMemory(GetCurrentProcess(), (const void *)(addr + 2 * sizeof(HANDLE)), &process, sizeof process, &got)) return;
+    if (got != sizeof process || !process || process == INVALID_HANDLE_VALUE) return;
+    DWORD pid = GetProcessId(process);
+    if (pid != 0 && pid != GetCurrentProcessId()) run_at_full_speed(process);
 }
 
 HRESULT WINAPI CreatePseudoConsole(COORD size, HANDLE input, HANDLE output, DWORD flags, HPCON *out) {
     if (!ready()) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
     HRESULT result = console.create(size, input, output, flags, out);
-    if (SUCCEEDED(result)) run_console_at_full_speed(*out);
+    if (SUCCEEDED(result) && out && console.bundled) run_console_at_full_speed(*out);
     return result;
 }
 

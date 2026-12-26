@@ -371,13 +371,17 @@ pub struct Conn {
 }
 
 /// Readiness wait set collecting a `Server` and any number of `Conn`s so an event loop can sleep
-/// without busy polling.
+/// without busy polling. Must be consumed via `WaitSet.close(move w)` to release any cached
+/// high-resolution waitable timer handle.
 ///
 /// Safety rule: every `Server` and `Conn` added to a `WaitSet` must remain open until `wait`
 /// returns. Call `clear()` before reusing across loop iterations.
 pub struct WaitSet {
+    priv guard: PipeGuard,
     priv handles: Vec<u64>,
     priv ready_now: bool,
+    priv h_timer: u64,
+    priv timer_failed: bool,
 }
 
 /// Returns the current Windows user's SID string (e.g. `S-1-5-21-...`).
@@ -437,9 +441,9 @@ pub fn Server.close(move s: Server) needs { Sys } {
 }
 
 /// Connects to named pipe `name`, waiting up to `timeout` while the pipe does not yet exist or
-/// all server instances are busy. Opens with `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`
-/// and verifies that the server process matches both the current user SID and token integrity
-/// level before returning.
+/// all server instances are busy. Opens with `SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS` so a
+/// pipe squatter cannot impersonate or inspect the client token, and verifies that the server
+/// process matches both the current user SID and token integrity level before returning.
 pub fn connect(name: str, timeout: std.time.Duration) -> Conn needs { Sys } fails { Error } {
     if std.os.target_os() != 2u8 {
         fail .Unsupported
@@ -504,12 +508,20 @@ pub fn Conn.close(move c: Conn) needs { Sys } {
     win_conn_close(move c)
 }
 
-/// Creates an empty `WaitSet`.
+/// Creates an empty `WaitSet`. Must be consumed via `WaitSet.close(move w)`.
 pub fn WaitSet.new() -> WaitSet {
     WaitSet {
+        guard: pipe_guard_open(),
         handles: Vec.with_capacity<u64>(16u64),
         ready_now: false,
+        h_timer: 0u64,
+        timer_failed: false,
     }
+}
+
+/// Closes any cached waitable timer handle held by `w`.
+pub fn WaitSet.close(move w: WaitSet) needs { Sys } {
+    win_wait_set_close(move w)
 }
 
 /// Clears all registered servers and connections from the wait set without releasing its buffer.
@@ -594,11 +606,11 @@ pub fn WaitSet.add_wake_handle(mut w: WaitSet, h_event: u64) {
 /// Sleeps until any registered server or connection becomes ready or `timeout` elapses, without
 /// busy polling. Fails `Error.Invalid` if more than 64 Windows wait handles are registered, or
 /// `Error.Unsupported` off Windows.
-pub fn WaitSet.wait(w: WaitSet, timeout: std.time.Duration) -> WaitOutcome needs { Sys } fails { Error } {
+pub fn WaitSet.wait(mut w: WaitSet, timeout: std.time.Duration) -> WaitOutcome needs { Sys } fails { Error } {
     if std.os.target_os() != 2u8 {
         fail .Unsupported
     }
-    win_wait_set(w, timeout)?
+    win_wait_set(mut w, timeout)?
 }
 
 /// Returns the number of Windows wait handles currently registered in `w`.

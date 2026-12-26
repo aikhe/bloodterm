@@ -4,8 +4,9 @@
 /// `$BMUX_PANE` session switching.
 namespace bmux
 
-priv const SCREEN_SCROLLBACK_LINES: u64 = 2000u64
+priv const SCREEN_SCROLLBACK_LINES: u64 = 10_000u64
 priv const SCREEN_RESIZE_STEP: f32 = 0.05f32
+priv const SCREEN_RESIZE_REPEAT_NS: u64 = 500_000_000u64
 priv const SCREEN_NOTICE_NS: u64 = 2_500_000_000u64
 priv const SCREEN_CFG_ERROR_NOTICE_NS: u64 = 6_000_000_000u64
 priv const SCREEN_CFG_POLL_NS: u64 = 300_000_000u64
@@ -122,12 +123,21 @@ priv enum PromptMode {
     None,
     RenameTab { tab_id: u64, buf: str },
     RenameSession { buf: str },
+    ConfirmClosePane { pane_id: u64 },
+    ConfirmCloseTab { tab_id: u64 },
 }
 
 @derive(Copy)
 priv struct ActiveDrag {
     divider: CellDivider,
     last_ratio: f32,
+}
+
+@derive(Copy)
+priv struct MouseSelDrag {
+    pane_id: u64,
+    anchor: vt.AbsPoint,
+    dragged: bool,
 }
 
 priv struct ScreenState {
@@ -150,11 +160,15 @@ priv struct ScreenState {
     next_cfg_poll_ns: u64 = 0u64,
     notice_is_cfg_err: bool = false,
     prefix: PrefixState = PrefixState {},
+    resize_repeat_until_ns: u64 = 0u64,
     prompt: PromptMode = .None,
+    copy_mode: Option<CopyModeState> = .None,
     picker: PickerState = PickerState {},
     standalone_pick: bool = false,
     help_open: bool = false,
     drag: Option<ActiveDrag> = .None,
+    mouse_capture: Option<(u64, u8)> = .None,
+    mouse_sel: Option<MouseSelDrag> = .None,
     notice: str = "",
     notice_until_ns: u64 = 0u64,
     awaiting_attach_state: bool = true,
@@ -180,6 +194,7 @@ priv struct ScreenState {
     vt_events: Vec<vt.Event> = Vec.new<vt.Event>(),
     render_scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64),
     title_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64),
+    osc_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64),
     tx_scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64),
 }
 
@@ -285,7 +300,11 @@ priv fn open_picker_overlay(
     st.help_open = false
     st.prompt = .None
     st.prefix.active = false
+    st.resize_repeat_until_ns = 0u64
     st.drag = .None
+    st.mouse_capture = .None
+    st.mouse_sel = .None
+    exit_copy_mode(mut st, false)
     session.mx_push_cmd(client, .ListSessions { request_id: rid })
     st.force_full_render = true
     st.status_dirty = true
@@ -366,7 +385,7 @@ priv fn confirm_picker_selection(
             }
         },
         .Project => {
-            let shell: session.Shell = resolve_configured_shell(session.Shell.from_program(st.config.shell))
+            let shell: session.Shell = resolve_configured_shell(st.config.shell)
             let creq: u64 = alloc_req(mut st)
             let attach_direct: bool = st.session_id == 0u64
             if attach_direct {
@@ -451,6 +470,99 @@ priv fn handle_picker_key(
         st.picker.query = next
         picker_refilter(mut st.picker)
         st.has_unrendered = true
+    }
+}
+
+priv fn copy_text_to_clipboard(
+    mut st: ScreenState,
+    text: str,
+    caps: terminal.Caps,
+    now_ns: u64,
+) needs { BmuxClipSys } {
+    if text.is_empty() {
+        return
+    }
+    let copied_native: bool = write_win_clipboard(text)
+    if !copied_native && caps.osc52 {
+        let seq: str = terminal.clip_seq_for(text, caps.mux)
+        if !seq.is_empty() {
+            st.osc_buf.push_str(seq)
+        }
+    }
+    set_notice(mut st, "copied", now_ns)
+}
+
+priv fn exit_copy_mode(mut st: ScreenState, scroll_to_bottom: bool) {
+    let cur: Option<CopyModeState> = std.mem.replace(mut st.copy_mode, .None)
+    if move cur is .Some(cm) {
+        if find_pane_term_idx(st, cm.pane_id) is .Some(pti) {
+            st.pane_terms[pti].term.clear_selection()
+            if scroll_to_bottom && st.pane_terms[pti].term.viewport_offset() > 0u64 {
+                st.pane_terms[pti].term.scroll(.Bottom)
+            }
+            st.pane_terms[pti].force_redraw = true
+        }
+        st.status_dirty = true
+        st.has_unrendered = true
+    }
+}
+
+priv fn pane_is_running(st: ScreenState, pane_id: u64) -> bool {
+    match find_pane_info_idx(st, pane_id) {
+        .Some(ii) => st.panes_info[ii].state is .Running,
+        .None => false,
+    }
+}
+
+priv fn tab_has_running_pane(st: ScreenState, tab_idx: u64) -> bool {
+    if tab_idx >= st.tabs.len() {
+        return false
+    }
+    let ids: Vec<u64> = Vec.new<u64>()
+    collect_tab_leaf_ids(st.tabs[tab_idx].nodes.view_of(), st.tabs[tab_idx].root, mut ids)
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if pane_is_running(st, ids[i]) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn find_layout_pane_rect(layout: TabLayout, pane_id: u64) -> Option<CellRect> {
+    let i: u64 = 0u64
+    while i < layout.panes.len() {
+        if layout.panes[i].pane_id == pane_id {
+            return .Some(layout.panes[i].rect)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn clamp_to_rect(r: CellRect, col: u64, row: u64) -> (u64, u64) {
+    let lc: u64 = if r.w == 0u64 || col <= r.x {
+        0u64
+    } else if col >= r.x + r.w {
+        r.w - 1u64
+    } else {
+        col - r.x
+    }
+    let lr: u64 = if r.h == 0u64 || row <= r.y {
+        0u64
+    } else if row >= r.y + r.h {
+        r.h - 1u64
+    } else {
+        row - r.y
+    }
+    (lc, lr)
+}
+
+priv fn pane_abs_row_at(t: vt.Terminal, local_row: u64) -> u64 {
+    match t.modes.screen {
+        .Primary => t.primary.viewport_abs_row(local_row),
+        .Alternate => t.alt.viewport_abs_row(local_row),
     }
 }
 
@@ -631,6 +743,10 @@ priv fn apply_session_state(
         st.pending_switch_from = .None
         st.pending_create_switch = 0u64
         st.drag = .None
+        st.mouse_capture = .None
+        st.mouse_sel = .None
+        st.resize_repeat_until_ns = 0u64
+        st.copy_mode = .None
         st.prompt = .None
     }
     st.session_id = state.session_id
@@ -648,6 +764,11 @@ priv fn apply_session_state(
         } else {
             i += 1u64
         }
+    }
+
+    // Leave copy mode if focus moved away or its pane closed.
+    if st.copy_mode is .Some(cm) && focused_pane_id(st) != .Some(cm.pane_id) {
+        exit_copy_mode(mut st, false)
     }
 
     // Ensure every pane in the session has a local vt.Terminal.
@@ -759,9 +880,34 @@ priv fn handle_worker_events(
                 if find_pane_term_idx(st, pane_id) is .Some(pti) {
                     st.pane_terms[pti].snap_done = true
                     if data.len() > 0u64 {
+                        let was_primary: bool = st.pane_terms[pti].term.modes.screen is .Primary
+                        let evicted_before: u64 = st.pane_terms[pti].term.primary.evicted_rows
+                        let sb_before: u64 = st.pane_terms[pti].term.primary.scrollback_len()
+                        let off_before: u64 = st.pane_terms[pti].term.primary.scroll_offset
                         st.pane_terms[pti].term.feed(data.view_of())
                         st.pane_terms[pti].term.drain_events(mut st.vt_events)
                         apply_pane_vt_events(mut st, pane_id, true, client)
+                        let in_copy_here: bool = st.copy_mode is .Some(cm) && cm.pane_id == pane_id
+                        if in_copy_here {
+                            if std.mem.replace(mut st.copy_mode, .None) is .Some(cm) {
+                                copy_mode_after_feed(
+                                    mut cm,
+                                    mut st.pane_terms[pti].term,
+                                    evicted_before,
+                                    sb_before,
+                                    off_before,
+                                )
+                                st.copy_mode = .Some(move cm)
+                            }
+                            st.pane_terms[pti].force_redraw = true
+                            st.status_dirty = true
+                        } else if was_primary && off_before > 0u64 && focused_pane_id(st) == .Some(pane_id) {
+                            if st.pane_terms[pti].term.primary.scroll_offset != off_before
+                                || st.pane_terms[pti].term.primary.scrollback_len() != sb_before
+                            {
+                                st.status_dirty = true
+                            }
+                        }
                         st.has_unrendered = true
                     }
                 }
@@ -896,7 +1042,7 @@ priv fn handle_prefix_action(
         .NewTab => {
             let rid: u64 = alloc_req(mut st)
             let folder: str = focused_pane_folder(st)
-            let shell: session.Shell = resolve_configured_shell(session.Shell.from_program(st.config.shell))
+            let shell: session.Shell = resolve_configured_shell(st.config.shell)
             session.mx_push_cmd(client, .NewTab(session.MxNewTabReq {
                 request_id: rid,
                 session_id: st.session_id,
@@ -944,7 +1090,7 @@ priv fn handle_prefix_action(
                 let child_size: session.SpTermSize = compute_split_child_size(parent_rect, dir)
                 let rid: u64 = alloc_req(mut st)
                 let folder: str = focused_pane_folder(st)
-                let shell: session.Shell = resolve_configured_shell(session.Shell.from_program(st.config.shell))
+                let shell: session.Shell = resolve_configured_shell(st.config.shell)
                 session.mx_push_cmd(client, .SplitPane(session.MxSplitPaneReq {
                     request_id: rid,
                     session_id: st.session_id,
@@ -972,6 +1118,7 @@ priv fn handle_prefix_action(
                     push_layout_op(mut st, client, move .ResizeSplit { split_id, ratio })
                 }
             }
+            st.resize_repeat_until_ns = now_ns.saturating_add(SCREEN_RESIZE_REPEAT_NS)
         },
         .ToggleZoom => {
             if st.active_tab != 0u64 {
@@ -980,12 +1127,25 @@ priv fn handle_prefix_action(
         },
         .ClosePane => {
             if focused_pane_id(st) is .Some(pane_id) {
-                push_layout_op(mut st, client, move .ClosePane { pane_id })
+                if pane_is_running(st, pane_id) {
+                    st.prompt = .ConfirmClosePane { pane_id }
+                    st.status_dirty = true
+                    st.has_unrendered = true
+                } else {
+                    push_layout_op(mut st, client, move .ClosePane { pane_id })
+                }
             }
         },
         .CloseTab => {
-            if st.active_tab != 0u64 {
-                push_layout_op(mut st, client, move .CloseTab { tab_id: st.active_tab })
+            if active_tab_idx(st) is .Some(ti) {
+                let tab_id: u64 = st.tabs[ti].tab_id
+                if tab_has_running_pane(st, ti) {
+                    st.prompt = .ConfirmCloseTab { tab_id }
+                    st.status_dirty = true
+                    st.has_unrendered = true
+                } else {
+                    push_layout_op(mut st, client, move .CloseTab { tab_id })
+                }
             }
         },
         .RenameTab => {
@@ -1003,6 +1163,37 @@ priv fn handle_prefix_action(
             st.prompt = .RenameSession { buf: st.session_name.clone() }
             st.status_dirty = true
             st.has_unrendered = true
+        },
+        .EnterCopyMode | .CopyModePageUp => {
+            if focused_pane_id(st) is .Some(fpid) {
+                if find_pane_term_idx(st, fpid) is .Some(pti) {
+                    let already_here: bool = st.copy_mode is .Some(cm) && cm.pane_id == fpid
+                    if already_here {
+                        if action is .CopyModePageUp {
+                            if std.mem.replace(mut st.copy_mode, .None) is .Some(cm) {
+                                let step: i64 = st.pane_terms[pti].term.rows().to_i64()
+                                copy_mode_scroll(mut cm, mut st.pane_terms[pti].term, step)
+                                st.copy_mode = .Some(move cm)
+                            }
+                        }
+                    } else {
+                        exit_copy_mode(mut st, false)
+                        st.drag = .None
+                        st.mouse_capture = .None
+                        st.mouse_sel = .None
+                        st.resize_repeat_until_ns = 0u64
+                        let cm: CopyModeState = copy_mode_enter(
+                            fpid,
+                            mut st.pane_terms[pti].term,
+                            action is .CopyModePageUp,
+                        )
+                        st.copy_mode = .Some(move cm)
+                    }
+                    st.pane_terms[pti].force_redraw = true
+                    st.status_dirty = true
+                    st.has_unrendered = true
+                }
+            }
         },
         .SendPrefix => {
             if focused_pane_id(st) is .Some(fpid) {
@@ -1059,6 +1250,17 @@ priv fn handle_prompt_key(
         st.has_unrendered = true
         return
     }
+    if st.prompt is .ConfirmClosePane { .. } | .ConfirmCloseTab { .. } {
+        let yes: bool = mods & ~terminal.MOD_SHIFT == 0u8 && (code == 'y' || code == 'Y')
+        match std.mem.replace(mut st.prompt, .None) {
+            .ConfirmClosePane { pane_id } if yes => push_layout_op(mut st, client, move .ClosePane { pane_id }),
+            .ConfirmCloseTab { tab_id } if yes => push_layout_op(mut st, client, move .CloseTab { tab_id }),
+            _ => {},
+        }
+        st.status_dirty = true
+        st.has_unrendered = true
+        return
+    }
     if code == terminal.KEY_ENTER {
         let cur: PromptMode = std.mem.replace(mut st.prompt, .None)
         match move cur {
@@ -1078,7 +1280,7 @@ priv fn handle_prompt_key(
                     })
                 }
             },
-            .None => {},
+            .None | .ConfirmClosePane { .. } | .ConfirmCloseTab { .. } => {},
         }
         st.status_dirty = true
         st.has_unrendered = true
@@ -1092,7 +1294,7 @@ priv fn handle_prompt_key(
             .RenameSession { buf } => {
                 st.prompt = .RenameSession { buf: pop_last_scalar(buf) }
             },
-            .None => {},
+            .None | .ConfirmClosePane { .. } | .ConfirmCloseTab { .. } => {},
         }
         st.status_dirty = true
         st.has_unrendered = true
@@ -1111,7 +1313,7 @@ priv fn handle_prompt_key(
                 next.push(ch)
                 st.prompt = .RenameSession { buf: next }
             },
-            .None => {},
+            .None | .ConfirmClosePane { .. } | .ConfirmCloseTab { .. } => {},
         }
         st.status_dirty = true
         st.has_unrendered = true
@@ -1128,10 +1330,16 @@ priv fn handle_mouse_event(
     sub_x: u8,
     sub_y: u8,
     form: terminal.InputForm,
+    caps: terminal.Caps,
+    now_ns: u64,
     client: view session.MxClientHandle,
-) needs { pipe.Sys, std.sys.Env, std.sys.Fs } {
+) needs { pipe.Sys, BmuxClipSys, std.sys.Env, std.sys.Fs } {
     let c64: u64 = col.to_u64()
     let r64: u64 = row.to_u64()
+
+    if kind == terminal.MOUSE_PRESS {
+        st.resize_repeat_until_ns = 0u64
+    }
 
     if st.picker.open {
         let pbox: PickerBox = compute_picker_box(st.inner_cols.to_u64(), st.inner_rows.to_u64())
@@ -1169,7 +1377,7 @@ priv fn handle_mouse_event(
         return
     }
 
-    // Active separator drag takes priority until release.
+    // Active separator drag: resize only on MOUSE_DRAG; clear if released or hovered back in.
     if st.drag is .Some(d) {
         if kind == terminal.MOUSE_RELEASE {
             let final_ratio: f32 = divider_ratio_at(d.divider, c64, r64)
@@ -1179,7 +1387,7 @@ priv fn handle_mouse_event(
             }
             return
         }
-        if kind == terminal.MOUSE_DRAG || kind == terminal.MOUSE_MOVE {
+        if kind == terminal.MOUSE_DRAG {
             let next_ratio: f32 = divider_ratio_at(d.divider, c64, r64)
             if std.f32.abs(next_ratio - d.last_ratio) >= 0.01f32 {
                 st.drag = .Some(ActiveDrag { last_ratio: next_ratio, ..d })
@@ -1187,7 +1395,122 @@ priv fn handle_mouse_event(
             }
             return
         }
-        return
+        if kind == terminal.MOUSE_MOVE {
+            st.drag = .None
+            return
+        }
+        if kind == terminal.MOUSE_PRESS {
+            st.drag = .None
+        } else {
+            return
+        }
+    }
+
+    // Active mouse-tracking capture: route drag/release back to the pressing pane even across panes.
+    if st.mouse_capture is .Some((cap_pid, cap_btn)) {
+        if kind == terminal.MOUSE_DRAG || kind == terminal.MOUSE_RELEASE || kind == terminal.MOUSE_MOVE {
+            let send_kind: u8 = if kind == terminal.MOUSE_MOVE { terminal.MOUSE_RELEASE } else { kind }
+            let send_btn: u8 = if kind == terminal.MOUSE_MOVE { cap_btn } else { button }
+            let clear_cap: bool = kind == terminal.MOUSE_RELEASE || kind == terminal.MOUSE_MOVE
+            if find_layout_pane_rect(st.layout, cap_pid) is .Some(rect) {
+                if find_pane_term_idx(st, cap_pid) is .Some(pti) {
+                    let modes: vt.Modes = st.pane_terms[pti].term.modes
+                    if !(modes.mouse_tracking is .None) {
+                        let (lc, lr): (u64, u64) = clamp_to_rect(rect, c64, r64)
+                        st.tx_scratch.clear()
+                        encode_pane_mouse(send_kind, send_btn, lc, lr, mods, sub_x, sub_y, form, modes, mut st.tx_scratch)
+                        push_pane_input(client, cap_pid, st.tx_scratch.view_of())
+                    } else {
+                        clear_cap = true
+                    }
+                } else {
+                    clear_cap = true
+                }
+            } else {
+                clear_cap = true
+            }
+            if clear_cap {
+                st.mouse_capture = .None
+            }
+            return
+        }
+        if kind == terminal.MOUSE_PRESS {
+            st.mouse_capture = .None
+        }
+    }
+
+    // Active drag selection inside a pane whose program does not use mouse tracking.
+    if st.mouse_sel is .Some(ms) {
+        if kind == terminal.MOUSE_DRAG {
+            if find_layout_pane_rect(st.layout, ms.pane_id) is .Some(rect) {
+                if find_pane_term_idx(st, ms.pane_id) is .Some(pti) {
+                    let (lc, lr): (u64, u64) = clamp_to_rect(rect, c64, r64)
+                    let focus: vt.AbsPoint = vt.AbsPoint.new(pane_abs_row_at(st.pane_terms[pti].term, lr), lc)
+                    let dragged: bool = ms.dragged || focus.abs_row != ms.anchor.abs_row || focus.col != ms.anchor.col
+                    st.mouse_sel = .Some(MouseSelDrag { dragged, ..ms })
+                    if dragged {
+                        st.pane_terms[pti].term.set_selection(vt.Selection {
+                            anchor: ms.anchor,
+                            focus,
+                            kind: .Char,
+                        })
+                        if st.copy_mode is .Some(cm_ref) && cm_ref.pane_id == ms.pane_id {
+                            if std.mem.replace(mut st.copy_mode, .None) is .Some(cm) {
+                                cm.anchor = .Some(ms.anchor)
+                                cm.cursor_abs = focus.abs_row
+                                cm.cursor_col = focus.col
+                                st.copy_mode = .Some(move cm)
+                                st.status_dirty = true
+                            }
+                        }
+                        st.pane_terms[pti].force_redraw = true
+                        st.has_unrendered = true
+                    }
+                }
+            }
+            return
+        }
+        if kind == terminal.MOUSE_RELEASE {
+            st.mouse_sel = .None
+            if ms.dragged {
+                if find_layout_pane_rect(st.layout, ms.pane_id) is .Some(rect) {
+                    if find_pane_term_idx(st, ms.pane_id) is .Some(pti) {
+                        let (lc, lr): (u64, u64) = clamp_to_rect(rect, c64, r64)
+                        let focus: vt.AbsPoint = vt.AbsPoint.new(pane_abs_row_at(st.pane_terms[pti].term, lr), lc)
+                        st.pane_terms[pti].term.set_selection(vt.Selection {
+                            anchor: ms.anchor,
+                            focus,
+                            kind: .Char,
+                        })
+                        let text: str = st.pane_terms[pti].term.selected_text()
+                        st.pane_terms[pti].term.clear_selection()
+                        if st.copy_mode is .Some(cm_ref) && cm_ref.pane_id == ms.pane_id {
+                            if std.mem.replace(mut st.copy_mode, .None) is .Some(cm) {
+                                cm.anchor = .None
+                                st.copy_mode = .Some(move cm)
+                            }
+                        }
+                        copy_text_to_clipboard(mut st, text, caps, now_ns)
+                        st.pane_terms[pti].force_redraw = true
+                        st.status_dirty = true
+                        st.has_unrendered = true
+                    }
+                }
+            }
+            return
+        }
+        if kind == terminal.MOUSE_MOVE {
+            st.mouse_sel = .None
+            if find_pane_term_idx(st, ms.pane_id) is .Some(pti) {
+                st.pane_terms[pti].term.clear_selection()
+                st.pane_terms[pti].force_redraw = true
+                st.has_unrendered = true
+            }
+            return
+        }
+        if kind == terminal.MOUSE_PRESS {
+            st.mouse_sel = .None
+        }
     }
 
     // Click on bottom status row switches tabs.
@@ -1211,7 +1534,7 @@ priv fn handle_mouse_event(
         }
     }
 
-    // Mouse inside a pane: focus on press, forward when the pane asked for mouse, else scroll wheel.
+    // Mouse inside a pane: focus on press, forward when the pane asked for mouse, else scroll/select.
     let .Some(hit) = hit_test_pane(st.layout, c64, r64) else { return }
     let target_pid: u64 = hit.pane_id
     let local_col: u64 = c64 - hit.rect.x
@@ -1226,20 +1549,64 @@ priv fn handle_mouse_event(
     let .Some(pti) = find_pane_term_idx(st, target_pid) else { return }
     let modes: vt.Modes = st.pane_terms[pti].term.modes
     let is_wheel: bool = kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN
+
+    // Mouse wheel in copy mode scrolls the copy-mode viewport and cursor together.
+    if is_wheel && st.copy_mode is .Some(cm_ref) && cm_ref.pane_id == target_pid {
+        if std.mem.replace(mut st.copy_mode, .None) is .Some(cm) {
+            let delta: i64 = if kind == terminal.MOUSE_SCROLL_UP {
+                SCREEN_WHEEL_LINES
+            } else {
+                0i64 - SCREEN_WHEEL_LINES
+            }
+            copy_mode_scroll(mut cm, mut st.pane_terms[pti].term, delta)
+            st.copy_mode = .Some(move cm)
+        }
+        st.pane_terms[pti].force_redraw = true
+        st.status_dirty = true
+        st.has_unrendered = true
+        return
+    }
+
     // Full-screen programs that ignore the mouse (less, man) get the wheel as arrow keys.
     if !(modes.mouse_tracking is .None) || (is_wheel && modes.screen is .Alternate) {
+        if kind == terminal.MOUSE_PRESS && !(modes.mouse_tracking is .None) {
+            st.mouse_capture = .Some((target_pid, button))
+        }
         st.tx_scratch.clear()
         encode_pane_mouse(kind, button, local_col, local_row, mods, sub_x, sub_y, form, modes, mut st.tx_scratch)
         push_pane_input(client, target_pid, st.tx_scratch.view_of())
         return
     }
+
+    if kind == terminal.MOUSE_PRESS && button == 0u8
+        && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) == 0u8
+    {
+        let anchor: vt.AbsPoint = vt.AbsPoint.new(pane_abs_row_at(st.pane_terms[pti].term, local_row), local_col)
+        st.pane_terms[pti].term.clear_selection()
+        if st.copy_mode is .Some(cm_ref) && cm_ref.pane_id == target_pid {
+            if std.mem.replace(mut st.copy_mode, .None) is .Some(cm) {
+                cm.anchor = .None
+                cm.cursor_abs = anchor.abs_row
+                cm.cursor_col = anchor.col
+                st.copy_mode = .Some(move cm)
+                st.status_dirty = true
+            }
+        }
+        st.mouse_sel = .Some(MouseSelDrag { pane_id: target_pid, anchor, dragged: false })
+        st.pane_terms[pti].force_redraw = true
+        st.has_unrendered = true
+        return
+    }
+
     if kind == terminal.MOUSE_SCROLL_UP {
         st.pane_terms[pti].term.scroll(.Delta(SCREEN_WHEEL_LINES))
         st.pane_terms[pti].force_redraw = true
+        st.status_dirty = true
         st.has_unrendered = true
     } else if kind == terminal.MOUSE_SCROLL_DOWN {
         st.pane_terms[pti].term.scroll(.Delta(0i64 - SCREEN_WHEEL_LINES))
         st.pane_terms[pti].force_redraw = true
+        st.status_dirty = true
         st.has_unrendered = true
     }
 }
@@ -1274,7 +1641,7 @@ priv fn drain_outer_events(
     is_report: bool,
     now_ns: u64,
     client: view session.MxClientHandle,
-) needs { pipe.Sys, std.sys.Env, std.sys.Fs } {
+) needs { pipe.Sys, BmuxClipSys, std.sys.Env, std.sys.Fs } {
     if is_report { screen.keys_from_host(host) } else { screen.keys_from_start() }
     let first: bool = true
     loop {
@@ -1324,8 +1691,63 @@ priv fn drain_outer_events(
                     }
                     continue
                 }
+                if st.copy_mode is .Some(cm_ref) {
+                    let searching: bool = cm_ref.search_prompt is .Some(_)
+                    if !searching && is_prefix_trigger(st.config.prefix, code, mods, kind, key) {
+                        st.prefix.active = true
+                        st.status_dirty = true
+                        st.has_unrendered = true
+                        continue
+                    }
+                    if std.mem.replace(mut st.copy_mode, .None) is .Some(cm) {
+                        let cpid: u64 = cm.pane_id
+                        if find_pane_term_idx(st, cpid) is .Some(pti) {
+                            let outcome: CopyKeyOutcome = handle_copy_mode_key(
+                                mut cm, mut st.pane_terms[pti].term, code, mods, kind, key,
+                            )
+                            st.copy_mode = .Some(move cm)
+                            match outcome {
+                                .Stay => {
+                                    st.pane_terms[pti].force_redraw = true
+                                    st.status_dirty = true
+                                    st.has_unrendered = true
+                                },
+                                .Leave => {
+                                    exit_copy_mode(mut st, true)
+                                },
+                                .CopyAndLeave(text) => {
+                                    copy_text_to_clipboard(mut st, text, screen.caps, now_ns)
+                                    exit_copy_mode(mut st, true)
+                                },
+                                .Notice(msg) => {
+                                    set_notice(mut st, msg, now_ns)
+                                    st.pane_terms[pti].force_redraw = true
+                                },
+                            }
+                        } else {
+                            st.status_dirty = true
+                            st.has_unrendered = true
+                        }
+                    }
+                    continue
+                }
+                if st.resize_repeat_until_ns != 0u64 {
+                    if kind == terminal.KEY_RELEASE || is_modifier_pua(code) || is_modifier_pua(key) {
+                        continue
+                    }
+                    if now_ns <= st.resize_repeat_until_ns {
+                        if lookup_prefix_binding(st.config.bindings.view_of(), code, mods, key) is .Some(action) {
+                            if action is .ResizePane(_) {
+                                handle_prefix_action(mut st, action, client, screen.keys.form.kitty_active, now_ns)
+                                continue
+                            }
+                        }
+                    }
+                    st.resize_repeat_until_ns = 0u64
+                }
                 if is_prefix_trigger(st.config.prefix, code, mods, kind, key) {
                     st.prefix.active = true
+                    st.resize_repeat_until_ns = 0u64
                     st.status_dirty = true
                     st.has_unrendered = true
                     continue
@@ -1335,6 +1757,7 @@ priv fn drain_outer_events(
                         if kind != terminal.KEY_RELEASE && st.pane_terms[pti].term.viewport_offset() > 0u64 {
                             st.pane_terms[pti].term.scroll(.Bottom)
                             st.pane_terms[pti].force_redraw = true
+                            st.status_dirty = true
                             st.has_unrendered = true
                         }
                         let modes: vt.Modes = st.pane_terms[pti].term.modes
@@ -1355,18 +1778,9 @@ priv fn drain_outer_events(
                     let off: u64 = span.off.to_u64()
                     let len: u64 = span.len.to_u64()
                     if off <= screen.rx.len() && len <= screen.rx.len() - off && len > 0u64 {
-                        let pasted: str = std.text.from_utf8_lossy(screen.rx.view_of()[off..(off + len)])
-                        let clean: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pasted.len())
-                        let pi: u64 = 0u64
-                        while pi < pasted.len() {
-                            let b: u8 = pasted.byte(pi)
-                            if b != '\r' && b != '\n' {
-                                clean.push_byte(b)
-                            }
-                            pi += 1u64
-                        }
+                        let pasted: str = strip_line_breaks(std.text.from_utf8_lossy(screen.rx.view_of()[off..(off + len)]))
                         let next: str = st.picker.query.clone()
-                        next.push(clean.into_str_lossy())
+                        next.push(pasted)
                         st.picker.query = next
                         picker_refilter(mut st.picker)
                         st.has_unrendered = true
@@ -1377,7 +1791,7 @@ priv fn drain_outer_events(
                     let off: u64 = span.off.to_u64()
                     let len: u64 = span.len.to_u64()
                     if off <= screen.rx.len() && len <= screen.rx.len() - off && len > 0u64 {
-                        let pasted: str = std.text.from_utf8_lossy(screen.rx.view_of()[off..(off + len)])
+                        let pasted: str = strip_line_breaks(std.text.from_utf8_lossy(screen.rx.view_of()[off..(off + len)]))
                         match st.prompt {
                             .RenameTab { tab_id, buf } => {
                                 let next: str = buf.clone()
@@ -1389,10 +1803,28 @@ priv fn drain_outer_events(
                                 next.push(pasted)
                                 st.prompt = .RenameSession { buf: next }
                             },
-                            .None => {},
+                            .None | .ConfirmClosePane { .. } | .ConfirmCloseTab { .. } => {},
                         }
                         st.status_dirty = true
                         st.has_unrendered = true
+                    }
+                    continue
+                }
+                if st.copy_mode is .Some(cm_ref) {
+                    if cm_ref.search_prompt is .Some(_) {
+                        let off: u64 = span.off.to_u64()
+                        let len: u64 = span.len.to_u64()
+                        if off <= screen.rx.len() && len <= screen.rx.len() - off && len > 0u64 {
+                            let pasted: str = strip_line_breaks(std.text.from_utf8_lossy(screen.rx.view_of()[off..(off + len)]))
+                            if std.mem.replace(mut st.copy_mode, .None) is .Some(cm) {
+                                let next: str = cm.search_input.clone()
+                                next.push(pasted)
+                                cm.search_input = next
+                                st.copy_mode = .Some(move cm)
+                            }
+                            st.status_dirty = true
+                            st.has_unrendered = true
+                        }
                     }
                     continue
                 }
@@ -1401,6 +1833,7 @@ priv fn drain_outer_events(
                         if st.pane_terms[pti].term.viewport_offset() > 0u64 {
                             st.pane_terms[pti].term.scroll(.Bottom)
                             st.pane_terms[pti].force_redraw = true
+                            st.status_dirty = true
                             st.has_unrendered = true
                         }
                         let bp: bool = st.pane_terms[pti].term.modes.bracketed_paste
@@ -1411,7 +1844,10 @@ priv fn drain_outer_events(
                 }
             },
             .Mouse { kind, button, col, row, mods, sub_x, sub_y } => {
-                handle_mouse_event(mut st, kind, button, col, row, mods, sub_x, sub_y, screen.keys.form, client)
+                handle_mouse_event(
+                    mut st, kind, button, col, row, mods, sub_x, sub_y,
+                    screen.keys.form, screen.caps, now_ns, client,
+                )
             },
             .Focus { gained } => {
                 if focused_pane_id(st) is .Some(fpid) {
@@ -1464,14 +1900,40 @@ priv fn present_screen_frame(
                         || term_screen != st.pane_terms[pti].prev_screen
                         || term_rev != st.pane_terms[pti].prev_reverse_video
                         || term_scroll != st.pane_terms[pti].prev_scroll_offset
-                    render_vt_in_rect(
-                        st.pane_terms[pti].term,
-                        pr.rect,
-                        is_focused && (st.prompt is .None) && !st.help_open && !st.picker.open,
-                        mut screen.grid,
-                        force,
-                        mut st.render_scratch,
-                    )
+                    let copy_cur: Option<(u64, u64)> = match st.copy_mode {
+                        .Some(cm) if cm.pane_id == pr.pane_id && (cm.search_prompt is .None) => {
+                            .Some((cm.cursor_abs, cm.cursor_col))
+                        },
+                        _ => .None,
+                    }
+                    let copy_searching: bool = st.copy_mode is .Some(cm) && (cm.search_prompt is .Some(_))
+                    let show_pane_cur: bool = is_focused && (st.prompt is .None) && !st.help_open && !st.picker.open && !copy_searching
+                    match st.copy_mode {
+                        .Some(cm) if cm.pane_id == pr.pane_id => {
+                            render_vt_in_rect_with_overlay(
+                                st.pane_terms[pti].term,
+                                pr.rect,
+                                show_pane_cur,
+                                copy_cur,
+                                cm.matches.view_of(),
+                                mut screen.grid,
+                                force,
+                                mut st.render_scratch,
+                            )
+                        },
+                        _ => {
+                            render_vt_in_rect_with_overlay(
+                                st.pane_terms[pti].term,
+                                pr.rect,
+                                show_pane_cur,
+                                .None,
+                                [],
+                                mut screen.grid,
+                                force,
+                                mut st.render_scratch,
+                            )
+                        },
+                    }
                     st.pane_terms[pti].term.clear_dirty()
                     st.pane_terms[pti].prev_screen = term_screen
                     st.pane_terms[pti].prev_reverse_video = term_rev
@@ -1495,7 +1957,37 @@ priv fn present_screen_frame(
             let (plabel, ptext): (str, str) = match st.prompt {
                 .RenameTab { buf, .. } => ("rename tab", buf.clone()),
                 .RenameSession { buf } => ("rename session", buf.clone()),
-                .None => ("", ""),
+                .ConfirmClosePane { .. } => ("kill pane? (y/n)", ""),
+                .ConfirmCloseTab { .. } => ("kill tab? (y/n)", ""),
+                .None => match st.copy_mode {
+                    .Some(cm) => match cm.search_prompt {
+                        .Some(.Forward) => ("/", cm.search_input.clone()),
+                        .Some(.Backward) => ("?", cm.search_input.clone()),
+                        .None => ("", ""),
+                    },
+                    .None => ("", ""),
+                },
+            }
+            let scroll_status: str = match st.copy_mode {
+                .Some(cm) => match find_pane_term_idx(st, cm.pane_id) {
+                    .Some(pti) => format_copy_status(st.pane_terms[pti].term, cm.anchor is .Some(_)),
+                    .None => "",
+                },
+                .None => match focused_pane_id(st) {
+                    .Some(fpid) => match find_pane_term_idx(st, fpid) {
+                        .Some(pti) => {
+                            let off: u64 = st.pane_terms[pti].term.viewport_offset()
+                            if off > 0u64 {
+                                let sb: u64 = st.pane_terms[pti].term.scrollback_len()
+                                "${off}/${sb}"
+                            } else {
+                                ""
+                            }
+                        },
+                        .None => "",
+                    },
+                    .None => "",
+                },
             }
             st.status_bar = build_status_bar(
                 st.session_name,
@@ -1505,6 +1997,7 @@ priv fn present_screen_frame(
                 st.prefix.active,
                 format_key_short(st.config.prefix),
                 st.notice,
+                scroll_status,
                 plabel,
                 ptext,
                 st.outer_cols.to_u64(),
@@ -1527,8 +2020,12 @@ priv fn present_screen_frame(
         return false
     }
 
-    let want_shape: terminal.CursorShape = if !(st.prompt is .None) || st.picker.open {
+    let copy_searching: bool = st.copy_mode is .Some(cm) && (cm.search_prompt is .Some(_))
+    let text_prompt: bool = st.prompt is .RenameTab { .. } | .RenameSession { .. }
+    let want_shape: terminal.CursorShape = if text_prompt || st.picker.open || copy_searching {
         .Bar
+    } else if st.copy_mode is .Some(_) {
+        .Block
     } else if focused_pane_id(st) is .Some(fpid) {
         match find_pane_term_idx(st, fpid) {
             .Some(pti) => {
@@ -1549,6 +2046,13 @@ priv fn present_screen_frame(
     if st.title_buf.len() > 0u64 {
         let ok: bool = host.write(st.title_buf.view_of())
         st.title_buf.clear()
+        if !ok {
+            return false
+        }
+    }
+    if st.osc_buf.len() > 0u64 {
+        let ok: bool = host.write(st.osc_buf.view_of())
+        st.osc_buf.clear()
         if !ok {
             return false
         }
@@ -1581,7 +2085,7 @@ priv fn switch_from_inside(
     pipe_flag: Option<str>,
     config_flag: Option<str>,
 ) -> Result<bool, CmdFail> needs { pipe.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let .Some(raw_pane) = std.sys.Env.var("BMUX_PANE") else { return .Ok(false) }
+    let .Some(raw_pane) = host_env_var("BMUX_PANE", pipe_flag) else { return .Ok(false) }
     let .Some(from_pane_id) = parse_u64_strict(raw_pane.trim()) else { return .Ok(false) }
     let client: session.MxRpcClient = match move open_client(pipe_flag, false) {
         .Ok(c) => move c,
@@ -1666,7 +2170,7 @@ priv fn run_screen_loop(
     scan_req: std.sync.Channel<PickerScanReq>,
     scan_ch: std.sync.Channel<PickerScanResult>,
 ) needs {
-    pipe.Sys, terminal.HostSys, terminal.TermWakeCtlSys,
+    pipe.Sys, BmuxClipSys, terminal.HostSys, terminal.TermWakeCtlSys,
     std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs,
 } {
     let in_buf: [u8; 4096] = [0u8; 4096]
@@ -1768,7 +2272,7 @@ pub fn run_attach(
     pipe_flag: Option<str>,
     config_flag: Option<str>,
 ) -> u8 needs {
-    pipe.Sys, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+    pipe.Sys, BmuxClipSys, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
     std.os.Libc, std.os.ExitCleanup, std.sys.Clock, std.sys.Env, std.sys.Fs,
     std.sys.Process, std.sys.Stdio, std.tasks.Tasks,
 } {
@@ -1943,7 +2447,7 @@ pub fn run_attach(
                                             _ => (.None, .None, "", Vec.new<str>(), true),
                                         }
                                         let eff_shell: session.Shell = if cprog.is_empty() {
-                                            resolve_configured_shell(session.Shell.from_program(st.config.shell))
+                                            resolve_configured_shell(st.config.shell)
                                         } else {
                                             session.Shell.new(cprog, cargs)
                                         }

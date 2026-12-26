@@ -8,7 +8,7 @@ priv const BMUX_MAX_CONFIG_BYTES: u64 = 1_048_576u64
 @derive(Eq, Show)
 pub struct BmuxConfig {
     pub prefix: KeySpec = default_prefix_key(),
-    pub shell: str = "",
+    pub shell: session.Shell = session.Shell.empty(),
     pub projects: Vec<str> = Vec.new<str>(),
     pub has_projects: bool = false,
     pub key_overrides: Vec<KeyOverride> = Vec.new<KeyOverride>(),
@@ -26,7 +26,7 @@ pub struct ConfigError {
 pub fn default_config() -> BmuxConfig {
     BmuxConfig {
         prefix: default_prefix_key(),
-        shell: "",
+        shell: session.Shell.empty(),
         projects: Vec.new<str>(),
         has_projects: false,
         key_overrides: Vec.new<KeyOverride>(),
@@ -207,11 +207,11 @@ pub fn parse_bmux_config(src: str) -> Result<BmuxConfig, ConfigError> {
                     return .Err(ConfigError { line, message: "prefix must be a string" })
                 },
             },
-            "shell" => match val {
-                .Str(raw) => { cfg.shell = raw.trim() },
-                _ => {
+            "shell" => match extract_shell_value(val) {
+                .Some(shell) => { cfg.shell = move shell },
+                .None => {
                     let line: u64 = find_cst_line(cst, clean, "", "shell")
-                    return .Err(ConfigError { line, message: "shell must be a string" })
+                    return .Err(ConfigError { line, message: "shell must be a program or a list of a program and its arguments" })
                 },
             },
             "projects" => match extract_projects_value(val) {
@@ -262,12 +262,31 @@ pub fn parse_bmux_config(src: str) -> Result<BmuxConfig, ConfigError> {
 }
 
 /// Extracts only `shell` from a `bmux` config file, ignoring unrelated mistakes for CLI commands.
-pub fn parse_shell_only(src: str) -> str {
+pub fn parse_shell_only(src: str) -> session.Shell {
     let clean: str = strip_utf8_bom(src)
-    let doc: toml.Value = try { toml.parse(clean)? } catch { _ => { return "" } }
-    match doc.get_str("shell") {
-        .Some(s) => s.trim(),
-        .None => "",
+    let doc: toml.Value = try { toml.parse(clean)? } catch { _ => { return session.Shell.empty() } }
+    let .Some(val) = doc.get("shell") else { return session.Shell.empty() }
+    extract_shell_value(val) ?? session.Shell.empty()
+}
+
+/// Reads `shell`: a program, or a list of a program and its arguments.
+priv fn extract_shell_value(val: toml.Value) -> Option<session.Shell> {
+    match val {
+        .Str(raw) => .Some(session.Shell.from_program(raw.trim())),
+        .Array(items) => {
+            let parts: Vec<str> = Vec.new<str>()
+            for item in items {
+                let .Str(part) = item else { return .None }
+                parts.push(part.clone())
+            }
+            if parts.len() == 0u64 {
+                return .Some(session.Shell.empty())
+            }
+            let program: str = parts[0u64].trim()
+            let args: Vec<str> = parts.view_of()[1u64..].to_vec()
+            if program.is_empty() { .None } else { .Some(session.Shell.new(program, move args)) }
+        },
+        _ => .None,
     }
 }
 
@@ -452,7 +471,7 @@ pub fn resolve_configured_shell(shell_setting: session.Shell) -> session.Shell n
 pub fn load_command_shell(config_flag: Option<str>) -> session.Shell needs { std.sys.Env, std.sys.Fs } {
     let .Some(path) = resolve_config_path(config_flag) else { return session.Shell.empty() }
     match read_config_text(path) {
-        .Ok(raw) => resolve_configured_shell(session.Shell.from_program(parse_shell_only(raw))),
+        .Ok(raw) => resolve_configured_shell(parse_shell_only(raw)),
         .Err(_) => session.Shell.empty(),
     }
 }

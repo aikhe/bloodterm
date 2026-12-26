@@ -168,6 +168,24 @@ test "parse_subcommand parses new, split, send, read, list, kill, detach, and he
 
     let .Ok(.Some(.Detach(dt))) = parse_subcommand(["detach", "-t", "work", "--json"]) else { assert false; return }
     assert dt.target == .Some("work") && dt.json
+
+    // rename (session and --tab), new-tab, --version, and hidden --session-host in help
+    let .Ok(.Some(.Rename(rn1))) = parse_subcommand(["rename", "-t", "work", "dev", "--json"]) else { assert false; return }
+    assert rn1.target == .Some("work") && !rn1.tab && rn1.name == "dev" && rn1.json
+    let .Ok(.Some(.Rename(rn2))) = parse_subcommand(["rename", "--tab", "-t", "work:2", "logs"]) else { assert false; return }
+    assert rn2.target == .Some("work:2") && rn2.tab && rn2.name == "logs"
+    let .Ok(.Some(.Rename(rn3))) = parse_subcommand(["rename", "--tab", ""]) else { assert false; return }
+    assert rn3.tab && rn3.name == ""
+    assert parse_subcommand(["rename"]) is .Err(_)
+    assert parse_subcommand(["rename", "   "]) is .Err(_)
+
+    let .Ok(.Some(.NewTab(nt))) = parse_subcommand(["new-tab", "-t", "work", "-n", "build", "-c", "sub", "--json", "--", "cmd.exe"]) else { assert false; return }
+    assert nt.target == .Some("work") && nt.title == .Some("build") && nt.dir_folder == .Some("sub") && nt.json && nt.program == "cmd.exe"
+
+    assert parse_cli(["--version"]) == .Ok(.Version)
+    assert parse_cli(["-V"]) == .Ok(.Version)
+    assert parse_cli(["--version", "--extra"]) is .Err(_)
+    assert !cmd_help_text(.Main).contains("--session-host")
 }
 
 test "parse_subcommand rejects bad arguments with clear errors" {
@@ -230,7 +248,26 @@ test "parse_key_name and assemble_send_bytes cover all documented keys and --ent
     assert parse_key_name("Down") == .Some([0x1Bu8, '[', 'B'])
     assert parse_key_name("Right") == .Some([0x1Bu8, '[', 'C'])
     assert parse_key_name("Left") == .Some([0x1Bu8, '[', 'D'])
+    assert parse_key_name("C-a") == .Some([0x01u8])
+    assert parse_key_name("c-m") == .Some([0x0Du8])
+    assert parse_key_name("Space") == .Some([0x20u8])
+    assert parse_key_name("Home") == .Some([0x1Bu8, '[', 'H'])
+    assert parse_key_name("End") == .Some([0x1Bu8, '[', 'F'])
+    assert parse_key_name("Delete") == .Some([0x1Bu8, '[', '3', '~'])
+    assert parse_key_name("PageUp") == .Some([0x1Bu8, '[', '5', '~'])
+    assert parse_key_name("PageDown") == .Some([0x1Bu8, '[', '6', '~'])
+    assert parse_key_name("F1") == .Some([0x1Bu8, 'O', 'P'])
+    assert parse_key_name("F4") == .Some([0x1Bu8, 'O', 'S'])
+    assert parse_key_name("F5") == .Some([0x1Bu8, '[', '1', '5', '~'])
+    assert parse_key_name("F12") == .Some([0x1Bu8, '[', '2', '4', '~'])
     assert parse_key_name("F99") is .None
+
+    // send --enter never steals an open pipe unless `-` is explicitly passed
+    assert !send_needs_stdin([], true, false)
+    assert send_needs_stdin([.Stdin], true, false)
+    assert send_needs_stdin([], false, false)
+    assert !send_needs_stdin([], false, true)
+    assert !send_needs_stdin([.Text("hi")], false, false)
 
     assert assemble_send_bytes([.Text("echo hi")], b"", true) == std.bytes.of_str("echo hi\r")
     assert assemble_send_bytes([.Key([0x1Bu8]), .Text(":q")], b"", true) == [0x1Bu8, ':', 'q', 0x0Du8]
@@ -280,10 +317,18 @@ test "target, folder, pipe, and split ratio resolution handle defaults and edge 
     assert sess_by_id.name == "work"
     assert find_session(sums.view_of(), "missing") is .Err(CmdFail { code: 3u8, .. })
 
-    // Pipe override, folder resolution, verbatim stripping, and split ratio
+    // Pipe override, cross-pipe env scoping, folder resolution, verbatim stripping, and split ratio
     assert resolve_pipe_override(.Some("\\\\.\\pipe\\a"), .Some("\\\\.\\pipe\\b")) == .Some("\\\\.\\pipe\\a")
     assert resolve_pipe_override(.None, .Some("\\\\.\\pipe\\b")) == .Some("\\\\.\\pipe\\b")
     assert resolve_pipe_override(.None, .None) is .None
+
+    assert env_matches_target_pipe(.None, .None, .Some("\\\\.\\pipe\\def"), true)
+    assert env_matches_target_pipe(.Some("\\\\.\\pipe\\DEF"), .None, .Some("\\\\.\\pipe\\def"), true)
+    assert !env_matches_target_pipe(.Some("\\\\.\\pipe\\other"), .None, .Some("\\\\.\\pipe\\def"), true)
+    assert env_matches_target_pipe(.Some("\\\\.\\pipe\\a"), .Some("\\\\.\\pipe\\A"), .None, true)
+    assert !env_matches_target_pipe(.Some("\\\\.\\pipe\\b"), .Some("\\\\.\\pipe\\a"), .None, true)
+    assert !env_matches_target_pipe(.Some("/tmp/B"), .Some("/tmp/b"), .None, false)
+    assert !env_matches_target_pipe(.Some("\\\\.\\pipe\\x"), .None, .None, true)
 
     assert strip_win_verbatim("\\\\?\\C:\\work\\app") == "C:\\work\\app"
     assert strip_win_verbatim("\\\\?\\UNC\\srv\\share") == "\\\\srv\\share"
@@ -334,6 +379,10 @@ test "text and JSON formatting escape quotes, backslashes, control chars, and no
 
     assert format_detach_output(4u64, false) == ""
     assert format_detach_output(4u64, true) == "{\"session_id\":4}\n"
+    assert format_rename_session_output(4u64, "dev", false) == ""
+    assert format_rename_session_output(4u64, "dev", true) == "{\"session_id\":4,\"name\":\"dev\"}\n"
+    assert format_rename_tab_output(4u64, 9u64, .Some("logs"), true) == "{\"session_id\":4,\"tab_id\":9,\"title\":\"logs\"}\n"
+    assert format_rename_tab_output(4u64, 9u64, .None, true) == "{\"session_id\":4,\"tab_id\":9,\"title\":null}\n"
 
     // Read output: control characters (\x00, \x07, \x1b, \t, \r, \n), quotes, backslash, emoji/CJK
     let tricky: str = "say \"hi\" \\ \u{0000}\u{0007}\u{001b}\t\r\n日本語🚀"

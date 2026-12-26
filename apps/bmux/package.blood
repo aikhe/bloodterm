@@ -13,9 +13,14 @@ Package {
         Dep { name: "ui.tokens", source: .Git { url: "https://github.com/aikhe/blood.git", rev: "1be042b5d8dde0cc0c79703b2721d3afe6c233cd", path: "pkg/ui/tokens" } }
         Dep { name: "toml", source: .Git { url: "https://github.com/aikhe/blood.git", rev: "1be042b5d8dde0cc0c79703b2721d3afe6c233cd", path: "pkg/toml" } }
     ]
-    // No C sources of its own: FFI layers come from `pkg/session`, `pkg/pipe`, `pkg/terminal`,
-    // `pkg/pty`, and `std.os.Libc`.
-    ffi: Ffi { symbols: [] }
+    ffi: Ffi {
+        symbols: ["bmux_win_clipboard_write"]
+        windows: Link {
+            c_sources: ["clipboard_win.c"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-Wall", "-Wextra"]
+            libs: ["user32"]
+        }
+    }
     batches: [
         Batch { name: "bmux", include: ["apps/bmux/*.blood"], exclude: ["apps/bmux/*_tests.blood"] }
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["apps/bmux/*_tests.blood"] }

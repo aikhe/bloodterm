@@ -7,7 +7,7 @@ namespace session
 /// `TERM`, `COLORTERM`, and `BLOODTERM_PS_HOOK`. When `term_program` is `.Some(name)`, sets
 /// `TERM_PROGRAM` to `name`; when `.None`, preserves the caller's outer `TERM_PROGRAM` if any.
 pub fn mx_capture_client_env(term_program: Option<str>) -> Vec<SpEnvVar> needs { std.sys.Env } {
-    sc_capture_env_filtered(true, term_program is .None, term_program)
+    sc_capture_env_filtered(term_program is .None, term_program)
 }
 
 // ---------------------------------------------------------------------------
@@ -69,6 +69,7 @@ priv fn mx_send_blocking(
     }
     let sent: bool = false
     let ws: pipe.WaitSet = pipe.WaitSet.new()
+    defer pipe.WaitSet.close(move ws)
     loop {
         if cancelled() {
             fail .Cancelled
@@ -102,6 +103,7 @@ priv fn mx_recv_blocking(
     cancelled: () -> bool,
 ) -> MxHostMsg needs { pipe.Sys, std.sys.Clock } fails { MxRpcError } {
     let ws: pipe.WaitSet = pipe.WaitSet.new()
+    defer pipe.WaitSet.close(move ws)
     loop {
         if cancelled() {
             fail .Cancelled
@@ -215,8 +217,8 @@ priv fn mx_open(
                 last_error = .Pipe(.NotFound)
                 if !spawned && !cfg.exe_path.is_empty() {
                     spawned = true
-                    if !sc_try_spawn_host_pipe(cfg.exe_path, cfg.pipe_name, true) {
-                        fail .Pipe(.NotFound)
+                    if sc_try_spawn_host_pipe(cfg.exe_path, cfg.pipe_name) is .Err(err) {
+                        fail .Pipe(err)
                     }
                 }
             },
@@ -571,7 +573,7 @@ priv fn mx_decide_reconnect(
 priv enum MxConnectOutcome {
     Connected { conn: pipe.Conn, dec: MxDecoder, sessions: Vec<MxSessionSummary>, server_pid: u32 },
     VersionMismatch,
-    Unavailable,
+    Unavailable { notice: str },
     Shutdown,
 }
 
@@ -579,6 +581,7 @@ priv struct MxWorkerState {
     cfg: MxClientConfig,
     next_internal_req: u64,
     attached_sessions: Vec<u64>,
+    pane_sessions: Vec<(u64, u64)>,
     snap_panes: Vec<u64>,
     pending_attaches: Vec<(u64, u64)>,
     pending_creates: Vec<(u64, bool)>,
@@ -712,7 +715,10 @@ priv fn mx_worker_connect(
         .Ok(c) => move c,
         .Err(.Cancelled) => { return .Shutdown },
         .Err(.VersionMismatch { .. }) => { return .VersionMismatch },
-        .Err(_) => { return .Unavailable },
+        .Err(.Pipe(.BreakawayDenied)) => { return .Unavailable { notice: "Session host cannot detach from this job object" } },
+        .Err(.Pipe(.PermissionDenied)) | .Err(.Pipe(.PeerMismatch)) => { return .Unavailable { notice: "Session host permission mismatch" } },
+        .Err(.Pipe(.Os { code, detail })) => { return .Unavailable { notice: "Session host failed ($detail, code $code)" } },
+        .Err(_) => { return .Unavailable { notice: "Session host unavailable" } },
     }
     let MxConnection { conn, dec, server_pid } = move connection
     let deadline_ns: u64 = std.sys.Clock.now().saturating_add(cfg.connect.hello_timeout_ns)
@@ -730,7 +736,7 @@ priv fn mx_worker_connect(
         },
         _ => {
             pipe.Conn.close(move conn)
-            .Unavailable
+            .Unavailable { notice: "Session host unavailable" }
         },
     }
 }
@@ -771,8 +777,89 @@ priv fn mx_clear_durable_kill(mut kills: Vec<(u64, u64)>, session_id: u64) {
     }
 }
 
+priv fn mx_record_pane_session(mut pane_sessions: Vec<(u64, u64)>, pane_id: u64, session_id: u64) {
+    let i: u64 = 0u64
+    while i < pane_sessions.len() {
+        if pane_sessions[i].0 == pane_id {
+            pane_sessions[i] = (pane_id, session_id)
+            return
+        }
+        i += 1u64
+    }
+    pane_sessions.push((pane_id, session_id))
+}
+
+/// Forgets acknowledged exit pane IDs once the host removes them from that session's `SessionState`.
+priv fn mx_prune_acked_exits_for_state(
+    mut pane_sessions: Vec<(u64, u64)>,
+    mut durable_acks: Vec<u64>,
+    state: MxSessionState,
+) {
+    let i: u64 = 0u64
+    while i < pane_sessions.len() {
+        if pane_sessions[i].1 == state.session_id {
+            let pid: u64 = pane_sessions[i].0
+            let still_present: bool = false
+            let pi: u64 = 0u64
+            while pi < state.panes.len() {
+                if state.panes[pi].pane_id == pid {
+                    still_present = true
+                    break
+                }
+                pi += 1u64
+            }
+            if !still_present {
+                let _ = pane_sessions.try_remove(i)
+                let _ = sc_vec_remove_val(mut durable_acks, pid)
+                continue
+            }
+        }
+        i += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < state.panes.len() {
+        mx_record_pane_session(mut pane_sessions, state.panes[pi].pane_id, state.session_id)
+        pi += 1u64
+    }
+}
+
+/// Drops pane-session entries and acknowledged exit pane IDs belonging to a detached/closed session.
+priv fn mx_clear_session_panes(
+    mut pane_sessions: Vec<(u64, u64)>,
+    mut durable_acks: Vec<u64>,
+    session_id: u64,
+) {
+    let i: u64 = 0u64
+    while i < pane_sessions.len() {
+        if pane_sessions[i].1 == session_id {
+            let pid: u64 = pane_sessions[i].0
+            let _ = pane_sessions.try_remove(i)
+            let _ = sc_vec_remove_val(mut durable_acks, pid)
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Emits `Failed` events for `CreateSession` requests lost when a pipe connection broke.
+priv fn mx_drain_lost_creates(mut pending: Vec<(u64, bool)>, mut out: Vec<MxClientEvent>) {
+    let i: u64 = 0u64
+    while i < pending.len() {
+        out.push(.HostMsg(.Failed {
+            request_id: pending[i].0,
+            code: .Internal,
+            message: "connection reset",
+        }))
+        i += 1u64
+    }
+    pending.clear()
+}
+
 priv fn mx_record_durable_msg(mut st: MxWorkerState, msg: MxClientMsg) {
     match msg {
+        .CreateSession(req) => {
+            st.pending_creates.push((req.request_id, req.attach))
+        },
         .KillSession { request_id, session_id } => {
             mx_record_durable_kill(mut st.durable_kills, request_id, session_id)
             let _ = sc_vec_remove_val(mut st.attached_sessions, session_id)
@@ -843,12 +930,18 @@ priv fn mx_handle_worker_host_msg(
             if mx_take_pending_create(mut st.pending_creates, request_id) == .Some(true) {
                 sc_vec_add_unique(mut st.attached_sessions, session_id)
             }
+            mx_record_pane_session(mut st.pane_sessions, pane_id, session_id)
             out_events.push(.HostMsg(.SessionCreated { request_id, session_id, tab_id, pane_id }))
+        },
+        .PaneCreated { request_id, session_id, tab_id, pane_id } => {
+            mx_record_pane_session(mut st.pane_sessions, pane_id, session_id)
+            out_events.push(.HostMsg(.PaneCreated { request_id, session_id, tab_id, pane_id }))
         },
         .SessionState(state) => {
             if state.request_id != 0u64 {
                 let _ = sc_pending_attach_take_req(mut st.pending_attaches, state.request_id)
             }
+            mx_prune_acked_exits_for_state(mut st.pane_sessions, mut st.durable_acks, state)
             out_events.push(.HostMsg(.SessionState(move state)))
         },
         .Failed { request_id, code, message } => {
@@ -878,6 +971,7 @@ priv fn mx_handle_worker_host_msg(
         .SessionDetached { session_id, reason } => {
             let _ = sc_vec_remove_val(mut st.attached_sessions, session_id)
             sc_pending_attach_clear_sid(mut st.pending_attaches, session_id)
+            mx_clear_session_panes(mut st.pane_sessions, mut st.durable_acks, session_id)
             if reason is .Closed {
                 mx_clear_durable_kill(mut st.durable_kills, session_id)
             }
@@ -910,6 +1004,7 @@ pub fn mx_worker_main(
         cfg: cfg.clone(),
         next_internal_req: SC_INTERNAL_REQ_BASE + 1u64,
         attached_sessions: Vec.new<u64>(),
+        pane_sessions: Vec.new<(u64, u64)>(),
         snap_panes: Vec.new<u64>(),
         pending_attaches: Vec.new<(u64, u64)>(),
         pending_creates: Vec.new<(u64, bool)>(),
@@ -934,14 +1029,15 @@ pub fn mx_worker_main(
             mx_publish_one(shared, .Fallback { notice: "Session host version mismatch" })
             return
         },
-        .Unavailable => {
-            mx_publish_one(shared, .Fallback { notice: "Session host unavailable" })
+        .Unavailable { notice } => {
+            mx_publish_one(shared, .Fallback { notice })
             return
         },
         .Shutdown => { return },
     }
 
     let ws: pipe.WaitSet = pipe.WaitSet.new()
+    defer pipe.WaitSet.close(move ws)
     let out_events: Vec<MxClientEvent> = Vec.new<MxClientEvent>()
 
     loop {
@@ -1034,8 +1130,9 @@ pub fn mx_worker_main(
             pipe.Conn.close(move conn)
             sc_outbound_queue_clear(mut st.outbound)
             st.snap_panes.clear()
+            st.pane_sessions.clear()
             st.pending_attaches.clear()
-            st.pending_creates.clear()
+            let lost_creates: Vec<(u64, bool)> = std.mem.replace(mut st.pending_creates, Vec.new<(u64, bool)>())
             if mx_worker_is_shutdown(shared) {
                 return
             }
@@ -1043,6 +1140,7 @@ pub fn mx_worker_main(
             let rec_res: MxConnectOutcome = mx_worker_connect(st.cfg, st.cfg.reconnect_budget_ns, wake_handle, shared, mut st.rx_scratch)
             let rec_ok: bool = false
             let rec_ver_mismatch: bool = false
+            let rec_notice: str = "Session host unavailable"
             let rec_pid: u32 = 0u32
             let rec_sessions: Vec<MxSessionSummary> = Vec.new<MxSessionSummary>()
             let rec_conn_opt: Option<pipe.Conn> = match move rec_res {
@@ -1057,7 +1155,10 @@ pub fn mx_worker_main(
                     rec_ver_mismatch = true
                     .None
                 },
-                .Unavailable => .None,
+                .Unavailable { notice } => {
+                    rec_notice = notice
+                    .None
+                },
                 .Shutdown => { return },
             }
             let decision: MxReconnectDecision = mx_decide_reconnect(
@@ -1074,6 +1175,7 @@ pub fn mx_worker_main(
                     conn = move next_conn
                     server_pid = rec_pid
                     let rec_events: Vec<MxClientEvent> = Vec.new<MxClientEvent>()
+                    mx_drain_lost_creates(mut lost_creates, mut rec_events)
                     let ti: u64 = 0u64
                     while ti < taken_over_ids.len() {
                         let _ = sc_vec_remove_val(mut st.attached_sessions, taken_over_ids[ti])
@@ -1126,7 +1228,8 @@ pub fn mx_worker_main(
                     st.attached_sessions.clear()
                     st.durable_kills.clear()
                     st.durable_acks.clear()
-                    let evs: Vec<MxClientEvent> = Vec.with_capacity<MxClientEvent>(2u64)
+                    let evs: Vec<MxClientEvent> = Vec.with_capacity<MxClientEvent>(2u64 + lost_creates.len())
+                    mx_drain_lost_creates(mut lost_creates, mut evs)
                     evs.push(.HostDied)
                     evs.push(.HostRestarted { sessions: move rec_sessions, server_pid: rec_pid })
                     mx_publish_events(shared, mut evs, 0u64, true)
@@ -1139,10 +1242,11 @@ pub fn mx_worker_main(
                     st.attached_sessions.clear()
                     st.durable_kills.clear()
                     st.durable_acks.clear()
-                    let evs: Vec<MxClientEvent> = Vec.with_capacity<MxClientEvent>(2u64)
+                    let evs: Vec<MxClientEvent> = Vec.with_capacity<MxClientEvent>(2u64 + lost_creates.len())
+                    mx_drain_lost_creates(mut lost_creates, mut evs)
                     evs.push(.HostDied)
                     evs.push(.Fallback {
-                        notice: if rec_ver_mismatch { "Session host version mismatch" } else { "Session host unavailable" },
+                        notice: if rec_ver_mismatch { "Session host version mismatch" } else { rec_notice },
                     })
                     mx_publish_events(shared, mut evs, 0u64, true)
                     return
@@ -1178,8 +1282,8 @@ priv const SC_DEFAULT_HELLO_TIMEOUT_NS: u64 = 2_000_000_000u64
 priv const SC_DEFAULT_RECONNECT_BUDGET_NS: u64 = 4_000_000_000u64
 priv const SC_DEFAULT_SHUTDOWN_FLUSH_NS: u64 = 500_000_000u64
 pub const SC_MAX_QUEUED_OUTPUT_BYTES: u64 = 2_097_152u64
-priv const SC_CLIENT_PIPE_WRITE_CAP: u64 = 5_242_880u64
-priv const SC_MAX_OUTBOUND_BYTES: u64 = 5_242_880u64
+priv const SC_CLIENT_PIPE_WRITE_CAP: u64 = SP_PIPE_WRITE_CAP
+priv const SC_MAX_OUTBOUND_BYTES: u64 = SP_PIPE_WRITE_CAP
 priv const SC_MAX_EARLY_INPUT_BYTES: u64 = 65_536u64
 priv const SC_COALESCE_MAX_BYTES: u64 = 262_144u64
 priv const SC_MAX_READ_PER_TICK: u64 = 262_144u64
@@ -1258,9 +1362,9 @@ priv fn sc_is_filtered_env_key(key: str) -> bool {
         || std.text.eq_ignore_ascii_case(key, "BLOODTERM_PS_HOOK")
 }
 
-/// Captures the caller's environment variables within wire budget.
+/// Captures the caller's environment variables within wire budget, stripping `BMUX_*` and
+/// terminal-owned hooks.
 priv fn sc_capture_env_filtered(
-    filter_bmux: bool,
     preserve_term_program: bool,
     term_program_override: Option<str>,
 ) -> Vec<SpEnvVar> needs { std.sys.Env } {
@@ -1282,7 +1386,7 @@ priv fn sc_capture_env_filtered(
                 let filtered: bool = if is_tp {
                     !preserve_term_program
                 } else {
-                    sc_is_filtered_env_key(key) || (filter_bmux && sh_is_bmux_env_key(key))
+                    sc_is_filtered_env_key(key) || sh_is_bmux_env_key(key)
                 }
                 if !key.is_empty() && !filtered {
                     let cost: u64 = 8u64 + key.len() + value.len()
@@ -1472,7 +1576,9 @@ priv fn sc_outbound_queue_enqueue_raw(mut conn: pipe.Conn, mut q: ScOutboundQueu
     }
     let copy: std.bytes.Bytes = std.bytes.Bytes.with_capacity(frame.len())
     copy.push_bytes(frame)
-    let _ = sc_outbound_queue_push(mut q, copy.into_vec())
+    if !sc_outbound_queue_push(mut q, copy.into_vec()) {
+        return false
+    }
     sc_outbound_queue_pump(mut conn, mut q)
 }
 
@@ -1483,6 +1589,7 @@ priv fn sc_outbound_queue_flush_before_close(
 ) needs { pipe.Sys, std.sys.Clock } {
     let deadline_ns: u64 = std.sys.Clock.now().saturating_add(budget_ns)
     let ws: pipe.WaitSet = pipe.WaitSet.new()
+    defer pipe.WaitSet.close(move ws)
     loop {
         if !sc_outbound_queue_pump(mut conn, mut q) {
             return
@@ -1502,22 +1609,36 @@ priv fn sc_outbound_queue_flush_before_close(
     }
 }
 
-/// Spawns a detached `--session-host` executable (optionally with `--session-pipe <pipe_name>`).
-priv fn sc_try_spawn_host_pipe(exe_path: str, pipe_name: str, pass_pipe_arg: bool) -> bool needs { pipe.Sys } {
+/// Builds argv for spawning `--session-host`, omitting `--session-pipe` for the default pipe
+/// so an upgraded binary never squats an older protocol version's pipe name.
+priv fn sc_host_spawn_args(pipe_name: str, default_pipe: Option<str>) -> Vec<str> {
+    let is_default: bool = match default_pipe {
+        .Some(def) => std.text.eq_ignore_ascii_case(pipe_name, def),
+        .None => false,
+    }
+    if is_default {
+        ["--session-host"]
+    } else {
+        ["--session-host", "--session-pipe", pipe_name.clone()]
+    }
+}
+
+/// Spawns a detached `--session-host` executable and returns the underlying `pipe.Error` on failure.
+priv fn sc_try_spawn_host_pipe(exe_path: str, pipe_name: str) -> Result<(), pipe.Error> needs { pipe.Sys } {
     if exe_path.is_empty() {
-        return false
+        return .Err(.NotFound)
     }
-    let args: Vec<str> = Vec.with_capacity<str>(3u64)
-    args.push("--session-host")
-    if pass_pipe_arg {
-        args.push("--session-pipe")
-        args.push(pipe_name.clone())
+    let default_pipe: Option<str> = try {
+        .Some(mx_default_pipe_name()?)
+    } catch {
+        _ => .None,
     }
+    let args: Vec<str> = sc_host_spawn_args(pipe_name, default_pipe)
     try {
         let _ = pipe.spawn_detached(exe_path, args.view_of())?
-        true
+        .Ok(())
     } catch {
-        _ => false,
+        err => .Err(err),
     }
 }
 

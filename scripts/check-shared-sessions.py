@@ -36,6 +36,7 @@ INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 PROCESS_TERMINATE = 0x0001
 SYNCHRONIZE = 0x00100000
 EXTENDED_STARTUPINFO_PRESENT = 0x00080000
+CREATE_UNICODE_ENVIRONMENT = 0x00000400
 STARTF_USESTDHANDLES = 0x00000100
 PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = 0x00020016
 
@@ -206,7 +207,7 @@ def terminate_pid(pid: int) -> None:
 class ConPtyProcess:
     """Runs a command inside a private Windows ConPTY and drains stdout in the background."""
 
-    def __init__(self, cmdline: str, cwd: str) -> None:
+    def __init__(self, cmdline: str, cwd: str, env: dict[str, str] | None = None) -> None:
         self.hpc = ctypes.c_void_p(0)
         self.in_r = wintypes.HANDLE(0)
         self.in_w = wintypes.HANDLE(0)
@@ -246,9 +247,16 @@ class ConPtyProcess:
         si.lpAttributeList = ctypes.addressof(self._attr_buf)
         pi = PROCESS_INFORMATION()
         cmd_buf = ctypes.create_unicode_buffer(cmdline)
+        env_block = None
+        creation_flags = EXTENDED_STARTUPINFO_PRESENT
+        if env is not None:
+            items = sorted(env.items(), key=lambda kv: kv[0].upper())
+            env_text = "\0".join(f"{k}={v}" for k, v in items) + "\0\0"
+            env_block = ctypes.create_unicode_buffer(env_text)
+            creation_flags |= CREATE_UNICODE_ENVIRONMENT
         ok = kernel32.CreateProcessW(
             None, cmd_buf, None, None, False,
-            EXTENDED_STARTUPINFO_PRESENT, None, cwd,
+            creation_flags, env_block, cwd,
             ctypes.byref(si), ctypes.byref(pi),
         )
         if not ok:
@@ -293,9 +301,19 @@ class ConPtyProcess:
             self._reader = None
 
 
-def run_bmux(bmux_exe: Path, pipe_name: str, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    cmd = [str(bmux_exe), "--pipe", pipe_name, *args]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+def run_bmux(
+    bmux_exe: Path,
+    pipe_name: str,
+    *args: str,
+    check: bool = True,
+    env: dict[str, str] | None = None,
+    config_path: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
+    cmd = [str(bmux_exe), "--pipe", pipe_name]
+    if config_path is not None:
+        cmd.extend(["--config", str(config_path)])
+    cmd.extend(args)
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=20, env=env)
     if check and res.returncode != 0:
         raise AssertionError(f"bmux failed ({res.returncode}): {cmd}\nstdout: {res.stdout}\nstderr: {res.stderr}")
     return res
@@ -342,8 +360,13 @@ def main() -> int:
             'window_rows = 30\n',
             encoding="utf-8",
         )
-        # Clean env so outer BMUX_* never leaks into test processes.
+        # Clean env and empty bmux config so outer BMUX_* and user %APPDATA%\bmux never leak.
         clean_env = {k: v for k, v in os.environ.items() if not k.upper().startswith("BMUX_")}
+        bmux_cfg = tmp / "bmux.toml"
+        bmux_cfg.write_text("", encoding="utf-8")
+
+        def bmux(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+            return run_bmux(bmux_exe, pipe, *args, check=check, env=clean_env, config_path=bmux_cfg)
 
         try:
             # 1. Start real Bloodterm on the private pipe.
@@ -357,7 +380,7 @@ def main() -> int:
             wait_for_window(bt1.pid)
 
             def get_sessions():
-                res = run_bmux(bmux_exe, pipe, "list", "--json", check=False)
+                res = bmux("list", "--json", check=False)
                 if res.returncode != 0 or not res.stdout.strip():
                     return None
                 data = json.loads(res.stdout)
@@ -371,7 +394,7 @@ def main() -> int:
             assert sess["attached_kind"] == "gui", f"expected attached_kind='gui', got {sess}"
             assert sess["in_window"] is True, f"expected in_window=True, got {sess}"
             session_name = sess["name"]
-            panes0 = json.loads(run_bmux(bmux_exe, pipe, "list", "--panes", "--json").stdout)
+            panes0 = json.loads(bmux("list", "--panes", "--json").stdout)
             assert len(panes0) == 1, f"expected 1 pane, got {panes0}"
             pane1_id = panes0[0]["pane_id"]
             orig_cols = panes0[0]["cols"]
@@ -380,12 +403,12 @@ def main() -> int:
 
             # 2. Outside `bmux split` appears as attached panes with sizes fitting the window.
             print("[2/7] Running outside `bmux split` and checking attached pane sizes ...")
-            split_out = json.loads(run_bmux(bmux_exe, pipe, "split", "-t", str(pane1_id), "--json").stdout)
+            split_out = json.loads(bmux("split", "-t", str(pane1_id), "--json").stdout)
             pane2_id = split_out["pane_id"]
             assert pane2_id != pane1_id
 
             def check_split_fitted():
-                ps = json.loads(run_bmux(bmux_exe, pipe, "list", "--panes", "--json").stdout)
+                ps = json.loads(bmux("list", "--panes", "--json").stdout)
                 if len(ps) != 2:
                     return None
                 by_id = {p["pane_id"]: p for p in ps}
@@ -413,12 +436,12 @@ def main() -> int:
             token1 = f"BT_P1_{secrets.token_hex(4)}"
             token2 = f"BT_P2_{secrets.token_hex(4)}"
             # pane1 was spawned by Bloodterm (cmd.exe per temp config); pane2 by plain `bmux split` (PowerShell).
-            run_bmux(bmux_exe, pipe, "read", "-t", str(pane1_id), "--wait-idle", "300", "--timeout", "5000", "--json")
-            run_bmux(bmux_exe, pipe, "send", "-t", str(pane1_id), "--enter", f"echo {token1}_%BMUX_PANE%")
+            bmux("read", "-t", str(pane1_id), "--wait-idle", "300", "--timeout", "5000", "--json")
+            bmux("send", "-t", str(pane1_id), "--enter", f"echo {token1}_%BMUX_PANE%")
 
             def check_read_pane1():
                 rd = json.loads(
-                    run_bmux(bmux_exe, pipe, "read", "-t", str(pane1_id), "--wait-idle", "300", "--timeout", "5000", "--json").stdout
+                    bmux("read", "-t", str(pane1_id), "--wait-idle", "300", "--timeout", "5000", "--json").stdout
                 )
                 want = f"{token1}_{pane1_id}"
                 if want in rd["text"]:
@@ -428,12 +451,12 @@ def main() -> int:
             rd1 = wait_until("pane1 send/read round-trip", check_read_pane1)
 
             # Wait for pane2's shell to settle, then send a PowerShell command that echoes token2 + BMUX_PANE.
-            run_bmux(bmux_exe, pipe, "read", "-t", str(pane2_id), "--wait-idle", "400", "--timeout", "8000", "--json")
-            run_bmux(bmux_exe, pipe, "send", "-t", str(pane2_id), "--enter", f'Write-Output "{token2}_$env:BMUX_PANE"')
+            bmux("read", "-t", str(pane2_id), "--wait-idle", "400", "--timeout", "8000", "--json")
+            bmux("send", "-t", str(pane2_id), "--enter", f'Write-Output "{token2}_$env:BMUX_PANE"')
 
             def check_read_pane2():
                 rd = json.loads(
-                    run_bmux(bmux_exe, pipe, "read", "-t", str(pane2_id), "--wait-idle", "300", "--timeout", "5000", "--json").stdout
+                    bmux("read", "-t", str(pane2_id), "--wait-idle", "300", "--timeout", "5000", "--json").stdout
                 )
                 want = f"{token2}_{pane2_id}"
                 if want in rd["text"]:
@@ -450,8 +473,8 @@ def main() -> int:
             assert rc1 == 0, f"expected Bloodterm #1 exit 0, got {rc1}"
 
             def check_detached_alive():
-                ss = json.loads(run_bmux(bmux_exe, pipe, "list", "--json").stdout)
-                ps = json.loads(run_bmux(bmux_exe, pipe, "list", "--panes", "--json").stdout)
+                ss = json.loads(bmux("list", "--json").stdout)
+                ps = json.loads(bmux("list", "--panes", "--json").stdout)
                 if len(ss) == 1 and not ss[0]["attached"] and ss[0]["in_window"] and len(ps) == 2:
                     if all(p["state"] == "running" for p in ps):
                         return (ss[0], ps)
@@ -472,8 +495,8 @@ def main() -> int:
             wait_for_window(bt2.pid)
 
             def check_reattached():
-                ss = json.loads(run_bmux(bmux_exe, pipe, "list", "--json").stdout)
-                ps = json.loads(run_bmux(bmux_exe, pipe, "list", "--panes", "--json").stdout)
+                ss = json.loads(bmux("list", "--json").stdout)
+                ps = json.loads(bmux("list", "--panes", "--json").stdout)
                 if len(ss) == 1 and ss[0]["attached"] and ss[0]["attached_kind"] == "gui" and len(ps) == 2:
                     return (ss[0], ps)
                 return None
@@ -485,15 +508,15 @@ def main() -> int:
             # 6. `bmux attach <other>` typed inside a Bloodterm pane switches the window natively via SwitchRequested.
             print("[6/7] Verifying `bmux attach <other>` inside a Bloodterm pane switches sessions natively ...")
             other_created = json.loads(
-                run_bmux(bmux_exe, pipe, "new", "-d", "other-sw", "--json").stdout
+                bmux("new", "-d", "other-sw", "--json").stdout
             )
             other_sid = other_created["session_id"]
-            run_bmux(bmux_exe, pipe, "split", "-t", str(other_created["pane_id"]), "-h")
-            run_bmux(bmux_exe, pipe, "split", "-t", str(other_created["pane_id"]))
-            run_bmux(bmux_exe, pipe, "send", "-t", str(pane1_id), "--enter", f'"{bmux_exe}" attach other-sw')
+            bmux("split", "-t", str(other_created["pane_id"]), "-h")
+            bmux("split", "-t", str(other_created["pane_id"]))
+            bmux("send", "-t", str(pane1_id), "--enter", f'"{bmux_exe}" attach other-sw')
 
             def check_switched_to_other():
-                ss = json.loads(run_bmux(bmux_exe, pipe, "list", "--json").stdout)
+                ss = json.loads(bmux("list", "--json").stdout)
                 by_id = {s["session_id"]: s for s in ss}
                 s_old = by_id.get(sess["session_id"])
                 s_new = by_id.get(other_sid)
@@ -508,7 +531,7 @@ def main() -> int:
             s_old, s_new = wait_until("Bloodterm switched natively to other-sw", check_switched_to_other)
 
             def check_other_fitted():
-                ps = json.loads(run_bmux(bmux_exe, pipe, "list", "--panes", "--session", "other-sw", "--json").stdout)
+                ps = json.loads(bmux("list", "--panes", "--session", "other-sw", "--json").stdout)
                 by_id = {p["pane_id"]: p for p in ps}
                 first = by_id[other_created["pane_id"]]
                 rest = [p for p in ps if p is not first]
@@ -522,11 +545,11 @@ def main() -> int:
 
             # Switch back to original session before takeover check (other-sw runs PowerShell, use & to invoke path).
             other_pane_id = other_created["pane_id"]
-            run_bmux(bmux_exe, pipe, "read", "-t", str(other_pane_id), "--wait-idle", "400", "--timeout", "8000", "--json")
-            run_bmux(bmux_exe, pipe, "send", "-t", str(other_pane_id), "--enter", f'& "{bmux_exe}" attach "{session_name}"')
+            bmux("read", "-t", str(other_pane_id), "--wait-idle", "400", "--timeout", "8000", "--json")
+            bmux("send", "-t", str(other_pane_id), "--enter", f'& "{bmux_exe}" attach "{session_name}"')
 
             def check_switched_back():
-                ss = json.loads(run_bmux(bmux_exe, pipe, "list", "--json").stdout)
+                ss = json.loads(bmux("list", "--json").stdout)
                 by_id = {s["session_id"]: s for s in ss}
                 s_orig = by_id.get(sess["session_id"])
                 if s_orig and s_orig["attached"] and s_orig["attached_kind"] == "gui":
@@ -537,18 +560,18 @@ def main() -> int:
 
             # 7. `bmux attach` elsewhere takes over and Bloodterm lets go cleanly without killing shells.
             print("[7/7] Running `bmux attach` in a ConPTY to take over the session ...")
-            attach_cmd = f'"{bmux_exe}" --pipe "{pipe}" attach "{session_name}"'
-            bmux_att = ConPtyProcess(attach_cmd, str(tmp))
+            attach_cmd = f'"{bmux_exe}" --pipe "{pipe}" --config "{bmux_cfg}" attach "{session_name}"'
+            bmux_att = ConPtyProcess(attach_cmd, str(tmp), env=clean_env)
             conpty_procs.append(bmux_att)
 
             rc2 = bt2.wait(timeout=10)
             assert rc2 == 0, f"expected Bloodterm #2 exit 0 after takeover, got {rc2}"
 
             def check_taken_over():
-                ss = json.loads(run_bmux(bmux_exe, pipe, "list", "--json").stdout)
+                ss = json.loads(bmux("list", "--json").stdout)
                 by_id = {s["session_id"]: s for s in ss}
                 s_orig = by_id.get(sess["session_id"])
-                ps = json.loads(run_bmux(bmux_exe, pipe, "list", "--panes", "--session", session_name, "--json").stdout)
+                ps = json.loads(bmux("list", "--panes", "--session", session_name, "--json").stdout)
                 if s_orig and s_orig["attached"] and s_orig["attached_kind"] == "tui" and len(ps) == 2:
                     if all(p["state"] == "running" for p in ps):
                         return (s_orig, ps)
@@ -562,8 +585,8 @@ def main() -> int:
             conpty_procs.remove(bmux_att)
 
             # Shut down the sessions cleanly so the host exits on its own.
-            run_bmux(bmux_exe, pipe, "kill", "--all", "--json")
-            assert json.loads(run_bmux(bmux_exe, pipe, "list", "--json").stdout) == []
+            bmux("kill", "--all", "--json")
+            assert json.loads(bmux("list", "--json").stdout) == []
 
             print("ALL CHECKS PASSED")
             return 0
@@ -583,7 +606,7 @@ def main() -> int:
                 if p.poll() is None:
                     terminate_pid(p.pid)
             try:
-                run_bmux(bmux_exe, pipe, "kill", "--all", check=False)
+                bmux("kill", "--all", check=False)
             except Exception:
                 pass
             if host_pid:
