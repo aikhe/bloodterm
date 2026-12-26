@@ -4,24 +4,25 @@ Interleaved A/B (and A/A) benchmark gate comparing two terminal executables on W
 
 ## Results
 
-December 26, 2026, on an Intel i5-3470 with an AMD Radeon R7 200, Windows 10 (19045) and a 60 Hz screen. Middle value of 6 to 24 runs. Lower is better. All are optimized builds. Memory adds up every process the terminal starts, except the shell.
+December 26, 2026, on an Intel i5-3470 with an AMD Radeon R7 200, Windows 10 (19045) and a 60 Hz screen. Middle value of 6 to 38 runs. Lower is better. All are optimized builds. Memory adds up every process the terminal starts, except the shell.
 
-| | Bloodterm (`bc8d9e0`) | Windows Terminal (1.25.3551) | Noctty (1.4.102) | WezTerm (20260729) | bterm (Blood 0.0.23) |
+| | Bloodterm (`07ca4ca`) | Windows Terminal (1.25.3551) | Noctty (1.4.102) | WezTerm (20260729) | bterm (Blood 0.0.23) |
 | --- | --- | --- | --- | --- | --- |
-| Startup, until the prompt shows | 117 ms | 238 ms | 336 ms | 517 ms | 426 ms |
-| Typing, middle key | 12.1 ms | 11.9 ms | 28.8 ms | 45.1 ms | 31.6 ms |
-| Typing beside a busy pane, middle key | 11.9 ms | 12.7 ms | 30.2 ms | 43.4 ms | 58.0 ms |
-| 20 MB of output | 0.39 s | 0.42 s | 0.45 s | 1.93 s | 16.25 s |
-| Private memory, idle | 24 MB | 25 MB | 93 MB | 175 MB | 79 MB |
-| Private memory after the output | 31 MB | 34 MB | 109 MB | 227 MB | 89 MB |
-| Files on disk | 12.3 MB | 34.9 MB | 37.0 MB | 187.7 MB | 6.5 MB |
+| Startup, until the prompt shows | 130 ms | 244 ms | 312 ms | 500 ms | 401 ms |
+| Typing, middle key | 12.1 ms | 12.1 ms | 28.0 ms | 45.6 ms | 31.9 ms |
+| Typing beside a busy pane, middle key | 11.9 ms | 13.3 ms | 30.9 ms | 45.3 ms | 57.0 ms |
+| 20 MB of output | 0.40 s | 0.43 s | 0.46 s | 1.94 s | 16.27 s |
+| Private memory, idle | 25 MB | 25 MB | 93 MB | 174 MB | 79 MB |
+| Private memory after the output | 32 MB | 33 MB | 107 MB | 227 MB | 89 MB |
+| Files on disk | 5.6 MB | 34.9 MB | 37.0 MB | 187.7 MB | 6.5 MB |
 
-- Bloodterm and Windows Terminal are level on typing, output and memory. Bloodterm starts faster.
-- bterm has the smallest files: one program, without a multiplexer or the newer console. Bloodterm's include `bmux.exe`, `OpenConsole.exe` and `conpty.dll`.
+- Bloodterm and Windows Terminal are level on typing and idle memory, and close on output. Bloodterm starts faster.
+- Bloodterm's files are `bloodterm.exe`, `bmux.exe`, `OpenConsole.exe` and `conpty.dll`. The installer also adds its icon, about 0.3 MB.
+- Bloodterm is the build that `scripts/install.ps1` makes. It is as fast as a plain `--release` build and a third smaller.
 - The output gap to bterm comes from the console, not the terminal. bterm uses the one built into Windows 10. The others ship a newer one, and Bloodterm without it is as slow as bterm.
 - Noctty is a Windows terminal built on Ghostty's engine.
 - The others run with their default renderer and font, and the same window size, shell and scrollback. Windows Terminal is the portable build with a steady cursor.
-- Bloodterm was built with the renderer it is now pinned to, before that was published. Two later fixes, for Windows 11 power saving and focus reports, did not change output speed on this PC. The other numbers were not measured again.
+- Copies of `OpenConsole.exe` in different folders can differ by 3% on output, because Windows places each copy elsewhere in memory. To compare two Bloodterm builds, hard link one copy into both folders.
 
 ## Usage
 

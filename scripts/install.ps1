@@ -24,10 +24,12 @@ if (-not $Exe) {
     $Exe = Join-Path $root "build\install\Bloodterm.exe"
     New-Item -ItemType Directory -Force (Split-Path $Exe) | Out-Null
     Push-Location $root
+    # As fast as the default release build, but a third smaller. Crash messages lose their source line.
+    $small = "--release", "--opt", "s", "--lto", "full", "--strip-blame"
     try {
         blood pkg fetch
-        if ($LASTEXITCODE -eq 0) { blood build --release bloodterm.main -o $Exe }
-        if ($LASTEXITCODE -eq 0) { blood build --release --opt z bmux_launcher.main -o (Join-Path (Split-Path $Exe) "bmux.exe") }
+        if ($LASTEXITCODE -eq 0) { blood build @small bloodterm.main -o $Exe }
+        if ($LASTEXITCODE -eq 0) { blood build @small bmux_launcher.main -o (Join-Path (Split-Path $Exe) "bmux.exe") }
     } finally { Pop-Location }
     if ($LASTEXITCODE -ne 0) { throw "The build failed." }
 }

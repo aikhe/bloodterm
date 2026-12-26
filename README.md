@@ -15,7 +15,7 @@ Early development, tested on Windows 10 so far. The app started from Blood's own
 - Search in the output (`Ctrl+Shift+F`) and settings in a tab (`Ctrl+,`).
 - One theme in the colors of [blood-lang.org](https://blood-lang.org), with your own colors, fonts and keys on top, and a [config file](docs/config.md) that reloads as you save it.
 
-On the test PC, Bloodterm starts twice as fast as Windows Terminal and matches it on typing, output speed and memory. Typed characters appear 62% sooner than in bterm. [All results, with WezTerm and Noctty, and how they are measured](bench/README.md).
+On the test PC, Bloodterm starts twice as fast as Windows Terminal and matches it on typing, output speed and memory. All its files together take 5.6 MB. Typed characters appear 62% sooner than in bterm. [All results, with WezTerm and Noctty, and how they are measured](bench/README.md).
 
 ## bmux
 

@@ -3,3 +3,4 @@ build/
 bench/results/
 *.exe
 *.pdb
+__pycache__/
