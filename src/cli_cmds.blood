@@ -162,7 +162,7 @@ priv fn cli_lookup_action_idx(target: BtAction) -> Option<u64> {
 }
 
 /// Returns the canonical Ghostty-compatible action name for `action` from `BT_CLI_ACTIONS`,
-/// matching every `BtAction` variant exhaustively. Returns `.None` for `SelectTab` indices
+/// matching every `BtAction` variant exhaustively. Returns `.None` for `SelectTab` and `SelectSession` indices
 /// `>= 9` (not accepted by `km_parse_action`) or any unmapped entry.
 priv fn bt_action_name(action: BtAction) -> Option<str> {
     let canonical: BtAction = match action {
@@ -213,6 +213,17 @@ priv fn bt_action_name(action: BtAction) -> Option<str> {
         .ScrollToTop => BtAction.ScrollToTop,
         .ScrollToBottom => BtAction.ScrollToBottom,
         .ToggleMaximize => BtAction.ToggleMaximize,
+        .RenameTab => BtAction.RenameTab,
+        .NextSession => BtAction.NextSession,
+        .PrevSession => BtAction.PrevSession,
+        .SelectSession(idx) => {
+            if idx >= 9u64 {
+                return .None
+            }
+            BtAction.SelectSession(idx)
+        },
+        .RenameSession => BtAction.RenameSession,
+        .CloseSession => BtAction.CloseSession,
         .SendText(_) => BtAction.SendText(0u64),
     }
     match cli_lookup_action_idx(canonical) {

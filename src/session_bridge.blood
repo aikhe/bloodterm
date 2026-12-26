@@ -421,6 +421,7 @@ priv enum BtMxPendingOpKind {
     NewTab { folder: str, allow_cwd_fallback: bool },
     SplitPane { target_pane_id: u64, dir: session.SplitDir, ratio: f32, folder: str, allow_cwd_fallback: bool },
     Layout,
+    RenameSession,
 }
 
 /// In-flight session request owned by one Bloodterm window.
@@ -430,6 +431,16 @@ priv struct BtMxPendingOp {
     kind: BtMxPendingOpKind,
 }
 
+/// Reports whether any in-flight `Layout` edit remains in `pending`.
+priv fn bt_mx_has_pending_layout(pending: [BtMxPendingOp]) -> bool {
+    for op in pending {
+        if op.kind is .Layout {
+            return true
+        }
+    }
+    false
+}
+
 /// Whether `state` only trails edits this window has already applied: some are still unanswered and
 /// it holds the same panes. Showing it would undo them until the next state arrives.
 priv fn bt_mx_is_behind(
@@ -437,13 +448,7 @@ priv fn bt_mx_is_behind(
     existing_pane_ids: [u64],
     state: session.MxSessionState,
 ) -> bool {
-    let editing: bool = false
-    for op in pending {
-        if op.kind is .Layout {
-            editing = true
-        }
-    }
-    if !editing || existing_pane_ids.len() != state.panes.len() {
+    if !bt_mx_has_pending_layout(pending) || existing_pane_ids.len() != state.panes.len() {
         return false
     }
     for pid in existing_pane_ids {
@@ -461,6 +466,54 @@ priv enum BtMxSwitchAction {
     AlreadyShown,
     FocusWindow { win_id: u64 },
     SwitchWindow { win_id: u64, detach_session_id: u64, attach_session_id: u64 },
+}
+
+/// Session ids in the order next, previous and `goto_session` use: by name, ignoring case.
+priv fn bt_mx_session_order(sessions: [session.MxSessionSummary]) -> Vec<u64> {
+    let named: Vec<(str, u64)> = Vec.with_capacity(sessions.len())
+    for s in sessions {
+        named.push((s.name.lower(), s.session_id))
+    }
+    named.sort_by(|a: (str, u64), b: (str, u64)| -> Ordering {
+        if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) }
+    })
+    let ids: Vec<u64> = Vec.with_capacity(named.len())
+    for entry in named {
+        ids.push(entry.1)
+    }
+    ids
+}
+
+/// The session a next, previous or `goto_session` action leads to from `current`, wrapping around.
+priv fn bt_mx_session_target(sessions: [session.MxSessionSummary], current: u64, action: BtAction) -> Option<u64> {
+    let ids: Vec<u64> = bt_mx_session_order(sessions)
+    let n: u64 = ids.len()
+    if action is .SelectSession(idx) {
+        return if idx < n { .Some(ids[idx]) } else { .None }
+    }
+    let at: u64 = 0u64
+    while at < n && ids[at] != current {
+        at += 1u64
+    }
+    if n < 2u64 || at == n {
+        return .None
+    }
+    match action {
+        .NextSession => .Some(ids[(at + 1u64) % n]),
+        .PrevSession => .Some(ids[(at + n - 1u64) % n]),
+        _ => .None,
+    }
+}
+
+/// The session a window shows after closing `closing`: the next one nobody else is using.
+priv fn bt_mx_session_after_close(sessions: [session.MxSessionSummary], closing: u64) -> Option<u64> {
+    let free: Vec<session.MxSessionSummary> = Vec.new<session.MxSessionSummary>()
+    for s in sessions {
+        if s.session_id == closing || !s.attached {
+            free.push(s.clone())
+        }
+    }
+    bt_mx_session_target(free.view_of(), closing, .NextSession)
 }
 
 /// Resolves a session switch request across all open `(win_id, session_id)` windows.

@@ -1321,30 +1321,34 @@ pub fn sc_spawn_folder(window_dir: str, folder: str) -> str {
     std.path.normalize_in(.Windows, std.path.join_in(.Windows, window_dir, folder))
 }
 
-/// Builds `(program, args)` for a hosted spawn request matching `local_shell_command` and
+/// Builds the `Shell` for a hosted spawn request matching `local_shell_command` and
 /// `enable_shell_integration`.
 pub fn sc_build_spawn_cmd(
-    shell: str,
+    shell: Shell,
     command: str,
     enable_shell_integration: bool,
     is_win: bool,
-) -> (str, Vec<str>) {
+) -> Shell {
     if !command.is_empty() {
-        let base: str = shell_basename(shell)
+        let base: str = shell_basename(shell.program)
         let is_cmd: bool = is_win
+            && shell.args.is_empty()
             && (std.text.eq_ignore_ascii_case(base, "cmd")
                 || std.text.eq_ignore_ascii_case(base, "cmd.exe"))
         if is_cmd {
-            return (shell.clone(), ["/d", "/s", "/c", command.clone()])
+            return Shell.new(shell.program, ["/d", "/s", "/c", command.clone()])
         }
         let cmd: std.sys.Command = local_shell_command(shell, command, is_win)
-        return (cmd.program.clone(), move cmd.args)
+        return Shell.new(cmd.program, move cmd.args)
     }
-    if enable_shell_integration {
-        return (shell.clone(), Vec.new<str>())
+    if !shell.args.is_empty() {
+        return shell.clone()
+    }
+    if enable_shell_integration && (detect_shell_kind(shell.program) is .Some(_)) {
+        return Shell.from_program(shell.program)
     }
     let cmd: std.sys.Command = local_shell_command(shell, "", is_win)
-    (cmd.program.clone(), move cmd.args)
+    Shell.new(cmd.program, move cmd.args)
 }
 
 /// Converts a `vt.GridSize` + optional `vt.PixelSize` into a validated wire `SpTermSize`.

@@ -73,6 +73,14 @@ priv enum BtConfirmKind {
     QuitApp,
     ImportGhostty,
     ClipboardWrite,
+    CloseSession(u64),
+}
+
+/// What the rename box names: a session or a tab, by id.
+@derive(Copy, Eq, Show)
+priv enum BtRenameTarget {
+    Session(u64),
+    Tab(u64),
 }
 
 @derive(Eq, Show)
@@ -81,6 +89,7 @@ priv enum BtOverlay {
     Palette { query: str, selected: u64 },
     Settings { tab: BtSettingsTab },
     Confirm { kind: BtConfirmKind, running_count: u64, title: str },
+    Rename { target: BtRenameTarget, old_name: str, text: str },
 }
 
 @derive(Copy, Eq, Show)
@@ -293,10 +302,32 @@ priv fn ch_sanitize_title(raw: str) -> str {
 /// `MINGW64:/c/...` that Windows shells set. Returns `.None` for titles a program chose.
 priv fn ch_path_title(title: str) -> Option<str> {
     let at: u64 = if title.starts_with("Administrator: ") { 15u64 } else { 0u64 }
-    let is_drive: bool = title.len() > at + 2u64 && title.byte(at + 1u64) == ':' && title.byte(at + 2u64) == '\\'
-    if !is_drive && !title.starts_with("MINGW") && !title.starts_with("MSYS") { return .None }
+    let is_drive: bool = title.len() > at + 2u64
+        && title.byte(at + 1u64) == ':'
+        && (title.byte(at + 2u64) == '\\' || title.byte(at + 2u64) == '/')
+    let is_posix_path: bool = title.len() > at + 1u64 && title.byte(at) == '/'
+    if !is_drive && !is_posix_path && !title.starts_with("MINGW") && !title.starts_with("MSYS") { return .None }
     let name = session.short_cwd(title, "")
-    .Some(if name.ends_with(".exe") { name[0u64..name.len() - 4u64].clone() } else { name })
+    let bare: str = if name.len() > 4u64 && name[name.len() - 4u64..name.len()].eq_ignore_ascii_case(".exe") {
+        name[0u64..name.len() - 4u64].clone()
+    } else {
+        name
+    }
+    .Some(bare)
+}
+
+/// Names one pane by its program title, else its folder, else the short program name from a path title.
+priv fn bt_pane_label(m: BtWinModel, pi: u64) -> str {
+    if pi >= m.panes.len() { return "" }
+    let title = ch_sanitize_title(m.panes[pi].title)
+    let path_name = ch_path_title(title)
+    if !title.is_empty() && title != dm_DEFAULT_TITLE && path_name is .None {
+        return ch_truncate_utf8(title, CH_TAB_LABEL_CHARS)
+    }
+    let cwd = ch_sanitize_title(session.short_cwd(m.panes[pi].cwd, m.home))
+    if !cwd.is_empty() { return ch_truncate_utf8(cwd, CH_TAB_LABEL_CHARS) }
+    if path_name is .Some(name) { return ch_truncate_utf8(name, CH_TAB_LABEL_CHARS) }
+    ""
 }
 
 /// Resolve one bounded label for the native title, tab, accessibility and close sheet.
@@ -306,14 +337,8 @@ priv fn bt_tab_label(m: BtWinModel, tab: session.LyTab, idx: u64) -> str {
         if !custom.is_empty() { return ch_truncate_utf8(custom, CH_TAB_LABEL_CHARS) }
     }
     if bt_find_pane_idx(m.panes.view_of(), tab.focused) is .Some(pi) {
-        let title = ch_sanitize_title(m.panes[pi].title)
-        let path_name = ch_path_title(title)
-        if !title.is_empty() && title != dm_DEFAULT_TITLE && path_name is .None {
-            return ch_truncate_utf8(title, CH_TAB_LABEL_CHARS)
-        }
-        let cwd = ch_sanitize_title(session.short_cwd(m.panes[pi].cwd, m.home))
-        if !cwd.is_empty() { return ch_truncate_utf8(cwd, CH_TAB_LABEL_CHARS) }
-        if path_name is .Some(name) { return ch_truncate_utf8(name, CH_TAB_LABEL_CHARS) }
+        let label = bt_pane_label(m, pi)
+        if !label.is_empty() { return label }
     }
     if m.ws.tabs.len() <= 1u64 { return dm_DEFAULT_TITLE.clone() }
     "Tab ${idx + 1}"
@@ -993,7 +1018,7 @@ priv fn bt_draw_toasts(m: BtWinModel, pal: ChPalette, bar_h: f32, mut v: ui.View
     }
 }
 
-priv fn ch_find_input(mut v: ui.View<BtMsg>, pal: ChPalette, query: str, card_w: f32) {
+priv fn ch_find_input(mut v: ui.View<BtMsg>, pal: ChPalette, query: str, hint: str, card_w: f32) {
     v.row("input", ui.Box {
         h: .Fixed { pt: 40.0 }, align: .Center, gap: 1.0, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 4.0 },
         style: v.style(ui.Style { clip_children: true }),
@@ -1005,7 +1030,7 @@ priv fn ch_find_input(mut v: ui.View<BtMsg>, pal: ChPalette, query: str, card_w:
         })
         v.decorative()
         if query.is_empty() {
-            v.text("placeholder", "Go to a project or run a command", ch_text_style(mut v, ch_quiet(pal), 15.0, ui.FACE_REGULAR))
+            v.text("placeholder", ui.tokens.fit(hint, cells, .Right), ch_text_style(mut v, ch_quiet(pal), 15.0, ui.FACE_REGULAR))
         }
     }
 }
@@ -1054,7 +1079,7 @@ priv fn bt_draw_palette(
             }) { mut v =>
                 v.describe_dialog()
                 v.describe(0u8, "Search")
-                ch_find_input(mut v, pal, query, card_w)
+                ch_find_input(mut v, pal, query, "Go to a project or run a command", card_w)
                 if shown == 0u64 {
                     v.row("empty", ui.Box { h: .Fixed { pt: CH_FIND_ROW_H_PT }, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
                         v.text("label", "Nothing found", ch_text_style(mut v, ch_quiet(pal), 13.0, ui.FACE_REGULAR))
@@ -1066,6 +1091,34 @@ priv fn bt_draw_palette(
                         ch_find_row(mut v, pal, m.palette_entries[ei], i, i == sel, card_w)
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Draws the box that renames a session or tab, with the current name as its hint.
+priv fn bt_draw_rename(
+    m: BtWinModel,
+    pal: ChPalette,
+    target: BtRenameTarget,
+    old_name: str,
+    text: str,
+    mut v: ui.View<BtMsg>,
+) {
+    let card_w = ch_clamp_dim(m.win_w, 460.0)
+    let top: f32 = bt_chrome_bar_height(m) + ch_clamp_f32(m.win_h * 0.06, 8.0, 64.0)
+    let what = if target is .Session(_) { "session" } else { "tab" }
+    v.stack("bt_rename_overlay", ch_scrim_box(mut v, pal)) { mut v =>
+        ch_backdrop(mut v, .CloseOverlay)
+        v.col("anchor", ui.Box {
+            h: .Fill, align: .Center, pad: ui.Insets { left: 0.0, top, right: 0.0, bottom: 0.0 },
+        }) { mut v =>
+            v.col("card", ui.Box {
+                w: .Fixed { pt: card_w }, h: .Hug, pad: ui.Insets.xy(8.0, 6.0), style: ch_sheet_style(mut v, pal),
+            }) { mut v =>
+                v.describe_dialog()
+                v.describe(0u8, "Rename ${what}")
+                ch_find_input(mut v, pal, text, "Rename ${what} “${old_name}”", card_w)
             }
         }
     }
@@ -1215,9 +1268,23 @@ priv fn ch_shell_label(shell: str, platform: ui.terminal.HostPlatform) -> str {
     if platform is ui.terminal.HostPlatform.MacOs { "Login shell" } else { "Default" }
 }
 
+priv fn ch_shell_display(shell: session.Shell, platform: ui.terminal.HostPlatform) -> str {
+    let base: str = ch_shell_label(shell.program, platform)
+    if shell.args.is_empty() || shell.program.trim().is_empty() {
+        return base
+    }
+    let out = std.bytes.Bytes.with_capacity(base.len() + 24u64)
+    out.push_str(base)
+    for i in 0u64..shell.args.len() {
+        out.push_byte(' ')
+        out.push_str(shell.args[i])
+    }
+    ch_sanitize_long_middle(out.into_str_lossy(), 36u64)
+}
+
 priv fn bt_settings_general(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
     let is_mac = m.platform is ui.terminal.HostPlatform.MacOs
-    ch_set_row(mut v, "shell", pal, "Shell", ch_shell_label(m.cfg.shell, m.platform), .CycleShell)
+    ch_set_row(mut v, "shell", pal, "Shell", ch_shell_display(m.cfg.shell, m.platform), .CycleShell)
     ch_set_toggle(mut v, "shell_int", pal, "Shell integration", m.cfg.shell_integration, .ToggleShellIntegration)
     ch_set_toggle(mut v, "persist_sessions", pal, "Keep shells running after closing", m.cfg.persist_sessions, .TogglePersistSessions)
     ch_set_toggle(mut v, "confirm_close", pal, "Ask before closing", m.cfg.confirm_close, .ToggleConfirmClose)
@@ -1229,12 +1296,12 @@ priv fn bt_settings_general(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>
     if is_mac {
         ch_set_toggle(mut v, "bell_haptic", pal, "Haptic bell", m.cfg.bell_haptic, .ToggleBellHaptic)
         ch_set_row(mut v, "opt_alt", pal, "Option as Alt", ch_option_as_alt_label(m.cfg.option_as_alt), .CycleOptionAsAlt)
+        let hotkey = m.cfg.quick_terminal_hotkey.trim()
+        let at: u64 = 0u64
+        for i in 0..BT_HOTKEY_PRESETS.len() { if hotkey.eq_ignore_ascii_case(BT_HOTKEY_PRESETS[i]) { at = i } }
+        ch_set_row(mut v, "hotkey", pal, "Quick terminal shortcut", ch_hotkey_label(hotkey, m.platform),
+            .PickHotkeyPreset((at + 1u64) % BT_HOTKEY_PRESETS.len()))
     }
-    let hotkey = m.cfg.quick_terminal_hotkey.trim()
-    let at: u64 = 0u64
-    for i in 0..BT_HOTKEY_PRESETS.len() { if hotkey.eq_ignore_ascii_case(BT_HOTKEY_PRESETS[i]) { at = i } }
-    ch_set_row(mut v, "hotkey", pal, "Quick terminal shortcut", ch_hotkey_label(hotkey, m.platform),
-        .PickHotkeyPreset((at + 1u64) % BT_HOTKEY_PRESETS.len()))
     v.spacer("gap", .Fill, .Fixed { pt: 16.0 })
     ch_set_row(mut v, "config", pal, "Config file", ch_sanitize_long_middle(m.config_path, 40u64), .RevealConfig)
     ch_set_row(mut v, "reload", pal, "Reload config", "", .ReloadConfig)
@@ -1347,11 +1414,11 @@ priv fn ch_confirm_detail(kind: BtConfirmKind, running_count: u64, title: str) -
             let preview = ch_truncate_utf8(clean, 96u64)
             "A terminal program wants to copy this text to your clipboard: “${preview}”"
         }
-        .ClosePane(_) | .CloseTab(_) | .CloseWindow | .QuitApp => {
+        .ClosePane(_) | .CloseTab(_) | .CloseWindow | .QuitApp | .CloseSession(_) => {
             let name = ch_truncate_utf8(clean, CH_TAB_LABEL_CHARS)
             let location = if name.is_empty() { "" } else { " in “${name}”" }
-            if running_count == 1 { return "This will end the running session${location}." }
-            if running_count > 1 { return "This will end ${running_count} running sessions${location}." }
+            if running_count == 1 { return "This will end the running program${location}." }
+            if running_count > 1 { return "This will end ${running_count} running programs${location}." }
             if !name.is_empty() { return "Close “${name}”?" }
             "This action can’t be undone."
         }
@@ -1382,12 +1449,13 @@ priv fn bt_draw_confirm(
         .QuitApp => "Quit Bloodterm?",
         .ImportGhostty => "Replace existing config?",
         .ClipboardWrite => "Allow clipboard write?",
+        .CloseSession(_) => "Close session?",
     }
     let action: str = match kind {
         .QuitApp => "Quit",
         .ImportGhostty => "Replace",
         .ClipboardWrite => "Allow",
-        .ClosePane(_) | .CloseTab(_) | .CloseWindow => "Close",
+        .ClosePane(_) | .CloseTab(_) | .CloseWindow | .CloseSession(_) => "Close",
     }
     let detail = ch_confirm_detail(kind, running_count, title)
     let card_w = ch_clamp_dim(m.win_w, 360.0)
@@ -1459,6 +1527,7 @@ priv fn bt_draw_window(m: BtWinModel, mut v: ui.View<BtMsg>) {
             .Confirm { kind, running_count, title } => {
                 bt_draw_confirm(m, pal, kind, running_count, title, mut v)
             }
+            .Rename { target, old_name, text } => bt_draw_rename(m, pal, target, old_name, text, mut v),
         }
     }
 }

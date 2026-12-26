@@ -92,8 +92,8 @@ priv struct BtConfig {
     minimum_contrast: f32 = 1.0,
     option_as_alt: vt.OptionAsAlt = .None,
     scrollback_lines: u64 = 10000u64,
-    shell: str = "",
-    projects: str = "",
+    shell: session.Shell = session.Shell.empty(),
+    projects: Vec<str> = [],
     start_folder: str = "",
     inherit_folder: bool = true,
     exit_behavior: BtExitBehavior = .CloseOnCleanExit,
@@ -131,6 +131,8 @@ priv struct BtConfigLoad {
 priv fn cfg_default() -> BtConfig {
     BtConfig {
         font_features: Vec.new<str>(),
+        shell: session.Shell.empty(),
+        projects: Vec.new<str>(),
         keys: Vec.new<BtKeybind>(),
     }
 }
@@ -481,12 +483,62 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
             _ => warnings.push("invalid value for scrollback_lines: expected integer"),
         },
         "shell" => match val {
-            .Str(v) => cfg.shell = v.clone(),
-            _ => warnings.push("invalid value for shell: expected string"),
+            .Str(v) => cfg.shell = session.Shell.from_program(v.clone()),
+            .Array(items) => {
+                if items.is_empty() {
+                    cfg.shell = session.Shell.empty()
+                } else {
+                    let parts: Vec<str> = Vec.new<str>()
+                    let ok: bool = true
+                    for item in items {
+                        match item {
+                            .Str(s) => parts.push(s.clone()),
+                            _ => {
+                                ok = false
+                                warnings.push("invalid entry in shell: expected string")
+                            },
+                        }
+                    }
+                    if ok {
+                        let prog: str = parts[0u64].trim().clone()
+                        if prog.is_empty() {
+                            warnings.push("invalid value for shell: first entry must be a program name")
+                        } else {
+                            let args: Vec<str> = Vec.new<str>()
+                            for i in 1u64..parts.len() {
+                                args.push(parts[i].clone())
+                            }
+                            cfg.shell = session.Shell.new(prog, move args)
+                        }
+                    }
+                }
+            },
+            _ => warnings.push("invalid value for shell: expected string or list of strings"),
         },
         "projects" => match val {
-            .Str(v) => cfg.projects = v.clone(),
-            _ => warnings.push("invalid value for projects: expected string"),
+            .Str(v) => {
+                cfg.projects.clear()
+                let t: str = v.trim()
+                if !t.is_empty() { cfg.projects.push(t) }
+            },
+            .Array(items) => {
+                let dirs: Vec<str> = Vec.new<str>()
+                let ok: bool = true
+                for item in items {
+                    match item {
+                        .Str(s) => {
+                            let t: str = s.trim()
+                            if !t.is_empty() { dirs.push(t) }
+                        },
+                        _ => {
+                            ok = false
+                            warnings.push("invalid entry in projects: expected string")
+                        },
+                    }
+                }
+                if ok { cfg.projects = dirs }
+            },
+            _ => warnings.push("invalid value for projects: expected string or list of strings"),
         },
         "shell_integration" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
             cfg.shell_integration = v
@@ -1036,6 +1088,16 @@ priv fn cfg_push_kv_str(mut out: std.bytes.Bytes, key: str, val: str) {
     out.push_byte('\n')
 }
 
+priv fn cfg_push_kv_str_list(mut out: std.bytes.Bytes, key: str, items: [str]) {
+    out.push_str(key)
+    out.push_str(" = [")
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str(toml.format_toml_string(items[i]))
+    }
+    out.push_str("]\n")
+}
+
 priv fn cfg_push_kv_f32(mut out: std.bytes.Bytes, key: str, val: f32) {
     out.push_str(key)
     out.push_str(" = ")
@@ -1329,10 +1391,23 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         cfg_push_kv_u64(mut out, "scrollback_lines", sb_lines)
     }
     if include_defaults || shell != d_shell {
-        cfg_push_kv_str(mut out, "shell", shell)
+        if shell.args.is_empty() {
+            cfg_push_kv_str(mut out, "shell", shell.program)
+        } else {
+            let parts: Vec<str> = Vec.with_capacity<str>(shell.args.len() + 1u64)
+            parts.push(shell.program.clone())
+            for a in shell.args { parts.push(a.clone()) }
+            cfg_push_kv_str_list(mut out, "shell", parts.view_of())
+        }
     }
     if include_defaults || projects != d_projects {
-        cfg_push_kv_str(mut out, "projects", projects)
+        if projects.is_empty() {
+            cfg_push_kv_str(mut out, "projects", "")
+        } else if projects.len() == 1u64 {
+            cfg_push_kv_str(mut out, "projects", projects[0u64])
+        } else {
+            cfg_push_kv_str_list(mut out, "projects", projects.view_of())
+        }
     }
     if include_defaults || start_folder != d_start_folder {
         cfg_push_kv_str(mut out, "start_folder", start_folder)

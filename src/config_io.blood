@@ -156,6 +156,8 @@ priv fn cfg_clone(cfg: BtConfig) -> BtConfig {
     }
     let env = Vec.new<BtEnvVar>()
     for i in 0u64..cfg.env.len() { env.push(BtEnvVar { name: cfg.env[i].name.clone(), value: cfg.env[i].value.clone() }) }
+    let projects: Vec<str> = Vec.with_capacity<str>(cfg.projects.len())
+    for i in 0u64..cfg.projects.len() { projects.push(cfg.projects[i].clone()) }
     BtConfig {
         theme: cfg.theme.clone(),
         title_bar: cfg.title_bar,
@@ -178,7 +180,7 @@ priv fn cfg_clone(cfg: BtConfig) -> BtConfig {
         option_as_alt: cfg.option_as_alt,
         scrollback_lines: cfg.scrollback_lines,
         shell: cfg.shell.clone(),
-        projects: cfg.projects.clone(),
+        projects,
         start_folder: cfg.start_folder.clone(),
         inherit_folder: cfg.inherit_folder,
         exit_behavior: cfg.exit_behavior,

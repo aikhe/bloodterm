@@ -537,8 +537,9 @@ test "bt_prepare_shell_env_for stages PowerShell hook and builds quoted Windows 
         std.sys.Fs.make_dir_all(special_local)?
 
         let ps_path: str = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\PowerShell.EXE"
+        let ps_shell: session.Shell = session.Shell.from_program(ps_path)
         let (env, hook) = provide { DmtShellEnv([("LOCALAPPDATA", special_local.clone())]) } {
-            bt_prepare_shell_env_for(ps_path, "", true, false, true, false)
+            bt_prepare_shell_env_for(ps_shell, "", true, false, true, false)
         }
         assert hook == session.ShellHook.PowerShellHook
         let want_hook: str = session.join_rel(special_local, "bloodterm\\shell-integration\\powershell\\integration.ps1", '\\')
@@ -554,8 +555,9 @@ test "bt_prepare_shell_env_for stages PowerShell hook and builds quoted Windows 
         assert staged.contains("9;9;") && staged.contains("PSConsoleHostReadLine")
 
         // Interactive PowerShell gets -NoLogo -NoExit -Command with normal MSVCRT quoting.
-        let ps_cmd: std.sys.Command = session.local_shell_command("C:\\Program Files\\PowerShell\\7\\pwsh.exe", "", true)
-        session.apply_shell_integration_args(mut ps_cmd, "C:\\Program Files\\PowerShell\\7\\pwsh.exe", "", true, false, hook)
+        let pwsh_shell: session.Shell = session.Shell.from_program("C:\\Program Files\\PowerShell\\7\\pwsh.exe")
+        let ps_cmd: std.sys.Command = session.local_shell_command(pwsh_shell, "", true)
+        session.apply_shell_integration_args(mut ps_cmd, pwsh_shell, "", true, false, hook)
         assert ps_cmd.args.len() == 4u64
         assert ps_cmd.args[0u64] == "-NoLogo" && ps_cmd.args[1u64] == "-NoExit" && ps_cmd.args[2u64] == "-Command"
         assert ps_cmd.raw_win_args is .None
@@ -563,38 +565,48 @@ test "bt_prepare_shell_env_for stages PowerShell hook and builds quoted Windows 
         assert line.starts_with("\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -NoLogo -NoExit -Command \"")
         assert line.contains("BLOODTERM_PS_HOOK")
 
+        // Explicit shell arguments bypass shell integration so custom switches are preserved.
+        let custom_ps: session.Shell = session.Shell.new(ps_path, ["-NoProfile"])
+        let (_, hook_custom) = provide { DmtShellEnv([("LOCALAPPDATA", special_local.clone())]) } {
+            bt_prepare_shell_env_for(custom_ps, "", true, false, true, false)
+        }
+        assert hook_custom == session.ShellHook.None
+        let custom_cmd: std.sys.Command = session.local_shell_command(custom_ps, "", true)
+        session.apply_shell_integration_args(mut custom_cmd, custom_ps, "", true, false, .PowerShellHook)
+        assert custom_cmd.args == ["-NoProfile"]
+
         // Disabled integration, --cmd, cmd.exe, missing LOCALAPPDATA, and staging errors fall back cleanly.
         let (_, hook_off) = provide { DmtShellEnv([("LOCALAPPDATA", special_local.clone())]) } {
-            bt_prepare_shell_env_for(ps_path, "", false, false, true, false)
+            bt_prepare_shell_env_for(ps_shell, "", false, false, true, false)
         }
         assert hook_off == session.ShellHook.None
 
         let (_, hook_cmd) = provide { DmtShellEnv([("LOCALAPPDATA", special_local.clone())]) } {
-            bt_prepare_shell_env_for(ps_path, "Write-Output ok", true, false, true, false)
+            bt_prepare_shell_env_for(ps_shell, "Write-Output ok", true, false, true, false)
         }
         assert hook_cmd == session.ShellHook.None
-        let one_shot: std.sys.Command = session.local_shell_command(ps_path, "Write-Output ok", true)
-        session.apply_shell_integration_args(mut one_shot, ps_path, "Write-Output ok", true, false, .PowerShellHook)
+        let one_shot: std.sys.Command = session.local_shell_command(ps_shell, "Write-Output ok", true)
+        session.apply_shell_integration_args(mut one_shot, ps_shell, "Write-Output ok", true, false, .PowerShellHook)
         assert one_shot.args == ["-NoLogo", "-Command", "Write-Output ok"]
 
         let (_, hook_cmdexe) = provide { DmtShellEnv([("LOCALAPPDATA", special_local.clone())]) } {
-            bt_prepare_shell_env_for("C:\\Windows\\System32\\cmd.exe", "", true, false, true, false)
+            bt_prepare_shell_env_for(session.Shell.from_program("C:\\Windows\\System32\\cmd.exe"), "", true, false, true, false)
         }
         assert hook_cmdexe == session.ShellHook.None
 
         let (_, hook_no_env) = provide { DmtShellEnv([]) } {
-            bt_prepare_shell_env_for(ps_path, "", true, false, true, false)
+            bt_prepare_shell_env_for(ps_shell, "", true, false, true, false)
         }
         assert hook_no_env == session.ShellHook.None
 
         let blocked_file: str = session.join_rel(dir, "blocked", '\\')
         std.sys.write_text(blocked_file, "x")?
         let (_, hook_fail) = provide { DmtShellEnv([("LOCALAPPDATA", blocked_file)]) } {
-            bt_prepare_shell_env_for(ps_path, "", true, false, true, false)
+            bt_prepare_shell_env_for(ps_shell, "", true, false, true, false)
         }
         assert hook_fail == session.ShellHook.None
-        let plain_ps: std.sys.Command = session.local_shell_command(ps_path, "", true)
-        session.apply_shell_integration_args(mut plain_ps, ps_path, "", true, false, hook_fail)
+        let plain_ps: std.sys.Command = session.local_shell_command(ps_shell, "", true)
+        session.apply_shell_integration_args(mut plain_ps, ps_shell, "", true, false, hook_fail)
         assert plain_ps.args == ["-NoLogo"] && plain_ps.raw_win_args is .None
 
         // POSIX root and argument behavior stays intact.
@@ -606,8 +618,9 @@ test "bt_prepare_shell_env_for stages PowerShell hook and builds quoted Windows 
         }
         assert mac_root == .Some("/Users/demo/Library/Caches/bloodterm/shell-integration")
         assert linux_root == .Some("/home/demo/.cache/bloodterm/shell-integration")
-        let bash_cmd: std.sys.Command = session.local_shell_command("/bin/bash", "", false)
-        session.apply_shell_integration_args(mut bash_cmd, "/bin/bash", "", false, false, .BashRc("/tmp/rc"))
+        let bash_shell: session.Shell = session.Shell.from_program("/bin/bash")
+        let bash_cmd: std.sys.Command = session.local_shell_command(bash_shell, "", false)
+        session.apply_shell_integration_args(mut bash_cmd, bash_shell, "", false, false, .BashRc("/tmp/rc"))
         assert bash_cmd.args == ["--rcfile", "/tmp/rc", "-i"]
     }
 }
@@ -685,6 +698,7 @@ test "bt_apply_pane_config restores cursor visibility when cursor_blink turns of
         ui.FACE_MONO,
         ui.FACE_MONO,
         ui.terminal.CellMetrics.default_mono(),
+        13.0,
         false,
         true,
         5_000u64,
@@ -694,4 +708,199 @@ test "bt_apply_pane_config restores cursor visibility when cursor_blink turns of
     assert pane.state.cursor_blink_on
     assert pane.state.term.primary.cursor.shape is vt.CursorShape.Bar
     assert !pane.state.term.primary.cursor.blink
+}
+
+test "bt_effective_font_size uses transient zoom override and resets to configured font_size" {
+    let cfg: BtConfig = cfg_default()
+    cfg.font_size = 16.0
+    assert bt_effective_font_size(cfg, .None) == 16.0
+    assert bt_effective_font_size(cfg, .Some(18.0)) == 18.0
+    assert bt_effective_font_size(cfg, .Some(2.0)) == 6.0
+    assert bt_effective_font_size(cfg, .Some(100.0)) == 72.0
+}
+
+test "bt_translate_unbound_key forwards unbound default chords directly as Key events" {
+    // Ctrl+Shift+C normally hits shortcut_from_host -> PaneInput.Copy; unbound must reach the PTY.
+    let ev: ui.engine.HostEvent = ui.engine.HostEvent {
+        kind: ui.engine.EV_KEY,
+        mods: 1u32 | 2u32,
+        a: 99i32,
+        b: 0i32,
+        t_ns: 0u64,
+    }
+    let inp: Option<ui.terminal.PaneInput> = bt_translate_unbound_key(ev, .Other)
+    assert inp is .Some(.Key(_))
+    // Alt+1 also forwards directly as a Key event.
+    let alt1: ui.engine.HostEvent = ui.engine.HostEvent {
+        kind: ui.engine.EV_KEY,
+        mods: 4u32,
+        a: 49i32,
+        b: 0i32,
+        t_ns: 0u64,
+    }
+    assert bt_translate_unbound_key(alt1, .Other) is .Some(.Key(_))
+}
+
+test "bt_is_smart_ctrl_c matches plain Ctrl+C only on Windows and bt_clear_selection clears selection" {
+    let ctrl_c: ui.engine.HostEvent = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 99i32, b: 0i32, t_ns: 0u64 }
+    let ctrl_c_c0: ui.engine.HostEvent = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 3i32, b: 0i32, t_ns: 0u64 }
+    let ctrl_shift_c: ui.engine.HostEvent = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32 | 2u32, a: 99i32, b: 0i32, t_ns: 0u64 }
+    assert bt_is_smart_ctrl_c(ctrl_c, .Other, true)
+    assert bt_is_smart_ctrl_c(ctrl_c_c0, .Other, true)
+    assert !bt_is_smart_ctrl_c(ctrl_c, .Other, false)
+    assert !bt_is_smart_ctrl_c(ctrl_c, .MacOs, false)
+    assert !bt_is_smart_ctrl_c(ctrl_shift_c, .Other, true)
+
+    let pane: ui.terminal.PaneState = ui.terminal.PaneState.new(4u64, 40u64, .Dark)
+    let acts: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    pane.feed("hello world", 1_000u64, mut acts)
+    let sel: vt.Selection = vt.Selection {
+        anchor: vt.AbsPoint.new(0u64, 0u64),
+        focus: vt.AbsPoint.new(0u64, 5u64),
+        kind: .Char,
+    }
+    pane.term.set_selection(sel)
+    pane.selection = .Some(sel)
+    assert pane.selection is .Some(_)
+    bt_clear_selection(mut pane)
+    assert pane.selection is .None
+    assert pane.term.selection() is .None
+}
+
+test "bt_should_notify_pane allows notifications while Settings is open and bt_dismiss_for_notif closes overlays" {
+    let (ws, pid) = session.ly_workspace_new()
+    let m: BtWinModel = BtWinModel {
+        win_id: 1u64,
+        is_quick: false,
+        is_focused: true,
+        win_w: 800.0,
+        win_h: 600.0,
+        top_inset: 0.0,
+        ws,
+        panes: Vec.new<BtPaneEntry>(),
+        cfg: cfg_default(),
+        theme: bt_blood_theme(),
+        is_dark: true,
+        home: "",
+        platform: .Other,
+        overlay: .None,
+        palette_entries: Vec.new<BtPaletteEntry>(),
+        palette_filtered: Vec.new<u64>(),
+        config_error: "",
+        config_warn_count: 0u64,
+        config_path: "",
+        has_ghostty: false,
+        toast: "",
+        bell_flash: false,
+        native_title: "Bloodterm",
+        dirty: false,
+        pending_msgs: Vec.new<BtMsg>(),
+    }
+    assert !bt_should_notify_pane(m, pid)
+    m.overlay = .Settings { tab: .General }
+    assert bt_should_notify_pane(m, pid)
+    assert bt_dismiss_for_notif(mut m)
+    assert m.overlay is .None
+
+    m.overlay = .Palette { query: "test", selected: 0u64 }
+    assert bt_dismiss_for_notif(mut m)
+    assert m.overlay is .None
+}
+
+test "bt_eval_show_config exits 1 with stderr on broken config and prints warnings to stderr" {
+    let broken_store: BtConfigStore = BtConfigStore {
+        path: "broken.toml",
+        stamp: cio_empty_stamp(),
+        raw: "font_size = [",
+        status: .Error("TOML parse error at 1:13: expected value"),
+        warnings: [],
+        ghostty_path: .None,
+        save_seq: 0u64,
+    }
+    let (out_bad, errs_bad, rc_bad) = bt_eval_show_config(cfg_default(), broken_store, .Other)
+    assert out_bad is .None && rc_bad == 1u8 && errs_bad.len() == 1u64 && errs_bad[0u64].contains("TOML parse error")
+
+    let warn_cfg: BtConfig = cfg_default()
+    warn_cfg.keys.push(BtKeybind { chord: "ctrl+x", action: "not_an_action" })
+    let warn_store: BtConfigStore = BtConfigStore {
+        path: "warn.toml",
+        stamp: cio_empty_stamp(),
+        raw: "",
+        status: .Loaded,
+        warnings: ["unknown setting: bogus"],
+        ghostty_path: .None,
+        save_seq: 0u64,
+    }
+    let (out_ok, errs_ok, rc_ok) = bt_eval_show_config(warn_cfg, warn_store, .Other)
+    assert out_ok is .Some(_) && rc_ok == 0u8 && errs_ok.len() == 2u64
+    assert errs_ok[0u64].contains("not_an_action") && errs_ok[1u64].contains("unknown setting: bogus")
+}
+
+test "bt_pane_is_busy uses OSC 133 marks and alt-screen and bt_pane_label drops raw exe paths" {
+    let (ws, pid) = session.ly_workspace_new()
+    let st: ui.terminal.PaneState = ui.terminal.PaneState.new(6u64, 40u64, .Dark)
+    let entry: BtPaneEntry = BtPaneEntry {
+        id: pid,
+        mux_id: 1u64,
+        state: move st,
+        title: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        cwd: "C:\\Users\\test\\work\\proj",
+        running: true,
+        exited_banner: false,
+        exit_status: "",
+        notif_buf: Vec.new<DmNotifPending>(),
+        a11y_tracker: DmA11yTracker {},
+    }
+    // Unmarked live shell falls back to busy.
+    assert bt_pane_is_busy(entry)
+    // Prompt and input marks indicate an idle shell.
+    let acts: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    entry.state.feed("\x1b]133;A\x07PS> \x1b]133;B\x07", 1_000u64, mut acts)
+    assert !bt_pane_is_busy(entry)
+    // Command execution (133;C) marks the pane busy until 133;D returns it to idle.
+    entry.state.feed("\x1b]133;C\x07running\r\n", 2_000u64, mut acts)
+    assert bt_pane_is_busy(entry)
+    entry.state.feed("\x1b]133;D;0\x07", 3_000u64, mut acts)
+    assert !bt_pane_is_busy(entry)
+    // Alternate screen is always busy even after idle marks.
+    entry.state.feed("\x1b[?1049h", 4_000u64, mut acts)
+    assert bt_pane_is_busy(entry)
+    entry.state.feed("\x1b[?1049l", 5_000u64, mut acts)
+    assert !bt_pane_is_busy(entry)
+
+    let m: BtWinModel = BtWinModel {
+        win_id: 1u64,
+        is_quick: false,
+        is_focused: true,
+        win_w: 800.0,
+        win_h: 600.0,
+        top_inset: 0.0,
+        ws,
+        panes: [move entry],
+        cfg: cfg_default(),
+        theme: bt_blood_theme(),
+        is_dark: true,
+        home: "C:\\Users\\test",
+        platform: .Other,
+        overlay: .None,
+        palette_entries: Vec.new<BtPaletteEntry>(),
+        palette_filtered: Vec.new<u64>(),
+        config_error: "",
+        config_warn_count: 0u64,
+        config_path: "",
+        has_ghostty: false,
+        toast: "",
+        bell_flash: false,
+        native_title: "Bloodterm",
+        dirty: false,
+        pending_msgs: Vec.new<BtMsg>(),
+    }
+    assert bt_count_running_in_tab(m, 0u64) == 0u64
+    assert bt_count_running_in_win(m, false) == 0u64
+    // Raw exe path resolves to folder name, or short exe name without folder, never the raw path.
+    assert bt_pane_label(m, 0u64) == "proj"
+    m.panes[0u64].cwd = ""
+    assert bt_pane_label(m, 0u64) == "powershell"
+    m.panes[0u64].title = "nvim notes.md"
+    assert bt_pane_label(m, 0u64) == "nvim notes.md"
 }

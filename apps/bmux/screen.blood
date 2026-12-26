@@ -366,7 +366,7 @@ priv fn confirm_picker_selection(
             }
         },
         .Project => {
-            let prog: str = resolve_configured_shell(st.config.shell)
+            let shell: session.Shell = resolve_configured_shell(session.Shell.from_program(st.config.shell))
             let creq: u64 = alloc_req(mut st)
             let attach_direct: bool = st.session_id == 0u64
             if attach_direct {
@@ -379,8 +379,8 @@ priv fn confirm_picker_selection(
                 request_id: creq,
                 name: .Some(item.name.clone()),
                 folder: item.folder.clone(),
-                program: prog,
-                args: Vec.new<str>(),
+                program: shell.program,
+                args: shell.args,
                 env: capture_spawn_env(),
                 size: session.SpTermSize { rows: st.inner_rows, cols: st.inner_cols },
                 attach: attach_direct,
@@ -896,13 +896,14 @@ priv fn handle_prefix_action(
         .NewTab => {
             let rid: u64 = alloc_req(mut st)
             let folder: str = focused_pane_folder(st)
+            let shell: session.Shell = resolve_configured_shell(session.Shell.from_program(st.config.shell))
             session.mx_push_cmd(client, .NewTab(session.MxNewTabReq {
                 request_id: rid,
                 session_id: st.session_id,
                 title: .None,
                 folder,
-                program: resolve_configured_shell(st.config.shell),
-                args: Vec.new<str>(),
+                program: shell.program,
+                args: shell.args,
                 env: capture_spawn_env(),
                 size: session.SpTermSize { rows: st.inner_rows, cols: st.inner_cols },
             }))
@@ -943,6 +944,7 @@ priv fn handle_prefix_action(
                 let child_size: session.SpTermSize = compute_split_child_size(parent_rect, dir)
                 let rid: u64 = alloc_req(mut st)
                 let folder: str = focused_pane_folder(st)
+                let shell: session.Shell = resolve_configured_shell(session.Shell.from_program(st.config.shell))
                 session.mx_push_cmd(client, .SplitPane(session.MxSplitPaneReq {
                     request_id: rid,
                     session_id: st.session_id,
@@ -950,8 +952,8 @@ priv fn handle_prefix_action(
                     dir,
                     ratio: 0.5f32,
                     folder,
-                    program: resolve_configured_shell(st.config.shell),
-                    args: Vec.new<str>(),
+                    program: shell.program,
+                    args: shell.args,
                     env: capture_spawn_env(),
                     size: child_size,
                 }))
@@ -1599,14 +1601,18 @@ priv fn switch_from_inside(
             .Err(_) => { return .Err(CmdFail { code: EXIT_NOT_FOUND, message: not_found_attach_message(name) }) },
         },
         .CreateNew { name, dir, program, args, auto_restore } => {
-            let eff_prog: str = if program.is_empty() { load_command_shell(config_flag) } else { program.clone() }
+            let shell: session.Shell = if program.is_empty() {
+                load_command_shell(config_flag)
+            } else {
+                session.Shell.new(program, args.clone())
+            }
             let rid: u64 = client.alloc_req_id()
             let reply: session.MxHostMsg = ask(mut client, rid, .CreateSession(session.MxCreateSessionReq {
                 request_id: rid,
                 name: clone_opt_str(name),
                 folder: start_folder(dir),
-                program: eff_prog,
-                args: args.clone(),
+                program: shell.program,
+                args: shell.args,
                 env: capture_spawn_env(),
                 size: session.SpTermSize { rows: CMD_DEFAULT_ROWS, cols: CMD_DEFAULT_COLS },
                 attach: false,
@@ -1936,17 +1942,17 @@ pub fn run_attach(
                                             },
                                             _ => (.None, .None, "", Vec.new<str>(), true),
                                         }
-                                        let eff_prog: str = if cprog.is_empty() {
-                                            resolve_configured_shell(st.config.shell)
+                                        let eff_shell: session.Shell = if cprog.is_empty() {
+                                            resolve_configured_shell(session.Shell.from_program(st.config.shell))
                                         } else {
-                                            cprog
+                                            session.Shell.new(cprog, cargs)
                                         }
                                         session.mx_push_cmd(client, .CreateSession(session.MxCreateSessionReq {
                                             request_id: rid,
                                             name: cname,
                                             folder: start_folder(cdir),
-                                            program: eff_prog,
-                                            args: cargs,
+                                            program: eff_shell.program,
+                                            args: eff_shell.args,
                                             env: capture_spawn_env(),
                                             size: session.SpTermSize { rows: ir, cols: ic },
                                             attach: true,
