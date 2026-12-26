@@ -1,12 +1,12 @@
-/// Entry point of `bmux.exe` on Windows.
-namespace bmux_launcher
+/// Entry point of `bmux.exe` and `bloodterm.com` on Windows.
+namespace launcher
 
 extern service LaunchSys {
     @target(os = "windows")
-    fn launch() -> u8 = "bmux_launch";
+    fn launch() -> u8 = "blood_launch";
 }
 
-/// Returns the exit code of the bmux it ran.
+/// Returns the exit code of the program it ran.
 pub fn main() -> u8 {
     if std.os.target_os() != 2u8 { return 1u8 }
     provide { LaunchSys } { LaunchSys.launch() }

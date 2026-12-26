@@ -321,7 +321,7 @@ def main() -> int:
     bt_exe = folder / "bloodterm.exe"
     bmux_exe = folder / "bmux.exe"
     if not bt_exe.is_file() or not bmux_exe.is_file():
-        print(f"Missing programs in {folder}. Build bloodterm.main and bmux_launcher.main first.", file=sys.stderr)
+        print(f"Missing programs in {folder}. Build bloodterm.main and launcher.main first.", file=sys.stderr)
         return 1
 
     tag = f"{os.getpid()}-{secrets.token_hex(4)}"

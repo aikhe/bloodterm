@@ -1,0 +1,17 @@
+/// The `bmux` and `bloodterm` commands on Windows (`launcher.main`). A tiny program that runs the
+/// `bloodterm.exe` beside it, installed as `bmux.exe` and `bloodterm.com`. Shells don't wait for a
+/// windowed program, and a windowed program can't use their console by itself. Other platforms run
+/// `bloodterm.main` and `bmux.main` directly.
+Package {
+    name: "launcher"
+    src: "."
+    entry: "launcher.main"
+    ffi: Ffi {
+        symbols: ["blood_launch"]
+        windows: Link {
+            c_sources: ["launch_win.c"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DUNICODE", "-D_UNICODE", "-Wall", "-Wextra"]
+        }
+    }
+    batches: [Batch { name: "launcher", include: ["apps/launcher/*.blood"] }]
+}

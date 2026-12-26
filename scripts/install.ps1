@@ -29,7 +29,7 @@ if (-not $Exe) {
     try {
         blood pkg fetch
         if ($LASTEXITCODE -eq 0) { blood build @small bloodterm.main -o $Exe }
-        if ($LASTEXITCODE -eq 0) { blood build @small bmux_launcher.main -o (Join-Path (Split-Path $Exe) "bmux.exe") }
+        if ($LASTEXITCODE -eq 0) { blood build @small launcher.main -o (Join-Path (Split-Path $Exe) "bmux.exe") }
     } finally { Pop-Location }
     if ($LASTEXITCODE -ne 0) { throw "The build failed." }
 }
@@ -82,8 +82,11 @@ Move-Aside $target
 Rename-Item -LiteralPath $new "bloodterm.exe"
 $bmux = Join-Path (Split-Path (Resolve-Path -LiteralPath $Exe).ProviderPath) "bmux.exe"
 if (Test-Path -LiteralPath $bmux) {
-    Move-Aside (Join-Path $InstallDir "bmux.exe")
-    Copy-Item -LiteralPath $bmux $InstallDir
+    # Shells run bloodterm.com before bloodterm.exe. It lets them wait for what Bloodterm prints.
+    foreach ($command in "bmux.exe", "bloodterm.com") {
+        Move-Aside (Join-Path $InstallDir $command)
+        Copy-Item -LiteralPath $bmux (Join-Path $InstallDir $command)
+    }
 }
 
 # Adds Microsoft's newer console, which runs the shells. Without it bloodterm uses the one built into Windows.
