@@ -126,6 +126,8 @@ priv fn mx_new_host(pipe_name: str, is_default_pipe: bool, cfg: ShConfig, env: S
             },
             safe_cwd: env.safe_cwd.clone(),
             local_host: env.local_host.clone(),
+            win_base_env: env.win_base_env.clone(),
+            host_bmux_unset: env.host_bmux_unset.clone(),
         },
         store: mx_store_new(cfg.scrollback_lines),
         clients: Vec.new<MxClient>(),
@@ -212,8 +214,11 @@ priv fn mx_send_control_to_idx(mut host: MxHost, client_idx: u64, msg: MxHostMsg
         return
     }
     host.frame_scratch.clear()
-    // Dropping the connection tells the client at once; a silent skip would leave it waiting.
-    if mx_encode_host(msg, mut host.frame_scratch) is .Err(_) {
+    // Dropping the connection tells the client at once; a silent skip or oversized frame would
+    // leave it waiting until the stall timeout.
+    if mx_encode_host(msg, mut host.frame_scratch) is .Err(_)
+        || host.frame_scratch.len() > host.clients[client_idx].pipe.conn.write_cap()
+    {
         host.clients[client_idx].pipe.dead = true
         return
     }
@@ -231,6 +236,7 @@ priv fn mx_store_error_message(err: MxStoreError) -> str {
         .NotFound => "not found",
         .InvalidSize => "invalid terminal size",
         .InvalidRequest => "invalid request",
+        .InvalidName => "name must be at most 256 bytes without control characters",
         .LimitReached => "limit reached",
         .NameInUse => "session name already in use",
         .NoPromptMarks => "pane has no prompt marks; use --wait-idle",
@@ -930,8 +936,6 @@ priv fn mx_spawn_pane_pty(
         req_env,
         size,
         host.env,
-        .None,
-        true,
         extra_env.view_of(),
     )
 }
@@ -997,7 +1001,7 @@ priv fn mx_handle_create_session(
     now_ns: u64,
 ) needs { pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process } {
     let cid: u64 = host.clients[client_idx].pipe.id
-    if mx_validate_create_session(host.store, req.size) is .Err(err) {
+    if mx_validate_create_session(host.store, req.name, req.size) is .Err(err) {
         mx_reply_store_error(mut host, cid, req.request_id, err)
         return
     }
@@ -1064,7 +1068,7 @@ priv fn mx_handle_new_tab(
     now_ns: u64,
 ) needs { pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process } {
     let cid: u64 = host.clients[client_idx].pipe.id
-    if mx_validate_new_tab(host.store, req.session_id, req.size) is .Err(err) {
+    if mx_validate_new_tab(host.store, req.session_id, req.title, req.size) is .Err(err) {
         mx_reply_store_error(mut host, cid, req.request_id, err)
         return
     }
@@ -1971,7 +1975,7 @@ priv struct ShConfig {
     idle_timeout_ns: u64 = SH_DEFAULT_IDLE_TIMEOUT_NS,
     hello_timeout_ns: u64 = SH_DEFAULT_HELLO_TIMEOUT_NS,
     stall_timeout_ns: u64 = SH_DEFAULT_STALL_TIMEOUT_NS,
-    client_write_cap: u64 = pipe.DEFAULT_WRITE_CAP,
+    client_write_cap: u64 = SP_PIPE_WRITE_CAP,
     held_output_cap: u64 = SH_HELD_OUTPUT_CAP,
     fast_poll_ns: u64 = SH_FAST_POLL_NS,
     idle_poll_ns: u64 = SH_IDLE_POLL_NS,
@@ -1987,9 +1991,39 @@ priv struct ShEnv {
     integration_root: Option<str>,
     safe_cwd: str,
     local_host: str,
+    win_base_env: Vec<(str, str)>,
+    host_bmux_unset: Vec<str>,
 }
 
-/// Captures default shell, shell-integration staging root, safe working directory, and local host.
+priv fn sh_capture_win_base_env() -> Vec<(str, str)> needs { std.sys.Env } {
+    let keys: [str; 8] = ["SystemRoot", "SystemDrive", "WINDIR", "ComSpec", "PATHEXT", "PATH", "TEMP", "TMP"]
+    let out: Vec<(str, str)> = Vec.with_capacity<(str, str)>(8u64)
+    for k in keys {
+        if std.sys.Env.var_non_empty(k) is .Some(v) {
+            out.push((k.clone(), v))
+        }
+    }
+    out
+}
+
+priv fn sh_capture_bmux_unset_keys() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = ["BMUX_PANE", "BMUX_SESSION", "BMUX_PIPE", "BLOODTERM_PS_HOOK"]
+    for entry in move std.sys.Env.vars_bytes() {
+        let key_opt: Option<str> = try { .Some(std.bytes.to_str(entry.key.view_of())?) } catch { std.Malformed { .. } => .None }
+        if key_opt is .Some(k) && sh_is_bmux_env_key(k) {
+            let exists: bool = for cur in out {
+                if std.text.eq_ignore_ascii_case(cur, k) { break true }
+            } else { false }
+            if !exists {
+                out.push(k)
+            }
+        }
+    }
+    out
+}
+
+/// Captures default shell, shell-integration staging root, safe working directory, local host,
+/// minimal Windows system variables, and any host `BMUX_*` keys to clear in fallback spawns.
 priv fn sh_capture_env() -> ShEnv needs { std.sys.Env, std.sys.Fs } {
     let is_win: bool = std.os.target() is .Windows
     let default_shell: Shell = resolve_local_shell(Shell.empty(), "", is_win)
@@ -2003,7 +2037,9 @@ priv fn sh_capture_env() -> ShEnv needs { std.sys.Env, std.sys.Fs } {
         "/"
     }
     let local_host: str = local_hostname()
-    ShEnv { default_shell, integration_root, safe_cwd, local_host }
+    let win_base_env: Vec<(str, str)> = if is_win { sh_capture_win_base_env() } else { Vec.new<(str, str)>() }
+    let host_bmux_unset: Vec<str> = sh_capture_bmux_unset_keys()
+    ShEnv { default_shell, integration_root, safe_cwd, local_host, win_base_env, host_bmux_unset }
 }
 
 /// Converts a `pty.ExitStatus` to the wire `i32` exit code.
@@ -2581,13 +2617,8 @@ priv fn sh_stage_shell_env(
     shell: str,
     integration_root: Option<str>,
     is_win: bool,
-    force_term_program: Option<str>,
 ) -> (Vec<(str, str)>, ShellHook) needs { std.sys.Fs, std.sys.Process } {
     let env: Vec<(str, str)> = Vec.new<(str, str)>()
-    if force_term_program is .Some(tp) {
-        env.push(("TERM_PROGRAM", tp.clone()))
-        env.push(("TERM_PROGRAM_VERSION", VERSION_TRIPLE))
-    }
     if !is_win {
         return (move env, .None)
     }
@@ -2603,24 +2634,54 @@ priv fn sh_stage_shell_env(
     (move env, .None)
 }
 
-/// Builds the final spawn environment list for a shell: applies `req_env` (optionally stripping
-/// `BMUX_*` and `BLOODTERM_PS_HOOK`), then `staged_env`, then `extra_host_env`.
-priv fn sh_compose_spawn_env(
+priv fn sh_req_env_has_key(req_env: [SpEnvVar], key: str) -> bool {
+    let i: u64 = 0u64
+    while i < req_env.len() {
+        if std.text.eq_ignore_ascii_case(req_env[i].key, key) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Builds the PTY `EnvPolicy` for a spawned shell. When the client supplied its own environment,
+/// uses `EnvPolicy.Clear` (filling only missing core Windows system variables) so the host's
+/// launch environment never leaks; when `req_env` is empty, overlays on the host while unsetting
+/// `BMUX_*` and `BLOODTERM_PS_HOOK`.
+priv fn sh_build_spawn_env_policy(
     req_env: [SpEnvVar],
     staged_env: [(str, str)],
     extra_host_env: [(str, str)],
-    filter_bmux_env: bool,
-) -> Vec<(str, str)> {
-    let out: Vec<(str, str)> = Vec.with_capacity<(str, str)>(req_env.len() + staged_env.len() + extra_host_env.len())
-    let ei: u64 = 0u64
-    while ei < req_env.len() {
-        let k: str = req_env[ei].key
-        let drop: bool = filter_bmux_env
-            && (sh_is_bmux_env_key(k) || std.text.eq_ignore_ascii_case(k, "BLOODTERM_PS_HOOK"))
-        if !drop {
-            out.push((k.clone(), req_env[ei].value.clone()))
+    win_base_env: [(str, str)],
+    host_bmux_unset: [str],
+    is_win: bool,
+) -> pty.EnvPolicy {
+    let out: Vec<(str, str)> = Vec.with_capacity<(str, str)>(
+        2u64 + req_env.len() + staged_env.len() + extra_host_env.len() + win_base_env.len(),
+    )
+    out.push(("TERM", "xterm-256color"))
+    out.push(("COLORTERM", "truecolor"))
+    let use_clear: bool = req_env.len() > 0u64
+    if use_clear {
+        if is_win {
+            let wi: u64 = 0u64
+            while wi < win_base_env.len() {
+                if !sh_req_env_has_key(req_env, win_base_env[wi].0) {
+                    out.push((win_base_env[wi].0.clone(), win_base_env[wi].1.clone()))
+                }
+                wi += 1u64
+            }
         }
-        ei += 1u64
+        let ei: u64 = 0u64
+        while ei < req_env.len() {
+            let k: str = req_env[ei].key
+            let drop: bool = sh_is_bmux_env_key(k) || std.text.eq_ignore_ascii_case(k, "BLOODTERM_PS_HOOK")
+            if !drop {
+                out.push((k.clone(), req_env[ei].value.clone()))
+            }
+            ei += 1u64
+        }
     }
     let si: u64 = 0u64
     while si < staged_env.len() {
@@ -2632,7 +2693,17 @@ priv fn sh_compose_spawn_env(
         out.push((extra_host_env[hi].0.clone(), extra_host_env[hi].1.clone()))
         hi += 1u64
     }
-    out
+    if use_clear {
+        pty.EnvPolicy.Clear(move out)
+    } else {
+        let unset: Vec<str> = Vec.with_capacity<str>(host_bmux_unset.len())
+        let ui: u64 = 0u64
+        while ui < host_bmux_unset.len() {
+            unset.push(host_bmux_unset[ui].clone())
+            ui += 1u64
+        }
+        pty.EnvPolicy.Overlay { set: move out, unset: move unset }
+    }
 }
 
 /// Spawns a local `PtyShell` using shared shell-integration, `cmd.exe /d /s /c`, and environment
@@ -2643,8 +2714,6 @@ priv fn sh_spawn_pty_shell(
     req_env: [SpEnvVar],
     size: SpTermSize,
     env: ShEnv,
-    force_term_program: Option<str>,
-    filter_bmux_env: bool,
     extra_host_env: [(str, str)],
 ) -> Result<PtyShell, std.sys.IoError> needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process } {
     let is_win: bool = std.os.target() is .Windows
@@ -2660,7 +2729,7 @@ priv fn sh_spawn_pty_shell(
             shell.clone()
         }
         let shell_cmd: std.sys.Command = local_shell_command(eff_shell, "", is_win)
-        let (s_env, hook) = sh_stage_shell_env(eff_shell.program, env.integration_root, is_win, force_term_program)
+        let (s_env, hook) = sh_stage_shell_env(eff_shell.program, env.integration_root, is_win)
         apply_shell_integration_args(mut shell_cmd, eff_shell, "", is_win, false, hook)
         prog = shell_cmd.program.clone()
         args = move shell_cmd.args
@@ -2683,28 +2752,24 @@ priv fn sh_spawn_pty_shell(
         } else {
             args = shell.args.clone()
         }
-        if force_term_program is .Some(tp) {
-            staged_env = [
-                ("TERM_PROGRAM", tp.clone()),
-                ("TERM_PROGRAM_VERSION", VERSION_TRIPLE),
-            ]
-        }
     }
 
-    let final_env: Vec<(str, str)> = sh_compose_spawn_env(
+    let env_policy: pty.EnvPolicy = sh_build_spawn_env_policy(
         req_env,
         staged_env.view_of(),
         extra_host_env,
-        filter_bmux_env,
+        env.win_base_env.view_of(),
+        env.host_bmux_unset.view_of(),
+        is_win,
     )
     let grid_sz: vt.GridSize = vt.GridSize.new(size.rows.to_u64(), size.cols.to_u64())
     try {
-        .Ok(PtyShell.spawn_with_env(
+        .Ok(PtyShell.spawn(
             prog,
             args.view_of(),
             folder,
             grid_sz,
-            final_env.view_of(),
+            move env_policy,
             raw_win_args,
         )?)
     } catch {

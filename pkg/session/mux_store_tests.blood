@@ -357,8 +357,38 @@ test "mx resize, password state, switch routing, and fail-code mapping" {
     assert mx_store_error_to_fail_code(.LimitReached) == .LimitReached
     assert mx_store_error_to_fail_code(.InvalidSize) == .InvalidRequest
     assert mx_store_error_to_fail_code(.InvalidRequest) == .InvalidRequest
+    assert mx_store_error_to_fail_code(.InvalidName) == .InvalidRequest
     assert mx_store_error_to_fail_code(.NameInUse) == .InvalidRequest
     assert mx_store_error_to_fail_code(.NoPromptMarks) == .InvalidRequest
+}
+
+test "mx_store limits session and tab names to 256 bytes without control characters" {
+    let store: MxStore = mx_store_new(100u64)
+    let ok_256: str = ""
+    for _ in 0u64..256u64 { ok_256.push("a") }
+    let too_long: str = "${ok_256}b"
+
+    assert mx_valid_name(ok_256)
+    assert !mx_valid_name(too_long)
+    assert !mx_valid_name("bad\nname")
+    assert !mx_valid_name("bad\x1bname")
+    assert !mx_valid_name("bad\x7fname")
+
+    assert mx_create_session(mut store, .Some(too_long.clone()), "", mst_sz(), false, true, 1u64, .Cli, 10u64) is .Err(.InvalidName)
+    assert mx_create_session(mut store, .Some("bad\tname"), "", mst_sz(), false, true, 1u64, .Cli, 10u64) is .Err(.InvalidName)
+
+    let .Ok(s1) = mx_create_session(mut store, .Some(ok_256.clone()), "", mst_sz(), false, true, 1u64, .Cli, 20u64) else { assert false; return }
+    assert s1.name == ok_256
+    // Duplicate of a 256-byte name still stays <= 256 bytes after adding "-2".
+    let .Ok(s2) = mx_create_session(mut store, .Some(ok_256.clone()), "", mst_sz(), false, true, 1u64, .Cli, 30u64) else { assert false; return }
+    assert s2.name.len() == 256u64 && s2.name.ends_with("-2") && mx_valid_name(s2.name)
+
+    assert mx_rename_session(mut store, s1.session_id, too_long.clone(), 40u64) is .Err(.InvalidName)
+    assert mx_rename_session(mut store, s1.session_id, "line1\rline2", 40u64) is .Err(.InvalidName)
+    assert mx_new_tab(mut store, s1.session_id, .Some(too_long.clone()), "", mst_sz(), .Cli, 50u64) is .Err(.InvalidName)
+    assert mx_new_tab(mut store, s1.session_id, .Some("tab\x07bell"), "", mst_sz(), .Cli, 50u64) is .Err(.InvalidName)
+    assert mx_apply_layout_op(mut store, s1.session_id, .RenameTab { tab_id: s1.tab_id, title: .Some(too_long) }, 60u64) is .Err(.InvalidName)
+    assert mx_apply_layout_op(mut store, s1.session_id, .RenameTab { tab_id: s1.tab_id, title: .Some("x\x00y") }, 60u64) is .Err(.InvalidName)
 }
 
 

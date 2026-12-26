@@ -193,20 +193,52 @@ test "sh pure helpers: exit code mapping, snapshot slicing, backpressure, stall 
     assert sh_normalize_session_folder("file://localhost/C:/Users/me/proj", true, "HOST") == "C:\\Users\\me\\proj"
     assert sh_normalize_session_folder("C:\\Users\\me\\proj", true, "HOST") == "C:\\Users\\me\\proj"
 
-    // Spawn env composition drops stale BMUX_* and BLOODTERM_PS_HOOK when filtering.
+    // Spawn env policy uses Clear when req_env is provided (filling only missing Windows essentials
+    // and stripping stale BMUX_* / BLOODTERM_PS_HOOK), and Overlay with BMUX_* unset when empty.
     let req_env: Vec<SpEnvVar> = [
         SpEnvVar { key: "KEEP", value: "1" },
+        SpEnvVar { key: "path", value: "C:\\ClientPath" },
         SpEnvVar { key: "BMUX_PANE", value: "old" },
         SpEnvVar { key: "bmux_session", value: "old" },
+        SpEnvVar { key: "BMUX_PIPE", value: "\\\\.\\pipe\\other" },
         SpEnvVar { key: "BLOODTERM_PS_HOOK", value: "old" },
     ]
-    let composed: Vec<(str, str)> = sh_compose_spawn_env(
+    let win_base: Vec<(str, str)> = [("SystemRoot", "C:\\Windows"), ("PATH", "C:\\HostPath")]
+    let unset_keys: Vec<str> = ["BMUX_PANE", "BMUX_SESSION", "BMUX_PIPE", "BLOODTERM_PS_HOOK"]
+    let clear_pol: pty.EnvPolicy = sh_build_spawn_env_policy(
         req_env.view_of(),
         [("BLOODTERM_PS_HOOK", "fresh")],
         [("BMUX_PANE", "9")],
+        win_base.view_of(),
+        unset_keys.view_of(),
         true,
     )
-    assert composed == [("KEEP", "1"), ("BLOODTERM_PS_HOOK", "fresh"), ("BMUX_PANE", "9")]
+    assert clear_pol == pty.EnvPolicy.Clear([
+        ("TERM", "xterm-256color"),
+        ("COLORTERM", "truecolor"),
+        ("SystemRoot", "C:\\Windows"),
+        ("KEEP", "1"),
+        ("path", "C:\\ClientPath"),
+        ("BLOODTERM_PS_HOOK", "fresh"),
+        ("BMUX_PANE", "9"),
+    ])
+    let overlay_pol: pty.EnvPolicy = sh_build_spawn_env_policy(
+        [],
+        [],
+        [("BMUX_PANE", "9"), ("BMUX_SESSION", "2")],
+        win_base.view_of(),
+        unset_keys.view_of(),
+        true,
+    )
+    assert overlay_pol == pty.EnvPolicy.Overlay {
+        set: [
+            ("TERM", "xterm-256color"),
+            ("COLORTERM", "truecolor"),
+            ("BMUX_PANE", "9"),
+            ("BMUX_SESSION", "2"),
+        ],
+        unset: ["BMUX_PANE", "BMUX_SESSION", "BMUX_PIPE", "BLOODTERM_PS_HOOK"],
+    }
 }
 
 priv fn mxt_connect(pipe_name: str, kind: MxClientKind) -> MxRpcClient needs { pipe.Sys, std.sys.Clock } fails { MxRpcError } {

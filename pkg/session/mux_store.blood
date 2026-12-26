@@ -15,6 +15,7 @@ priv enum MxStoreError {
     NotFound,
     InvalidSize,
     InvalidRequest,
+    InvalidName,
     LimitReached,
     NameInUse,
     NoPromptMarks,
@@ -26,6 +27,7 @@ priv fn mx_store_error_to_fail_code(err: MxStoreError) -> MxFailCode {
         .NotFound => .NotFound,
         .InvalidSize => .InvalidRequest,
         .InvalidRequest => .InvalidRequest,
+        .InvalidName => .InvalidRequest,
         .LimitReached => .LimitReached,
         .NameInUse => .InvalidRequest,
         .NoPromptMarks => .InvalidRequest,
@@ -300,12 +302,63 @@ priv fn mx_path_parent_name(folder: str) -> (str, str) {
     (parent, name)
 }
 
-/// Returns `base`, or `base-2`, `base-3`, ... when that name is in `used`.
+/// Truncates `s` on a UTF-8 character boundary to at most `max_bytes` bytes.
+priv fn mx_truncate_name_bytes(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let end: u64 = s.floor_char_boundary(max_bytes)
+    s[0u64..end].clone()
+}
+
+/// Strips control characters and trims a folder-derived session name so it fits within
+/// `MX_MAX_NAME_LEN` without control characters.
+priv fn mx_clean_derived_name(raw: str) -> str {
+    let trimmed: str = raw.trim()
+    if mx_valid_name(trimmed) {
+        return trimmed
+    }
+    let out: str = ""
+    let i: u64 = 0u64
+    let n: u64 = trimmed.len()
+    while i < n {
+        let d: std.text.Decoded = std.text.decode_char(trimmed, i)
+        if d.len == 0u64 {
+            break
+        }
+        i += d.len
+        let c: u32 = d.c
+        if c < 0x20u32 || c == 0x7Fu32 || (c >= 0x80u32 && c <= 0x9Fu32) {
+            continue
+        }
+        if out.len() + d.len > MX_MAX_NAME_LEN {
+            break
+        }
+        std.text.push_char(mut out, d.c)
+    }
+    out.trim()
+}
+
+/// Returns `base`, or `base-2`, `base-3`, ... when that name is in `used`, keeping the result
+/// within `MX_MAX_NAME_LEN` bytes without control characters.
 priv fn mx_free_name(used: Vec<str>, base: str) -> str {
-    if !used.contains(base) { return base.clone() }
+    let clean: str = mx_clean_derived_name(base)
+    let stem: str = if clean.is_empty() { "default" } else { clean }
+    if !used.contains(stem) { return stem }
     let n: u64 = 2u64
-    while used.contains("${base}-${n}") { n += 1u64 }
-    "${base}-${n}"
+    loop {
+        let suffix: str = "-${n}"
+        let prefix: str = if stem.len() + suffix.len() <= MX_MAX_NAME_LEN {
+            stem.clone()
+        } else {
+            mx_truncate_name_bytes(stem, MX_MAX_NAME_LEN - suffix.len())
+        }
+        let cand: str = "${prefix}${suffix}"
+        if !used.contains(cand) {
+            return cand
+        }
+        n += 1u64
+    }
 }
 
 priv fn mx_pick_unique_name(store: MxStore, requested: Option<str>, folder: str) -> str {
@@ -317,7 +370,9 @@ priv fn mx_pick_unique_name(store: MxStore, requested: Option<str>, folder: str)
             return mx_free_name(used, trimmed)
         }
     }
-    let (parent, base): (str, str) = mx_path_parent_name(folder)
+    let (raw_parent, raw_base): (str, str) = mx_path_parent_name(folder)
+    let base: str = mx_clean_derived_name(raw_base)
+    let parent: str = mx_clean_derived_name(raw_parent)
     if !base.is_empty() {
         if !mx_name_exists(store, base) {
             return base
@@ -483,7 +538,7 @@ priv fn mx_create_session(
     client_kind: MxClientKind,
     now_ns: u64,
 ) -> Result<MxCreateSessionResult, MxStoreError> {
-    if mx_validate_create_session(store, size) is .Err(err) {
+    if mx_validate_create_session(store, name, size) is .Err(err) {
         return .Err(err)
     }
     let pane_id: u64 = match ss_create_session(mut store.panes, folder, "", size) {
@@ -532,13 +587,16 @@ priv fn mx_create_session(
     })
 }
 
-/// Renames `session_id` to `new_name` if non-empty and unused by any other session.
+/// Renames `session_id` to `new_name` if valid, non-empty, and unused by any other session.
 priv fn mx_rename_session(
     mut store: MxStore,
     session_id: u64,
     new_name: str,
     now_ns: u64,
 ) -> Result<(), MxStoreError> {
+    if !mx_valid_name(new_name) {
+        return .Err(.InvalidName)
+    }
     let trimmed: str = new_name.trim()
     if trimmed.is_empty() {
         return .Err(.InvalidRequest)
@@ -587,7 +645,7 @@ priv fn mx_new_tab(
     created_by: MxClientKind,
     now_ns: u64,
 ) -> Result<MxPaneCreatedResult, MxStoreError> {
-    let idx: u64 = match mx_validate_new_tab(store, session_id, size) {
+    let idx: u64 = match mx_validate_new_tab(store, session_id, title, size) {
         .Ok(i) => i,
         .Err(err) => return .Err(err),
     }
@@ -702,6 +760,9 @@ priv fn mx_apply_layout_op(
             changed = ly_move_tab(mut store.sessions[idx].ws, from, to)
         },
         .RenameTab { tab_id, title } => {
+            if title is .Some(t) && !mx_valid_name(t) {
+                return .Err(.InvalidName)
+            }
             let .Some(ti) = ly_find_tab_by_id(store.sessions[idx].ws, TabId { raw: tab_id }) else {
                 return .Err(.NotFound)
             }
@@ -1479,7 +1540,10 @@ priv fn mx_next_ids(store: MxStore) -> (u64, u64) {
 }
 
 /// Validates a `CreateSession` request before spawning a PTY shell.
-priv fn mx_validate_create_session(store: MxStore, size: SpTermSize) -> Result<(), MxStoreError> {
+priv fn mx_validate_create_session(store: MxStore, name: Option<str>, size: SpTermSize) -> Result<(), MxStoreError> {
+    if name is .Some(raw) && !mx_valid_name(raw) {
+        return .Err(.InvalidName)
+    }
     if store.sessions.len() >= MX_MAX_SESSIONS {
         return .Err(.LimitReached)
     }
@@ -1493,8 +1557,12 @@ priv fn mx_validate_create_session(store: MxStore, size: SpTermSize) -> Result<(
 priv fn mx_validate_new_tab(
     store: MxStore,
     session_id: u64,
+    title: Option<str>,
     size: SpTermSize,
 ) -> Result<u64, MxStoreError> {
+    if title is .Some(t) && !mx_valid_name(t) {
+        return .Err(.InvalidName)
+    }
     let .Some(idx) = mx_find_session_idx(store, session_id) else {
         return .Err(.NotFound)
     }
