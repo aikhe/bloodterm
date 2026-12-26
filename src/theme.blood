@@ -44,6 +44,12 @@ priv fn bt_with_colors(theme: ui.terminal.Theme, c: BtColors) -> ui.terminal.The
     }
 }
 
+/// Whether ANSI color 0 used as a background should match the terminal background (including transparency).
+/// Disabled when the user explicitly sets palette color 0 in `[colors]`.
+priv fn bt_color0_bg_default(c: BtColors) -> bool {
+    c.palette[0u64] is .None
+}
+
 /// The text color inside a selection. A selection color of your own keeps each letter's color
 /// unless you also set `selection_text`.
 priv fn bt_selection_text(c: BtColors) -> Option<ui.terminal.Srgb> {

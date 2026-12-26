@@ -1755,6 +1755,7 @@ priv fn bt_apply_pane_config(
     pane.state.cursor_blink_enabled = cfg.cursor_blink
     pane.state.copy_on_select = cfg.copy_on_select
     pane.state.prompt_marks_enabled = cfg.prompt_marks
+    pane.state.color0_bg_default = bt_color0_bg_default(cfg.colors)
     pane.state.set_option_as_alt(cfg.option_as_alt)
     pane.state.mono_face = reg_face
     pane.state.bold_face = bold_face
@@ -2156,6 +2157,7 @@ priv fn bt_make_pane_state(
     state.cursor_blink_enabled = cfg.cursor_blink
     state.copy_on_select = cfg.copy_on_select
     state.prompt_marks_enabled = cfg.prompt_marks
+    state.color0_bg_default = bt_color0_bg_default(cfg.colors)
     state.set_option_as_alt(cfg.option_as_alt)
     state.mono_face = win.reg_face
     state.bold_face = win.bold_face

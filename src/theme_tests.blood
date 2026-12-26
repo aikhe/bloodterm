@@ -22,6 +22,15 @@ test "selected text is white on Blood red and follows a selection color of your 
     assert bt_selection_text(BtColors { selection_text: .Some(bt_hex(0x112233)) }) == .Some(bt_hex(0x112233))
 }
 
+test "color 0 as background follows terminal background unless palette[0] is set" {
+    assert bt_color0_bg_default(BtColors {})
+    let palette: [Option<ui.terminal.Srgb>; 16] = [.None; 16]
+    palette[1] = .Some(bt_hex(0xFF0000))
+    assert bt_color0_bg_default(BtColors { palette })
+    palette[0] = .Some(bt_hex(0x222222))
+    assert !bt_color0_bg_default(BtColors { palette })
+}
+
 test "bt_parse_hex_color and bt_hex handle valid and invalid 6-digit RGB values" {
     assert bt_hex(0x000000u32) == btt_rgb(0u8, 0u8, 0u8)
     assert bt_hex(0x1a2b3cu32) == btt_rgb(0x1Au8, 0x2Bu8, 0x3Cu8)
