@@ -17,7 +17,6 @@ extern "C" {
 
 /* Status codes returned by `blood_ui_desktop_*` operations. */
 #define BLOOD_DESKTOP_OK              0
-#define BLOOD_DESKTOP_CANCELLED       1
 #define BLOOD_DESKTOP_ERR_UNSUPPORTED (-1)
 #define BLOOD_DESKTOP_ERR_INVALID_URL (-2)
 #define BLOOD_DESKTOP_ERR_INVALID_ARG (-3)
@@ -25,59 +24,10 @@ extern "C" {
 #define BLOOD_DESKTOP_ERR_NO_APP      (-5)
 #define BLOOD_DESKTOP_ERR_NO_BUNDLE   (-6)
 
-/* Bitflags for `blood_ui_desktop_open_files`. */
-#define BLOOD_DESKTOP_OPEN_FILES      1u
-#define BLOOD_DESKTOP_OPEN_DIRS       2u
-#define BLOOD_DESKTOP_OPEN_MULTI      4u
-
 /* Defensive byte and queue caps across the FFI boundary. */
 #define BLOOD_DESKTOP_MAX_INPUT_BYTES          ((uint64_t)1048576u)
 #define BLOOD_DESKTOP_MAX_URL_BYTES            ((uint64_t)65536u)
-#define BLOOD_DESKTOP_MAX_RESULT_BYTES         ((uint64_t)16777216u)
-#define BLOOD_DESKTOP_MAX_CLIPBOARD_PNG_BYTES  ((uint64_t)67108864u)
-#define BLOOD_DESKTOP_MAX_CLIPBOARD_TIFF_BYTES ((uint64_t)134217728u)
 #define BLOOD_DESKTOP_NOTIF_CLICK_CAP          64u
-
-/* Opens a modal file/directory picker.
- *
- * `exts_nl` is an optional newline-separated list of bare filename extensions
- * (without `.`, ASCII whitespace/controls, or path separators). `out_token` and `out_len` must be non-NULL and
- * distinct. On `BLOOD_DESKTOP_OK`, `*out_token` and `*out_len` describe a
- * NUL-separated UTF-8 path buffer held by the host until released with
- * `blood_ui_desktop_result_free(*out_token)` (`0` when empty).
- *
- * Threading (macOS): returns `BLOOD_DESKTOP_ERR_NO_APP` before synchronizing if
- * `NSApp` is nil. Once `NSApp` exists, off-main-thread calls synchronize with
- * the main queue and require an actively drained main run loop (the main thread
- * must not block joining the calling worker thread).
- */
-int32_t blood_ui_desktop_open_files(
-    const uint8_t *title, uint64_t title_len,
-    const uint8_t *prompt, uint64_t prompt_len,
-    const uint8_t *dir, uint64_t dir_len,
-    const uint8_t *exts_nl, uint64_t exts_nl_len,
-    uint32_t flags,
-    uint64_t *out_token,
-    uint64_t *out_len
-);
-
-/* Opens a modal save-file dialog.
- *
- * `out_token` and `out_len` must be non-NULL and distinct. On
- * `BLOOD_DESKTOP_OK`, `*out_token` and `*out_len` describe a single UTF-8
- * destination path held by the host until `blood_ui_desktop_result_free`.
- *
- * Threading (macOS): same main-run-loop contract as `blood_ui_desktop_open_files`.
- */
-int32_t blood_ui_desktop_save_file(
-    const uint8_t *title, uint64_t title_len,
-    const uint8_t *prompt, uint64_t prompt_len,
-    const uint8_t *dir, uint64_t dir_len,
-    const uint8_t *default_name, uint64_t default_name_len,
-    const uint8_t *exts_nl, uint64_t exts_nl_len,
-    uint64_t *out_token,
-    uint64_t *out_len
-);
 
 /* Copies the full result buffer for `token` into `out[0..out_cap]`.
  * Returns the byte count written on success, or `0` on invalid token or short buffer.
@@ -193,52 +143,6 @@ int32_t blood_ui_desktop_dismiss_notification(const uint8_t *identifier, uint64_
 int32_t blood_ui_desktop_poll_notification_click(
     uint64_t *out_token,
     uint64_t *out_len
-);
-
-/* Reads file-URL paths from the system clipboard as a NUL-separated UTF-8 buffer (at most
- * `BLOOD_DESKTOP_MAX_RESULT_BYTES`), held until `blood_ui_desktop_result_free(*out_token)`.
- * `out_token` and `out_len` must be non-NULL and distinct. Returns `BLOOD_DESKTOP_OK` with
- * `*out_token == 0` and `*out_len == 0` when no file URLs are present.
- *
- * On macOS, unresolvable file-reference URLs are skipped.
- * Threading (macOS): off-main-thread calls return `BLOOD_DESKTOP_ERR_NO_APP` if `NSApp` is nil
- * before synchronizing with the main queue.
- */
-int32_t blood_ui_desktop_clipboard_read_files(
-    uint64_t *out_token,
-    uint64_t *out_len
-);
-
-/* Writes a non-empty NUL-separated list of non-empty UTF-8 file paths (aggregate length at most
- * `BLOOD_DESKTOP_MAX_RESULT_BYTES`, each path at most `BLOOD_DESKTOP_MAX_INPUT_BYTES`) to the
- * system clipboard, clearing prior contents.
- *
- * On macOS, relative paths are resolved against the process working directory.
- * Threading (macOS): same off-main-thread `NSApp` guard as `blood_ui_desktop_clipboard_read_files`.
- */
-int32_t blood_ui_desktop_clipboard_write_files(
-    const uint8_t *paths_nul, uint64_t paths_nul_len
-);
-
-/* Reads PNG image bytes from the system clipboard (falling back to TIFF converted to PNG on macOS),
- * capped at `BLOOD_DESKTOP_MAX_CLIPBOARD_PNG_BYTES` (64 MiB), held until `blood_ui_desktop_result_free`.
- * `out_token` and `out_len` must be non-NULL and distinct. Returns `BLOOD_DESKTOP_OK` with
- * `*out_token == 0` and `*out_len == 0` when no image is present.
- *
- * Threading (macOS): same off-main-thread `NSApp` guard as `blood_ui_desktop_clipboard_read_files`.
- */
-int32_t blood_ui_desktop_clipboard_read_png(
-    uint64_t *out_token,
-    uint64_t *out_len
-);
-
-/* Writes non-empty PNG image bytes (at most `BLOOD_DESKTOP_MAX_CLIPBOARD_PNG_BYTES`) to the
- * system clipboard, clearing prior contents.
- *
- * Threading (macOS): same off-main-thread `NSApp` guard as `blood_ui_desktop_clipboard_read_files`.
- */
-int32_t blood_ui_desktop_clipboard_write_png(
-    const uint8_t *png, uint64_t png_len
 );
 
 #ifdef __cplusplus

@@ -11,7 +11,7 @@ test "font_weight takes a name, a WezTerm name or a number" {
     assert bad.config.font_weight == 400u32 && bad.warnings.len() == 1u64
 }
 
-test "cfg_default sets expected field defaults and field scopes" {
+test "cfg_default sets expected field defaults" {
     let cfg: BtConfig = cfg_default()
     assert cfg.font_family == ""
     assert cfg.font_size == 13.0
@@ -39,12 +39,6 @@ test "cfg_default sets expected field defaults and field scopes" {
     assert !cfg.prompt_marks
     assert cfg.quick_terminal_hotkey == ""
     assert cfg.keys.len() == 0u64
-
-    assert cfg_field_scope("scrollback_lines") == BtConfigScope.NewPane
-    assert cfg_field_scope("shell_integration") == BtConfigScope.NewPane
-    assert cfg_field_scope("persist_sessions") == BtConfigScope.NextLaunch
-    assert cfg_field_scope("font_size") == BtConfigScope.Live
-    assert cfg_field_scope("keys") == BtConfigScope.Live
 }
 
 test "cfg_parse_toml parses valid config including int-for-float, enums, features, and keys" {

@@ -39,15 +39,25 @@ Bloodterm and bmux share their sessions. Start one in Bloodterm, close the windo
 
 ## Install
 
+Download the zip from [the latest release](https://github.com/aikhe/bloodterm/releases/latest) and unpack it. `bloodterm.exe` runs from any folder. To add it to the Start menu and get the `bloodterm` and `bmux` commands in new terminals, run this in that folder:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install.ps1
+```
+
+The files are not signed yet, so Windows may warn before the first start.
+
+To remove it, open Windows Settings > Apps, or run `uninstall.ps1`. Your settings stay in `%APPDATA%\bloodterm`.
+
+### Build it yourself
+
 Needs Blood 0.0.23, Clang 16 or newer, and the Visual Studio C++ build tools.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 ```
 
-This downloads Blood's libraries and builds bloodterm (about 5 minutes the first time), adds it to the Start menu, and adds the `bloodterm` and `bmux` commands to new terminals. Run it again to update.
-
-It also downloads Microsoft's newer console (about 2 MB), so shells behave the same on every Windows version. Without it, bloodterm uses the console built into Windows.
+This downloads Blood's libraries, builds bloodterm (about 5 minutes the first time) and installs it. Run it again to update. It also downloads Microsoft's newer console (about 2 MB), so shells behave the same on every Windows version.
 
 To build without installing, for example while changing the code (`--dev` builds faster, but the result prints output about three times slower):
 
