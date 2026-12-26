@@ -74,7 +74,7 @@ Framing: 4-byte LE `payload_len`, 1-byte `msg_type`, payload; max frame 4 MiB + 
 | File in `pkg/session` | Responsibility |
 | --- | --- |
 | `pty_shell.blood` | A shell in a console, with a 4 MiB input queue. No `ui` imports |
-| `console_win.c` | Runs shells on Microsoft's newer console when `conpty.dll` and `OpenConsole.exe` sit beside the exe. Both programs need it, because either can be the host. The installer puts them in one folder, so they share the two files |
+| `console_win.c` | Runs shells on Microsoft's newer console when `conpty.dll` and `OpenConsole.exe` sit beside the exe. Both programs need it, because either can be the host. The installer puts them in one folder, so they share the two files. It also keeps Windows 11 from saving power on the console, which halved output speed on laptops |
 | `shell_env.blood` | Picks the shell, its arguments and environment, and reads folders that shells report |
 | `layout.blood` | Tabs, split tree, rects and directional focus (`LyWorkspace`) |
 | `mux_proto.blood` | Messages, framing and the incremental decoder |
