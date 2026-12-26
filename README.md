@@ -15,7 +15,7 @@ Early development, tested on Windows 10 so far. The app started from Blood's own
 - Search in the output (`Ctrl+Shift+F`) and settings in a tab (`Ctrl+,`).
 - One theme in the colors of [blood-lang.org](https://blood-lang.org), with your own colors, fonts and keys on top, and a [config file](docs/config.md) that reloads as you save it.
 
-On the test PC, typed characters appear about 39% sooner than in bterm, and 43% sooner while another pane prints a lot of output. [All results, with WezTerm and Noctty, and how they are measured](bench/README.md).
+On the test PC, Bloodterm starts twice as fast as Windows Terminal and matches it on typing, output speed and memory. Typed characters appear 62% sooner than in bterm. [All results, with WezTerm and Noctty, and how they are measured](bench/README.md).
 
 ## bmux
 
@@ -45,7 +45,7 @@ Needs Blood 0.0.23, Clang 16 or newer, and the Visual Studio C++ build tools.
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 ```
 
-This builds bloodterm (about 5 minutes the first time), adds it to the Start menu, and adds the `bloodterm` and `bmux` commands to new terminals. Run it again to update.
+This downloads Blood's libraries and builds bloodterm (about 5 minutes the first time), adds it to the Start menu, and adds the `bloodterm` and `bmux` commands to new terminals. Run it again to update.
 
 It also downloads Microsoft's newer console (about 2 MB), so shells behave the same on every Windows version. Without it, bloodterm uses the console built into Windows.
 

@@ -2,7 +2,7 @@
 
 Bloodterm is MIT licensed (see [LICENSE](LICENSE)).
 
-The application started from `apps/bterm` in [Blood](https://github.com/anomalyco/blood) v0.0.21, commit `37743b769c9addf5c6ed0357caede6d6e8979992`, and links Blood's libraries.
+The application started from `apps/bterm` in [Blood](https://github.com/anomalyco/blood) v0.0.21, commit `37743b769c9addf5c6ed0357caede6d6e8979992`, and links Blood's libraries from [a fork](https://github.com/aikhe/blood/tree/fast-windows) with a faster Windows renderer.
 
 `pkg/desktop` is a copy of Blood's `pkg/ui/desktop` from the same commit, with its namespace changed to `desktop`.
 

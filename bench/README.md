@@ -4,22 +4,24 @@ Interleaved A/B (and A/A) benchmark gate comparing two terminal executables on W
 
 ## Results
 
-December 26, 2026, on an Intel i5-3470 with an AMD Radeon R7 200, Windows 10 (19045) and a 60 Hz screen. Middle value of 6 runs, 24 for Bloodterm. Lower is better. All are optimized builds. Memory here is the window process alone; the harness now adds up every process the terminal starts.
+December 26, 2026, on an Intel i5-3470 with an AMD Radeon R7 200, Windows 10 (19045) and a 60 Hz screen. Middle value of 6 to 24 runs. Lower is better. All are optimized builds. Memory adds up every process the terminal starts, except the shell.
 
-| | Bloodterm (`9820eff`, `e3e6788`) | Windows Terminal (1.25.3551) | Noctty (1.4.102) | WezTerm (20260729) | bterm (Blood 0.0.23) |
+| | Bloodterm (`bc8d9e0`) | Windows Terminal (1.25.3551) | Noctty (1.4.102) | WezTerm (20260729) | bterm (Blood 0.0.23) |
 | --- | --- | --- | --- | --- | --- |
-| Startup, until the prompt shows | 166 ms | 265 ms | 308 ms | 521 ms | 365 ms |
-| Typing, middle key | 19 ms | 13 ms | 26 ms | 44 ms | 31 ms |
-| Typing beside a busy pane, middle key | 33 ms | 13 ms | 29 ms | 44 ms | 58 ms |
-| 20 MB of output | 0.56 s | 0.41 s | 0.46 s | 1.94 s | 16.40 s |
-| Private memory, idle | 74 MB | 23 MB | 91 MB | 172 MB | 78 MB |
-| Private memory after the output | 84 MB | 31 MB | 107 MB | 227 MB | 87 MB |
+| Startup, until the prompt shows | 117 ms | 238 ms | 336 ms | 517 ms | 426 ms |
+| Typing, middle key | 12.1 ms | 11.9 ms | 28.8 ms | 45.1 ms | 31.6 ms |
+| Typing beside a busy pane, middle key | 11.9 ms | 12.7 ms | 30.2 ms | 43.4 ms | 58.0 ms |
+| 20 MB of output | 0.39 s | 0.42 s | 0.45 s | 1.93 s | 16.25 s |
+| Private memory, idle | 24 MB | 25 MB | 93 MB | 175 MB | 79 MB |
+| Private memory after the output | 31 MB | 34 MB | 109 MB | 227 MB | 89 MB |
+| Files on disk | 12.3 MB | 34.9 MB | 37.0 MB | 187.7 MB | 6.5 MB |
 
-- Windows Terminal shows typed characters soonest, most of all beside a busy pane, and uses the least memory. Bloodterm starts faster.
-- Noctty is a Windows terminal built on Ghostty's engine. It is faster than Bloodterm at printing output and at typing beside a busy pane.
+- Bloodterm and Windows Terminal are level on typing, output and memory. Bloodterm starts faster.
+- bterm has the smallest files: one program, without a multiplexer or the newer console. Bloodterm's include `bmux.exe`, `OpenConsole.exe` and `conpty.dll`.
 - The output gap to bterm comes from the console, not the terminal. bterm uses the one built into Windows 10. The others ship a newer one, and Bloodterm without it is as slow as bterm.
-- Startup is the least steady number. bterm ranged from 225 to 409 ms after a slow first start.
+- Noctty is a Windows terminal built on Ghostty's engine.
 - The others run with their default renderer and font, and the same window size, shell and scrollback. Windows Terminal is the portable build with a steady cursor.
+- Bloodterm was built with the renderer it is now pinned to, before that was published. Two later fixes, for Windows 11 power saving and focus reports, did not change output speed on this PC. The other numbers were not measured again.
 
 ## Usage
 
@@ -75,7 +77,7 @@ Every run passes a fresh temporary `--config` (`theme = "Blood Dark"`, `cursor_b
   - **Idle**: Single pane at a quiet `cmd.exe` prompt (`cursor_blink = false`).
   - **Loaded (`second_pane_flood`)**: Left pane runs `BenchHelper.exe flood` (continuous colored/ASCII lines with incrementing sequence numbers); `Ctrl+Shift+O` splits a focused interactive `cmd.exe` pane on the right. The harness verifies empirically that the left pane is visibly changing pixels and the right pane is static (`0` changed pixels) before injecting keys, and watches only the right pane's interior.
 - **Safety**: Immediately before every injected key (and while awaiting pixel change), the harness verifies `GetForegroundWindow() == targetHwnd` and that its PID equals the launched PID, aborting the run otherwise.
-- **Does not include**: Physical USB keyboard polling, scanout/monitor pixel response time (stops at DWM presentation), or IME composition. Includes `SendInput` -> Win32 message queue -> terminal input handling -> ConPTY -> `cmd.exe` echo -> ConPTY -> terminal VT parse + D3D12 render -> DWM composition.
+- **Does not include**: Physical USB keyboard polling, scanout/monitor pixel response time (stops at DWM presentation), or IME composition. Includes `SendInput` -> Win32 message queue -> terminal input handling -> ConPTY -> `cmd.exe` echo -> ConPTY -> terminal VT parse + D3D11 render -> DWM composition.
 - **Moved windows**: Typing starts only after the window has stayed in one place for 400 ms. If a tiling window manager moves it during a run, the run is reported as aborted, not as a missing character.
 - **Weaknesses**: Needs an unobstructed foreground window on a quiet desktop (user clicks or focus changes abort the run). Loaded mode assumes `Ctrl+Shift+O` splits right and focuses the new pane (default Windows keymap).
 
