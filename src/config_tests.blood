@@ -476,3 +476,34 @@ test "balanced padding centers the text without changing how much fits" {
         assert bt_balance(even, pad, w, 400.0) == even
     }
 }
+
+test "background image settings parse, round-trip, clone, and warn on bad values" {
+    let src: str = r##"background_image = "~/Pictures/wall.png"
+background_image_opacity = 0.35
+background_image_fit = "contain"
+background_image_position = "top left"
+background_image_repeat = true
+"##
+    let .Ok(load) = cfg_parse_toml(src) else { assert false; return }
+    assert load.warnings.is_empty()
+    let look = load.config.look
+    assert look.background_image == "~/Pictures/wall.png"
+    assert look.background_image_opacity == 0.35
+    assert look.background_image_fit == BtImageFit.Contain
+    assert look.background_image_position == BtImagePos.TopLeft
+    assert look.background_image_repeat
+    let .Ok(again) = cfg_parse_toml(cfg_render_toml(load.config)) else { assert false; return }
+    assert again.warnings.is_empty() && again.config == load.config && cfg_clone(load.config) == load.config
+
+    assert cfg_parse_image_pos("left top") == .Some(.TopLeft)
+    assert cfg_parse_image_pos("bottom-right") == .Some(.BottomRight)
+    assert cfg_parse_image_pos("center top") == .Some(.Top)
+    assert cfg_parse_image_pos("top bottom") is .None
+
+    let .Ok(bad) = cfg_parse_toml("background_image_fit = \"tile\"\nbackground_image_position = \"middle\"\n") else { assert false; return }
+    assert bad.warnings == [
+        "invalid value for background_image_fit: expected one of cover, contain, stretch, none",
+        "invalid value for background_image_position: expected one of top left, top, top right, left, center, right, bottom left, bottom, bottom right",
+    ]
+    assert bad.config == cfg_default()
+}

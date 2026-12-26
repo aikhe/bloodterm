@@ -67,6 +67,15 @@ pub struct WindowFrame {
     drag_right: f32 = 0.0,
 }
 
+/// A decoded straight-alpha RGBA8 image along with its decoded and original pixel sizes.
+pub struct DecodedImage {
+    pub rgba: Vec<u8>,
+    pub w: u32,
+    pub h: u32,
+    pub src_w: u32,
+    pub src_h: u32,
+}
+
 /// Capability-gated host service for optional desktop integrations.
 /// A press or release of the right button, or of the middle one, with its position in points.
 @derive(Copy, Eq, Show)
@@ -114,6 +123,9 @@ pub service Host {
     /// Returns the file of the installed font closest to `weight` (100 to 900), or `.None` when the
     /// family is missing or has no real italic. Only Windows supports it.
     fn font_file(family: str, weight: u32, italic: bool) -> Option<str>
+    /// Decodes a PNG or JPEG file to RGBA8, scaled down to at most `max_w` x `max_h` (or covering it
+    /// when `cover` is true). Only Windows supports it.
+    fn decode_image(path: str, max_w: u32, max_h: u32, cover: bool) -> DecodedImage fails { Error }
 }
 
 /// Sets or clears the application dock badge through the active `Host`.

@@ -21,6 +21,7 @@
 
 #include <windows.h>
 #include <dwmapi.h>
+#include <wincodec.h>
 #include <limits.h>
 #include <objbase.h>
 #include <shellapi.h>
@@ -887,4 +888,147 @@ int32_t blood_ui_desktop_poll_notification_click(uint64_t *out_token, uint64_t *
     size_t len = 0u;
     if (!desktop_toast_take_click(&id, &len)) return BLOOD_DESKTOP_OK;
     return desktop_slot_store_owned(id, len, BLOOD_DESKTOP_MAX_INPUT_BYTES, out_token, out_len) ? BLOOD_DESKTOP_OK : BLOOD_DESKTOP_ERR_FAILED;
+}
+
+// ---- Background image decoding (WIC PNG / JPEG) ----
+
+#define DESKTOP_MAX_IMAGE_DIM   4096u
+#define DESKTOP_MAX_SRC_DIM     32768u
+#define DESKTOP_MAX_IMAGE_BYTES (64uLL * 1024uLL * 1024uLL)
+
+static void desktop_compute_decode_size(
+    uint32_t src_w, uint32_t src_h,
+    uint32_t max_w, uint32_t max_h, uint32_t cover,
+    uint32_t *out_w, uint32_t *out_h
+) {
+    uint32_t cap_w = (max_w == 0u || max_w > DESKTOP_MAX_IMAGE_DIM) ? DESKTOP_MAX_IMAGE_DIM : max_w;
+    uint32_t cap_h = (max_h == 0u || max_h > DESKTOP_MAX_IMAGE_DIM) ? DESKTOP_MAX_IMAGE_DIM : max_h;
+    double sx = (double)cap_w / (double)src_w;
+    double sy = (double)cap_h / (double)src_h;
+    double s = cover ? (sx > sy ? sx : sy) : (sx < sy ? sx : sy);
+    if (s > 1.0) s = 1.0;
+    uint32_t dst_w = (uint32_t)((double)src_w * s + 0.5);
+    uint32_t dst_h = (uint32_t)((double)src_h * s + 0.5);
+    if (dst_w < 1u) dst_w = 1u;
+    if (dst_h < 1u) dst_h = 1u;
+    if (dst_w > DESKTOP_MAX_IMAGE_DIM || dst_h > DESKTOP_MAX_IMAGE_DIM) {
+        double c = (double)DESKTOP_MAX_IMAGE_DIM / (double)(dst_w > dst_h ? dst_w : dst_h);
+        dst_w = (uint32_t)((double)dst_w * c + 0.5);
+        dst_h = (uint32_t)((double)dst_h * c + 0.5);
+        if (dst_w < 1u) dst_w = 1u;
+        if (dst_h < 1u) dst_h = 1u;
+    }
+    *out_w = dst_w;
+    *out_h = dst_h;
+}
+
+int32_t blood_ui_desktop_decode_image(
+    const uint8_t *path, uint64_t path_len,
+    uint32_t max_w, uint32_t max_h, uint32_t cover,
+    uint64_t *out_token, uint64_t *out_len,
+    uint32_t *out_w, uint32_t *out_h,
+    uint32_t *out_src_w, uint32_t *out_src_h
+) {
+    if (out_token) *out_token = 0u;
+    if (out_len) *out_len = 0u;
+    if (out_w) *out_w = 0u;
+    if (out_h) *out_h = 0u;
+    if (out_src_w) *out_src_w = 0u;
+    if (out_src_h) *out_src_h = 0u;
+    if (!path || path_len == 0u || !out_token || !out_len || !out_w || !out_h || !out_src_w || !out_src_h) {
+        return BLOOD_DESKTOP_ERR_INVALID_ARG;
+    }
+    wchar_t *wpath = NULL;
+    int32_t wrc = desktop_utf8_to_wide_opt(path, path_len, BLOOD_DESKTOP_MAX_INPUT_BYTES, &wpath, NULL);
+    if (wrc != BLOOD_DESKTOP_OK || !wpath) return wrc != BLOOD_DESKTOP_OK ? wrc : BLOOD_DESKTOP_ERR_INVALID_ARG;
+
+    desktop_com_scope_t com = desktop_com_enter();
+    if (!com.ok) {
+        free(wpath);
+        return BLOOD_DESKTOP_ERR_FAILED;
+    }
+
+    int32_t rc = BLOOD_DESKTOP_ERR_FAILED;
+    IWICImagingFactory *factory = NULL;
+    IWICBitmapDecoder *decoder = NULL;
+    IWICBitmapFrameDecode *frame = NULL;
+    IWICBitmapScaler *scaler = NULL;
+    IWICFormatConverter *conv = NULL;
+    uint8_t *rgba = NULL;
+
+    HRESULT hr = CoCreateInstance(
+        &CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory, (void **)&factory
+    );
+    if (FAILED(hr) || !factory) goto done;
+
+    hr = IWICImagingFactory_CreateDecoderFromFilename(
+        factory, wpath, NULL, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder
+    );
+    if (FAILED(hr) || !decoder) goto done;
+
+    GUID container = { 0 };
+    hr = IWICBitmapDecoder_GetContainerFormat(decoder, &container);
+    if (FAILED(hr) || (!IsEqualGUID(&container, &GUID_ContainerFormatPng) && !IsEqualGUID(&container, &GUID_ContainerFormatJpeg))) {
+        goto done;
+    }
+
+    hr = IWICBitmapDecoder_GetFrame(decoder, 0u, &frame);
+    if (FAILED(hr) || !frame) goto done;
+
+    UINT src_w = 0u, src_h = 0u;
+    hr = IWICBitmapFrameDecode_GetSize(frame, &src_w, &src_h);
+    if (FAILED(hr) || src_w == 0u || src_h == 0u || src_w > DESKTOP_MAX_SRC_DIM || src_h > DESKTOP_MAX_SRC_DIM) {
+        goto done;
+    }
+
+    uint32_t dst_w = 0u, dst_h = 0u;
+    desktop_compute_decode_size((uint32_t)src_w, (uint32_t)src_h, max_w, max_h, cover, &dst_w, &dst_h);
+
+    IWICBitmapSource *source = (IWICBitmapSource *)frame;
+    if (dst_w != src_w || dst_h != src_h) {
+        hr = IWICImagingFactory_CreateBitmapScaler(factory, &scaler);
+        if (FAILED(hr) || !scaler) goto done;
+        hr = IWICBitmapScaler_Initialize(scaler, source, dst_w, dst_h, WICBitmapInterpolationModeFant);
+        if (FAILED(hr)) goto done;
+        source = (IWICBitmapSource *)scaler;
+    }
+
+    hr = IWICImagingFactory_CreateFormatConverter(factory, &conv);
+    if (FAILED(hr) || !conv) goto done;
+    hr = IWICFormatConverter_Initialize(
+        conv, source, &GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom
+    );
+    if (FAILED(hr)) goto done;
+
+    uint64_t bytes = (uint64_t)dst_w * (uint64_t)dst_h * 4uLL;
+    if (bytes == 0u || bytes > DESKTOP_MAX_IMAGE_BYTES || bytes > (uint64_t)UINT_MAX) goto done;
+    rgba = (uint8_t *)malloc((size_t)bytes);
+    if (!rgba) goto done;
+
+    hr = IWICFormatConverter_CopyPixels(conv, NULL, dst_w * 4u, (UINT)bytes, rgba);
+    if (FAILED(hr)) goto done;
+
+    uint64_t tok = 0u, stored_len = 0u;
+    bool ok = desktop_slot_store_owned(rgba, (size_t)bytes, DESKTOP_MAX_IMAGE_BYTES, &tok, &stored_len);
+    rgba = NULL;
+    if (!ok) goto done;
+
+    *out_token = tok;
+    *out_len = stored_len;
+    *out_w = dst_w;
+    *out_h = dst_h;
+    *out_src_w = (uint32_t)src_w;
+    *out_src_h = (uint32_t)src_h;
+    rc = BLOOD_DESKTOP_OK;
+
+done:
+    free(rgba);
+    if (conv) IWICFormatConverter_Release(conv);
+    if (scaler) IWICBitmapScaler_Release(scaler);
+    if (frame) IWICBitmapFrameDecode_Release(frame);
+    if (decoder) IWICBitmapDecoder_Release(decoder);
+    if (factory) IWICImagingFactory_Release(factory);
+    desktop_com_leave(com);
+    free(wpath);
+    return rc;
 }

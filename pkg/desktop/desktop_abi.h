@@ -78,6 +78,17 @@ uint64_t blood_ui_desktop_font_file(
     const uint8_t *family, uint64_t family_len, uint32_t weight, uint32_t italic, uint8_t *out, uint64_t cap
 );
 
+/* Decodes a PNG or JPEG image to straight-alpha RGBA8 bytes, scaled down while decoding to at most
+ * `max_w` x `max_h` (or covering it when `cover != 0`, capped at 4096). Returns `BLOOD_DESKTOP_OK`
+ * with a token for `blood_ui_desktop_result_copy`/`free`, byte length, decoded and source sizes. Windows only. */
+int32_t blood_ui_desktop_decode_image(
+    const uint8_t *path, uint64_t path_len,
+    uint32_t max_w, uint32_t max_h, uint32_t cover,
+    uint64_t *out_token, uint64_t *out_len,
+    uint32_t *out_w, uint32_t *out_h,
+    uint32_t *out_src_w, uint32_t *out_src_h
+);
+
 int32_t blood_ui_desktop_set_dock_badge(uint32_t has_label, const uint8_t *label, uint64_t label_len);
 
 /* Opens a validated `https://`, `http://`, or `mailto:` URL in the OS handler without a shell.

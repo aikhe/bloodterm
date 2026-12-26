@@ -45,10 +45,32 @@ priv enum BtBarSide { Top, Bottom }
 @derive(Copy, Eq, Show)
 priv enum BtTabAlign { Left, Center }
 
+@derive(Copy, Eq, Show)
+priv enum BtImageFit { Cover, Contain, Stretch, None }
+
+@derive(Copy, Eq, Show)
+priv enum BtImagePos {
+    TopLeft, Top, TopRight,
+    Left, Center, Right,
+    BottomLeft, Bottom, BottomRight,
+}
+
 priv const CFG_TAB_BARS: [(str, BtTabBar); 3] = [("auto", .Auto), ("always", .Always), ("never", .Never)]
 priv const CFG_BAR_SIDES: [(str, BtBarSide); 2] = [("top", .Top), ("bottom", .Bottom)]
 priv const CFG_TAB_ALIGNS: [(str, BtTabAlign); 2] = [("left", .Left), ("center", .Center)]
 priv const CFG_SCROLLBARS: [(str, ui.terminal.ScrollbarMode); 3] = [("auto", .Auto), ("always", .Always), ("never", .Never)]
+priv const CFG_IMAGE_FITS: [(str, BtImageFit); 4] = [("cover", .Cover), ("contain", .Contain), ("stretch", .Stretch), ("none", .None)]
+priv const CFG_IMAGE_POSITIONS: [(str, BtImagePos); 9] = [
+    ("top left", .TopLeft),
+    ("top", .Top),
+    ("top right", .TopRight),
+    ("left", .Left),
+    ("center", .Center),
+    ("right", .Right),
+    ("bottom left", .BottomLeft),
+    ("bottom", .Bottom),
+    ("bottom right", .BottomRight),
+]
 
 /// Colors from `[colors]`. Each one replaces the theme's own color.
 @derive(Copy, Eq, Show)
@@ -111,6 +133,11 @@ priv struct BtLook {
     tab_close_button: bool = true,
     new_tab_button: bool = true,
     ui_font_family: str = "",
+    background_image: str = "",
+    background_image_opacity: f32 = 1.0,
+    background_image_fit: BtImageFit = .Cover,
+    background_image_position: BtImagePos = .Center,
+    background_image_repeat: bool = false,
 }
 
 @derive(Eq, Show)
@@ -332,6 +359,67 @@ priv fn cfg_parse_toml_str(val: toml.Value, key: str, mut warnings: Vec<str>) ->
     .None
 }
 
+/// Parses an image anchor such as `"center"`, `"top left"`, `"left top"`, or `"bottom-right"`.
+priv fn cfg_parse_image_pos(raw: str) -> Option<BtImagePos> {
+    let words: Vec<str> = Vec.new<str>()
+    let cur = std.bytes.Bytes.new()
+    for i in 0u64..raw.len() {
+        let b: u8 = raw.byte(i)
+        if std.text.is_ascii_space(b) || b == '-' || b == '_' {
+            if cur.len() > 0u64 {
+                words.push(cur.into_str_lossy())
+                cur = std.bytes.Bytes.new()
+            }
+        } else {
+            cur.push_byte(std.text.ascii_lower(b))
+        }
+    }
+    if cur.len() > 0u64 { words.push(cur.into_str_lossy()) }
+    if words.len() == 1u64 {
+        return match words[0u64] {
+            "center" => .Some(.Center),
+            "top" => .Some(.Top),
+            "bottom" => .Some(.Bottom),
+            "left" => .Some(.Left),
+            "right" => .Some(.Right),
+            _ => .None,
+        }
+    }
+    if words.len() != 2u64 { return .None }
+    let (h, v): (i32, i32) = (0i32, 0i32)
+    let (has_h, has_v): (bool, bool) = (false, false)
+    let centers: u64 = 0u64
+    for i in 0u64..2u64 {
+        match words[i] {
+            "left" => { if has_h { return .None }; h = -1i32; has_h = true }
+            "right" => { if has_h { return .None }; h = 1i32; has_h = true }
+            "top" => { if has_v { return .None }; v = -1i32; has_v = true }
+            "bottom" => { if has_v { return .None }; v = 1i32; has_v = true }
+            "center" => centers += 1u64
+            _ => return .None,
+        }
+    }
+    if has_h && has_v && centers > 0u64 { return .None }
+    match (v, h) {
+        (-1i32, -1i32) => .Some(.TopLeft),
+        (-1i32, 0i32) => .Some(.Top),
+        (-1i32, 1i32) => .Some(.TopRight),
+        (0i32, -1i32) => .Some(.Left),
+        (0i32, 0i32) => .Some(.Center),
+        (0i32, 1i32) => .Some(.Right),
+        (1i32, -1i32) => .Some(.BottomLeft),
+        (1i32, 0i32) => .Some(.Bottom),
+        (1i32, 1i32) => .Some(.BottomRight),
+        _ => .None,
+    }
+}
+
+priv fn cfg_parse_toml_image_pos(val: toml.Value, key: str, mut warnings: Vec<str>) -> Option<BtImagePos> {
+    if val is .Str(raw) && cfg_parse_image_pos(raw) is .Some(pos) { return .Some(pos) }
+    warnings.push("invalid value for ${key}: expected one of top left, top, top right, left, center, right, bottom left, bottom, bottom right")
+    .None
+}
+
 /// Reads padding: one number for both sides, or a list of two.
 priv fn cfg_parse_toml_sides(val: toml.Value, key: str, mut warnings: Vec<str>) -> Option<(f32, Option<f32>)> {
     let .Array(items) = val else {
@@ -524,6 +612,11 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
         "tab_close_button" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg.look.tab_close_button = v },
         "new_tab_button" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg.look.new_tab_button = v },
         "ui_font_family" => if cfg_parse_toml_str(val, key, mut warnings) is .Some(v) { cfg.look.ui_font_family = v },
+        "background_image" => if cfg_parse_toml_str(val, key, mut warnings) is .Some(v) { cfg.look.background_image = v },
+        "background_image_opacity" => if cfg_parse_toml_f32(val, key, 0.0, 1.0, mut warnings) is .Some(v) { cfg.look.background_image_opacity = v },
+        "background_image_fit" => if cfg_parse_toml_name(val, key, CFG_IMAGE_FITS, mut warnings) is .Some(v) { cfg.look.background_image_fit = v },
+        "background_image_position" => if cfg_parse_toml_image_pos(val, key, mut warnings) is .Some(v) { cfg.look.background_image_position = v },
+        "background_image_repeat" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg.look.background_image_repeat = v },
         "background_opacity" => if cfg_parse_toml_f32(val, key, 0.1, 1.0, mut warnings) is .Some(v) {
             cfg.background_opacity = v
         },
@@ -1270,6 +1363,11 @@ priv fn cfg_push_look(mut out: std.bytes.Bytes, look: BtLook, own: BtLook, all: 
     if all || look.tab_close_button != own.tab_close_button { cfg_push_kv_bool(mut out, "tab_close_button", look.tab_close_button) }
     if all || look.new_tab_button != own.new_tab_button { cfg_push_kv_bool(mut out, "new_tab_button", look.new_tab_button) }
     if all || look.ui_font_family != own.ui_font_family { cfg_push_kv_str(mut out, "ui_font_family", look.ui_font_family) }
+    if all || look.background_image != own.background_image { cfg_push_kv_str(mut out, "background_image", look.background_image) }
+    if all || !cfg_f32_eq(look.background_image_opacity, own.background_image_opacity) { cfg_push_kv_f32(mut out, "background_image_opacity", look.background_image_opacity) }
+    if all || look.background_image_fit != own.background_image_fit { cfg_push_kv_str(mut out, "background_image_fit", cfg_name_of(CFG_IMAGE_FITS, look.background_image_fit)) }
+    if all || look.background_image_position != own.background_image_position { cfg_push_kv_str(mut out, "background_image_position", cfg_name_of(CFG_IMAGE_POSITIONS, look.background_image_position)) }
+    if all || look.background_image_repeat != own.background_image_repeat { cfg_push_kv_bool(mut out, "background_image_repeat", look.background_image_repeat) }
 }
 
 priv fn cfg_push_colors_table(mut out: std.bytes.Bytes, colors: BtColors) {

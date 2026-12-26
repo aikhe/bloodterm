@@ -749,6 +749,12 @@ priv struct BtWin {
     applied_frame: desktop.WindowFrame = desktop.WindowFrame {},
     /// Transient font size set by `Ctrl+=`/`Ctrl+-` for this window; `.None` uses `cfg.font_size`.
     font_size_override: Option<f32> = .None,
+    bg_img_path: str = "",
+    bg_img_stamp: BtFileStamp = cio_empty_stamp(),
+    bg_img_cap_w: u32 = 0u32,
+    bg_img_cap_h: u32 = 0u32,
+    bg_img_cover: bool = false,
+    bg_img_failed_key: str = "",
     mx: BtWinMux = BtWinMux {},
 }
 
@@ -1843,6 +1849,143 @@ priv fn bt_apply_pane_options(mut state: ui.terminal.PaneState, cfg: BtConfig, c
     }
 }
 
+/// Resolves `background_image`: expands `~`, or joins a relative path beside `config_path`.
+priv fn bt_resolve_bg_image_path(raw: str, config_path: str, home: str) -> str {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() { return "" }
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        return session.pj_folder(trimmed, home)
+    }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    if !std.path.is_abs_in(flavor, trimmed) {
+        if cio_host_parent(config_path) is .Some(dir) {
+            return std.path.normalize_in(flavor, std.path.join_in(flavor, dir, trimmed))
+        }
+    }
+    std.path.normalize_in(flavor, trimmed)
+}
+
+priv fn bt_release_bg_image(mut win: BtWin) needs { ui.WindowHost } {
+    if !win.model.bg_image.is_none() {
+        win.sh.release_image(win.model.bg_image)
+        win.model.bg_image = ui.ImageId.none()
+        win.model.dirty = true
+    }
+    win.model.bg_image_w = 0u32
+    win.model.bg_image_h = 0u32
+    win.model.bg_image_src_w = 0u32
+    win.model.bg_image_src_h = 0u32
+    win.bg_img_path = ""
+    win.bg_img_stamp = cio_empty_stamp()
+    win.bg_img_cap_w = 0u32
+    win.bg_img_cap_h = 0u32
+    win.bg_img_cover = false
+}
+
+/// Decodes and uploads `cfg.look.background_image` when needed, or frees it when unused or broken.
+/// Returns a user-facing error message once per broken path so callers can show a toast.
+priv fn bt_sync_bg_image(
+    mut win: BtWin,
+    cfg: BtConfig,
+    config_path: str,
+    home: str,
+    is_headless: bool,
+) -> Option<str> needs { ui.WindowHost, desktop.Host, std.sys.Fs } {
+    let raw: str = cfg.look.background_image.trim()
+    if raw.is_empty() {
+        bt_release_bg_image(mut win)
+        win.bg_img_failed_key = ""
+        return .None
+    }
+    let path: str = bt_resolve_bg_image_path(raw, config_path, home)
+    let scale: f32 = dm_window_scale(win.sh, is_headless)
+    win.model.bg_image_scale = scale
+    let cover: bool = cfg.look.background_image_fit is BtImageFit.Cover
+    let (cap_w, cap_h): (u32, u32) = if cfg.look.background_image_fit is BtImageFit.None {
+        (4096u32, 4096u32)
+    } else {
+        let px_w: u32 = dm_ceil_u32(std.f32.max(64.0, win.model.win_w * scale))
+        let px_h: u32 = dm_ceil_u32(std.f32.max(64.0, win.model.win_h * scale))
+        (std.num.min<u32>(px_w, 4096u32), std.num.min<u32>(px_h, 4096u32))
+    }
+    let stamp: BtFileStamp = match cio_stat_checked(path) {
+        .Present(st) => st,
+        .Missing => {
+            bt_release_bg_image(mut win)
+            if win.bg_img_failed_key != path {
+                win.bg_img_failed_key = path
+                return .Some("Can't find background_image: ${raw}")
+            }
+            return .None
+        },
+        .Err(msg) => {
+            bt_release_bg_image(mut win)
+            if win.bg_img_failed_key != path {
+                win.bg_img_failed_key = path
+                return .Some("Can't read background_image: ${msg}")
+            }
+            return .None
+        },
+    }
+    if !win.model.bg_image.is_none() && win.bg_img_path == path && win.bg_img_stamp == stamp {
+        let full_res: bool = win.model.bg_image_w >= win.model.bg_image_src_w
+            && win.model.bg_image_h >= win.model.bg_image_src_h
+        let size_ok: bool = full_res || (
+            win.bg_img_cover == cover
+            && cap_w <= win.bg_img_cap_w && cap_h <= win.bg_img_cap_h
+            && cap_w * 2u32 >= win.bg_img_cap_w && cap_h * 2u32 >= win.bg_img_cap_h
+        )
+        if size_ok { return .None }
+    }
+    let decoded: Result<desktop.DecodedImage, desktop.Error> = try {
+        .Ok(desktop.Host.decode_image(path, cap_w, cap_h, cover)?)
+    } catch {
+        e => .Err(e),
+    }
+    match move decoded {
+        .Ok(img) => {
+            let id: ui.ImageId = win.sh.replace_image(win.model.bg_image, img.rgba.view_of(), img.w.to_u64(), img.h.to_u64())
+            if id.is_none() {
+                bt_release_bg_image(mut win)
+                let fail_key: str = "${path}|${stamp.mtime_ns}|${stamp.len}"
+                if win.bg_img_failed_key != fail_key {
+                    win.bg_img_failed_key = fail_key
+                    return .Some("Can't upload background_image: ${raw}")
+                }
+                return .None
+            }
+            win.model.bg_image = id
+            win.model.bg_image_w = img.w
+            win.model.bg_image_h = img.h
+            win.model.bg_image_src_w = img.src_w
+            win.model.bg_image_src_h = img.src_h
+            win.model.bg_image_scale = scale
+            win.bg_img_path = path
+            win.bg_img_stamp = stamp
+            win.bg_img_cap_w = cap_w
+            win.bg_img_cap_h = cap_h
+            win.bg_img_cover = cover
+            win.bg_img_failed_key = ""
+            win.model.dirty = true
+            .None
+        },
+        .Err(err) => {
+            bt_release_bg_image(mut win)
+            let fail_key: str = "${path}|${stamp.mtime_ns}|${stamp.len}"
+            if win.bg_img_failed_key != fail_key {
+                win.bg_img_failed_key = fail_key
+                let reason: str = if err is desktop.Error.Unsupported {
+                    "background_image is not supported on this platform"
+                } else {
+                    "Can't load background_image: ${raw} (use a valid PNG or JPEG)"
+                }
+                return .Some(reason)
+            }
+            .None
+        },
+    }
+}
+
 priv fn bt_apply_pane_config(
     mut pane: BtPaneEntry,
     cfg: BtConfig,
@@ -1857,6 +2000,7 @@ priv fn bt_apply_pane_config(
     font_size: f32,
     apply_metrics: bool,
     reset_cursor: bool,
+    has_bg_image: bool,
     now_ns: u64,
 ) {
     pane.state.set_custom_theme(move bt_clone_theme(theme), theme_kind)
@@ -1866,7 +2010,7 @@ priv fn bt_apply_pane_config(
         pane.state.cursor_blink_on = true
         pane.state.blink_epoch_ns = now_ns
     }
-    pane.state.bg_alpha = bt_effective_bg_alpha(cfg)
+    pane.state.bg_alpha = if has_bg_image { 0.0 } else { bt_effective_bg_alpha(cfg) }
     pane.state.cursor_blink_enabled = cfg.cursor_blink
     pane.state.copy_on_select = cfg.copy_on_select
     pane.state.prompt_marks_enabled = cfg.prompt_marks
@@ -1890,9 +2034,11 @@ priv fn bt_apply_config_to_win(
     theme_kind: ui.terminal.ThemeKind,
     is_dark: bool,
     is_headless: bool,
+    config_path: str,
+    home: str,
     force_remeasure: bool,
     now_ns: u64,
-) -> bool needs { ui.WindowHost, desktop.Host } {
+) -> Option<str> needs { ui.WindowHost, desktop.Host, std.sys.Fs } {
     let font_changed: bool = bt_bind_window_fonts(mut win, cfg, now_ns)
     let do_measure: bool = force_remeasure || font_changed
     let font_size: f32 = bt_effective_font_size(cfg, win.font_size_override)
@@ -1914,6 +2060,8 @@ priv fn bt_apply_config_to_win(
         let _ = win.sh.set_theme(bt_ui_theme_for(is_dark))
     }
     bt_apply_glass(mut win, cfg, is_dark, theme)
+    let bg_err: Option<str> = bt_sync_bg_image(mut win, cfg, config_path, home, is_headless)
+    let has_bg_image: bool = bt_has_bg_image(win.model)
     let reg_face: u8 = win.reg_face
     let bold_face: u8 = win.bold_face
     let italic_face: u8 = win.italic_face
@@ -1934,12 +2082,13 @@ priv fn bt_apply_config_to_win(
             font_size,
             do_measure,
             reset_cursor,
+            has_bg_image,
             now_ns,
         )
         i += 1u64
     }
     win.model.dirty = true
-    do_measure
+    bg_err
 }
 
 priv fn bt_apply_config_all(
@@ -1947,13 +2096,13 @@ priv fn bt_apply_config_all(
     mux: view BtMux,
     now_ns: u64,
     force_remeasure: bool,
-) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
+) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Fs, std.Log, std.sys.Clock } {
     let colors: BtColors = bt_effective_colors(app.cfg, app.cfg_store.theme_colors)
     let (theme, theme_kind, is_dark) = bt_active_theme(colors)
     let i: u64 = 0u64
     while i < app.wins.len() {
         let wid: u64 = app.wins[i].model.win_id
-        let _ = bt_apply_config_to_win(
+        let bg_err: Option<str> = bt_apply_config_to_win(
             mut app.wins[i],
             app.cfg,
             colors,
@@ -1961,9 +2110,14 @@ priv fn bt_apply_config_all(
             theme_kind,
             is_dark,
             app.is_headless,
+            app.cfg_store.path,
+            app.home,
             force_remeasure,
             now_ns,
         )
+        if bg_err is .Some(msg) {
+            bt_set_toast(mut app, wid, msg, now_ns)
+        }
         bt_sync_window_layout(mut app, wid, mux, now_ns, false)
         i += 1u64
     }
@@ -2284,7 +2438,7 @@ priv fn bt_make_pane_state(
     state.set_custom_theme(move theme, theme_kind)
     bt_apply_pane_options(mut state, cfg, colors, 0u64)
     bt_reset_cursor(mut state, cfg, 0u64)
-    state.bg_alpha = bt_effective_bg_alpha(cfg)
+    state.bg_alpha = if bt_has_bg_image(win.model) { 0.0 } else { bt_effective_bg_alpha(cfg) }
     state.cursor_blink_enabled = cfg.cursor_blink
     state.copy_on_select = cfg.copy_on_select
     state.prompt_marks_enabled = cfg.prompt_marks
@@ -2572,9 +2726,13 @@ priv fn bt_open_window_opt(
         )
     }
     bt_apply_glass(mut win, app.cfg, is_dark, theme)
+    let init_bg_err: Option<str> = bt_sync_bg_image(mut win, app.cfg, app.cfg_store.path, app.home, app.is_headless)
     let pane_h: f32 = std.f32.max(1.0, bt_ws_bounds(win.model).h)
     let initial_size: vt.GridSize = metrics.grid_for(win.model.win_w, pane_h)
     app.wins.push(move win)
+    if init_bg_err is .Some(msg) {
+        bt_set_toast(mut app, win_id, msg, now_ns)
+    }
     if defer_spawn {
         if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi0) {
             let ph_state: ui.terminal.PaneState = bt_make_pane_state(
@@ -2671,6 +2829,9 @@ priv fn bt_close_window_force(
                 }
                 model.panes[i].state.release_gpu_media(mut sh)
                 i += 1u64
+            }
+            if !model.bg_image.is_none() {
+                sh.release_image(model.bg_image)
             }
             scene.close()
             sh.close()
@@ -3407,7 +3568,7 @@ priv fn bt_zoom_font_size(
     next_override: Option<f32>,
     mux: view BtMux,
     now_ns: u64,
-) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
+) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Fs, std.Log, std.sys.Clock } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     let normalized: Option<f32> = match next_override {
         .Some(raw) => {
@@ -3430,6 +3591,8 @@ priv fn bt_zoom_font_size(
         theme_kind,
         is_dark,
         app.is_headless,
+        app.cfg_store.path,
+        app.home,
         true,
         now_ns,
     )
@@ -5271,6 +5434,7 @@ priv fn bt_handle_host_event(
                     pi += 1u64
                 }
             }
+            let _ = bt_sync_bg_image(mut app.wins[wi], app.cfg, app.cfg_store.path, app.home, app.is_headless)
             let _ = bt_scene_input(mut app.wins[wi], ev, 0.0, 0.0)
             bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
             bt_drain_win_msgs(mut app, win_id, mux, now_ns)

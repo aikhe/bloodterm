@@ -221,6 +221,13 @@ priv struct BtWinModel {
     recording: Option<BtAction> = .None,
     /// Whether the font in `ui_font_family` is loaded.
     own_ui_font: bool = false,
+    /// Uploaded background image behind all splits, or `ImageId.none()` when unused.
+    bg_image: ui.ImageId = ui.ImageId.none(),
+    bg_image_w: u32 = 0u32,
+    bg_image_h: u32 = 0u32,
+    bg_image_src_w: u32 = 0u32,
+    bg_image_src_h: u32 = 0u32,
+    bg_image_scale: f32 = 1.0,
 }
 
 /// Compact 8-byte theme snapshot carried across chrome draw helpers.
@@ -251,14 +258,19 @@ priv fn bt_find_pane_idx(panes: [BtPaneEntry], id: session.PaneId) -> Option<u64
     .None
 }
 
+/// Reports whether a background image is loaded and ready to paint behind the window.
+priv fn bt_has_bg_image(m: BtWinModel) -> bool {
+    !m.bg_image.is_none() && m.bg_image_w > 0u32 && m.bg_image_h > 0u32
+}
+
 /// Reports whether the tabs take the place of the title bar.
 priv fn bt_owns_title_bar(m: BtWinModel) -> bool {
     m.frame != 0u64 && !m.cfg.title_bar
 }
 
-/// Windows can't draw its buttons over a see-through bar, so there the app draws matching ones.
+/// Windows can't draw its buttons over a see-through bar or background image, so there the app draws matching ones.
 priv fn bt_draws_window_buttons(m: BtWinModel) -> bool {
-    bt_owns_title_bar(m) && !bt_hides_bar(m) && bt_effective_bg_alpha(m.cfg) < 1.0
+    bt_owns_title_bar(m) && !bt_hides_bar(m) && (bt_effective_bg_alpha(m.cfg) < 1.0 || bt_has_bg_image(m))
 }
 
 priv fn bt_shows_settings(m: BtWinModel) -> bool {
@@ -750,8 +762,10 @@ priv fn ch_bar_button(
 /// The bar doubles as the title bar when Windows' own is hidden: tabs, then empty space that moves the
 /// window, then the native window buttons.
 priv fn bt_draw_tab_bar(m: BtWinModel, pal: ChPalette, bar_h: f32, mut v: ui.View<BtMsg>) {
+    let paint_bar: bool = !bt_has_bg_image(m) || (m.colors.tab_bar is .Some(_))
     if bt_hides_bar(m) {
-        v.rect("bt_bar", ui.Box { h: .Fixed { pt: bar_h }, style: v.style(ui.Style { bg: .Some(ch_bg(pal, bt_effective_bg_alpha(m.cfg))) }) })
+        let hide_bg: Option<ui.Color> = if paint_bar { .Some(ch_bg(pal, bt_effective_bg_alpha(m.cfg))) } else { .None }
+        v.rect("bt_bar", ui.Box { h: .Fixed { pt: bar_h }, style: v.style(ui.Style { bg: hide_bg }) })
         v.decorative()
         return
     }
@@ -763,7 +777,7 @@ priv fn bt_draw_tab_bar(m: BtWinModel, pal: ChPalette, bar_h: f32, mut v: ui.Vie
     let left_pad: f32 = if centered { std.f32.max(left_min, right_w) } else { left_min }
     let own_buttons: bool = bt_draws_window_buttons(m)
     let native: bool = owns && !own_buttons
-    let bg: Option<ui.Color> = .Some(ch_bg(pal, bt_effective_bg_alpha(m.cfg)))
+    let bg: Option<ui.Color> = if paint_bar { .Some(ch_bg(pal, bt_effective_bg_alpha(m.cfg))) } else { .None }
     // Windows' buttons and the window's top border show through the tint.
     let tint: Option<ui.Color> = if native { .Some(ch_native_buttons_tint(pal.bg, pal.is_dark)) } else { .None }
     let border_h: f32 = if native { 1.0 } else { 0.0 }
@@ -813,9 +827,11 @@ priv fn bt_draw_bar_items(m: BtWinModel, pal: ChPalette, room: f32, mut v: ui.Vi
 }
 
 priv fn bt_draw_bottom_bar(m: BtWinModel, pal: ChPalette, bar_h: f32, mut v: ui.View<BtMsg>) {
+    let paint_bar: bool = !bt_has_bg_image(m) || (m.colors.tab_bar is .Some(_))
+    let bg: Option<ui.Color> = if paint_bar { .Some(ch_bg(pal, bt_effective_bg_alpha(m.cfg))) } else { .None }
     v.row("bt_bottom_bar", ui.Box {
         h: .Fixed { pt: bar_h }, align: .Center, pad: ui.Insets.xy(CH_BAR_PAD_PT, 0.0),
-        style: v.style(ui.Style { bg: .Some(ch_bg(pal, bt_effective_bg_alpha(m.cfg))), clip_children: true }),
+        style: v.style(ui.Style { bg, clip_children: true }),
     }) { mut v =>
         bt_draw_bar_items(m, pal, m.win_w - 2.0 * CH_BAR_PAD_PT, mut v)
         v.spacer("rest", .Fill, .Fill)
@@ -974,7 +990,8 @@ priv fn bt_draw_divider(m: BtWinModel, pal: ChPalette, w: ui.Sizing, h: ui.Sizin
         v.decorative()
         return
     }
-    let gap = v.style(ui.Style { bg: .Some(ch_bg(pal, bt_effective_bg_alpha(m.cfg))) })
+    let gap_bg: Option<ui.Color> = if bt_has_bg_image(m) { .None } else { .Some(ch_bg(pal, bt_effective_bg_alpha(m.cfg))) }
+    let gap = v.style(ui.Style { bg: gap_bg })
     v.row("div", ui.Box { w, h, align: .Center, justify: .Center, style: gap }) { mut v =>
         v.decorative()
         let thick: ui.Sizing = .Fixed { pt: m.cfg.split_width }
@@ -1037,7 +1054,7 @@ priv fn bt_draw_split_node(
             // `bt_split_veil` fades splits in solid windows. Here it would fill in the see-through background.
             let shown: f32 = if a >= 1.0 || depth == 0u64 || session.ly_active_pane(m.ws) == .Some(pane) { 1.0 } else { m.cfg.unfocused_split_opacity }
             // Fading a split also fades its background, so this puts back what is lost.
-            let back: Option<ui.Color> = if shown < 1.0 { .Some(ui.terminal.srgb_to_ui(m.colors.unfocused_split ?? pal.bg, a * (1.0 - shown) / (1.0 - a * shown))) } else { .None }
+            let back: Option<ui.Color> = if shown < 1.0 && !bt_has_bg_image(m) { .Some(ui.terminal.srgb_to_ui(m.colors.unfocused_split ?? pal.bg, a * (1.0 - shown) / (1.0 - a * shown))) } else { .None }
             v.col_ix(session.ly_pane_raw(pane), ui.Box { style: v.style(ui.Style { clip_children: true, bg: back }), w: w_sz, h: h_sz }) { mut v =>
                 v.col("faded", ui.Box.fill().with_style(v.style(ui.Style { opacity: shown }))) { mut v =>
                     if bt_find_pane_idx(m.panes.view_of(), pane) is .Some(pi) {
@@ -1612,6 +1629,118 @@ priv fn bt_draw_confirm(
     }
 }
 
+/// Computes the logical `(w, h)` in points for drawing the background image under `background_image_fit`.
+priv fn bt_bg_image_draw_size(m: BtWinModel, win_w: f32, win_h: f32) -> (f32, f32) {
+    let scale: f32 = if std.f32.is_finite(m.bg_image_scale) && m.bg_image_scale > 0.0 { m.bg_image_scale } else { 1.0 }
+    let nat_w: f32 = std.f32.max(1.0, m.bg_image_src_w.to_f32() / scale)
+    let nat_h: f32 = std.f32.max(1.0, m.bg_image_src_h.to_f32() / scale)
+    match m.cfg.look.background_image_fit {
+        .Stretch => (win_w, win_h),
+        .Cover => {
+            let s: f32 = std.f32.max(win_w / nat_w, win_h / nat_h)
+            (nat_w * s, nat_h * s)
+        },
+        .Contain => {
+            let s: f32 = std.f32.min(win_w / nat_w, win_h / nat_h)
+            (nat_w * s, nat_h * s)
+        },
+        .None => (nat_w, nat_h),
+    }
+}
+
+priv fn bt_bg_image_align(pos: BtImagePos) -> (ui.Justify, ui.Align) {
+    match pos {
+        .TopLeft => (.Start, .Start),
+        .Top => (.Center, .Start),
+        .TopRight => (.End, .Start),
+        .Left => (.Start, .Center),
+        .Center => (.Center, .Center),
+        .Right => (.End, .Center),
+        .BottomLeft => (.Start, .End),
+        .Bottom => (.Center, .End),
+        .BottomRight => (.End, .End),
+    }
+}
+
+priv fn bt_bg_tile_count(span: f32, tile: f32, centered: bool) -> u64 {
+    if !(span > 0.0) || !(tile > 0.0) { return 1u64 }
+    if centered {
+        let extra: f32 = (span - tile) * 0.5
+        if extra <= 0.0 { return 1u64 }
+        let side: u64 = ((extra + tile - 0.0001) / tile).to_u64()
+        let raw: u64 = side * 2u64 + 1u64
+        std.num.min<u64>(raw, 25u64)
+    } else {
+        let raw: u64 = ((span + tile - 0.0001) / tile).to_u64()
+        std.num.min<u64>(std.num.max<u64>(raw, 1u64), 25u64)
+    }
+}
+
+/// Background fill alpha underneath the background image so opaque windows stay solid and
+/// translucent windows keep their configured overall opacity without double-darkening.
+priv fn bt_bg_fill_alpha(m: BtWinModel) -> f32 {
+    let a: f32 = bt_effective_bg_alpha(m.cfg)
+    if a >= 1.0 { return 1.0 }
+    let img_op: f32 = ch_clamp_f32(m.cfg.look.background_image_opacity, 0.0, 1.0)
+    let fills: bool = m.cfg.look.background_image_repeat
+        || (m.cfg.look.background_image_fit is BtImageFit.Cover)
+        || (m.cfg.look.background_image_fit is BtImageFit.Stretch)
+    if !fills || img_op <= 0.0 { return a }
+    let eff: f32 = img_op * a
+    if eff >= 0.9999 { 0.0 } else { a * (1.0 - img_op) / (1.0 - eff) }
+}
+
+/// Draws the configured background image once behind all splits and chrome.
+priv fn bt_draw_bg_image(m: BtWinModel, mut v: ui.View<BtMsg>) {
+    let img_op: f32 = ch_clamp_f32(m.cfg.look.background_image_opacity, 0.0, 1.0)
+    if img_op <= 0.0 || !bt_has_bg_image(m) { return }
+    let win_w: f32 = std.f32.max(1.0, if std.f32.is_finite(m.win_w) { m.win_w } else { 1.0 })
+    let win_h: f32 = std.f32.max(1.0, if std.f32.is_finite(m.win_h) { m.win_h } else { 1.0 })
+    let (draw_w, draw_h): (f32, f32) = bt_bg_image_draw_size(m, win_w, win_h)
+    let (hj, va): (ui.Justify, ui.Align) = bt_bg_image_align(m.cfg.look.background_image_position)
+    let eff_a: f32 = img_op * bt_effective_bg_alpha(m.cfg)
+    let img_st: ui.StyleId = v.style(ui.Style { opacity: eff_a })
+    if !m.cfg.look.background_image_repeat || (draw_w >= win_w && draw_h >= win_h) {
+        v.row("bt_bg_img", ui.Box {
+            w: .Fill, h: .Fill, justify: hj, align: va,
+            style: v.style(ui.Style { clip_children: true }),
+        }) { mut v =>
+            v.decorative()
+            v.image_styled("img", ui.Size { w: draw_w, h: draw_h }, m.bg_image, img_st)
+            v.decorative()
+        }
+        return
+    }
+    let tw: f32 = std.f32.max(draw_w, std.f32.max(8.0, win_w / 24.0))
+    let th: f32 = std.f32.max(draw_h, std.f32.max(8.0, win_h / 24.0))
+    let cols: u64 = bt_bg_tile_count(win_w, tw, hj is ui.Justify.Center)
+    let rows: u64 = bt_bg_tile_count(win_h, th, va is ui.Align.Center)
+    v.row("bt_bg_img", ui.Box {
+        w: .Fill, h: .Fill, justify: hj, align: va,
+        style: v.style(ui.Style { clip_children: true }),
+    }) { mut v =>
+        v.decorative()
+        v.col("tiles", ui.Box {
+            w: .Fixed { pt: cols.to_f32() * tw },
+            h: .Fixed { pt: rows.to_f32() * th },
+        }) { mut v =>
+            v.decorative()
+            for r in 0u64..rows {
+                v.row_ix(r, ui.Box { w: .Fill, h: .Fixed { pt: th } }) { mut v =>
+                    v.decorative()
+                    for c in 0u64..cols {
+                        v.col_ix(c, ui.Box { w: .Fixed { pt: tw }, h: .Fixed { pt: th } }) { mut v =>
+                            v.decorative()
+                            v.image_styled("tile", ui.Size { w: tw, h: th }, m.bg_image, img_st)
+                            v.decorative()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Renders the complete window tree: root background, chrome bar, split panes, bell flash,
 /// non-blocking toast/config pills, and any active modal overlay.
 priv fn bt_draw_window(m: BtWinModel, mut v: ui.View<BtMsg>) {
@@ -1626,9 +1755,22 @@ priv fn bt_draw_window(m: BtWinModel, mut v: ui.View<BtMsg>) {
     let bottom_h: f32 = bt_bottom_bar_height(m)
     let avail_w: f32 = if std.f32.is_finite(m.win_w) && m.win_w > 0.0 { m.win_w } else { 0.0 }
     let avail_h: f32 = if std.f32.is_finite(m.win_h) && m.win_h > bar_h + bottom_h { m.win_h - bar_h - bottom_h } else { 0.0 }
-    // The bar, the panes and Settings each paint the background once, so see-through windows look even.
+    // Without a background image, the bar, panes and Settings each paint the background once.
+    // With an image, the root paints the base color and image once behind all splits.
+    let has_img: bool = bt_has_bg_image(m)
     let root_st: ui.StyleId = v.style(ui.Style { clip_children: true })
     v.stack("bt_root", ui.Box { style: root_st, w: .Fill, h: .Fill }) { mut v =>
+        if has_img {
+            let fill_a: f32 = bt_bg_fill_alpha(m)
+            if fill_a > 0.0 {
+                v.rect("bt_bg_fill", ui.Box {
+                    w: .Fill, h: .Fill,
+                    style: v.style(ui.Style { bg: .Some(ch_bg(pal, fill_a)) }),
+                })
+                v.decorative()
+            }
+            bt_draw_bg_image(m, mut v)
+        }
         v.col("bt_main", ui.Box.fill()) { mut v =>
             if bar_h > 0.0 {
                 bt_draw_tab_bar(m, bt_bar_palette(m, pal), bar_h, mut v)
