@@ -90,11 +90,11 @@ palette = [
 | `window_fullscreen` | `false` | Opens windows in fullscreen. |
 | `window_position` | `[]` | `[x, y]` in screen pixels for the first window. |
 | `window_corners` | `"round"` | `"round"`, `"small"` or `"square"`. Windows 11 only. |
-| `padding_x`, `padding_y` | `0` | Extra space around the text in each split, 0 to 64. |
+| `padding_x`, `padding_y` | `10`, `8` | Space around the text in each split, 0 to 64. At 0 the text touches the edge. |
 | `window_padding_x`, `window_padding_y` | `0` | Space around all splits together, 0 to 64. |
 | `padding_balance` | `false` | Shares the space that is left over around the text evenly between the sides. |
 | `scrollbar` | `"auto"` | `"auto"` shows it while you scroll, `"always"` whenever there is history, `"never"` not at all. |
-| `prompt_marks` | `false` | Shows a dot beside each prompt: green when the command worked, red when it failed. |
+| `prompt_marks` | `false` | Shows a dot beside each prompt: green when the command worked, red when it failed. Needs `padding_x` of 7 or more. |
 
 A list sets each side of a padding: `padding_x = [left, right]`, `padding_y = [top, bottom]`.
 
@@ -217,8 +217,8 @@ window_padding_x = 8
 window_padding_y = 8
 split_width = 0
 split_gap = 8
-padding_x = 8
-padding_y = 6
+padding_x = 16
+padding_y = 14
 
 [colors]
 gap = "#1c1c1c"
@@ -240,8 +240,8 @@ Only the terminal. `Win` with the arrow keys moves the window:
 
 ```toml
 tab_bar = "never"
-padding_x = 12
-padding_y = 12
+padding_x = 20
+padding_y = 20
 
 [keys]
 "ctrl+alt+b" = "toggle_tab_bar"

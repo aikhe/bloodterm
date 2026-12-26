@@ -18,8 +18,8 @@ test "cfg_default sets expected field defaults" {
     assert cfg.line_height == 1.0
     assert cfg.cell_width == 1.0
     assert cfg.font_features.len() == 0u64
-    assert cfg.padding_x == 0.0
-    assert cfg.padding_y == 0.0
+    assert cfg.padding_x == 10.0
+    assert cfg.padding_y == 8.0
     assert cfg.background_opacity == 1.0
     assert !cfg.glass
     assert cfg.unfocused_split_opacity == 0.6
@@ -182,8 +182,8 @@ test "cfg_import_ghostty imports core snippet and round-trips through cfg_render
     assert imported.config.line_height == 1.0
     assert imported.config.cell_width == 1.0
     assert imported.config.font_features.len() == 0u64
-    assert imported.config.padding_x == 0.0
-    assert imported.config.padding_y == 0.0
+    assert imported.config.padding_x == 10.0
+    assert imported.config.padding_y == 8.0
     assert imported.config.background_opacity == 1.0
     assert !imported.config.glass
     assert imported.config.unfocused_split_opacity == 1.0
@@ -465,6 +465,15 @@ tab_active = "#202020"
         "invalid value for tab_bar: expected one of auto, always, never",
     ]
     assert bad.config == cfg_default()
+}
+
+test "padding is the whole space around the text, so 0 reaches the edge" {
+    let cfg = cfg_default()
+    cfg.padding_x = 0.0
+    cfg.padding_y = 0.0
+    assert bt_padding(cfg) == BtPadding { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
+    cfg.look.padding_right = .Some(12.0)
+    assert bt_padding(cfg) == BtPadding { left: 0.0, top: 0.0, right: 12.0, bottom: 0.0 }
 }
 
 test "balanced padding centers the text without changing how much fits" {

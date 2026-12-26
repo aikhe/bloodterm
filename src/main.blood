@@ -1244,12 +1244,11 @@ priv fn bt_effective_font_size(cfg: BtConfig, override_size: Option<f32>) -> f32
 priv struct BtPadding { left: f32, top: f32, right: f32, bottom: f32 }
 
 priv fn bt_padding(cfg: BtConfig) -> BtPadding {
-    let own: ui.terminal.CellMetrics = ui.terminal.CellMetrics.default_mono()
     BtPadding {
-        left: own.pad_x + ch_clamp_f32(cfg.padding_x, 0.0, 64.0),
-        top: own.pad_y + ch_clamp_f32(cfg.padding_y, 0.0, 64.0),
-        right: own.pad_x + ch_clamp_f32(cfg.look.padding_right ?? cfg.padding_x, 0.0, 64.0),
-        bottom: own.pad_y + ch_clamp_f32(cfg.look.padding_bottom ?? cfg.padding_y, 0.0, 64.0),
+        left: ch_clamp_f32(cfg.padding_x, 0.0, 64.0),
+        top: ch_clamp_f32(cfg.padding_y, 0.0, 64.0),
+        right: ch_clamp_f32(cfg.look.padding_right ?? cfg.padding_x, 0.0, 64.0),
+        bottom: ch_clamp_f32(cfg.look.padding_bottom ?? cfg.padding_y, 0.0, 64.0),
     }
 }
 
