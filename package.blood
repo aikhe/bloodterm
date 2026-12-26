@@ -34,7 +34,6 @@ Package {
         Batch { name: "transport", include: ["src/transport.blood"] }
         Batch { name: "chrome", include: ["src/chrome.blood"] }
         Batch { name: "shortcuts", include: ["src/shortcuts.blood"] }
-        Batch { name: "inspector", include: ["src/inspector.blood"] }
         Batch { name: "worker", include: ["src/worker.blood"] }
         Batch { name: "session_bridge", include: ["src/session_bridge.blood"] }
         Batch { name: "bloodterm", marks: [.Leaf], include: ["src/main.blood"] }

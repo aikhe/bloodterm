@@ -6,7 +6,7 @@ Technical design for the shared session host, protocol, CLI, and sessionizer use
 
 The host is a background process that owns every session, tab, split and shell. Bloodterm windows and `bmux` are clients that show them.
 
-- **Session**: a named set of tabs with an optional project `folder`, `session_id: u64`, unique `name: str`, `active_tab: u64`, monotonic `revision: u64`, `last_active_ns: u64`, `last_client_kind: Gui | Tui`, `in_window: bool`, and at most one `attached_client: Option<u64>`.
+- **Session**: a named set of tabs with an optional project `folder`, `session_id: u64`, unique `name: str`, `active_tab: u64`, `last_active_ns: u64`, `last_client_kind: Gui | Tui`, `in_window: bool`, and at most one `attached_client: Option<u64>`.
 - **Tab**: belongs to one session; has `tab_id: u64`, optional user `title`, `focused_pane: u64`, `zoomed_pane: Option<u64>`, and a binary split tree (`SplitDir`, clamped `ratio`, stable `split_id: u64`, leaves holding `pane_id: u64`).
 - **Pane**: one running or exited PTY shell plus its `vt.Terminal`, `pane_id: u64`, `cwd`, `title`, `size`, `status`, `exit_acked`, `password_hidden`, `last_output_ns`, and `cmd_seq`.
 - **Client**: an interactive terminal (`Gui` = Bloodterm, `Tui` = `bmux`) or a short-lived CLI invocation (`Cli`).
@@ -18,7 +18,8 @@ Clients mirror the tree of their attached session, send edit requests, and apply
 - Opening Bloodterm with no `--cmd`/`--dir` reattaches every unattached session with `in_window` set as its own OS window, restoring exact tabs, splits, zoom, and titles. The host sets `in_window` when a `Gui` client attaches and keeps it when that window closes or crashes. Switching the window to another session, or a `Tui` client attaching, clears it. So five projects visited in one window come back as one window, not five, and the other four wait in the sessionizer.
 - If no such session exists, Bloodterm creates `"default"` (or `"default-2"`, ...) with one tab.
 - `--cmd` or `--dir` creates a standalone session marked `auto_restore = false`.
-- Turning `persist_sessions = false` closes that window's session on window close.
+- Turning `persist_sessions = false` closes that window's session on window close. If it is turned off in the config file while no window is open, shells that are already running keep running, unseen, until the setting is turned on again or the user signs out.
+- The host exits on its own once it has had no sessions and no clients for 10 seconds. Sessions end when the user signs out or Windows shuts down; the host has no window, so it gets no warning first.
 
 ## 2. Protocol
 
@@ -51,7 +52,7 @@ Framing: 4-byte LE `payload_len`, 1-byte `msg_type`, payload; max frame 4 MiB + 
 | `SessionList` | `request_id`, `sessions`: id, name, folder, tab/pane counts, attached, `attached_kind`, `in_window`, `last_active_ns` |
 | `SessionCreated` | `request_id`, `session_id`, `tab_id`, `pane_id` |
 | `PaneCreated` | `request_id`, `session_id`, `tab_id`, `pane_id` |
-| `SessionState` | `request_id` (`0` for push), `session_id`, `revision`, `name`, `folder`, `active_tab`, full `tabs` and `panes` metadata |
+| `SessionState` | `request_id` (`0` for push), `session_id`, `name`, `folder`, `active_tab`, full `tabs` and `panes` metadata |
 | `PaneMeta` | `pane_id`, `title`, `folder`. Lightweight update so title/CWD changes do not resend the tree |
 | `Snapshot` | `pane_id`, `more`, `data`. Replayable VT stream, sent active tab first on `AttachSession` |
 | `Output` | `pane_id`, `data`. Live shell bytes, always strictly after final `Snapshot` |
@@ -64,6 +65,10 @@ Framing: 4-byte LE `payload_len`, 1-byte `msg_type`, payload; max frame 4 MiB + 
 **Conflict avoidance**: The host runs a single-threaded event loop, so edits execute one after another. Every edit names its target by stable `pane_id`, `tab_id` or `split_id`, never a revision, because the second of two quick key presses would then fail. A window shows its own focus, zoom and resize edits at once, and holds back `SessionState` updates that are older than them.
 
 **Sizing**: A session has one attached client, and that client decides all sizes. On `AttachSession`, the host sends `SessionState` + `Snapshot` at each pane's current host size; after the last `Snapshot` piece (`more = false`), the client computes pane rects from its viewport and split ratios and sends `Resize` for any pane whose size differs. Unattached sessions keep their creation size (`100x30` default).
+
+**Snapshots and queries**: The host feeds all shell output through its own `vt.Terminal`, so it can build a `Snapshot` at any time. A `Snapshot` of 10,000 lines is about 0.9 MB, and longer histories exceed the pipe's write queue, so the host sends it in pieces as the queue drains and holds that pane's new `Output` until the last piece is queued. A reattaching window gets the screen, history, alternate screen, modes, title, folder, and any half-finished sequence, and must ignore query replies its own terminal emits while reading the `Snapshot`; it does not get inline images, prompt marks from before the attach, or keyboard modes below the current one. Only the attached client answers terminal queries; the host answers them while nobody is attached so programs do not hang.
+
+**Connections**: Requests sent just before a client exits still execute even when their replies can no longer be delivered. An unknown message type or invalid length closes only that connection, never the host. A client that reads nothing for 5 seconds is disconnected (its shells keep running) and reconnects and reattaches on its own, for example after sleep.
 
 **Versions**: The pipe is `\\.\pipe\bmux-<sid>-<rid>-v2`. Bloodterm before December 26, 2026 used `bloodterm-<sid>-<rid>-v1` with a host of its own, which this version does not read. Its shells keep working in windows that are already open, and `scripts/install.ps1` asks before installing over them.
 
@@ -153,7 +158,7 @@ Because the host tracks `attached_kind` (`Gui`, `Tui`, or none) for every sessio
 
 ## 7. Security
 
-Every rule in `docs/session-host.md` and `pkg/pipe/win_pipe.blood` stays intact:
+Every rule in `pkg/pipe/win_pipe.blood` holds for the shared host:
 
 - Pipe `\\.\pipe\bmux-<sid>-<rid>-v2` uses `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`, non-inheritable handles, protected single-user DACL `O:<sid>D:P(A;;GA;;;<sid>)`, and mandatory integrity label `S:(ML;;NWNR;;;S-1-16-<rid>)` (`build_user_only_sddl` in `pkg/pipe/win_pipe.blood:171`).
 - Both sides verify exact user SID (`EqualSid`) and exact token integrity RID (`win_pid_same_user_and_integrity` in `pkg/pipe/win_pipe.blood:454`), failing closed.
@@ -168,7 +173,7 @@ Bloodterm's typing path (18 ms idle median, 34 ms beside a busy pane, the same a
 
 1. Key -> `bt_send_pty_bytes` -> `mx_push_cmd(.Input)` -> `WakeEvent` (no redraw for keys that go to the shell).
 2. `mx_worker_main` encodes `Input { pane_id, data }` and writes to the overlapped pipe.
-3. The host wakes, writes to the console, arms a 0.5 ms high-resolution timer, reads the echo, feeds `vt.Terminal` once and writes `Output { pane_id, data }`.
+3. The host wakes, writes to the console, arms a 0.5 ms high-resolution timer, reads the echo, feeds `vt.Terminal` once and writes `Output { pane_id, data }`. Windows cannot signal when a shell prints, so the host polls every 0.5 ms for 100 ms after typing or output, every 20 ms otherwise, wakes immediately on client messages, and sleeps when no sessions exist.
 4. `mx_worker_main` wakes and calls `dm_wake_ui`. Bloodterm feeds `PaneState` and presents through `bt_echo_wait`.
 
 No `SessionState` or reply is ever sent on normal keystrokes or output; title/CWD changes send a tiny `PaneMeta` frame only when changed. Pending `ReadPane` waiters sit on a host list checked in `sh_compute_wait_ns` and never block shell I/O.

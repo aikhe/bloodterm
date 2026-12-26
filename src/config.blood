@@ -8,13 +8,6 @@ priv const CFG_MAX_SCROLLBACK_LINES: u64 = 10_000_000u64
 priv const CFG_GHOSTTY_BYTES_PER_LINE: u64 = 80u64
 
 @derive(Copy, Eq, Hash, Show)
-priv enum BtConfigScope {
-    Live,
-    NewPane,
-    NextLaunch,
-}
-
-@derive(Copy, Eq, Hash, Show)
 priv enum BtClipboardPolicy {
     Allow,
     Deny,
@@ -131,17 +124,6 @@ priv fn cfg_default() -> BtConfig {
     BtConfig {
         font_features: Vec.new<str>(),
         keys: Vec.new<BtKeybind>(),
-    }
-}
-
-/// Returns when a change to the given configuration field takes effect.
-priv fn cfg_field_scope(path: str) -> BtConfigScope {
-    if path == "persist_sessions" || path.starts_with("window_") {
-        .NextLaunch
-    } else if path == "scrollback_lines" || path == "shell" || path == "shell_integration" || path == "start_folder" || path == "env" {
-        .NewPane
-    } else {
-        .Live
     }
 }
 

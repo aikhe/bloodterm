@@ -536,29 +536,11 @@ priv fn ch_panel(pal: ChPalette) -> ui.Color { ch_mix(pal, 0.065) }
 
 priv fn ch_quiet(pal: ChPalette) -> ui.Color { ch_mix(pal, 0.58) }
 
-priv fn ch_muted(pal: ChPalette) -> ui.Color { ch_quiet(pal) }
-
 priv fn ch_line(pal: ChPalette, alpha: f32) -> ui.Color { ch_ink(pal).with_alpha(alpha) }
 
 priv fn ch_press(pal: ChPalette) -> ui.Color { ch_line(pal, 0.12) }
 
 priv fn ch_hover(pal: ChPalette) -> ui.Color { ch_line(pal, 0.07) }
-
-@derive(Copy)
-priv enum ChTone { Info, Success, Warning, Error }
-
-priv fn ch_tone_ink(pal: ChPalette, tone: ChTone) -> ui.Color {
-    match tone {
-        .Info => ch_tone(pal, 0x93C8FF, 0x125490),
-        .Success => ch_tone(pal, 0x8BE1AE, 0x146340),
-        .Warning => ch_tone(pal, 0xFFCF7E, 0x804807),
-        .Error => ch_tone(pal, 0xFFA4AC, 0x8A2433),
-    }
-}
-
-priv fn ch_tone_wash(pal: ChPalette, tone: ChTone) -> ui.Color {
-    ui.Color.over_srgb(ch_panel(pal), ch_tone_ink(pal, tone), if pal.is_dark { 0.14 } else { 0.085 })
-}
 
 priv fn ch_text_style(mut v: ui.View<BtMsg>, ink: ui.Color, size: f32, face: u8) -> ui.StyleId {
     v.style(ui.Style {
@@ -566,14 +548,6 @@ priv fn ch_text_style(mut v: ui.View<BtMsg>, ink: ui.Color, size: f32, face: u8)
         color: .Some(ink),
         text_trim: .Cap,
     })
-}
-
-priv fn ch_hairline_h(mut v: ui.View<BtMsg>, key: str, pal: ChPalette, alpha: f32) {
-    v.rect(key, ui.Box {
-        h: .Fixed { pt: 0.5 },
-        style: v.style(ui.Style { bg: .Some(ch_line(pal, alpha)) }),
-    })
-    v.decorative()
 }
 
 priv fn ch_symbol(
@@ -1067,19 +1041,6 @@ priv fn bt_draw_palette(
                 }
             }
         }
-    }
-}
-
-priv fn ch_section_label(mut v: ui.View<BtMsg>, pal: ChPalette, title: str) {
-    v.text_box("section", title, .Fill, .Fixed { pt: 16.0 },
-        ch_text_style(mut v, ch_ink(pal), 13.0, ui.FACE_SEMIBOLD))
-}
-
-priv fn ch_group_box(mut _v: ui.View<BtMsg>, _pal: ChPalette) -> ui.Box { ui.Box {} }
-
-priv fn ch_inset_divider(mut v: ui.View<BtMsg>, key: str, pal: ChPalette) {
-    v.col(key, ui.Box { pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
-        ch_hairline_h(mut v, "line", pal, 0.075)
     }
 }
 

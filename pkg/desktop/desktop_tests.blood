@@ -141,32 +141,6 @@ priv fn shared_invalid_urls() -> Vec<str> {
     ]
 }
 
-/// Kept in lockstep with `validExts` in `pkg/desktop/mac/desktop_mac_tests.m`.
-priv fn shared_valid_exts() -> Vec<str> {
-    ["png", "PDF", "txt", "md", "c++", "f90", "rs", "unknownextxyz999"]
-}
-
-/// Kept in lockstep with `invalidExts` in `pkg/desktop/mac/desktop_mac_tests.m`.
-priv fn shared_invalid_exts() -> Vec<str> {
-    [
-        "",
-        ".png",
-        "../x",
-        "a/b",
-        "a\\b",
-        "a.b",
-        "tar.gz",
-        "a.",
-        "a b",
-        "png ",
-        with_byte("pn", 10u8, "g"),
-        with_byte("pn", 13u8, "g"),
-        with_byte("pn", 9u8, "g"),
-        with_byte("pn", 1u8, "g"),
-        with_byte("pn", 127u8, "g"),
-    ]
-}
-
 test "validate_open_url accepts https, http, mailto, and uppercase schemes" {
     let valid = shared_valid_urls()
     for i in 0..valid.len() {
@@ -210,49 +184,6 @@ test "NUL and option guards reject bad inputs on Host.Memory without recording" 
         })) is .Err(.InvalidInput { .. })
         assert desktop.MemoryDesktopCtrl.notifications().is_empty()
 
-        assert (try desktop.open_files(desktop.OpenFileOptions {
-            can_choose_files: false,
-            can_choose_directories: false,
-        })) is .Err(.InvalidInput { .. })
-        assert (try desktop.open_files(desktop.OpenFileOptions { title: .Some(nul_s.clone()) })) is .Err(.InvalidInput { .. })
-        assert (try desktop.open_files(desktop.OpenFileOptions { prompt: .Some(nul_s.clone()) })) is .Err(.InvalidInput { .. })
-        assert (try desktop.open_files(desktop.OpenFileOptions { directory: .Some(nul_s.clone()) })) is .Err(.InvalidInput { .. })
-        assert (try desktop.open_files(desktop.OpenFileOptions { allowed_extensions: ["png", nul_s.clone()] })) is .Err(.InvalidInput { .. })
-        assert (try desktop.open_files(desktop.OpenFileOptions { allowed_extensions: [".png"] })) is .Err(.InvalidInput { .. })
-        assert (try desktop.open_files(desktop.OpenFileOptions { allowed_extensions: [with_byte("pn", 10u8, "g")] })) is .Err(.InvalidInput { .. })
-        assert (try desktop.open_files(desktop.OpenFileOptions { allowed_extensions: [with_byte("pn", 13u8, "g")] })) is .Err(.InvalidInput { .. })
-        assert (try desktop.open_files(desktop.OpenFileOptions { allowed_extensions: ["a/b"] })) is .Err(.InvalidInput { .. })
-        assert (try desktop.open_files(desktop.OpenFileOptions { allowed_extensions: ["a\\b"] })) is .Err(.InvalidInput { .. })
-        assert (try desktop.open_files(desktop.OpenFileOptions { allowed_extensions: [""] })) is .Err(.InvalidInput { .. })
-        assert desktop.MemoryDesktopCtrl.open_calls().is_empty()
-
-        assert (try desktop.save_file(desktop.SaveFileOptions { title: .Some(nul_s.clone()) })) is .Err(.InvalidInput { .. })
-        assert (try desktop.save_file(desktop.SaveFileOptions { prompt: .Some(nul_s.clone()) })) is .Err(.InvalidInput { .. })
-        assert (try desktop.save_file(desktop.SaveFileOptions { directory: .Some(nul_s.clone()) })) is .Err(.InvalidInput { .. })
-        assert (try desktop.save_file(desktop.SaveFileOptions { default_name: .Some(nul_s.clone()) })) is .Err(.InvalidInput { .. })
-        assert (try desktop.save_file(desktop.SaveFileOptions { allowed_extensions: [nul_s.clone()] })) is .Err(.InvalidInput { .. })
-        assert desktop.MemoryDesktopCtrl.save_calls().is_empty()
-
-        // Combined allowed_extensions length (including '\n' separators) must not exceed MAX_INPUT_BYTES.
-        let half_len: u64 = desktop.MAX_INPUT_BYTES / 2u64
-        let half_b = std.bytes.Bytes.with_capacity(half_len)
-        half_b.resize(half_len, 'a')
-        let half: str = half_b.to_str()?
-        assert (try desktop.open_files(desktop.OpenFileOptions {
-            allowed_extensions: [half.clone(), half.clone()],
-        })) is .Err(.InvalidInput { .. })
-        assert (try desktop.save_file(desktop.SaveFileOptions {
-            allowed_extensions: [half.clone(), half.clone()],
-        })) is .Err(.InvalidInput { .. })
-        assert desktop.MemoryDesktopCtrl.open_calls().is_empty()
-        assert desktop.MemoryDesktopCtrl.save_calls().is_empty()
-
-        half_b.truncate(half_len - 1u64)
-        let exact_second: str = half_b.to_str()?
-        desktop.validate_open_options(desktop.OpenFileOptions {
-            allowed_extensions: [half, exact_second],
-        })?
-
         assert (try desktop.open_url("file:///tmp/secret")) is .Err(.InvalidUrl { .. })
         assert desktop.MemoryDesktopCtrl.opened_urls().is_empty()
 
@@ -284,47 +215,8 @@ test "NUL and option guards reject bad inputs on Host.Memory without recording" 
     }
 }
 
-test "Host.Memory round-trips dialogs, badges, URLs, notifications, and injected errors" {
+test "Host.Memory round-trips badges, URLs, notifications, and injected errors" {
     provide { desktop.Host.Memory } {
-        // Default unqueued open/save return .None (cancelled).
-        assert desktop.open_files(desktop.OpenFileOptions {})? is .None
-        assert desktop.save_file(desktop.SaveFileOptions {})? is .None
-
-        // FIFO queued replies (two queued per dialog) and recorded options.
-        desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/docs/a.txt", "/docs/b.txt"]))
-        desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/docs/c.txt"]))
-        desktop.MemoryDesktopCtrl.push_save_reply(.Some("/docs/out.pdf"))
-        desktop.MemoryDesktopCtrl.push_save_reply(.Some("/docs/second.pdf"))
-
-        let req_open = desktop.OpenFileOptions {
-            title: .Some("Pick files"),
-            prompt: .Some("Choose"),
-            directory: .Some("/docs"),
-            can_choose_files: true,
-            can_choose_directories: false,
-            allows_multiple: true,
-            allowed_extensions: ["txt", "md"],
-        }
-        assert desktop.open_files(req_open.clone())? == .Some(["/docs/a.txt", "/docs/b.txt"])
-        assert desktop.open_files(desktop.OpenFileOptions {})? == .Some(["/docs/c.txt"])
-        assert desktop.open_files(desktop.OpenFileOptions {})? is .None
-
-        let req_save = desktop.SaveFileOptions {
-            title: .Some("Export"),
-            default_name: .Some("report.pdf"),
-            allowed_extensions: ["pdf"],
-        }
-        assert desktop.save_file(req_save.clone())? == .Some("/docs/out.pdf")
-        assert desktop.save_file(desktop.SaveFileOptions {})? == .Some("/docs/second.pdf")
-        assert desktop.save_file(desktop.SaveFileOptions {})? is .None
-
-        let opens = desktop.MemoryDesktopCtrl.open_calls()
-        assert opens.len() == 4u64
-        assert opens[1u64] == req_open
-        let saves = desktop.MemoryDesktopCtrl.save_calls()
-        assert saves.len() == 4u64
-        assert saves[1u64] == req_save
-
         // Dock badge set, empty-clears, explicit clear.
         assert desktop.MemoryDesktopCtrl.current_badge() is .None
         desktop.set_dock_badge(.Some("4"))?
@@ -361,20 +253,13 @@ test "Host.Memory round-trips dialogs, badges, URLs, notifications, and injected
 
         // Reset clears state.
         desktop.MemoryDesktopCtrl.push_notification_click("stale")
-        desktop.MemoryDesktopCtrl.set_clipboard_files(["/stale"])
-        desktop.MemoryDesktopCtrl.set_clipboard_png(.Some([1u8, 2u8]))
         desktop.MemoryDesktopCtrl.reset()
-        assert desktop.MemoryDesktopCtrl.open_calls().is_empty()
         assert desktop.MemoryDesktopCtrl.opened_urls().is_empty()
         assert desktop.MemoryDesktopCtrl.revealed_files().is_empty()
         assert desktop.MemoryDesktopCtrl.notifications().is_empty()
         assert desktop.MemoryDesktopCtrl.dismissed_notifications().is_empty()
         assert desktop.MemoryDesktopCtrl.badge_history().is_empty()
-        assert desktop.MemoryDesktopCtrl.clipboard_files_history().is_empty()
-        assert desktop.MemoryDesktopCtrl.clipboard_png_history().is_empty()
         assert desktop.poll_notification_click()? is .None
-        assert desktop.clipboard_read_files()?.is_empty()
-        assert desktop.clipboard_read_png()? is .None
     }
 }
 
@@ -513,105 +398,16 @@ test "Host.Memory notification click queue preserves FIFO and drops oldest on ov
     }
 }
 
-test "Host.Memory clipboard files round-trip, clear PNG, and validate bounds" {
-    let nul_s: str = with_byte("/tmp/a", 0u8, "b")
-    provide { desktop.Host.Memory } {
-        assert desktop.clipboard_read_files()?.is_empty()
-
-        // Setter seeds read path without touching history.
-        desktop.MemoryDesktopCtrl.set_clipboard_files(["/seed/one.txt"])
-        assert desktop.clipboard_read_files()? == ["/seed/one.txt"]
-        assert desktop.MemoryDesktopCtrl.clipboard_files_history().is_empty()
-
-        // Write replaces files, clears PNG slot, and records history.
-        desktop.MemoryDesktopCtrl.set_clipboard_png(.Some([0x89u8, 0x50u8]))
-        desktop.clipboard_write_files(["/a/one.txt", "/b/two.png"])?
-        assert desktop.clipboard_read_files()? == ["/a/one.txt", "/b/two.png"]
-        assert desktop.clipboard_read_png()? is .None
-        assert desktop.MemoryDesktopCtrl.clipboard_files_history() == [["/a/one.txt", "/b/two.png"]]
-
-        // Reject empty list, empty segments, embedded NUL, and oversized single/aggregate paths.
-        let empty: [str; 0] = []
-        assert (try desktop.clipboard_write_files(empty)) is .Err(.InvalidInput { .. })
-        assert (try desktop.clipboard_write_files([""])) is .Err(.InvalidInput { .. })
-        assert (try desktop.clipboard_write_files(["/ok", ""])) is .Err(.InvalidInput { .. })
-        assert (try desktop.clipboard_write_files(["", "/ok"])) is .Err(.InvalidInput { .. })
-        assert (try desktop.clipboard_write_files(["/ok", nul_s])) is .Err(.InvalidInput { .. })
-        assert (try desktop.clipboard_write_files([repeated_ascii(desktop.MAX_INPUT_BYTES + 1u64, 'p')])) is .Err(.InvalidInput { .. })
-
-        // Aggregate encoded cap (including NUL separators): 16 * 1 MiB + 15 > 16 MiB.
-        let chunk: str = repeated_ascii(desktop.MAX_INPUT_BYTES, 'p')
-        let paths: Vec<str> = [
-            chunk.clone(), chunk.clone(), chunk.clone(), chunk.clone(),
-            chunk.clone(), chunk.clone(), chunk.clone(), chunk.clone(),
-            chunk.clone(), chunk.clone(), chunk.clone(), chunk.clone(),
-            chunk.clone(), chunk.clone(), chunk.clone(), chunk.clone(),
-        ]
-        assert (try desktop.clipboard_write_files(paths)) is .Err(.InvalidInput { .. })
-
-        // Exact cap: 15 * 1 MiB + (1 MiB - 15) + 15 NUL separators == 16 MiB.
-        paths[15u64] = repeated_ascii(desktop.MAX_INPUT_BYTES - 15u64, 'q')
-        assert desktop.validate_clipboard_files(paths)? == desktop.MAX_CLIPBOARD_FILES_BYTES
-
-        // Invalid writes left state and history unchanged.
-        assert desktop.clipboard_read_files()? == ["/a/one.txt", "/b/two.png"]
-        assert desktop.MemoryDesktopCtrl.clipboard_files_history().len() == 1u64
-
-        // Injected error leaves state unchanged.
-        desktop.MemoryDesktopCtrl.set_next_error(.Some(desktop.Error.Failed { message: "err" }))
-        assert (try desktop.clipboard_write_files(["/c.txt"])) is .Err(.Failed { .. })
-        assert desktop.clipboard_read_files()? == ["/a/one.txt", "/b/two.png"]
-    }
-}
-
-test "Host.Memory clipboard PNG round-trip, clear files, and validate bounds" {
-    provide { desktop.Host.Memory } {
-        assert desktop.clipboard_read_png()? is .None
-
-        let sig: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8]
-        desktop.MemoryDesktopCtrl.set_clipboard_png(.Some(sig.clone()))
-        assert desktop.clipboard_read_png()? == .Some(sig)
-        desktop.MemoryDesktopCtrl.set_clipboard_png(.None)
-        assert desktop.clipboard_read_png()? is .None
-
-        desktop.MemoryDesktopCtrl.set_clipboard_files(["/old.txt"])
-        let payload: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
-        desktop.clipboard_write_png(payload)?
-        assert desktop.clipboard_read_png()? == .Some([1u8, 2u8, 3u8, 4u8])
-        assert desktop.clipboard_read_files()?.is_empty()
-        assert desktop.MemoryDesktopCtrl.clipboard_png_history() == [[1u8, 2u8, 3u8, 4u8]]
-
-        // Empty PNG rejected without mutating state.
-        let empty: [u8; 0] = []
-        assert (try desktop.clipboard_write_png(empty)) is .Err(.InvalidInput { .. })
-
-        // Exact 64 MiB accepted; 64 MiB + 1 rejected.
-        let big = std.bytes.Bytes.zeroed(desktop.MAX_CLIPBOARD_PNG_BYTES + 1u64)
-        desktop.validate_clipboard_png(big.view_range(0u64, desktop.MAX_CLIPBOARD_PNG_BYTES))?
-        assert (try desktop.clipboard_write_png(big.view_of())) is .Err(.InvalidInput { .. })
-        assert desktop.MemoryDesktopCtrl.clipboard_png_history().len() == 1u64
-
-        // Injected error leaves state unchanged.
-        desktop.MemoryDesktopCtrl.set_next_error(.Some(desktop.Error.Failed { message: "err" }))
-        assert (try desktop.clipboard_read_png()) is .Err(.Failed { .. })
-        assert desktop.clipboard_read_png()? == .Some([1u8, 2u8, 3u8, 4u8])
-    }
-}
-
 test "Host.Memory isolates state across provide scopes" {
     provide { desktop.Host.Memory } {
         desktop.set_dock_badge(.Some("7"))?
         desktop.open_url("https://example.com/first")?
         desktop.MemoryDesktopCtrl.push_notification_click("click-1")
-        desktop.clipboard_write_files(["/one"])?
-        desktop.MemoryDesktopCtrl.set_clipboard_png(.Some([9u8]))
     }
     provide { desktop.Host.Memory } {
         assert desktop.MemoryDesktopCtrl.current_badge() is .None
         assert desktop.MemoryDesktopCtrl.opened_urls().is_empty()
         assert desktop.poll_notification_click()? is .None
-        assert desktop.clipboard_read_files()?.is_empty()
-        assert desktop.clipboard_read_png()? is .None
     }
 }
 
@@ -680,14 +476,6 @@ test "Host.Live returns Unsupported on Linux and Windows and still validates inp
         assert (try desktop.notify(desktop.Notification { title: nul_s.clone(), body: "ok" })) is .Err(.InvalidInput { .. })
         assert (try desktop.notify(desktop.Notification { title: "ok", body: "ok", identifier: .Some("") })) is .Err(.InvalidInput { .. })
         assert (try desktop.notify(desktop.Notification { title: "ok", body: "ok", identifier: .Some(nul_s.clone()) })) is .Err(.InvalidInput { .. })
-        assert (try desktop.open_files(desktop.OpenFileOptions { directory: .Some(nul_s.clone()) })) is .Err(.InvalidInput { .. })
-        assert (try desktop.save_file(desktop.SaveFileOptions { default_name: .Some(nul_s.clone()) })) is .Err(.InvalidInput { .. })
-        let empty_paths: [str; 0] = []
-        assert (try desktop.clipboard_write_files(empty_paths)) is .Err(.InvalidInput { .. })
-        assert (try desktop.clipboard_write_files([""])) is .Err(.InvalidInput { .. })
-        assert (try desktop.clipboard_write_files([nul_s])) is .Err(.InvalidInput { .. })
-        let empty_png: [u8; 0] = []
-        assert (try desktop.clipboard_write_png(empty_png)) is .Err(.InvalidInput { .. })
         assert (try desktop.reveal_file("")) is .Err(.InvalidInput { .. })
         assert (try desktop.reveal_file("relative/path")) is .Err(.InvalidInput { .. })
         assert (try desktop.reveal_file(with_byte("/a", 0u8, "b"))) is .Err(.InvalidInput { .. })
@@ -703,36 +491,17 @@ test "Host.Live returns Unsupported on Linux and Windows and still validates inp
             assert (try desktop.notify(desktop.Notification { title: "Hi", body: "There", subtitle: .Some("Sub"), identifier: .Some("tag-1") })) is .Err(.Unsupported)
             assert (try desktop.dismiss_notification("tag-1")) is .Err(.Unsupported)
             assert (try desktop.poll_notification_click()) is .Err(.Unsupported)
-            assert (try desktop.open_files(desktop.OpenFileOptions {})) is .Err(.Unsupported)
-            assert (try desktop.save_file(desktop.SaveFileOptions {})) is .Err(.Unsupported)
             assert (try desktop.open_url("https://example.com")) is .Err(.Unsupported)
             assert (try desktop.reveal_file("/tmp/a.txt")) is .Err(.Unsupported)
-            assert (try desktop.clipboard_read_files()) is .Err(.Unsupported)
-            assert (try desktop.clipboard_write_files(["/tmp/a.txt"])) is .Err(.Unsupported)
-            assert (try desktop.clipboard_read_png()) is .Err(.Unsupported)
-            let png: [u8; 4] = [0x89u8, 0x50u8, 0x4eu8, 0x47u8]
-            assert (try desktop.clipboard_write_png(png)) is .Err(.Unsupported)
         } else {
-            // Windows implements dialogs, open_url, reveal_file, and clipboard in win/desktop_win.c;
-            // avoid opening modal UI, Explorer or a notification, and check POSIX-path and mixed file/dir refusal.
-            assert (try desktop.open_files(desktop.OpenFileOptions { can_choose_files: true, can_choose_directories: true })) is .Err(.Unsupported)
+            // Windows implements open_url, reveal_file, and notifications in win/desktop_win.c;
+            // avoid opening Explorer or a notification, and check POSIX-path refusal.
             assert (try desktop.reveal_file("/tmp/a.txt")) is .Err(.InvalidInput { .. })
             assert desktop.poll_notification_click()? is .None
         }
 
         // Optional string fields are borrowed into DesktopSys without heap-cloning (>23-byte strings).
         let long_s: str = repeated_ascii(64u64, 'x')
-        let long_open = desktop.OpenFileOptions {
-            title: .Some(long_s.clone()),
-            prompt: .Some(long_s.clone()),
-            directory: .Some(long_s.clone()),
-        }
-        let long_save = desktop.SaveFileOptions {
-            title: .Some(long_s.clone()),
-            prompt: .Some(long_s.clone()),
-            directory: .Some(long_s.clone()),
-            default_name: .Some(long_s.clone()),
-        }
         let long_badge: Option<str> = .Some(long_s.clone())
         let long_note = desktop.Notification {
             title: "Hi",
@@ -743,8 +512,6 @@ test "Host.Live returns Unsupported on Linux and Windows and still validates inp
         let long_path: str = with_byte("/", 'p', long_s)
         let sys_a0: u64 = std.perf.heap_allocs()
         if std.os.target() is .Linux {
-            assert (try desktop.open_files(long_open)) is .Err(.Unsupported)
-            assert (try desktop.save_file(long_save)) is .Err(.Unsupported)
             assert (try desktop.reveal_file(long_path)) is .Err(.Unsupported)
             assert (try desktop.notify(long_note)) is .Err(.Unsupported)
             assert (try desktop.dismiss_notification(long_s)) is .Err(.Unsupported)
@@ -754,14 +521,10 @@ test "Host.Live returns Unsupported on Linux and Windows and still validates inp
     }
 }
 
-test "Host.Memory skips copies on injected errors and clones PNG payloads once" {
+test "Host.Memory skips copies on injected errors" {
     let long_badge: Option<str> = .Some(repeated_ascii(64u64, 'b'))
-    let long_files: Vec<str> = [repeated_ascii(64u64, 'f')]
-    let png = std.bytes.Bytes.zeroed(256u64)
     provide { desktop.Host.Memory } {
         desktop.set_dock_badge(.Some("keep"))?
-        desktop.MemoryDesktopCtrl.set_clipboard_files(["/keep.txt"])
-        desktop.MemoryDesktopCtrl.set_clipboard_png(.Some([7u8, 8u8]))
 
         desktop.MemoryDesktopCtrl.set_next_error(.Some(desktop.Error.Unsupported))
         let a_badge: u64 = std.perf.heap_allocs()
@@ -769,22 +532,6 @@ test "Host.Memory skips copies on injected errors and clones PNG payloads once" 
         assert std.perf.heap_allocs() == a_badge
         assert desktop.MemoryDesktopCtrl.current_badge() == .Some("keep")
         assert desktop.MemoryDesktopCtrl.badge_history() == [.Some("keep")]
-
-        desktop.MemoryDesktopCtrl.set_next_error(.Some(desktop.Error.Unsupported))
-        let a_files: u64 = std.perf.heap_allocs()
-        assert (try desktop.clipboard_write_files(long_files)) is .Err(.Unsupported)
-        assert std.perf.heap_allocs() == a_files
-        assert desktop.clipboard_read_files()? == ["/keep.txt"]
-        assert desktop.clipboard_read_png()? == .Some([7u8, 8u8])
-        assert desktop.MemoryDesktopCtrl.clipboard_files_history().is_empty()
-
-        desktop.MemoryDesktopCtrl.set_next_error(.Some(desktop.Error.Unsupported))
-        let a_png: u64 = std.perf.heap_allocs()
-        assert (try desktop.clipboard_write_png(png.view_of())) is .Err(.Unsupported)
-        assert std.perf.heap_allocs() == a_png
-        assert desktop.clipboard_read_png()? == .Some([7u8, 8u8])
-        assert desktop.clipboard_read_files()? == ["/keep.txt"]
-        assert desktop.MemoryDesktopCtrl.clipboard_png_history().is_empty()
 
         let long_path: str = with_byte("/", 'p', repeated_ascii(64u64, 'q'))
         let long_id: str = repeated_ascii(64u64, 'i')
@@ -799,13 +546,6 @@ test "Host.Memory skips copies on injected errors and clones PNG payloads once" 
         assert (try desktop.dismiss_notification(long_id)) is .Err(.Unsupported)
         assert std.perf.heap_allocs() == a_dis
         assert desktop.MemoryDesktopCtrl.dismissed_notifications().is_empty()
-
-        // First write warms clipboard_png_history capacity; second allocates only current + history (2, not 3).
-        desktop.clipboard_write_png(png.view_of())?
-        let a_ok: u64 = std.perf.heap_allocs()
-        desktop.clipboard_write_png(png.view_of())?
-        assert std.perf.heap_allocs() - a_ok == 2u64
-        assert desktop.MemoryDesktopCtrl.clipboard_png_history().len() == 2u64
     }
 }
 
@@ -815,23 +555,7 @@ priv fn run_cmd(argv: Vec<str>) -> std.sys.Output needs { std.sys.Process } fail
     std.sys.Process.run_status(cmd)?
 }
 
-test "validate_open_options and validate_save_options enforce shared extension vectors" {
-    let valid = shared_valid_exts()
-    for i in 0..valid.len() {
-        desktop.validate_open_options(desktop.OpenFileOptions { allowed_extensions: [valid[i].clone()] })?
-        desktop.validate_save_options(desktop.SaveFileOptions { allowed_extensions: [valid[i].clone()] })?
-    }
-    desktop.validate_open_options(desktop.OpenFileOptions { allowed_extensions: ["png", "PDF", "txt"] })?
-    desktop.validate_save_options(desktop.SaveFileOptions { allowed_extensions: ["png", "PDF", "txt"] })?
-
-    let invalid = shared_invalid_exts()
-    for i in 0..invalid.len() {
-        assert (try desktop.validate_open_options(desktop.OpenFileOptions { allowed_extensions: [invalid[i].clone()] })) is .Err(.InvalidInput { .. })
-        assert (try desktop.validate_save_options(desktop.SaveFileOptions { allowed_extensions: [invalid[i].clone()] })) is .Err(.InvalidInput { .. })
-    }
-}
-
-test "Host.Live enforces headless macOS guards without UI or clipboard access" {
+test "Host.Live enforces headless macOS guards without UI access" {
     if !std.os.macos() {
         return
     }
@@ -846,26 +570,9 @@ test "Host.Live enforces headless macOS guards without UI or clipboard access" {
         assert (try desktop.set_dock_badge(.Some(nul_s.clone()))) is .Err(.InvalidInput { .. })
         assert (try desktop.notify(desktop.Notification { title: nul_s.clone(), body: "ok" })) is .Err(.InvalidInput { .. })
         assert (try desktop.notify(desktop.Notification { title: "ok", body: "ok", identifier: .Some("") })) is .Err(.InvalidInput { .. })
-        assert (try desktop.open_files(desktop.OpenFileOptions { allowed_extensions: ["tar.gz"] })) is .Err(.InvalidInput { .. })
-        assert (try desktop.save_file(desktop.SaveFileOptions { allowed_extensions: ["a b"] })) is .Err(.InvalidInput { .. })
-        let empty_paths: [str; 0] = []
-        assert (try desktop.clipboard_write_files(empty_paths)) is .Err(.InvalidInput { .. })
-        assert (try desktop.clipboard_write_files([nul_s])) is .Err(.InvalidInput { .. })
-        let empty_png: [u8; 0] = []
-        assert (try desktop.clipboard_write_png(empty_png)) is .Err(.InvalidInput { .. })
 
         // Live macOS FFI guards in an unbundled headless test process (thread-independent;
-        // never opens dialogs/browsers, posts notifications, or touches NSPasteboard).
-        if (try desktop.open_files(desktop.OpenFileOptions { allowed_extensions: ["png", "PDF"] })) is .Err(.Failed { message }) {
-            assert message == "no active desktop application"
-        } else {
-            assert false
-        }
-        if (try desktop.save_file(desktop.SaveFileOptions { allowed_extensions: ["txt"] })) is .Err(.Failed { message }) {
-            assert message == "no active desktop application"
-        } else {
-            assert false
-        }
+        // never opens browsers or posts notifications).
         if (try desktop.notify(desktop.Notification { title: "Hi", body: "There", identifier: .Some("tag-1") })) is .Err(.Failed { message }) {
             assert message == "notifications require a bundled app with a bundle identifier"
         } else {
@@ -899,28 +606,6 @@ test "Host.Live enforces headless macOS guards without UI or clipboard access" {
         let nul_url: str = with_byte("https://example.com/", 0u8, "a")
         assert desktop.DesktopSys.open_url(nul_url) == -2i32
 
-        let bad_exts = shared_invalid_exts()
-        let tok: u64 = 0u64
-        let n: u64 = 0u64
-        // At the C ABI layer, empty `exts_nl` means "unfiltered" and '\n' separates entries.
-        for i in 0..bad_exts.len() {
-            let ext: str = bad_exts[i]
-            let bs: [u8] = ext
-            if !ext.is_empty() && std.bytes.find_byte_opt(bs, '\n') is .None {
-                assert desktop.DesktopSys.open_files("", "", "", ext, 1u32, mut tok, mut n) == -3i32
-            }
-        }
-        assert desktop.DesktopSys.open_files("", "", "", "\n", 1u32, mut tok, mut n) == -3i32
-        assert desktop.DesktopSys.open_files("", "", "", "\npng", 1u32, mut tok, mut n) == -3i32
-        assert desktop.DesktopSys.open_files("", "", "", "png\n", 1u32, mut tok, mut n) == -3i32
-        assert desktop.DesktopSys.open_files("", "", "", "png\n\ntxt", 1u32, mut tok, mut n) == -3i32
-        let good_exts = shared_valid_exts()
-        for i in 0..good_exts.len() {
-            assert desktop.DesktopSys.open_files("", "", "", good_exts[i], 1u32, mut tok, mut n) == -5i32
-        }
-
-        assert desktop.DesktopSys.clipboard_write_files(empty_png) == -3i32
-        assert desktop.DesktopSys.clipboard_write_png(empty_png) == -3i32
         assert desktop.DesktopSys.reveal_file("") == -3i32
         assert desktop.DesktopSys.reveal_file("rel") == -3i32
         assert desktop.DesktopSys.reveal_file("C:\\a") == -3i32
@@ -969,7 +654,6 @@ test "macOS bridge enforces ARC and passes fake notification center denial/resto
             "-framework", "AppKit",
             "-framework", "CoreFoundation",
             "-framework", "Foundation",
-            "-framework", "UniformTypeIdentifiers",
             "-framework", "UserNotifications",
             "-o", bin.clone(),
         ])?
@@ -979,24 +663,6 @@ test "macOS bridge enforces ARC and passes fake notification center denial/resto
         assert ran.status is std.sys.Exit.Code { code: 0 }
         assert ran.stdout.contains("desktop_mac_tests=ok")
     }
-}
-
-test "encode_extensions joins entries with a single allocation via Bytes.into_str" {
-    let empty: Vec<str> = []
-    assert desktop.encode_extensions(empty)? == ""
-    assert desktop.encode_extensions(["png"])? == "png"
-    assert desktop.encode_extensions(["png", "PDF", "txt"])? == "png\nPDF\ntxt"
-
-    let long_exts: Vec<str> = [repeated_ascii(32u64, 'a'), repeated_ascii(32u64, 'b')]
-    let before = std.perf.heap_allocs()
-    let joined = desktop.encode_extensions(long_exts)?
-    let allocs = std.perf.heap_allocs() - before
-    assert joined.len() == 65u64 && joined.starts_with("aaaa") && joined.ends_with("bbbb")
-    assert joined.byte(32u64) == '\n'
-    assert allocs == 1u64
-
-    let half = (desktop.MAX_INPUT_BYTES / 2u64) + 1u64
-    assert (try desktop.encode_extensions([repeated_ascii(half, 'x'), repeated_ascii(half, 'y')])) is .Err(.InvalidInput { .. })
 }
 
 test "validate_open_url validates long mixed-case URLs without allocating and rejects bad tail bytes" {

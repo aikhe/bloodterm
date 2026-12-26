@@ -19,8 +19,6 @@ void blood_ui_desktop_test_set_has_app(int state);
 void blood_ui_desktop_test_set_delegate_install_timeout_ns(int64_t timeout_ns);
 /* Number of main-queue delegate-install blocks dispatched since the last reset. */
 uint64_t blood_ui_desktop_test_delegate_install_dispatches(void);
-/* Overrides `[NSPasteboard generalPasteboard]` (including `nil`). */
-void blood_ui_desktop_test_set_pasteboard(id _Nullable pasteboard);
 /* Overrides `[[NSWorkspace sharedWorkspace] openURL:]`; pass NULL to restore the real opener. */
 void blood_ui_desktop_test_set_url_opener(BOOL (^ _Nullable opener)(NSURL * _Nonnull url));
 /* Overrides `[[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:]`; pass NULL to restore the real revealer. */

@@ -352,122 +352,6 @@ static NSString *poll_click_string(int32_t *outRc) {
     return [[NSString alloc] initWithData:buf encoding:NSUTF8StringEncoding];
 }
 
-@interface FakeFileRefURL : NSURL
-@property (nonatomic, strong) NSURL *resolvedURL;
-@end
-
-@implementation FakeFileRefURL
-- (BOOL)isFileURL {
-    return YES;
-}
-- (BOOL)isFileReferenceURL {
-    return YES;
-}
-- (NSURL *)filePathURL {
-    return self.resolvedURL;
-}
-@end
-
-@interface FakeOversizedData : NSData
-@property (nonatomic, assign) NSUInteger fakeLength;
-@end
-
-@implementation FakeOversizedData
-- (NSUInteger)length {
-    return self.fakeLength;
-}
-- (const void *)bytes {
-    static const uint8_t kByte = 0u;
-    return &kByte;
-}
-@end
-
-@interface FakePasteboard : NSObject
-@property (nonatomic, strong) NSArray *objectsToRead;
-@property (nonatomic, strong) NSMutableArray *writtenObjects;
-@property (nonatomic, strong) NSMutableDictionary<NSPasteboardType, NSData *> *dataByType;
-@property (nonatomic, strong) NSDictionary *lastReadOptions;
-@property (nonatomic, assign) int clearCount;
-@property (nonatomic, assign) BOOL writeObjectsReturnsNo;
-@property (nonatomic, assign) BOOL setDataReturnsNo;
-@property (nonatomic, assign) BOOL throwOnReadObjects;
-@property (nonatomic, assign) BOOL throwOnWriteObjects;
-@property (nonatomic, assign) BOOL throwOnDataForType;
-@property (nonatomic, assign) BOOL throwOnSetData;
-@end
-
-@implementation FakePasteboard
-
-- (instancetype)init {
-    self = [super init];
-    if (self != nil) {
-        _writtenObjects = [NSMutableArray array];
-        _dataByType = [NSMutableDictionary dictionary];
-    }
-    return self;
-}
-
-- (NSInteger)clearContents {
-    CHECK([NSThread isMainThread], "clearContents must run on main thread");
-    self.clearCount += 1;
-    self.objectsToRead = nil;
-    [self.writtenObjects removeAllObjects];
-    [self.dataByType removeAllObjects];
-    return self.clearCount;
-}
-
-- (NSArray *)readObjectsForClasses:(__unused NSArray<Class> *)classArray
-                           options:(NSDictionary<NSPasteboardReadingOptionKey, id> *)options {
-    CHECK([NSThread isMainThread], "readObjectsForClasses must run on main thread");
-    self.lastReadOptions = options;
-    if (self.throwOnReadObjects) {
-        @throw [NSException exceptionWithName:@"FakePasteboardError" reason:@"readObjects" userInfo:nil];
-    }
-    return self.objectsToRead;
-}
-
-- (BOOL)writeObjects:(NSArray<id<NSPasteboardWriting>> *)objects {
-    CHECK([NSThread isMainThread], "writeObjects must run on main thread");
-    if (self.throwOnWriteObjects) {
-        @throw [NSException exceptionWithName:@"FakePasteboardError" reason:@"writeObjects" userInfo:nil];
-    }
-    if (self.writeObjectsReturnsNo) {
-        return NO;
-    }
-    [self.writtenObjects setArray:objects];
-    self.objectsToRead = [objects copy];
-    return YES;
-}
-
-- (NSData *)dataForType:(NSPasteboardType)dataType {
-    CHECK([NSThread isMainThread], "dataForType must run on main thread");
-    if (self.throwOnDataForType) {
-        @throw [NSException exceptionWithName:@"FakePasteboardError" reason:@"dataForType" userInfo:nil];
-    }
-    return self.dataByType[dataType];
-}
-
-- (BOOL)setData:(NSData *)data forType:(NSPasteboardType)dataType {
-    CHECK([NSThread isMainThread], "setData must run on main thread");
-    if (self.throwOnSetData) {
-        @throw [NSException exceptionWithName:@"FakePasteboardError" reason:@"setData" userInfo:nil];
-    }
-    if (self.setDataReturnsNo) {
-        return NO;
-    }
-    self.dataByType[dataType] = [data copy];
-    return YES;
-}
-
-@end
-
-static FakePasteboard *setup_pasteboard(void) {
-    blood_ui_desktop_test_reset();
-    FakePasteboard *pb = [[FakePasteboard alloc] init];
-    blood_ui_desktop_test_set_pasteboard(pb);
-    return pb;
-}
-
 static NSData *copy_and_free_token(uint64_t tok, uint64_t len) {
     NSMutableData *buf = [NSMutableData dataWithLength:(NSUInteger)len + 4u];
     uint8_t *p = (uint8_t *)buf.mutableBytes;
@@ -493,24 +377,23 @@ static int32_t off_main_poll_rc_no_pump(void) {
 }
 
 static void test_result_slots_exhaustion_and_copy_errors(void) {
-    FakePasteboard *pb = setup_pasteboard();
+    blood_ui_desktop_test_reset();
+    FakeNotifCenter *center = [[FakeNotifCenter alloc] init];
+    blood_ui_desktop_test_set_notification_center(center);
+    blood_ui_desktop_test_set_has_bundle(1);
 
-    /* Empty payloads return OK with zeroed token and length even when pre-filled. */
+    /* Empty click queue returns OK with zeroed token and length even when pre-filled. */
     uint64_t tok = 0xdeadbeefULL;
     uint64_t len = 0xcafebabeULL;
-    CHECK(blood_ui_desktop_clipboard_read_png(&tok, &len) == BLOOD_DESKTOP_OK, "empty png ok");
-    CHECK(tok == 0 && len == 0, "empty png zeros out-params");
-
-    tok = 0xdeadbeefULL;
-    len = 0xcafebabeULL;
-    CHECK(blood_ui_desktop_clipboard_read_files(&tok, &len) == BLOOD_DESKTOP_OK, "empty files ok");
-    CHECK(tok == 0 && len == 0, "empty files zeros out-params");
+    CHECK(blood_ui_desktop_poll_notification_click(&tok, &len) == BLOOD_DESKTOP_OK, "empty poll ok");
+    CHECK(tok == 0 && len == 0, "empty poll zeros out-params");
 
     /* Invalid/unknown/NULL/zero/short copy errors preserve buffer and slot (ABI returns 0). */
-    const uint8_t payload[] = { 'h', 'e', 'l', 'l', 'o', 0u, 'w', 'o', 'r', 'l', 'd' };
-    pb.dataByType[NSPasteboardTypePNG] = [NSData dataWithBytes:payload length:sizeof(payload)];
-    CHECK(blood_ui_desktop_clipboard_read_png(&tok, &len) == BLOOD_DESKTOP_OK, "seed slot ok");
-    CHECK(tok != 0 && len == sizeof(payload), "seed slot token and len");
+    const char *payload = "hello-world";
+    size_t payload_len = strlen(payload);
+    [center simulateClick:@"hello-world" action:UNNotificationDefaultActionIdentifier];
+    CHECK(blood_ui_desktop_poll_notification_click(&tok, &len) == BLOOD_DESKTOP_OK, "seed slot ok");
+    CHECK(tok != 0 && len == payload_len, "seed slot token and len");
 
     uint8_t buf[32];
     memset(buf, 0x5a, sizeof(buf));
@@ -526,12 +409,12 @@ static void test_result_slots_exhaustion_and_copy_errors(void) {
 
     /* Slot remains readable after failed short copy; exact and oversized buffers succeed. */
     CHECK(blood_ui_desktop_result_copy(tok, buf, len) == len, "copy exact cap succeeds");
-    CHECK(memcmp(buf, payload, sizeof(payload)) == 0, "copy exact bytes match");
+    CHECK(memcmp(buf, payload, payload_len) == 0, "copy exact bytes match");
     CHECK(buf[len] == 0x5a, "copy exact cap does not overflow");
 
     memset(buf, 0x3c, sizeof(buf));
     CHECK(blood_ui_desktop_result_copy(tok, buf, sizeof(buf)) == len, "copy larger cap succeeds");
-    CHECK(memcmp(buf, payload, sizeof(payload)) == 0, "copy larger cap bytes match");
+    CHECK(memcmp(buf, payload, payload_len) == 0, "copy larger cap bytes match");
     CHECK(buf[len] == 0x3c, "copy larger cap leaves trailing bytes intact");
 
     /* Free, double-free, and copy-after-free. */
@@ -544,40 +427,20 @@ static void test_result_slots_exhaustion_and_copy_errors(void) {
     CHECK(buf[0] == 0x7e, "copy freed token leaves buffer untouched");
 
     /* 64-slot exhaustion: fail closed on 65th, preserve click FIFO head, reuse cleanly on free. */
-    FakeNotifCenter *center = [[FakeNotifCenter alloc] init];
-    blood_ui_desktop_test_set_notification_center(center);
-    blood_ui_desktop_test_set_has_bundle(1);
-    int32_t rc = 0;
-    CHECK(poll_click_string(&rc) == nil && rc == BLOOD_DESKTOP_OK, "attach delegate before filling slots");
-
     enum { SLOT_CAP = 64 };
     uint64_t toks[SLOT_CAP];
     uint64_t lens[SLOT_CAP];
     for (int i = 0; i < SLOT_CAP; i++) {
-        char msg[16];
-        int n = snprintf(msg, sizeof(msg), "slot-%02d", i);
-        CHECK(n > 0, "format slot payload");
-        pb.dataByType[NSPasteboardTypePNG] = [NSData dataWithBytes:msg length:(NSUInteger)n];
+        NSString *msg = [NSString stringWithFormat:@"slot-%02d", i];
+        [center simulateClick:msg action:UNNotificationDefaultActionIdentifier];
         toks[i] = 0xdeadULL;
         lens[i] = 0xbeefULL;
-        CHECK(blood_ui_desktop_clipboard_read_png(&toks[i], &lens[i]) == BLOOD_DESKTOP_OK, "allocate slot");
-        CHECK(toks[i] != 0 && lens[i] == (uint64_t)n, "slot token/len valid");
+        CHECK(blood_ui_desktop_poll_notification_click(&toks[i], &lens[i]) == BLOOD_DESKTOP_OK, "allocate slot");
+        CHECK(toks[i] != 0 && lens[i] == (uint64_t)msg.length, "slot token/len valid");
         for (int j = 0; j < i; j++) {
             CHECK(toks[i] != toks[j], "slot tokens must be distinct");
         }
     }
-
-    /* 65th fails closed across PNG, file-URL, and notification-click callers. */
-    tok = 0xdeadULL;
-    len = 0xbeefULL;
-    CHECK(blood_ui_desktop_clipboard_read_png(&tok, &len) == BLOOD_DESKTOP_ERR_FAILED, "65th png fails");
-    CHECK(tok == 0 && len == 0, "65th png zeros out-params");
-
-    pb.objectsToRead = @[[NSURL fileURLWithPath:@"/tmp/full.txt"]];
-    tok = 0xdeadULL;
-    len = 0xbeefULL;
-    CHECK(blood_ui_desktop_clipboard_read_files(&tok, &len) == BLOOD_DESKTOP_ERR_FAILED, "65th files fails");
-    CHECK(tok == 0 && len == 0, "65th files zeros out-params");
 
     [center simulateClick:@"preserve-fifo" action:UNNotificationDefaultActionIdentifier];
     tok = 0xdeadULL;
@@ -606,220 +469,10 @@ static void test_result_slots_exhaustion_and_copy_errors(void) {
         CHECK(got.length == (NSUInteger)n && memcmp(got.bytes, expected, (size_t)n) == 0,
               "remaining slot payload intact");
     }
-    CHECK(blood_ui_desktop_clipboard_read_png(&tok, &len) == BLOOD_DESKTOP_OK && tok != 0,
+    [center simulateClick:@"after-free" action:UNNotificationDefaultActionIdentifier];
+    CHECK(blood_ui_desktop_poll_notification_click(&tok, &len) == BLOOD_DESKTOP_OK && tok != 0,
           "allocation succeeds after freeing all 64 slots");
     blood_ui_desktop_result_free(tok);
-}
-
-static NSData *make_1x1_tiff_data(void) {
-    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
-        initWithBitmapDataPlanes:NULL
-                      pixelsWide:1
-                      pixelsHigh:1
-                   bitsPerSample:8
-                 samplesPerPixel:4
-                        hasAlpha:YES
-                        isPlanar:NO
-                  colorSpaceName:NSCalibratedRGBColorSpace
-                     bytesPerRow:4
-                    bitsPerPixel:32];
-    CHECK(rep != nil, "create 1x1 bitmap rep");
-    unsigned char *px = rep.bitmapData;
-    px[0] = 255; px[1] = 0; px[2] = 0; px[3] = 255;
-    NSData *tiff = [rep TIFFRepresentation];
-    CHECK(tiff != nil && tiff.length > 0, "encode 1x1 TIFF");
-    return tiff;
-}
-
-static void test_clipboard_files_and_png(void) {
-    FakePasteboard *pb = setup_pasteboard();
-    uint64_t tok = 0;
-    uint64_t len = 0;
-
-    /* Invalid out-params. */
-    CHECK(blood_ui_desktop_clipboard_read_files(NULL, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG, "files read NULL tok");
-    CHECK(blood_ui_desktop_clipboard_read_files(&tok, NULL) == BLOOD_DESKTOP_ERR_INVALID_ARG, "files read NULL len");
-    CHECK(blood_ui_desktop_clipboard_read_files(&tok, &tok) == BLOOD_DESKTOP_ERR_INVALID_ARG, "files read aliased");
-    CHECK(blood_ui_desktop_clipboard_read_png(NULL, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG, "png read NULL tok");
-    CHECK(blood_ui_desktop_clipboard_read_png(&tok, NULL) == BLOOD_DESKTOP_ERR_INVALID_ARG, "png read NULL len");
-    CHECK(blood_ui_desktop_clipboard_read_png(&tok, &tok) == BLOOD_DESKTOP_ERR_INVALID_ARG, "png read aliased");
-
-    /* Invalid file-list write args do not mutate the pasteboard. */
-    const uint8_t dummy[] = { '/', 'a' };
-    const uint8_t loneNul[] = { 0u };
-    const uint8_t leadNul[] = { 0u, '/', 'a' };
-    const uint8_t trailNul[] = { '/', 'a', 0u };
-    const uint8_t dblNul[] = { '/', 'a', 0u, 0u, '/', 'b' };
-    const uint8_t badUtf8[] = { 0xffu, 0xfeu };
-    CHECK(blood_ui_desktop_clipboard_write_files(NULL, 0) == BLOOD_DESKTOP_ERR_INVALID_ARG, "files NULL 0");
-    CHECK(blood_ui_desktop_clipboard_write_files(NULL, 2) == BLOOD_DESKTOP_ERR_INVALID_ARG, "files NULL nonzero");
-    CHECK(blood_ui_desktop_clipboard_write_files(dummy, 0) == BLOOD_DESKTOP_ERR_INVALID_ARG, "files empty");
-    CHECK(blood_ui_desktop_clipboard_write_files(loneNul, sizeof(loneNul)) == BLOOD_DESKTOP_ERR_INVALID_ARG, "files lone NUL");
-    CHECK(blood_ui_desktop_clipboard_write_files(leadNul, sizeof(leadNul)) == BLOOD_DESKTOP_ERR_INVALID_ARG, "files lead NUL");
-    CHECK(blood_ui_desktop_clipboard_write_files(trailNul, sizeof(trailNul)) == BLOOD_DESKTOP_ERR_INVALID_ARG, "files trail NUL");
-    CHECK(blood_ui_desktop_clipboard_write_files(dblNul, sizeof(dblNul)) == BLOOD_DESKTOP_ERR_INVALID_ARG, "files double NUL");
-    CHECK(blood_ui_desktop_clipboard_write_files(badUtf8, sizeof(badUtf8)) == BLOOD_DESKTOP_ERR_INVALID_ARG, "files bad UTF-8");
-    CHECK(blood_ui_desktop_clipboard_write_files(dummy, BLOOD_DESKTOP_MAX_RESULT_BYTES + 1u) == BLOOD_DESKTOP_ERR_INVALID_ARG,
-          "files over aggregate cap");
-    NSMutableData *overSingle = [NSMutableData dataWithLength:(NSUInteger)BLOOD_DESKTOP_MAX_INPUT_BYTES + 1u];
-    memset(overSingle.mutableBytes, 'a', overSingle.length);
-    CHECK(blood_ui_desktop_clipboard_write_files((const uint8_t *)overSingle.bytes, overSingle.length) == BLOOD_DESKTOP_ERR_INVALID_ARG,
-          "files over single path cap");
-    CHECK(pb.clearCount == 0, "invalid file writes must not clear pasteboard");
-
-    /* Write files clears prior PNG and round-trips UTF-8, spaces, and newlines. */
-    const uint8_t seedPng[] = { 0x89u, 'P', 'N', 'G' };
-    pb.dataByType[NSPasteboardTypePNG] = [NSData dataWithBytes:seedPng length:sizeof(seedPng)];
-    const char multi[] = "/tmp/caf\xc3\xa9/\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e/doc.txt\0/tmp/with space\nline.bin";
-    size_t multiLen = sizeof(multi) - 1u;
-    CHECK(blood_ui_desktop_clipboard_write_files((const uint8_t *)multi, multiLen) == BLOOD_DESKTOP_OK,
-          "write UTF-8 files ok");
-    CHECK(pb.clearCount == 1, "write files cleared contents");
-    CHECK(pb.dataByType[NSPasteboardTypePNG] == nil, "write files cleared prior PNG");
-    CHECK(blood_ui_desktop_clipboard_read_files(&tok, &len) == BLOOD_DESKTOP_OK, "read UTF-8 files ok");
-    CHECK([pb.lastReadOptions[NSPasteboardURLReadingFileURLsOnlyKey] isEqual:@YES],
-          "read files requests file URLs only");
-    NSData *gotFiles = copy_and_free_token(tok, len);
-    /* NSURL fileURLWithPath: normalizes composed accents (e.g. U+00E9) to macOS NFD form. */
-    const uint8_t *gf = (const uint8_t *)gotFiles.bytes;
-    const uint8_t *sep = (const uint8_t *)memchr(gf, 0, gotFiles.length);
-    CHECK(sep != NULL, "UTF-8 file list contains NUL separator");
-    size_t firstLen = (size_t)(sep - gf);
-    size_t secondLen = gotFiles.length - firstLen - 1u;
-    CHECK(memchr(sep + 1, 0, secondLen) == NULL, "UTF-8 file list has exactly two entries");
-    NSString *firstPath = [[NSString alloc] initWithBytes:gf length:firstLen encoding:NSUTF8StringEncoding];
-    NSString *secondPath = [[NSString alloc] initWithBytes:(sep + 1) length:secondLen encoding:NSUTF8StringEncoding];
-    NSString *expectFirst = @"/tmp/caf\u00e9/\u65e5\u672c\u8a9e/doc.txt";
-    CHECK([firstPath.precomposedStringWithCanonicalMapping isEqualToString:expectFirst],
-          "UTF-8 first path round-trip matches under NFC");
-    CHECK([secondPath isEqualToString:@"/tmp/with space\nline.bin"],
-          "second path with space and newline matches byte-for-byte");
-
-    /* Relative paths resolve to absolute file URLs. */
-    const char rel[] = "rel_probe.txt";
-    CHECK(blood_ui_desktop_clipboard_write_files((const uint8_t *)rel, strlen(rel)) == BLOOD_DESKTOP_OK,
-          "write relative path ok");
-    CHECK(blood_ui_desktop_clipboard_read_files(&tok, &len) == BLOOD_DESKTOP_OK, "read relative path ok");
-    NSData *gotRel = copy_and_free_token(tok, len);
-    NSString *relStr = [[NSString alloc] initWithData:gotRel encoding:NSUTF8StringEncoding];
-    CHECK([relStr hasPrefix:@"/"] && [relStr hasSuffix:@"/rel_probe.txt"], "relative path resolved");
-
-    /* Filtering: skip non-NSURL, non-file URL, and unresolvable file-reference URL; keep resolved. */
-    FakeFileRefURL *badRef = [[FakeFileRefURL alloc] initWithString:@"file:///.file/id=1.2"];
-    badRef.resolvedURL = nil;
-    FakeFileRefURL *goodRef = [[FakeFileRefURL alloc] initWithString:@"file:///.file/id=1.3"];
-    goodRef.resolvedURL = [NSURL fileURLWithPath:@"/tmp/resolved.txt"];
-    pb.objectsToRead = @[
-        @"not-a-url",
-        [NSURL URLWithString:@"https://example.com"],
-        badRef,
-        goodRef,
-    ];
-    CHECK(blood_ui_desktop_clipboard_read_files(&tok, &len) == BLOOD_DESKTOP_OK, "filtered read files ok");
-    NSData *filtered = copy_and_free_token(tok, len);
-    NSString *filteredStr = [[NSString alloc] initWithData:filtered encoding:NSUTF8StringEncoding];
-    CHECK([filteredStr isEqualToString:@"/tmp/resolved.txt"], "filtered read keeps only resolved file URL");
-
-    /* PNG invalid args. */
-    CHECK(blood_ui_desktop_clipboard_write_png(NULL, 0) == BLOOD_DESKTOP_ERR_INVALID_ARG, "png NULL 0");
-    CHECK(blood_ui_desktop_clipboard_write_png(NULL, 4) == BLOOD_DESKTOP_ERR_INVALID_ARG, "png NULL nonzero");
-    CHECK(blood_ui_desktop_clipboard_write_png(seedPng, 0) == BLOOD_DESKTOP_ERR_INVALID_ARG, "png empty");
-    CHECK(blood_ui_desktop_clipboard_write_png(seedPng, BLOOD_DESKTOP_MAX_CLIPBOARD_PNG_BYTES + 1u) == BLOOD_DESKTOP_ERR_INVALID_ARG,
-          "png over cap");
-
-    /* PNG round-trip (with embedded NUL) clears prior files; PNG beats TIFF when both present. */
-    const uint8_t pngBytes[] = { 0x89u, 'P', 'N', 'G', 0x0du, 0x0au, 0x1au, 0x0au, 0x00u, 0x42u };
-    CHECK(blood_ui_desktop_clipboard_write_png(pngBytes, sizeof(pngBytes)) == BLOOD_DESKTOP_OK, "write png ok");
-    CHECK(pb.objectsToRead == nil, "write png cleared prior files");
-    pb.dataByType[NSPasteboardTypeTIFF] = make_1x1_tiff_data();
-    CHECK(blood_ui_desktop_clipboard_read_png(&tok, &len) == BLOOD_DESKTOP_OK, "read png ok");
-    NSData *gotPng = copy_and_free_token(tok, len);
-    CHECK(gotPng.length == sizeof(pngBytes) && memcmp(gotPng.bytes, pngBytes, sizeof(pngBytes)) == 0,
-          "PNG preferred over TIFF and bytes match");
-
-    /* TIFF fallback converts 1x1 TIFF to PNG; corrupt TIFF and oversized payloads fail closed. */
-    [pb.dataByType removeObjectForKey:NSPasteboardTypePNG];
-    CHECK(blood_ui_desktop_clipboard_read_png(&tok, &len) == BLOOD_DESKTOP_OK && tok != 0, "tiff fallback ok");
-    NSData *convPng = copy_and_free_token(tok, len);
-    const uint8_t pngSig[8] = { 0x89u, 'P', 'N', 'G', 0x0du, 0x0au, 0x1au, 0x0au };
-    CHECK(convPng.length >= 8u && memcmp(convPng.bytes, pngSig, 8u) == 0, "tiff converted to valid PNG");
-
-    pb.dataByType[NSPasteboardTypeTIFF] = [NSData dataWithBytes:"not-a-tiff" length:10];
-    CHECK(blood_ui_desktop_clipboard_read_png(&tok, &len) == BLOOD_DESKTOP_ERR_FAILED, "corrupt tiff fails");
-    CHECK(tok == 0 && len == 0, "corrupt tiff zeros out-params");
-
-    FakeOversizedData *hugePng = [[FakeOversizedData alloc] init];
-    hugePng.fakeLength = (NSUInteger)BLOOD_DESKTOP_MAX_CLIPBOARD_PNG_BYTES + 1u;
-    pb.dataByType[NSPasteboardTypePNG] = hugePng;
-    CHECK(blood_ui_desktop_clipboard_read_png(&tok, &len) == BLOOD_DESKTOP_ERR_FAILED, "oversized png fails");
-    [pb.dataByType removeObjectForKey:NSPasteboardTypePNG];
-
-    FakeOversizedData *hugeTiff = [[FakeOversizedData alloc] init];
-    hugeTiff.fakeLength = (NSUInteger)BLOOD_DESKTOP_MAX_CLIPBOARD_TIFF_BYTES + 1u;
-    pb.dataByType[NSPasteboardTypeTIFF] = hugeTiff;
-    CHECK(blood_ui_desktop_clipboard_read_png(&tok, &len) == BLOOD_DESKTOP_ERR_FAILED, "oversized tiff fails");
-
-    /* Failure returns and exceptions from pasteboard. */
-    pb.writeObjectsReturnsNo = YES;
-    CHECK(blood_ui_desktop_clipboard_write_files(dummy, sizeof(dummy)) == BLOOD_DESKTOP_ERR_FAILED, "writeObjects NO");
-    pb.writeObjectsReturnsNo = NO;
-    pb.setDataReturnsNo = YES;
-    CHECK(blood_ui_desktop_clipboard_write_png(pngBytes, sizeof(pngBytes)) == BLOOD_DESKTOP_ERR_FAILED, "setData NO");
-    pb.setDataReturnsNo = NO;
-
-    pb.throwOnReadObjects = YES;
-    CHECK(blood_ui_desktop_clipboard_read_files(&tok, &len) == BLOOD_DESKTOP_ERR_FAILED, "readObjects throw");
-    pb.throwOnReadObjects = NO;
-    pb.throwOnWriteObjects = YES;
-    CHECK(blood_ui_desktop_clipboard_write_files(dummy, sizeof(dummy)) == BLOOD_DESKTOP_ERR_FAILED, "writeObjects throw");
-    pb.throwOnWriteObjects = NO;
-    pb.throwOnDataForType = YES;
-    CHECK(blood_ui_desktop_clipboard_read_png(&tok, &len) == BLOOD_DESKTOP_ERR_FAILED, "dataForType throw");
-    pb.throwOnDataForType = NO;
-    pb.throwOnSetData = YES;
-    CHECK(blood_ui_desktop_clipboard_write_png(pngBytes, sizeof(pngBytes)) == BLOOD_DESKTOP_ERR_FAILED, "setData throw");
-    pb.throwOnSetData = NO;
-
-    /* Off-main without NSApp returns ERR_NO_APP; off-main with NSApp dispatches to main queue. */
-    blood_ui_desktop_test_set_has_app(0);
-    __block int32_t bgRc0 = 0, bgRc1 = 0, bgRc2 = 0, bgRc3 = 0;
-    dispatch_semaphore_t noAppDone = dispatch_semaphore_create(0);
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-        uint64_t t = 0, l = 0;
-        bgRc0 = blood_ui_desktop_clipboard_read_files(&t, &l);
-        bgRc1 = blood_ui_desktop_clipboard_write_files((const uint8_t *)"/tmp/x", 6);
-        bgRc2 = blood_ui_desktop_clipboard_read_png(&t, &l);
-        bgRc3 = blood_ui_desktop_clipboard_write_png((const uint8_t *)"\x89PNG", 4);
-        dispatch_semaphore_signal(noAppDone);
-    });
-    CHECK(dispatch_semaphore_wait(noAppDone, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0,
-          "off-main clipboard without NSApp returns");
-    CHECK(bgRc0 == BLOOD_DESKTOP_ERR_NO_APP && bgRc1 == BLOOD_DESKTOP_ERR_NO_APP &&
-          bgRc2 == BLOOD_DESKTOP_ERR_NO_APP && bgRc3 == BLOOD_DESKTOP_ERR_NO_APP,
-          "off-main clipboard without NSApp returns NO_APP");
-
-    blood_ui_desktop_test_set_has_app(1);
-    __block _Atomic bool bgOk = false;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-        const uint8_t p[4] = { 1u, 2u, 3u, 4u };
-        uint64_t t = 0, l = 0;
-        int32_t wrc = blood_ui_desktop_clipboard_write_png(p, sizeof(p));
-        int32_t rrc = blood_ui_desktop_clipboard_read_png(&t, &l);
-        uint8_t out[4] = { 0 };
-        uint64_t got = (t != 0) ? blood_ui_desktop_result_copy(t, out, sizeof(out)) : 0;
-        blood_ui_desktop_result_free(t);
-        bool ok = (wrc == BLOOD_DESKTOP_OK && rrc == BLOOD_DESKTOP_OK && l == 4u && got == 4u && memcmp(out, p, 4u) == 0);
-        atomic_store_explicit(&bgOk, ok, memory_order_release);
-    });
-    pump_main_until(^BOOL { return atomic_load_explicit(&bgOk, memory_order_acquire); },
-                    2.0, "off-main clipboard round-trip with NSApp");
-
-    /* nil pasteboard fails closed. */
-    blood_ui_desktop_test_set_pasteboard(nil);
-    CHECK(blood_ui_desktop_clipboard_read_files(&tok, &len) == BLOOD_DESKTOP_ERR_FAILED, "nil pb read files");
-    CHECK(blood_ui_desktop_clipboard_write_files(dummy, sizeof(dummy)) == BLOOD_DESKTOP_ERR_FAILED, "nil pb write files");
-    CHECK(blood_ui_desktop_clipboard_read_png(&tok, &len) == BLOOD_DESKTOP_ERR_FAILED, "nil pb read png");
-    CHECK(blood_ui_desktop_clipboard_write_png(pngBytes, sizeof(pngBytes)) == BLOOD_DESKTOP_ERR_FAILED, "nil pb write png");
 }
 
 static void test_shared_url_vectors_and_opener(void) {
@@ -989,108 +642,14 @@ static void test_shared_url_vectors_and_opener(void) {
     CHECK(opened.count == 1 && [opened[0] isEqualToString:@"https://example.com/bg"], "bg open_url ran on main");
 }
 
-static void test_dialogs_badge_and_shared_extension_vectors(void) {
+static void test_badge_and_notification_args(void) {
     blood_ui_desktop_test_reset();
     CHECK(NSApp == nil, "headless test process must keep NSApp nil");
 
     uint64_t tok = 0;
     uint64_t len = 0;
-
-    /* Invalid out-params, flags, and text args fail before NSApp check. */
-    CHECK(blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, NULL, 0, BLOOD_DESKTOP_OPEN_FILES, NULL, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
-          "open NULL tok");
-    CHECK(blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, NULL, 0, BLOOD_DESKTOP_OPEN_FILES, &tok, NULL) == BLOOD_DESKTOP_ERR_INVALID_ARG,
-          "open NULL len");
-    CHECK(blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, NULL, 0, BLOOD_DESKTOP_OPEN_FILES, &tok, &tok) == BLOOD_DESKTOP_ERR_INVALID_ARG,
-          "open aliased out");
-    CHECK(blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, NULL, 0, 0u, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
-          "open empty flags");
-    CHECK(blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, NULL, 0, 8u, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
-          "open unknown flag");
-    CHECK(blood_ui_desktop_save_file(NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, &tok, &tok) == BLOOD_DESKTOP_ERR_INVALID_ARG,
-          "save aliased out");
-
     const uint8_t nulTxt[] = { 'a', 0u, 'b' };
     const uint8_t badUtf8[] = { 0xffu, 0xfeu };
-    CHECK(blood_ui_desktop_open_files(nulTxt, sizeof(nulTxt), NULL, 0, NULL, 0, NULL, 0, BLOOD_DESKTOP_OPEN_FILES, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
-          "open title NUL");
-    CHECK(blood_ui_desktop_open_files(NULL, 0, badUtf8, sizeof(badUtf8), NULL, 0, NULL, 0, BLOOD_DESKTOP_OPEN_FILES, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
-          "open prompt bad UTF-8");
-    CHECK(blood_ui_desktop_open_files(NULL, 0, NULL, 0, nulTxt, sizeof(nulTxt), NULL, 0, BLOOD_DESKTOP_OPEN_FILES, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
-          "open dir NUL");
-    CHECK(blood_ui_desktop_save_file(NULL, 0, NULL, 0, NULL, 0, nulTxt, sizeof(nulTxt), NULL, 0, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
-          "save default_name NUL");
-    CHECK(blood_ui_desktop_open_files(NULL, 1, NULL, 0, NULL, 0, NULL, 0, BLOOD_DESKTOP_OPEN_FILES, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
-          "open NULL nonzero title");
-    CHECK(blood_ui_desktop_open_files((const uint8_t *)"x", BLOOD_DESKTOP_MAX_INPUT_BYTES + 1u, NULL, 0, NULL, 0, NULL, 0, BLOOD_DESKTOP_OPEN_FILES, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
-          "open oversized title");
-
-    /* Kept in lockstep with `shared_valid_exts` / `shared_invalid_exts` in `desktop_tests.blood`. */
-    const char *validExts[] = {
-        "png",
-        "PDF",
-        "txt",
-        "md",
-        "c++",
-        "f90",
-        "rs",
-        "unknownextxyz999",
-        "png\nPDF\ntxt",
-    };
-    for (size_t i = 0; i < sizeof(validExts) / sizeof(validExts[0]); i++) {
-        tok = 0xdeadULL; len = 0xbeefULL;
-        int32_t orc = blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0,
-                                                  (const uint8_t *)validExts[i], strlen(validExts[i]),
-                                                  BLOOD_DESKTOP_OPEN_FILES, &tok, &len);
-        CHECK(orc == BLOOD_DESKTOP_ERR_NO_APP && tok == 0 && len == 0, validExts[i]);
-        tok = 0xdeadULL; len = 0xbeefULL;
-        int32_t src = blood_ui_desktop_save_file(NULL, 0, NULL, 0, NULL, 0, NULL, 0,
-                                                 (const uint8_t *)validExts[i], strlen(validExts[i]),
-                                                 &tok, &len);
-        CHECK(src == BLOOD_DESKTOP_ERR_NO_APP && tok == 0 && len == 0, validExts[i]);
-    }
-    CHECK(blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, NULL, 0, BLOOD_DESKTOP_OPEN_FILES, &tok, &len) == BLOOD_DESKTOP_ERR_NO_APP,
-          "empty extension list reaches NO_APP");
-
-    const char *invalidExts[] = {
-        ".png",
-        "../x",
-        "a/b",
-        "a\\b",
-        "a.b",
-        "tar.gz",
-        "a.",
-        "a b",
-        "png ",
-        "pn\rg",
-        "pn\tg",
-        "pn\x01" "g",
-        "pn\x7f" "g",
-        "\n",
-        "\npng",
-        "png\n",
-        "png\n\ntxt",
-    };
-    for (size_t i = 0; i < sizeof(invalidExts) / sizeof(invalidExts[0]); i++) {
-        tok = 0xdeadULL; len = 0xbeefULL;
-        int32_t orc = blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0,
-                                                  (const uint8_t *)invalidExts[i], strlen(invalidExts[i]),
-                                                  BLOOD_DESKTOP_OPEN_FILES, &tok, &len);
-        CHECK(orc == BLOOD_DESKTOP_ERR_INVALID_ARG && tok == 0 && len == 0, invalidExts[i]);
-        tok = 0xdeadULL; len = 0xbeefULL;
-        int32_t src = blood_ui_desktop_save_file(NULL, 0, NULL, 0, NULL, 0, NULL, 0,
-                                                 (const uint8_t *)invalidExts[i], strlen(invalidExts[i]),
-                                                 &tok, &len);
-        CHECK(src == BLOOD_DESKTOP_ERR_INVALID_ARG && tok == 0 && len == 0, invalidExts[i]);
-    }
-    CHECK(blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, nulTxt, sizeof(nulTxt), BLOOD_DESKTOP_OPEN_FILES, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
-          "ext NUL");
-    CHECK(blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, badUtf8, sizeof(badUtf8), BLOOD_DESKTOP_OPEN_FILES, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
-          "ext bad UTF-8");
-    CHECK(blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, NULL, 3, BLOOD_DESKTOP_OPEN_FILES, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
-          "ext NULL nonzero");
-    CHECK(blood_ui_desktop_open_files(NULL, 0, NULL, 0, NULL, 0, (const uint8_t *)"a", BLOOD_DESKTOP_MAX_INPUT_BYTES + 1u, BLOOD_DESKTOP_OPEN_FILES, &tok, &len) == BLOOD_DESKTOP_ERR_INVALID_ARG,
-          "ext over cap");
 
     /* Dock badge validation & headless NO_APP on main thread. */
     CHECK(blood_ui_desktop_set_dock_badge(0u, (const uint8_t *)"1", 1) == BLOOD_DESKTOP_ERR_INVALID_ARG, "badge has_label=0 len!=0");
@@ -1853,9 +1412,8 @@ int main(void) {
         test_warm_to_failed_clears_installed_flag();
         test_delegate_replacement_refusal_and_click_fifo();
         test_result_slots_exhaustion_and_copy_errors();
-        test_clipboard_files_and_png();
         test_shared_url_vectors_and_opener();
-        test_dialogs_badge_and_shared_extension_vectors();
+        test_badge_and_notification_args();
         blood_ui_desktop_test_reset();
     }
     printf("desktop_mac_tests=ok\n");
