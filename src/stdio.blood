@@ -1,0 +1,25 @@
+/// Writes to standard output and the log for `bloodterm` (`namespace bloodterm`).
+namespace bloodterm
+
+priv fn dm_write_stderr(text: str) needs { std.sys.Stdio } {
+    let _ = try {
+        std.sys.Stdio.write_err_bytes(text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn dm_write_stdout(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn dm_report_io(label: str, err: std.sys.IoError) needs { std.Log } {
+    let msg: str = std.text.show(err)
+    std.Log.log(.Warn, "bloodterm", label, [.Str("error", msg)])
+}

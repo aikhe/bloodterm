@@ -1,9 +1,12 @@
 Workspace {
     members: [".", "pkg/desktop", "pkg/pipe", "pkg/session", "apps/bmux"]
     toolchain: "0.0.23"
+    // `ui.terminal` can connect to a remote terminal over the internet. Bloodterm doesn't use that,
+    // so none of it ends up in the program, but Blood still asks for the permissions.
     grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["ui.terminal", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["ui.terminal", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["ui.terminal", "http", "tls"], caps: [.Fs] }
+        Grant { via: ["ui.terminal", "http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }

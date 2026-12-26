@@ -1,4 +1,4 @@
-/// PTY and remote WebSocket transport lifecycle, shell-integration staging, and OSC 7/9;9
+/// PTY transport lifecycle, shell-integration staging, and OSC 7/9;9
 /// working-directory decoding for `bloodterm` (`namespace bloodterm`).
 namespace bloodterm
 
@@ -12,24 +12,14 @@ priv enum DmTransport {
     Static,
     Local(ui.terminal.LocalSession),
     LocalDraining(ui.terminal.LocalSession),
-    Remote {
-        ws: ui.terminal.WsSession,
-        resize_url: Option<str>,
-        resize_config: http.ClientFetchConfig,
-        auth_header: Option<str>,
-    },
 }
 
 priv fn dm_close_transport(move transport: DmTransport)
-    needs { pty.PtySys, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Clock }
 {
     match move transport {
         .Static => {}
         .Local(local) | .LocalDraining(local) => { let _ = local.kill_and_close() }
-        .Remote { ws, auth_header, .. } => {
-            dm_zeroize_auth(move auth_header)
-            ws.close()
-        }
     }
 }
 
@@ -39,85 +29,6 @@ priv fn dm_transport_active(transport: DmTransport) -> bool {
 
 priv fn dm_transport_draining(transport: DmTransport) -> bool {
     transport is DmTransport.LocalDraining(_)
-}
-
-priv fn dm_has_pending_tx(transport: DmTransport) -> bool {
-    match transport {
-        .Local(local) => local.has_pending_tx(),
-        .Static | .LocalDraining(_) | .Remote { .. } => false,
-    }
-}
-
-priv fn dm_transport_can_poll_fd(transport: DmTransport) -> bool {
-    if std.os.target_os() >= 2u8 {
-        return false
-    }
-    match transport {
-        .Local(_) => true,
-        .Static | .LocalDraining(_) | .Remote { .. } => false,
-    }
-}
-
-priv fn dm_wait_local_readable(transport: DmTransport, timeout_ms: i32) -> bool needs { std.os.Libc } {
-    match transport {
-        .Local(local) => local.wait_readable(timeout_ms),
-        .Static | .LocalDraining(_) | .Remote { .. } => false,
-    }
-}
-
-priv fn dm_sync_password_input(
-    transport: DmTransport,
-    exited: bool,
-    now_ns: u64,
-    mut last_check_ns: Option<u64>,
-    mut pane: ui.terminal.PaneState,
-) needs { pty.PtySys } {
-    if exited {
-        last_check_ns = .None
-        if pane.is_password_input() {
-            pane.set_password_input(false)
-            pane.dirty = true
-        }
-        return
-    }
-    match transport {
-        .Local(local) => {
-            let due: bool = match last_check_ns {
-                .None => true,
-                .Some(prev) => now_ns < prev || (now_ns - prev) >= dm_LINE_MODE_CHECK_INTERVAL_NS,
-            }
-            if due {
-                last_check_ns = .Some(now_ns)
-                let pw: bool = local.line_mode().is_password_prompt()
-                if pane.is_password_input() != pw {
-                    pane.set_password_input(pw)
-                    pane.dirty = true
-                }
-            }
-        }
-        .LocalDraining(_) | .Static | .Remote { .. } => {
-            last_check_ns = .None
-            if pane.is_password_input() {
-                pane.set_password_input(false)
-                pane.dirty = true
-            }
-        }
-    }
-}
-
-priv fn dm_try_remote_resize(
-    resize_url: Option<str>,
-    size: vt.GridSize,
-    resize_config: http.ClientFetchConfig,
-    auth_header: Option<str>,
-) needs { std.Log, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
-    let .Some(url) = resize_url else { return }
-    try {
-        let _ = ui.terminal.send_pty_resize_http(url, size, resize_config, ui.terminal.WS_SEND_TIMEOUT_MS, auth_header)?
-    } catch {
-        std.sys.IoError { kind, path } => dm_report_io("remote PTY resize failed", std.sys.IoError { kind, path }),
-        err => dm_report_client("remote PTY resize failed", move err)
-    }
 }
 
 /// Maps a child PTY exit status to a process exit code: normal `0..=255` codes pass through,
@@ -364,15 +275,8 @@ priv fn bt_prepare_shell_env(
     )
 }
 
-priv fn dm_open_transport(mode: DmMode, move auth_header: Option<str>, size: vt.GridSize, mut pane: ui.terminal.PaneState, now_ns: u64, mut actions: Vec<ui.terminal.PaneAction>) -> Option<DmTransport>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, pty.PtySys, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
-{
-    dm_open_transport_in(mode, move auth_header, size, "", "", false, false, [], mut pane, now_ns, mut actions)
-}
-
 priv fn dm_open_transport_in(
     mode: DmMode,
-    move auth_header: Option<str>,
     size: vt.GridSize,
     cwd: str,
     shell_setting: str,
@@ -383,17 +287,15 @@ priv fn dm_open_transport_in(
     now_ns: u64,
     mut actions: Vec<ui.terminal.PaneAction>,
 ) -> Option<DmTransport>
-    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, pty.PtySys, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Clock }
 {
     match mode {
         .Demo => {
-            dm_zeroize_auth(move auth_header)
             let sample: str = ui.terminal.build_demo_sample()
             pane.feed(sample, now_ns, mut actions)
             .Some(DmTransport.Static)
         }
         .Local { command } => {
-            dm_zeroize_auth(move auth_header)
             let is_win: bool = std.os.target() is .Windows
             let shell: str = session.resolve_local_shell(shell_setting, command, is_win)
             let shell_cmd: std.sys.Command = session.local_shell_command(shell, command, is_win)
@@ -419,42 +321,6 @@ priv fn dm_open_transport_in(
             match move spawn_res {
                 .Some(local) => .Some(DmTransport.Local(move local)),
                 .None => .None,
-            }
-        }
-        .Remote { url, allow_insecure, allow_private_ips, .. } => {
-            let dial_config: http.WsDialConfig = http.WsDialConfig { allow_insecure, allow_private_ips }
-            let ws_res: Option<ui.terminal.WsSession> = try {
-                .Some(ui.terminal.WsSession.connect(url, dial_config, auth_header)?)
-            } catch {
-                std.sys.IoError { kind, path } => {
-                    dm_report_io("failed to connect WebSocket", std.sys.IoError { kind, path })
-                    .None
-                }
-                err => {
-                    dm_report_ws("failed to connect WebSocket", move err)
-                    .None
-                }
-            }
-            match move ws_res {
-                .Some(ws) => {
-                    let resize_url: Option<str> = ui.terminal.pty_update_url_from_ws(url)
-                    let resize_config: http.ClientFetchConfig = http.ClientFetchConfig {
-                        allow_http: allow_insecure,
-                        allow_private_ips,
-                    }
-                    let kept_auth: Option<str> = if resize_url is .Some(_) {
-                        dm_try_remote_resize(resize_url, size, resize_config, auth_header)
-                        move auth_header
-                    } else {
-                        dm_zeroize_auth(move auth_header)
-                        .None
-                    }
-                    .Some(DmTransport.Remote { ws: move ws, resize_url, resize_config, auth_header: move kept_auth })
-                }
-                .None => {
-                    dm_zeroize_auth(move auth_header)
-                    .None
-                }
             }
         }
     }
@@ -528,7 +394,7 @@ priv fn dm_poll_transport(
     wait_budget_ns: u64,
     mut rx_buf: std.bytes.Bytes,
     mut actions: Vec<ui.terminal.PaneAction>,
-) -> (DmTransport, DmPollOutcome, DmPollStats) needs { pty.PtySys, ui.terminal.KittyTransferSys, std.os.Libc, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) -> (DmTransport, DmPollOutcome, DmPollStats) needs { pty.PtySys, ui.terminal.KittyTransferSys, std.os.Libc, std.Log, std.sys.Poll, std.sys.Clock } {
     match move transport {
         .Static => (DmTransport.Static, DmPollOutcome.Running, DmPollStats {}),
         .Local(local) => {
@@ -626,63 +492,11 @@ priv fn dm_poll_transport(
                 .None => (DmTransport.LocalDraining(move local), DmPollOutcome.Running, DmPollStats {}),
             }
         }
-        .Remote { ws, resize_url, resize_config, auth_header } => {
-            let stats: DmPollStats = DmPollStats {}
-            let rounds: u64 = 0u64
-            let alive: bool = !ws.is_closed()
-            while alive {
-                if (pane.sync_hold_since_ns is .Some(_)) && pane.has_pending_media_sync() {
-                    break
-                }
-                if rounds >= dm_MAX_REMOTE_POLL_READS || stats.got_bytes >= dm_MAX_POLL_BYTES {
-                    stats.hit_budget = true
-                    break
-                }
-                if rounds > 0u64 && dm_elapsed_ns(now_ns, std.sys.Clock.now()) >= dm_POLL_BUDGET_NS {
-                    stats.hit_budget = true
-                    break
-                }
-                let ev_opt: Option<ui.terminal.WsIncoming> = try {
-                    ws.poll_event(1u64)?
-                } catch {
-                    err => {
-                        dm_report_ws("WebSocket read failed", move err)
-                        .Some(ui.terminal.WsIncoming.Closed(http.WsClosed.Abnormal))
-                    }
-                }
-                match move ev_opt {
-                    .None => { break }
-                    .Some(ui.terminal.WsIncoming.Output(bytes)) => {
-                        stats.got_bytes += bytes.len()
-                        stats.reads += 1u64
-                        let f0: u64 = if trace_on { std.sys.Clock.now() } else { 0u64 }
-                        if defer_snapshot {
-                            pane.feed_deferred(bytes.view_of(), now_ns, mut actions)
-                        } else {
-                            pane.feed(bytes.view_of(), now_ns, mut actions)
-                        }
-                        if trace_on {
-                            stats.feed_ns += dm_elapsed_ns(f0, std.sys.Clock.now())
-                        }
-                        rounds += 1u64
-                    }
-                    .Some(ui.terminal.WsIncoming.Closed(_)) => { alive = false }
-                    .Some(ui.terminal.WsIncoming.Cursor(_)) | .Some(ui.terminal.WsIncoming.ControlIgnored) | .Some(ui.terminal.WsIncoming.Ignored) => { rounds += 1u64 }
-                }
-            }
-            if !alive || ws.is_closed() {
-                dm_zeroize_auth(move auth_header)
-                ws.abort()
-                (DmTransport.Static, DmPollOutcome.Exited { banner: "\r\n[connection closed]", status: .None }, stats)
-            } else {
-                (DmTransport.Remote { ws: move ws, resize_url, resize_config, auth_header: move auth_header }, DmPollOutcome.Running, stats)
-            }
-        }
     }
 }
 
 priv fn dm_send_transport(move transport: DmTransport, data: [u8]) -> DmTransport
-    needs { pty.PtySys, std.os.Libc, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { pty.PtySys, std.os.Libc, std.Log, std.sys.Poll, std.sys.Clock }
 {
     match move transport {
         .Static => DmTransport.Static,
@@ -695,17 +509,11 @@ priv fn dm_send_transport(move transport: DmTransport, data: [u8]) -> DmTranspor
             DmTransport.Local(move local)
         }
         .LocalDraining(local) => DmTransport.LocalDraining(move local),
-        .Remote { ws, resize_url, resize_config, auth_header } => {
-            if !ws.is_closed() {
-                try { ws.send_input(data)? } catch { err => dm_report_ws("WebSocket write failed", move err) }
-            }
-            DmTransport.Remote { ws: move ws, resize_url, resize_config, auth_header: move auth_header }
-        }
     }
 }
 
 priv fn dm_resize_transport(move transport: DmTransport, size: vt.GridSize, pixels: Option<vt.PixelSize>) -> DmTransport
-    needs { pty.PtySys, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { pty.PtySys, std.Log, std.sys.Poll, std.sys.Clock }
 {
     match move transport {
         .Static => DmTransport.Static,
@@ -714,11 +522,5 @@ priv fn dm_resize_transport(move transport: DmTransport, size: vt.GridSize, pixe
             DmTransport.Local(move local)
         }
         .LocalDraining(local) => DmTransport.LocalDraining(move local),
-        .Remote { ws, resize_url, resize_config, auth_header } => {
-            if !ws.is_closed() {
-                dm_try_remote_resize(resize_url, size, resize_config, auth_header)
-            }
-            DmTransport.Remote { ws: move ws, resize_url, resize_config, auth_header: move auth_header }
-        }
     }
 }

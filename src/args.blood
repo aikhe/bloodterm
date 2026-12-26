@@ -1,4 +1,4 @@
-/// Pure CLI argument parser, `--auth-env` resolver, and local-reveal path helpers for `bloodterm.main` (`namespace bloodterm`).
+/// Pure CLI argument parser and title helpers for `bloodterm.main` (`namespace bloodterm`).
 /// Kept separate from `main.blood` so `args_tests.blood` exercises parsing without pulling in
 /// the GUI host loop.
 namespace bloodterm
@@ -12,12 +12,6 @@ priv const dm_DEFAULT_ROWS: u64 = 30u64
 priv enum DmMode {
     Demo,
     Local { command: str },
-    Remote {
-        url: str,
-        allow_insecure: bool,
-        allow_private_ips: bool,
-        auth_env: Option<str>,
-    },
 }
 
 @derive(Copy, Eq, Show)
@@ -48,7 +42,7 @@ priv struct DmArgs {
 }
 
 priv fn dm_help_text() -> str {
-    "usage: bloodterm [OPTIONS]\n\n  --demo                Show static ANSI/Unicode/vector showcase\n  --ws <url>            Attach to a remote /api/pty WebSocket URL\n  --auth-env <var>      Read the HTTP Authorization header value from env var <var> (for --ws)\n  --allow-insecure      Allow cleartext ws:// (and http:// resize) with --ws\n  --allow-private-ips   Allow loopback/private IP addresses with --ws\n  --cmd <command>       Run a shell command instead of the login shell\n  --dir <path>          Start the shell in the given working directory\n  --config <path>       Load and save TOML configuration at <path> (interactive and --demo;\n                        ignored by --ws and non-demo --screenshot)\n  --cols <n>            Target column count (default: window_columns in the config file)\n  --rows <n>            Target row count (default: window_rows in the config file)\n  --screenshot <path>   Render one headless 2x PNG and exit (immediate for --demo; polls up to\n                        500 ms (2 s on Windows) until visible output settles for 80 ms or exits)\n  --headless-mode <m>   Initial view for --demo --screenshot: terminal, settings, palette, or splits\n  +show-config          Print every setting with its current value\n  +list-colors          Print the colors in use\n  +list-keybinds        Print the shortcuts in use\n  +list-actions         Print the action names for the [keys] table of the config file\n  -V, --version         Print version and exit\n  -h, --help            Print this help text\n"
+    "usage: bloodterm [OPTIONS]\n\n  --demo                Show static ANSI/Unicode/vector showcase\n  --cmd <command>       Run a shell command instead of the login shell\n  --dir <path>          Start the shell in the given working directory\n  --config <path>       Load and save TOML configuration at <path> (interactive and --demo;\n                        ignored by non-demo --screenshot)\n  --cols <n>            Target column count (default: window_columns in the config file)\n  --rows <n>            Target row count (default: window_rows in the config file)\n  --screenshot <path>   Render one headless 2x PNG and exit (immediate for --demo; polls up to\n                        500 ms (2 s on Windows) until visible output settles for 80 ms or exits)\n  --headless-mode <m>   Initial view for --demo --screenshot: terminal, settings, palette, or splits\n  +show-config          Print every setting with its current value\n  +list-colors          Print the colors in use\n  +list-keybinds        Print the shortcuts in use\n  +list-actions         Print the action names for the [keys] table of the config file\n  -V, --version         Print version and exit\n  -h, --help            Print this help text\n"
 }
 
 priv fn dm_parse_headless_mode(raw: str) -> Option<DmHeadlessMode> {
@@ -77,30 +71,8 @@ priv fn dm_parse_u64(text: str) -> Option<u64> {
     }
 }
 
-/// Rejects empty environment variable names and names containing `=`, NUL (`0x00`),
-/// ASCII whitespace (`0x20`, `0x09`, `0x0A`, `0x0D`), ASCII control bytes (`< 0x20`), or bytes `>= 0x7F`.
-priv fn dm_is_valid_env_var_name(name: str) -> bool {
-    let n: u64 = name.len()
-    if n == 0u64 {
-        return false
-    }
-    let i: u64 = 0u64
-    while i < n {
-        let b: u8 = name.byte(i)
-        if b <= 0x20u8 || b == 0x3Du8 || b >= 0x7Fu8 {
-            return false
-        }
-        i += 1u64
-    }
-    true
-}
-
 priv fn dm_parse_args(words: Vec<str>) -> DmArgs {
     let is_demo: bool = false
-    let ws_url: Option<str> = .None
-    let auth_env: Option<str> = .None
-    let allow_insecure: bool = false
-    let allow_private_ips: bool = false
     let command: str = ""
     let cols: u64 = dm_DEFAULT_COLS
     let rows: u64 = dm_DEFAULT_ROWS
@@ -134,28 +106,6 @@ priv fn dm_parse_args(words: Vec<str>) -> DmArgs {
         } else if arg == "--demo" {
             is_demo = true
             i += 1u64
-        } else if arg == "--allow-insecure" {
-            allow_insecure = true
-            i += 1u64
-        } else if arg == "--allow-private-ips" {
-            allow_private_ips = true
-            i += 1u64
-        } else if arg == "--ws" {
-            if i + 1u64 >= n {
-                error = .Some("missing value for --ws")
-            } else {
-                ws_url = .Some(words[i + 1u64].clone())
-                i += 2u64
-            }
-        } else if arg == "--auth-env" {
-            if i + 1u64 >= n {
-                error = .Some("missing value for --auth-env")
-            } else if !dm_is_valid_env_var_name(words[i + 1u64]) {
-                error = .Some("invalid environment variable name for --auth-env")
-            } else {
-                auth_env = .Some(words[i + 1u64].clone())
-                i += 2u64
-            }
         } else if arg == "--cmd" {
             if i + 1u64 >= n {
                 error = .Some("missing value for --cmd")
@@ -234,17 +184,7 @@ priv fn dm_parse_args(words: Vec<str>) -> DmArgs {
         }
     }
 
-    let has_auth_env: bool = auth_env is .Some(_)
-    let mode: DmMode = if is_demo {
-        DmMode.Demo
-    } else if ws_url is .Some(url) {
-        DmMode.Remote { url, allow_insecure, allow_private_ips, auth_env }
-    } else {
-        DmMode.Local { command }
-    }
-    if (error is .None) && has_auth_env && !(mode is DmMode.Remote { .. }) {
-        error = .Some("--auth-env requires --ws")
-    }
+    let mode: DmMode = if is_demo { DmMode.Demo } else { DmMode.Local { command } }
     // Parse errors take precedence over `-h`/`--help` regardless of flag order so
     // `--help --bogus` and `--bogus --help` both exit 2 and `show_help`/`error` stay exclusive.
     if error is .Some(_) {
@@ -271,43 +211,10 @@ priv fn dm_parse_args(words: Vec<str>) -> DmArgs {
     }
 }
 
-/// Resolves `--auth-env <var>` from `std.sys.Env` without ever echoing the secret value in error
-/// messages. Fails when the variable is unset, empty, has leading/trailing whitespace, or contains
-/// control bytes disallowed in HTTP header values.
-priv fn dm_resolve_auth_header(auth_env: Option<str>) -> Result<Option<str>, str> needs { std.sys.Env } {
-    let .Some(var_name) = auth_env else { return .Ok(.None) }
-    let .Some(val) = std.sys.Env.var(var_name) else {
-        return .Err("environment variable for --auth-env is unset")
-    }
-    if val.len() == 0u64 {
-        return .Err("environment variable for --auth-env is empty")
-    }
-    try {
-        ui.terminal.validate_auth_header(val)?
-        .Ok(.Some(val))
-    } catch {
-        std.sys.IoError { .. } => {
-            std.text.zeroize(mut val)
-            .Err("environment variable for --auth-env contains invalid header value")
-        }
-    }
-}
-
-/// Returns `true` when the session started locally (default, `--cmd`, or `--demo`) rather than
-/// attaching via `--ws`. Computed once at startup so a disconnected remote session cannot later
-/// reveal local files from remote scrollback.
-priv fn dm_allows_local_reveal(args: DmArgs) -> bool {
-    !(args.mode is DmMode.Remote { .. })
-}
-
 priv const dm_DEFAULT_TITLE: str = "Bloodterm"
 priv const dm_MAC_TITLEBAR_PT: f32 = 32.0
-priv const dm_MAC_TITLEBAR_FX: i32 = 512i32
 priv const dm_MAC_TRAFFIC_LIGHT_PAD_PT: f32 = 80.0
 priv const dm_TITLE_MAX_BYTES: u64 = 255u64
-priv const dm_TITLE_MIN_WIDTH_PT: f32 = 192.0
-priv const dm_TITLE_CHAR_EST_PT: f32 = 7.5
-
 /// Top inset reserved for the transparent macOS titlebar and traffic-light buttons in interactive
 /// windows. Returns `0.0` on Linux/Windows and for headless `--screenshot` captures.
 priv fn dm_top_inset_pt(platform: ui.terminal.HostPlatform, is_headless: bool) -> f32 {
@@ -316,23 +223,6 @@ priv fn dm_top_inset_pt(platform: ui.terminal.HostPlatform, is_headless: bool) -
     } else {
         0.0
     }
-}
-
-/// Exact 1/16-point fixed-point equivalent of `dm_top_inset_pt` (avoids float round-trip drift).
-priv fn dm_top_inset_fx(platform: ui.terminal.HostPlatform, is_headless: bool) -> i32 {
-    if !is_headless && (platform is ui.terminal.HostPlatform.MacOs) {
-        dm_MAC_TITLEBAR_FX
-    } else {
-        0i32
-    }
-}
-
-/// Available terminal pane height below `top_inset`, clamped to non-negative finite points.
-priv fn dm_pane_height(win_h: f32, top_inset: f32) -> f32 {
-    if !std.f32.is_finite(win_h) || !std.f32.is_finite(top_inset) || win_h <= top_inset {
-        return 0.0
-    }
-    win_h - top_inset
 }
 
 /// Shifts a 1/16-point vertical pointer coordinate into pane-local space without signed overflow.
@@ -346,11 +236,6 @@ priv fn dm_shift_y_fx(raw_y_fx: i32, inset_fx: i32) -> i32 {
     } else {
         raw_y_fx - inset_fx
     }
-}
-
-/// Subtracts `inset_fx` from a 1/16-point window height, clamping at zero.
-priv fn dm_pane_height_fx(raw_h_fx: i32, inset_fx: i32) -> i32 {
-    if raw_h_fx <= inset_fx { 0i32 } else { raw_h_fx - inset_fx }
 }
 
 /// Reports whether `c` is a Unicode bidi mark, override, embedding, or isolate control.
@@ -400,58 +285,6 @@ priv fn dm_sanitize_line_bounded(raw: str, max_bytes: u64, trim: bool) -> str {
 priv fn dm_sanitize_title(raw: str) -> str {
     let clean: str = dm_sanitize_line_bounded(raw, dm_TITLE_MAX_BYTES, true)
     if clean.is_empty() { dm_DEFAULT_TITLE.clone() } else { clean }
-}
-
-/// Truncates a sanitized single-line title to fit inside the macOS titlebar without wrapping or
-/// overlapping the traffic lights. Returns `""` when the window is too narrow for a label.
-priv fn dm_fit_titlebar_label(title: str, win_w: f32) -> str {
-    if !std.f32.is_finite(win_w) || win_w < dm_TITLE_MIN_WIDTH_PT {
-        return ""
-    }
-    let avail: f32 = win_w - dm_MAC_TRAFFIC_LIGHT_PAD_PT * 2.0
-    if avail < dm_TITLE_CHAR_EST_PT * 4.0 {
-        return ""
-    }
-    let max_chars: u64 = (avail / dm_TITLE_CHAR_EST_PT).to_u64()
-    if max_chars < 4u64 {
-        return ""
-    }
-    let scalars: u64 = 0u64
-    let cut_byte: u64 = 0u64
-    let keep_chars: u64 = max_chars - 1u64
-    let i: u64 = 0u64
-    let n: u64 = title.len()
-    while i < n {
-        if (title.byte(i) & 0xC0u8) != 0x80u8 {
-            if scalars == keep_chars {
-                cut_byte = i
-            }
-            scalars += 1u64
-            if scalars > max_chars {
-                return std.text.concat(title[0u64..cut_byte].clone(), "\u{2026}")
-            }
-        }
-        i += 1u64
-    }
-    title.clone()
-}
-
-priv const dm_TRACE_DEFAULT_INTERVAL: u64 = 60u64
-priv const dm_TRACE_MAX_INTERVAL: u64 = 1000u64
-
-/// Parses `BLOODTERM_TRACE` (`0`/unset/invalid -> `0` disabled, `1` -> 60 frames, `N` -> clamped to `2..1000`).
-priv fn dm_parse_trace_interval(raw: Option<str>) -> u64 {
-    let .Some(text) = raw else { return 0u64 }
-    let .Some(n) = dm_parse_u64(text) else { return 0u64 }
-    if n == 0u64 {
-        0u64
-    } else if n == 1u64 {
-        dm_TRACE_DEFAULT_INTERVAL
-    } else if n > dm_TRACE_MAX_INTERVAL {
-        dm_TRACE_MAX_INTERVAL
-    } else {
-        n
-    }
 }
 
 /// Returns the shell setting after `current` among those that are always there or installed. An empty

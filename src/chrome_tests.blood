@@ -17,7 +17,7 @@ priv fn cht_model() -> BtWinModel {
 priv fn cht_pane(id: session.PaneId) -> BtPaneEntry {
     BtPaneEntry {
         id, mux_id: session.ly_pane_raw(id), state: ui.terminal.PaneState.new(2, 2, .Dark),
-        title: "", cwd: "", running: true, exited_banner: false, exit_status: "", is_remote: false,
+        title: "", cwd: "", running: true, exited_banner: false, exit_status: "",
         notif_buf: Vec.new<DmNotifPending>(), a11y_tracker: DmA11yTracker {},
     }
 }

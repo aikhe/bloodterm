@@ -146,7 +146,6 @@ priv struct BtPaneEntry {
     running: bool,
     exited_banner: bool,
     exit_status: str,
-    is_remote: bool,
     notif_buf: Vec<DmNotifPending>,
     progress: Option<BtProgress> = .None,
     pointer_shape: Option<ui.PointerCursor> = .None,

@@ -1,56 +1,11 @@
-/// Smoke tests for `args.blood`: CLI argument parsing, transport-mode selection, and
-/// `--auth-env` validation/resolution without opening a window or touching the network.
+/// Smoke tests for `args.blood`: CLI argument parsing, mode selection and
+/// text helpers, without opening a window.
 namespace bloodterm
-
-priv const DMT_MOCK_ENV: [(str, str); 10] = [
-    ("TOKEN_OK", "Bearer secret-123"),
-    ("TOKEN_EMPTY", ""),
-    ("TOKEN_WS_ONLY", "   "),
-    ("TOKEN_LEAD_WS", " Bearer secret-lead"),
-    ("TOKEN_TRAIL_WS", "Bearer secret-trail "),
-    ("TOKEN_CR", "Bearer bad\rX-Injected: 1"),
-    ("TOKEN_LF", "Bearer bad\nX-Injected: 1"),
-    ("TOKEN_NUL", "Bearer bad\x00tail"),
-    ("TOKEN_BEL", "Bearer bad\x07bell"),
-    ("TOKEN_DEL", "Bearer bad\x7fdel"),
-]
-
-priv fn dmt_mock_var(name: str) -> Option<str> {
-    let found: Option<u64> = for i in 0u64..DMT_MOCK_ENV.len() {
-        if DMT_MOCK_ENV[i].0 == name { break Option.Some(i) }
-    } else {
-        Option.None
-    }
-    match found {
-        .Some(i) => Option.Some(DMT_MOCK_ENV[i].1.clone()),
-        .None => Option.None,
-    }
-}
 
 priv fn dmt_str_bytes(s: str) -> std.bytes.Bytes {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len)
     b.push_str(s)
     b
-}
-
-priv layer DmtMockEnv: std.sys.Env {
-    fn var(name: str) -> Option<str> { dmt_mock_var(name) }
-    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
-        match dmt_mock_var(name) {
-            .Some(v) => .Some(dmt_str_bytes(v)),
-            .None => .None,
-        }
-    }
-    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> {
-        let out: Vec<std.sys.EnvEntryBytes> = Vec.with_capacity(DMT_MOCK_ENV.len())
-        for pair in DMT_MOCK_ENV {
-            out.push(std.sys.EnvEntryBytes { key: dmt_str_bytes(pair.0), value: dmt_str_bytes(pair.1) })
-        }
-        out
-    }
-    fn arg(_i: u64) -> Option<str> { .None }
-    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
-    fn hostname() -> str fails { std.sys.IoError } { "test-host" }
 }
 
 test "dm_parse_args defaults, demo mode, sizing, screenshot, and help" {
@@ -78,8 +33,7 @@ test "dm_parse_args defaults, demo mode, sizing, screenshot, and help" {
     assert !usage.contains("ui_terminal")
     assert !usage.contains("--session-host")
     assert !usage.contains("--session-pipe")
-    assert usage.contains("--auth-env")
-    assert usage.contains("--ws")
+    assert !usage.contains("--ws")
 
     let host_only: DmArgs = dm_parse_args(["--session-host"])
     assert host_only.session_host && (host_only.session_pipe is .None) && (host_only.error is .None)
@@ -93,44 +47,19 @@ test "dm_parse_args defaults, demo mode, sizing, screenshot, and help" {
     assert dm_parse_args(["--session-host", "--session-pipe", ""]).error == .Some("empty value for --session-pipe")
 }
 
-test "dm_parse_args selects remote WebSocket and local command transports" {
-    let ws: DmArgs = dm_parse_args([
-        "--ws",
-        "ws://127.0.0.1:4096/api/pty/p1/connect",
-        "--auth-env",
-        "TOKEN",
-        "--allow-insecure",
-        "--allow-private-ips",
-    ])
-    assert ws.mode == DmMode.Remote {
-        url: "ws://127.0.0.1:4096/api/pty/p1/connect",
-        allow_insecure: true,
-        allow_private_ips: true,
-        auth_env: .Some("TOKEN"),
-    }
-    assert ws.error is .None
-
-    let ws_plain: DmArgs = dm_parse_args(["--ws", "wss://example.com/api/pty/p1/connect"])
-    assert ws_plain.mode == DmMode.Remote {
-        url: "wss://example.com/api/pty/p1/connect",
-        allow_insecure: false,
-        allow_private_ips: false,
-        auth_env: .None,
-    }
-
+test "dm_parse_args selects a command or the demo" {
     let cmd: DmArgs = dm_parse_args(["--cmd", "/bin/sh"])
     assert cmd.mode == DmMode.Local { command: "/bin/sh" }
     assert cmd.error is .None
 
-    // `--demo` takes precedence when paired with `--ws` or `--cmd` (without `--auth-env`).
-    let both: DmArgs = dm_parse_args(["--ws", "wss://example.com/api/pty/p1/connect", "--demo"])
+    // `--demo` takes precedence when paired with `--cmd`.
+    let both: DmArgs = dm_parse_args(["--cmd", "/bin/sh", "--demo"])
     assert both.mode == DmMode.Demo
     assert both.error is .None
 }
 
 test "dm_parse_args rejects missing and invalid flag values" {
-    assert dm_parse_args(["--ws"]).error == .Some("missing value for --ws")
-    assert dm_parse_args(["--auth-env"]).error == .Some("missing value for --auth-env")
+    assert dm_parse_args(["--ws", "wss://example.com"]).error == .Some("unknown option: --ws")
     assert dm_parse_args(["--cmd"]).error == .Some("missing value for --cmd")
     assert dm_parse_args(["--cmd", ""]).error == .Some("empty value for --cmd")
     assert dm_parse_args(["--cmd", "echo hi", "--cmd", ""]).error == .Some("empty value for --cmd")
@@ -158,86 +87,12 @@ test "dm_parse_args rejects missing and invalid flag values" {
     assert !short_then_bad_cols.show_help && short_then_bad_cols.error == .Some("invalid value for --cols")
     let bad_cols_then_short: DmArgs = dm_parse_args(["--cols", "0", "-h"])
     assert !bad_cols_then_short.show_help && bad_cols_then_short.error == .Some("invalid value for --cols")
-    let help_then_missing: DmArgs = dm_parse_args(["--help", "--ws"])
-    assert !help_then_missing.show_help && help_then_missing.error == .Some("missing value for --ws")
-    let help_then_auth: DmArgs = dm_parse_args(["--help", "--auth-env", "TOKEN"])
-    assert !help_then_auth.show_help && help_then_auth.error == .Some("--auth-env requires --ws")
-    let auth_then_help: DmArgs = dm_parse_args(["--auth-env", "TOKEN", "--help"])
-    assert !auth_then_help.show_help && auth_then_help.error == .Some("--auth-env requires --ws")
+    let help_then_missing: DmArgs = dm_parse_args(["--help", "--cmd"])
+    assert !help_then_missing.show_help && help_then_missing.error == .Some("missing value for --cmd")
     let demo_then_help: DmArgs = dm_parse_args(["--demo", "--help"])
     assert demo_then_help.show_help && (demo_then_help.error is .None)
     let help_then_demo: DmArgs = dm_parse_args(["--help", "--demo"])
     assert help_then_demo.show_help && (help_then_demo.error is .None)
-}
-
-test "dm_parse_args rejects --auth-env without effective --ws and rejects invalid env names without leaking" {
-    assert dm_parse_args(["--auth-env", "TOKEN"]).error == .Some("--auth-env requires --ws")
-    assert dm_parse_args(["--auth-env", "TOKEN", "--cmd", "/bin/sh"]).error == .Some("--auth-env requires --ws")
-    assert dm_parse_args(["--demo", "--ws", "wss://example.com/api/pty/p1/connect", "--auth-env", "TOKEN"]).error == .Some("--auth-env requires --ws")
-
-    let bad_names: [str; 9] = [
-        "",
-        "FOO=bar",
-        "Bearer tok",
-        "FOO\x00BAR",
-        "FOO\tBAR",
-        "FOO\nBAR",
-        "FOO\rBAR",
-        "FOO\x7fBAR",
-        "FOO\u{009B}BAR",
-    ]
-    let i: u64 = 0u64
-    while i < 9u64 {
-        let name: str = bad_names[i].clone()
-        match dm_parse_args(["--ws", "wss://example.com/api/pty/p1/connect", "--auth-env", name]).error {
-            .Some(msg) => {
-                assert msg == "invalid environment variable name for --auth-env"
-                assert !msg.contains("bar") && !msg.contains("tok") && !msg.contains("FOO") && !msg.contains("Bearer")
-            }
-            .None => assert false,
-        }
-        i += 1u64
-    }
-}
-
-test "dm_resolve_auth_header reads env var and rejects unset, empty, whitespace, or control bytes without leaking" {
-    provide { DmtMockEnv } {
-        assert dm_resolve_auth_header(.None) == .Ok(.None)
-        assert dm_resolve_auth_header(.Some("TOKEN_OK")) == .Ok(.Some("Bearer secret-123"))
-
-        match dm_resolve_auth_header(.Some("TOKEN_MISSING")) {
-            .Err(msg) => assert msg == "environment variable for --auth-env is unset" && !msg.contains("TOKEN_MISSING"),
-            .Ok(_) => assert false,
-        }
-        match dm_resolve_auth_header(.Some("TOKEN_EMPTY")) {
-            .Err(msg) => assert msg == "environment variable for --auth-env is empty" && !msg.contains("TOKEN_EMPTY"),
-            .Ok(_) => assert false,
-        }
-        let bad_vars: [(str, str); 8] = [
-            ("TOKEN_WS_ONLY", "   "),
-            ("TOKEN_LEAD_WS", "secret-lead"),
-            ("TOKEN_TRAIL_WS", "secret-trail"),
-            ("TOKEN_CR", "Injected"),
-            ("TOKEN_LF", "Injected"),
-            ("TOKEN_NUL", "tail"),
-            ("TOKEN_BEL", "bell"),
-            ("TOKEN_DEL", "del"),
-        ]
-        let i: u64 = 0u64
-        while i < 8u64 {
-            let (var_name, secret_frag): (str, str) = bad_vars[i]
-            match dm_resolve_auth_header(.Some(var_name.clone())) {
-                .Err(msg) => {
-                    assert msg == "environment variable for --auth-env contains invalid header value"
-                    assert !msg.contains(var_name)
-                    assert !msg.contains(secret_frag)
-                    assert !msg.contains("Bearer")
-                }
-                .Ok(_) => assert false,
-            }
-            i += 1u64
-        }
-    }
 }
 
 priv fn dmt_notif(done: bool, id: str, payload_type: str, b64: bool, app_name: str, payload: str) -> vt.KittyNotification {
@@ -330,15 +185,7 @@ test "dm_notif_ingest rejects oversized IDs and decodes UTF-8 split across base6
     assert ready == .Post(DmReadyNotif { title: "\u{2603}", body: "", identifier: .Some("u8") })
 }
 
-test "dm_allows_local_reveal and dm_normalize_reveal_path follow startup locality and Windows OSC 7 drive paths" {
-    assert dm_allows_local_reveal(dm_parse_args(Vec.new<str>()))
-    assert dm_allows_local_reveal(dm_parse_args(["--demo"]))
-    assert dm_allows_local_reveal(dm_parse_args(["--cmd", "/bin/sh"]))
-    // `--demo` overrides `--ws`, so no remote transport is opened.
-    assert dm_allows_local_reveal(dm_parse_args(["--ws", "wss://example.com/api/pty/p1/connect", "--demo"]))
-    // `--ws` stays false for the session lifetime, independent of transport state after disconnect.
-    assert !dm_allows_local_reveal(dm_parse_args(["--ws", "wss://example.com/api/pty/p1/connect"]))
-
+test "normalize_reveal_path follows Windows OSC 7 drive paths" {
     assert session.normalize_reveal_path("/C:/work/src/main.c", true) == "C:/work/src/main.c"
     assert session.normalize_reveal_path("/d:\\a\\b", true) == "d:\\a\\b"
     assert session.normalize_reveal_path("/C:", true) == "/C:"
@@ -364,17 +211,9 @@ test "dm_allows_local_reveal and dm_normalize_reveal_path follow startup localit
 
 test "bterm macOS titlebar inset geometry and title sanitization" {
     assert dm_top_inset_pt(.MacOs, false) == 32.0
-    assert dm_top_inset_fx(.MacOs, false) == 512i32
     assert dm_top_inset_pt(.MacOs, true) == 0.0
-    assert dm_top_inset_fx(.MacOs, true) == 0i32
     assert dm_top_inset_pt(.Other, false) == 0.0
-    assert dm_top_inset_fx(.Other, false) == 0i32
 
-    assert dm_pane_height(480.0, 32.0) == 448.0
-    assert dm_pane_height(20.0, 32.0) == 0.0
-    assert dm_pane_height(0.0 / 0.0, 32.0) == 0.0
-    assert dm_pane_height_fx(1024i32, 512i32) == 512i32
-    assert dm_pane_height_fx(300i32, 512i32) == 0i32
     assert dm_shift_y_fx(512i32, 512i32) == 0i32
     assert dm_shift_y_fx(256i32, 512i32) == -256i32
     assert dm_shift_y_fx(100i32, 0i32) == 100i32
@@ -396,20 +235,6 @@ test "bterm macOS titlebar inset geometry and title sanitization" {
         std.Malformed { .. } => { assert false; return }
     }
     assert dm_sanitize_title(long_str).len() == 254u64
-
-    assert dm_fit_titlebar_label("vim", 120.0) == ""
-    assert dm_fit_titlebar_label("vim", 640.0) == "vim"
-    let narrow: str = dm_fit_titlebar_label("a-very-long-terminal-window-title", 220.0)
-    assert narrow.ends_with("\u{2026}")
-    assert narrow.len() < "a-very-long-terminal-window-title".len()
-
-    assert dm_parse_trace_interval(.None) == 0u64
-    assert dm_parse_trace_interval(.Some("")) == 0u64
-    assert dm_parse_trace_interval(.Some("0")) == 0u64
-    assert dm_parse_trace_interval(.Some("abc")) == 0u64
-    assert dm_parse_trace_interval(.Some("1")) == 60u64
-    assert dm_parse_trace_interval(.Some("10")) == 10u64
-    assert dm_parse_trace_interval(.Some("99999")) == 1000u64
 }
 
 priv fn dmt_list_var(vars: Vec<(str, str)>, name: str) -> Option<str> {

@@ -493,56 +493,6 @@ test "km_parse_chord canonicalizes shifted plus and Ctrl++ defaults match FontIn
     assert km_match_event(km_other, kmt_key_ev(KMT_MOD_PRIMARY | KMT_MOD_SHIFT, 61i32), other) == .Some(BtAction.FontIncrease)
 }
 
-test "dm_redact_urls splits adjacent and embedded URLs without leaking userinfo" {
-    let comma: str = dm_redact_urls("https://a.example/x,https://user:pass@b.example/y")
-    assert comma == "https://a.example/x,https://b.example/y"
-    assert !comma.contains("user")
-    assert !comma.contains("pass")
-
-    let semi: str = dm_redact_urls("https://a.example/x;https://user:pass@b.example/y")
-    assert semi == "https://a.example/x;https://b.example/y"
-    assert !semi.contains("user")
-    assert !semi.contains("pass")
-
-    let mail: str = dm_redact_urls("https://a.example/x,mailto:secret@b.example")
-    assert mail == "https://a.example/x,<redacted>"
-    assert !mail.contains("secret")
-
-    let query: str = dm_redact_urls("https://a.example/x?next=https://user:pass@b.example/y")
-    assert query == "https://a.example/x"
-    assert !query.contains("user")
-    assert !query.contains("pass")
-
-    let proxy: str = dm_redact_urls("https://a.example/proxy/https://user:pass@b.example/y")
-    assert proxy == "https://a.example/proxy/https://b.example/y"
-    assert !proxy.contains("user")
-    assert !proxy.contains("pass")
-
-    assert dm_redact_urls("https://[::1]:8080/x") == "https://[::1]:8080/x"
-    assert dm_redact_urls("https://user:pass@a.example/x,y") == "https://a.example/x,y"
-    assert dm_redact_urls("https://a.example/a,b") == "https://a.example/a,b"
-
-    // Closing brackets/angle brackets must stay consistent with dm_is_url_lead_byte.
-    assert dm_redact_urls("https://a.example/x)//u:p@b.example") == "https://a.example/x)<redacted>"
-    assert dm_redact_urls("https://a.example/x)///u:p@b.example") == "https://a.example/x)<redacted>"
-    assert dm_redact_urls("https://a.example/x)mailto:secret@b.example") == "https://a.example/x)<redacted>"
-    assert dm_redact_urls("https://a.example/x]//u:p@b.example") == "https://a.example/x]<redacted>"
-    assert dm_redact_urls("https://a.example/x}mailto:secret@b.example") == "https://a.example/x}<redacted>"
-    assert dm_redact_urls("https://a.example/x>//u:p@b.example") == "https://a.example/x><redacted>"
-    assert dm_redact_urls("https://a.example/x?k=v>mailto:secret@b.example") == "https://a.example/x><redacted>"
-
-    // Never split inside valid RFC 3986 userinfo before '@'.
-    assert dm_redact_urls("https://user:1234;mailto:secret@host/p") == "https://host/p"
-    assert dm_redact_urls("https://alice:secret)mailto:x@host/p") == "https://host/p"
-    assert dm_redact_urls("https://secret_tok,mailto:x@host/p") == "https://host/p"
-
-    // Preserve benign double-slash paths while still redacting credential-bearing embedded authorities.
-    assert dm_redact_url("https://a.example//foo") == "https://a.example//foo"
-    assert dm_redact_urls("https://a.example//foo") == "https://a.example//foo"
-    assert !dm_redact_urls("https://a.example//u:p@b.example").contains("u:p")
-    assert dm_redact_url("https://a.example//u:p@b.example") == "<redacted>"
-}
-
 test "KM_CANONICAL_KEYS and BT_CLI_ACTIONS round-trip with parser aliases" {
     for i in 0u64..KM_CANONICAL_KEYS.len() {
         let code: i32 = KM_CANONICAL_KEYS[i].0

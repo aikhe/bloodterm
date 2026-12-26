@@ -13,7 +13,6 @@ Package {
         Dep { name: "ui.tokens", source: .Git { url: "https://github.com/aikhe/blood.git", rev: "cd41c9a4af35a88d4752ba7fd6dd7c7d79f71bee", path: "pkg/ui/tokens" } }
         Dep { name: "vt", source: .Git { url: "https://github.com/aikhe/blood.git", rev: "cd41c9a4af35a88d4752ba7fd6dd7c7d79f71bee", path: "pkg/vt" } }
         Dep { name: "pty", source: .Git { url: "https://github.com/aikhe/blood.git", rev: "cd41c9a4af35a88d4752ba7fd6dd7c7d79f71bee", path: "pkg/pty" }, allow_ffi: true }
-        Dep { name: "http", source: .Git { url: "https://github.com/aikhe/blood.git", rev: "cd41c9a4af35a88d4752ba7fd6dd7c7d79f71bee", path: "pkg/http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "log", source: .Git { url: "https://github.com/aikhe/blood.git", rev: "cd41c9a4af35a88d4752ba7fd6dd7c7d79f71bee", path: "pkg/log" }, caps: [.Clock, .Env, .Fs, .Stdio] }
         Dep { name: "toml", source: .Git { url: "https://github.com/aikhe/blood.git", rev: "cd41c9a4af35a88d4752ba7fd6dd7c7d79f71bee", path: "pkg/toml" } }
     ]
@@ -27,7 +26,7 @@ Package {
         Batch { name: "notif", include: ["src/notif.blood"] }
         Batch { name: "theme", include: ["src/theme.blood"] }
         Batch { name: "config", include: ["src/config.blood"] }
-        Batch { name: "redact", include: ["src/redact.blood"] }
+        Batch { name: "stdio", include: ["src/stdio.blood"] }
         Batch { name: "config_io", include: ["src/config_io.blood"] }
         Batch { name: "keymap", include: ["src/keymap.blood"] }
         Batch { name: "cli_cmds", include: ["src/cli_cmds.blood"] }
