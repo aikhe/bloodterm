@@ -136,11 +136,17 @@ function Invoke-BloodtermBuild {
     Push-Location $RootDir
     # As fast as the default release build, but a third smaller. Crash messages lose their source line.
     $small = "--release", "--opt", "s", "--lto", "full", "--strip-blame"
+    # Blood builds for CPUs with AVX2 unless told otherwise, and older ones can't start such a program.
+    $cpu = $env:BLOOD_CPU
+    if (-not $cpu) { $env:BLOOD_CPU = "generic" }
     try {
         blood pkg fetch
         if ($LASTEXITCODE -eq 0) { blood build @small bloodterm.main -o $OutExe }
         if ($LASTEXITCODE -eq 0) { blood build @small launcher.main -o (Join-Path (Split-Path $OutExe) "bmux.exe") }
-    } finally { Pop-Location }
+    } finally {
+        $env:BLOOD_CPU = $cpu
+        Pop-Location
+    }
     if ($LASTEXITCODE -ne 0) { throw "The build failed." }
 }
 
