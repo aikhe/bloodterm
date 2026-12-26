@@ -93,7 +93,7 @@ if (Test-Path -LiteralPath $InstallDir) {
 
     # Only what the installer put there, in case the folder holds anything else.
     $programs = "^(bloodterm\.exe|bloodterm\.com|bmux\.exe|OpenConsole\.exe|conpty\.dll)(\.new|\.old-[0-9a-f]{32})?$"
-    $others = "^(bloodterm-[0-9a-f]{8}\.ico|LICENSE|NOTICE\.md|uninstall\.ps1)$"
+    $others = "^((bloodterm|bmux)\.old-[0-9a-f]{32}\.exe|bloodterm-[0-9a-f]{8}\.ico|LICENSE|NOTICE\.md|uninstall\.ps1)$"
     Get-ChildItem -LiteralPath $InstallDir -File -Force |
         Where-Object { $_.Name -match $programs -or $_.Name -match $others } |
         Remove-Item -Force -ErrorAction SilentlyContinue

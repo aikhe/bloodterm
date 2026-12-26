@@ -351,7 +351,7 @@ if ($MyInvocation.InvocationName -ne '.') {
 
     # Clean up tombstones left behind by earlier updates.
     Get-ChildItem -LiteralPath $InstallDir -File -ErrorAction SilentlyContinue |
-        Where-Object Name -match "^(bloodterm\.exe|bloodterm\.com|bmux\.exe|OpenConsole\.exe|conpty\.dll)\.old-[0-9a-f]{32}$" |
+        Where-Object Name -match "^((bloodterm\.exe|bloodterm\.com|bmux\.exe|OpenConsole\.exe|conpty\.dll)\.old-[0-9a-f]{32}|(bloodterm|bmux)\.old-[0-9a-f]{32}\.exe)$" |
         Remove-Item -Force -ErrorAction SilentlyContinue
 
     $hadPreviousExe = Test-Path -LiteralPath $target
@@ -435,7 +435,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         $uninstallCmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$installedUninstaller`" -InstallDir `"$InstallDir`""
         if ($StartMenu) { $uninstallCmd += " -StartMenu `"$StartMenu`"" }
         $sizeBytes = 0L
-        Get-ChildItem -LiteralPath $InstallDir -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { $sizeBytes += $_.Length }
+        Get-ChildItem -LiteralPath $InstallDir -Recurse -File -ErrorAction SilentlyContinue | Where-Object Name -notmatch "\.old-" | ForEach-Object { $sizeBytes += $_.Length }
         $sizeKb = [int][Math]::Ceiling($sizeBytes / 1024.0)
         Set-ItemProperty $uninstallReg DisplayName "Bloodterm"
         if ($version) { Set-ItemProperty $uninstallReg DisplayVersion $version }
