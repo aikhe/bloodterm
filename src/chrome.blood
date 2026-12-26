@@ -166,6 +166,8 @@ priv struct BtPaneEntry {
     spawned_px_w: u32 = 0u32,
     spawned_px_h: u32 = 0u32,
     pending_input: Vec<u8> = [],
+    /// When to compress the scrollback of finished output.
+    tidy_at_ns: Option<u64> = .None,
 }
 
 priv struct BtWinModel {
