@@ -192,7 +192,8 @@ pub fn ly_split_span(span: f32, ratio: f32, div_px: f32) -> LySpanSplit {
     let eff_div: f32 = if div_px > span { span } else { div_px }
     let avail: f32 = span - eff_div
     let t: f32 = if std.f32.is_finite(ratio) { ly_clamp_ratio(ratio) } else { LY_DEFAULT_RATIO }
-    let raw_first: f32 = avail * t
+    // Whole points, so the line between the two is as sharp and thin as asked.
+    let raw_first: f32 = std.f32.round(avail * t)
     let first_len: f32 = if raw_first < 0.0f32 {
         0.0f32
     } else if raw_first > avail {

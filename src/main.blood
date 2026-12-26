@@ -848,6 +848,11 @@ priv fn bt_active_theme(colors: BtColors) -> (ui.terminal.Theme, ui.terminal.The
     (theme, if is_dark { .Dark } else { .Light }, is_dark)
 }
 
+/// Whether the bar is dark. Windows' own buttons need to know, as it can differ from the theme.
+priv fn bt_bar_is_dark(colors: BtColors, is_dark: bool) -> bool {
+    if colors.tab_bar is .Some(c) { bt_srgb_is_dark(c) } else { is_dark }
+}
+
 priv fn bt_ui_theme_for(is_dark: bool) -> ui.tokens.Theme {
     if is_dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
 }
@@ -1908,10 +1913,11 @@ priv fn bt_apply_config_to_win(
     win.model.colors = colors
     win.model.theme = bt_clone_theme(theme)
     win.model.is_dark = is_dark
-    if !win.chrome_theme_synced || win.last_chrome_dark != is_dark {
+    let bar_dark: bool = bt_bar_is_dark(colors, is_dark)
+    if !win.chrome_theme_synced || win.last_chrome_dark != bar_dark {
         win.chrome_theme_synced = true
-        win.last_chrome_dark = is_dark
-        let _ = win.sh.set_theme(bt_ui_theme_for(is_dark))
+        win.last_chrome_dark = bar_dark
+        let _ = win.sh.set_theme(bt_ui_theme_for(bar_dark))
     }
     bt_apply_glass(mut win, cfg, is_dark, theme)
     let reg_face: u8 = win.reg_face
@@ -1984,7 +1990,7 @@ priv fn bt_sync_window_frame(mut win: BtWin) needs { desktop.Host } {
         .Some(area) => desktop.WindowFrame {
             title_bar: win.model.cfg.title_bar,
             see_through: bt_draws_window_buttons(win.model),
-            light: !(if win.model.colors.tab_bar is .Some(c) { bt_srgb_is_dark(c) } else { win.model.is_dark }),
+            light: !bt_bar_is_dark(win.model.colors, win.model.is_dark),
             bar_h: bt_chrome_bar_height(win.model),
             drag_left: area.x,
             drag_right: win.model.win_w - area.x - area.w,
@@ -2493,7 +2499,7 @@ priv fn bt_open_window_opt(
             min_h_pt: 160.0 + init_bar_h,
         }
     }
-    let sh: ui.Window = ui.Window.open(win_w, win_h, dm_DEFAULT_TITLE, bt_ui_theme_for(is_dark), surface_mode)
+    let sh: ui.Window = ui.Window.open(win_w, win_h, dm_DEFAULT_TITLE, bt_ui_theme_for(bt_bar_is_dark(colors, is_dark)), surface_mode)
     if !sh.is_open() {
         return .None
     }
@@ -2548,7 +2554,7 @@ priv fn bt_open_window_opt(
         tracker: ui.terminal.InputTracker.new(),
         last_ime: DmCursorIme {},
         chrome_theme_synced: true,
-        last_chrome_dark: is_dark,
+        last_chrome_dark: bt_bar_is_dark(colors, is_dark),
         pending_show,
     }
     bt_sync_config_meta_win(mut win, app.cfg_store, bt_config_warnings(app).view_of())

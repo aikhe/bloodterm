@@ -122,8 +122,8 @@ priv fn bt_fmt_cli_colors(own: BtColors) -> str {
         link: .Some(theme.link_color),
         search: .Some(theme.match_bg),
         search_active: .Some(theme.active_match_bg),
-        split: own.split,
         palette,
+        ..own
     })
     out.into_str_lossy().trim_start()
 }
