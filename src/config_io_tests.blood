@@ -660,7 +660,7 @@ test "config_io follows symlinks for load, reload, conflict detection, save, and
         std.sys.Fs.set_times(real_cfg, .Omit, .At { value: std.time.Timestamp { ns: prev_ns + 2_000_000_000i64 } })?
         cfg.font_size = 14.5
         assert (cio_save_field(mut store, cfg, "font_size", "14.5", false) is .Err(_))
-        assert std.sys.Fs.read_text(real_cfg)?.contains("Nord")
+        assert std.sys.Fs.read_text(real_cfg)?.contains("pwsh.exe")
 
         let reloaded: BtConfig = match cio_poll_reload(mut store) {
             .Some(r) => r,
