@@ -2718,6 +2718,23 @@ priv fn bt_close_all(mut app: BtApp, mux: view BtMux) needs { ui.WindowHost, pip
     }
 }
 
+/// Reports whether `pane` has a program running that closing would interrupt.
+/// Uses OSC 133 marks when present (a shell idle at its prompt closes without asking) and falls
+/// back to treating an unmarked live shell or alternate-screen app as busy.
+priv fn bt_pane_is_busy(pane: BtPaneEntry) -> bool {
+    if !pane.running || pane.exited_banner {
+        return false
+    }
+    if pane.state.term.modes.screen is vt.ActiveScreen.Alternate {
+        return true
+    }
+    match pane.state.term.primary.semantic {
+        .Prompt | .Input => false,
+        .Output => true,
+        .None => pane.state.term.primary.marks.len() == 0u64,
+    }
+}
+
 priv fn bt_count_running_in_tab(m: BtWinModel, tab_idx: u64) -> u64 {
     if tab_idx >= m.ws.tabs.len() {
         return 0u64
@@ -2726,7 +2743,7 @@ priv fn bt_count_running_in_tab(m: BtWinModel, tab_idx: u64) -> u64 {
     let count: u64 = 0u64
     for pid in pids {
         if bt_find_pane_idx(m.panes.view_of(), pid) is .Some(pi) {
-            if m.panes[pi].running {
+            if bt_pane_is_busy(m.panes[pi]) {
                 count += 1u64
             }
         }
@@ -2740,7 +2757,7 @@ priv fn bt_count_running_in_win(m: BtWinModel, persist_sessions: bool) -> u64 {
     let close_hosted: bool = session.sc_should_close_hosted_on_window_close(persist_sessions)
     while i < m.panes.len() {
         // Hosted shells outlive window close only while persist_sessions stays on.
-        if m.panes[i].running && (!m.panes[i].is_hosted || close_hosted) {
+        if bt_pane_is_busy(m.panes[i]) && (!m.panes[i].is_hosted || close_hosted) {
             count += 1u64
         }
         i += 1u64
@@ -2782,10 +2799,9 @@ priv fn bt_request_close_pane(
     let need_confirm: bool = false
     let title: str = ""
     if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane_id) is .Some(pi) {
-        let is_running: bool = app.wins[wi].model.panes[pi].running && !app.wins[wi].model.panes[pi].exited_banner
-        if app.cfg.confirm_close && is_running {
+        if app.cfg.confirm_close && bt_pane_is_busy(app.wins[wi].model.panes[pi]) {
             need_confirm = true
-            title = app.wins[wi].model.panes[pi].title.clone()
+            title = bt_pane_label(app.wins[wi].model, pi)
         }
     }
     if need_confirm {

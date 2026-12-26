@@ -292,10 +292,32 @@ priv fn ch_sanitize_title(raw: str) -> str {
 /// `MINGW64:/c/...` that Windows shells set. Returns `.None` for titles a program chose.
 priv fn ch_path_title(title: str) -> Option<str> {
     let at: u64 = if title.starts_with("Administrator: ") { 15u64 } else { 0u64 }
-    let is_drive: bool = title.len() > at + 2u64 && title.byte(at + 1u64) == ':' && title.byte(at + 2u64) == '\\'
-    if !is_drive && !title.starts_with("MINGW") && !title.starts_with("MSYS") { return .None }
+    let is_drive: bool = title.len() > at + 2u64
+        && title.byte(at + 1u64) == ':'
+        && (title.byte(at + 2u64) == '\\' || title.byte(at + 2u64) == '/')
+    let is_posix_path: bool = title.len() > at + 1u64 && title.byte(at) == '/'
+    if !is_drive && !is_posix_path && !title.starts_with("MINGW") && !title.starts_with("MSYS") { return .None }
     let name = session.short_cwd(title, "")
-    .Some(if name.ends_with(".exe") { name[0u64..name.len() - 4u64].clone() } else { name })
+    let bare: str = if name.len() > 4u64 && name[name.len() - 4u64..name.len()].eq_ignore_ascii_case(".exe") {
+        name[0u64..name.len() - 4u64].clone()
+    } else {
+        name
+    }
+    .Some(bare)
+}
+
+/// Names one pane by its program title, else its folder, else the short program name from a path title.
+priv fn bt_pane_label(m: BtWinModel, pi: u64) -> str {
+    if pi >= m.panes.len() { return "" }
+    let title = ch_sanitize_title(m.panes[pi].title)
+    let path_name = ch_path_title(title)
+    if !title.is_empty() && title != dm_DEFAULT_TITLE && path_name is .None {
+        return ch_truncate_utf8(title, CH_TAB_LABEL_CHARS)
+    }
+    let cwd = ch_sanitize_title(session.short_cwd(m.panes[pi].cwd, m.home))
+    if !cwd.is_empty() { return ch_truncate_utf8(cwd, CH_TAB_LABEL_CHARS) }
+    if path_name is .Some(name) { return ch_truncate_utf8(name, CH_TAB_LABEL_CHARS) }
+    ""
 }
 
 /// Resolve one bounded label for the native title, tab, accessibility and close sheet.
@@ -305,14 +327,8 @@ priv fn bt_tab_label(m: BtWinModel, tab: session.LyTab, idx: u64) -> str {
         if !custom.is_empty() { return ch_truncate_utf8(custom, CH_TAB_LABEL_CHARS) }
     }
     if bt_find_pane_idx(m.panes.view_of(), tab.focused) is .Some(pi) {
-        let title = ch_sanitize_title(m.panes[pi].title)
-        let path_name = ch_path_title(title)
-        if !title.is_empty() && title != dm_DEFAULT_TITLE && path_name is .None {
-            return ch_truncate_utf8(title, CH_TAB_LABEL_CHARS)
-        }
-        let cwd = ch_sanitize_title(session.short_cwd(m.panes[pi].cwd, m.home))
-        if !cwd.is_empty() { return ch_truncate_utf8(cwd, CH_TAB_LABEL_CHARS) }
-        if path_name is .Some(name) { return ch_truncate_utf8(name, CH_TAB_LABEL_CHARS) }
+        let label = bt_pane_label(m, pi)
+        if !label.is_empty() { return label }
     }
     if m.ws.tabs.len() <= 1u64 { return dm_DEFAULT_TITLE.clone() }
     "Tab ${idx + 1}"

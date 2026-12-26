@@ -834,3 +834,72 @@ test "bt_eval_show_config exits 1 with stderr on broken config and prints warnin
     assert out_ok is .Some(_) && rc_ok == 0u8 && errs_ok.len() == 2u64
     assert errs_ok[0u64].contains("not_an_action") && errs_ok[1u64].contains("unknown setting: bogus")
 }
+
+test "bt_pane_is_busy uses OSC 133 marks and alt-screen and bt_pane_label drops raw exe paths" {
+    let (ws, pid) = session.ly_workspace_new()
+    let st: ui.terminal.PaneState = ui.terminal.PaneState.new(6u64, 40u64, .Dark)
+    let entry: BtPaneEntry = BtPaneEntry {
+        id: pid,
+        mux_id: 1u64,
+        state: move st,
+        title: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+        cwd: "C:\\Users\\test\\work\\proj",
+        running: true,
+        exited_banner: false,
+        exit_status: "",
+        notif_buf: Vec.new<DmNotifPending>(),
+        a11y_tracker: DmA11yTracker {},
+    }
+    // Unmarked live shell falls back to busy.
+    assert bt_pane_is_busy(entry)
+    // Prompt and input marks indicate an idle shell.
+    let acts: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    entry.state.feed("\x1b]133;A\x07PS> \x1b]133;B\x07", 1_000u64, mut acts)
+    assert !bt_pane_is_busy(entry)
+    // Command execution (133;C) marks the pane busy until 133;D returns it to idle.
+    entry.state.feed("\x1b]133;C\x07running\r\n", 2_000u64, mut acts)
+    assert bt_pane_is_busy(entry)
+    entry.state.feed("\x1b]133;D;0\x07", 3_000u64, mut acts)
+    assert !bt_pane_is_busy(entry)
+    // Alternate screen is always busy even after idle marks.
+    entry.state.feed("\x1b[?1049h", 4_000u64, mut acts)
+    assert bt_pane_is_busy(entry)
+    entry.state.feed("\x1b[?1049l", 5_000u64, mut acts)
+    assert !bt_pane_is_busy(entry)
+
+    let m: BtWinModel = BtWinModel {
+        win_id: 1u64,
+        is_quick: false,
+        is_focused: true,
+        win_w: 800.0,
+        win_h: 600.0,
+        top_inset: 0.0,
+        ws,
+        panes: [move entry],
+        cfg: cfg_default(),
+        theme: bt_blood_theme(),
+        is_dark: true,
+        home: "C:\\Users\\test",
+        platform: .Other,
+        overlay: .None,
+        palette_entries: Vec.new<BtPaletteEntry>(),
+        palette_filtered: Vec.new<u64>(),
+        config_error: "",
+        config_warn_count: 0u64,
+        config_path: "",
+        has_ghostty: false,
+        toast: "",
+        bell_flash: false,
+        native_title: "Bloodterm",
+        dirty: false,
+        pending_msgs: Vec.new<BtMsg>(),
+    }
+    assert bt_count_running_in_tab(m, 0u64) == 0u64
+    assert bt_count_running_in_win(m, false) == 0u64
+    // Raw exe path resolves to folder name, or short exe name without folder, never the raw path.
+    assert bt_pane_label(m, 0u64) == "proj"
+    m.panes[0u64].cwd = ""
+    assert bt_pane_label(m, 0u64) == "powershell"
+    m.panes[0u64].title = "nvim notes.md"
+    assert bt_pane_label(m, 0u64) == "nvim notes.md"
+}
