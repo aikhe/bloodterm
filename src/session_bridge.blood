@@ -430,6 +430,16 @@ priv struct BtMxPendingOp {
     kind: BtMxPendingOpKind,
 }
 
+/// Reports whether any in-flight `Layout` edit remains in `pending`.
+priv fn bt_mx_has_pending_layout(pending: [BtMxPendingOp]) -> bool {
+    for op in pending {
+        if op.kind is .Layout {
+            return true
+        }
+    }
+    false
+}
+
 /// Whether `state` only trails edits this window has already applied: some are still unanswered and
 /// it holds the same panes. Showing it would undo them until the next state arrives.
 priv fn bt_mx_is_behind(
@@ -437,13 +447,7 @@ priv fn bt_mx_is_behind(
     existing_pane_ids: [u64],
     state: session.MxSessionState,
 ) -> bool {
-    let editing: bool = false
-    for op in pending {
-        if op.kind is .Layout {
-            editing = true
-        }
-    }
-    if !editing || existing_pane_ids.len() != state.panes.len() {
+    if !bt_mx_has_pending_layout(pending) || existing_pane_ids.len() != state.panes.len() {
         return false
     }
     for pid in existing_pane_ids {

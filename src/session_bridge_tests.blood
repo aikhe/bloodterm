@@ -455,6 +455,9 @@ test "bt_mx_is_behind holds back older layouts only while layout edits are unans
     let fewer: Vec<u64> = [11u64]
     let other: Vec<u64> = [11u64, 13u64]
 
+    assert bt_mx_has_pending_layout(edit.view_of())
+    assert !bt_mx_has_pending_layout(none.view_of())
+    assert !bt_mx_has_pending_layout(new_tab.view_of())
     assert bt_mx_is_behind(edit.view_of(), same.view_of(), pushed)
     assert !bt_mx_is_behind(none.view_of(), same.view_of(), pushed)
     assert !bt_mx_is_behind(new_tab.view_of(), same.view_of(), pushed)

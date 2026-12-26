@@ -686,6 +686,7 @@ priv struct BtWinMux {
     replacing_session: bool = false,
     expecting_reattach_snapshots: bool = false,
     has_state: bool = false,
+    has_held_state: bool = false,
     last_host_state: Option<session.MxSessionState> = .None,
     pending_ops: Vec<BtMxPendingOp> = [],
 }
@@ -6583,6 +6584,7 @@ priv fn bt_mx_switch_window_to_session(
             app.wins[wi].mx.replacing_session = true
             app.wins[wi].mx.expecting_reattach_snapshots = false
             app.wins[wi].mx.has_state = false
+            app.wins[wi].mx.has_held_state = false
             app.wins[wi].mx.last_host_state = .None
             app.wins[wi].mx.pending_ops.clear()
             let att_req: u64 = session.sc_alloc_req_id()
@@ -6628,6 +6630,7 @@ priv fn bt_mx_switch_window_to_project(
     app.wins[wi].mx.replacing_session = true
     app.wins[wi].mx.expecting_reattach_snapshots = false
     app.wins[wi].mx.has_state = false
+    app.wins[wi].mx.has_held_state = false
     app.wins[wi].mx.last_host_state = .None
     app.wins[wi].mx.pending_ops.clear()
     if app.mx_session is .Some(mx) && old_sid != 0u64 {
@@ -6741,23 +6744,34 @@ priv fn bt_mx_apply_state_to_win(
     )
 
     // Remove panes no longer in the session (or all old panes when replacing/attaching).
+    let local_mux_ids: Vec<u64> = Vec.new<u64>()
     if is_attach_or_replace {
         let old_panes: Vec<BtPaneEntry> = std.mem.replace(mut app.wins[wi].model.panes, Vec.new<BtPaneEntry>())
         for old in move old_panes {
-            let BtPaneEntry { state: old_st, .. } = move old
+            let BtPaneEntry { state: old_st, mux_id, is_hosted, .. } = move old
             old_st.release_gpu_media(mut app.wins[wi].sh)
+            if !is_hosted && mux_id != 0u64 {
+                local_mux_ids.push(mux_id)
+            }
         }
     } else {
         for rpid in plan.removed_pane_ids {
             let pid_key: session.PaneId = session.PaneId { raw: rpid }
             if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid_key) is .Some(pi) {
                 if app.wins[wi].model.panes.try_remove(pi) is .Some(removed) {
-                    let BtPaneEntry { state: old_st, .. } = move removed
+                    let BtPaneEntry { state: old_st, mux_id, is_hosted, .. } = move removed
                     old_st.release_gpu_media(mut app.wins[wi].sh)
+                    if !is_hosted && mux_id != 0u64 {
+                        local_mux_ids.push(mux_id)
+                    }
                 }
             }
         }
     }
+    for mid in local_mux_ids {
+        bt_remove_pty(mut app, mid, mux)
+    }
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
 
     // Update surviving panes in place without recreating their terminal state, scrollback,
     // selection, or search (unless reattaching after a pipe drop where fresh snapshots follow).
@@ -6814,6 +6828,7 @@ priv fn bt_mx_apply_state_to_win(
     }
     app.wins[wi].mx.session_id = state.session_id
     app.wins[wi].mx.has_state = true
+    app.wins[wi].mx.has_held_state = false
     app.wins[wi].mx.replacing_session = false
     app.wins[wi].mx.expecting_reattach_snapshots = false
     app.wins[wi].mx.last_host_state = .Some(bt_mx_clone_session_state(state))
@@ -6883,6 +6898,7 @@ priv fn bt_mx_fallback_to_local(
         app.wins[wi].mx.session_id = 0u64
         app.wins[wi].mx.pending_create_req = 0u64
         app.wins[wi].mx.pending_attach_req = 0u64
+        app.wins[wi].mx.has_held_state = false
         app.wins[wi].mx.pending_ops.clear()
         let pi: u64 = 0u64
         while pi < app.wins[wi].model.panes.len() {
@@ -7022,6 +7038,7 @@ priv fn bt_apply_mx_events(
                 if bt_mx_find_win_by_session(app.wins.view_of(), session_id) is .Some(wid) {
                     if bt_find_win_idx(app.wins.view_of(), wid) is .Some(wi) {
                         app.wins[wi].mx.expecting_reattach_snapshots = true
+                        app.wins[wi].mx.has_held_state = false
                         app.wins[wi].mx.pending_ops.clear()
                     }
                 }
@@ -7042,6 +7059,7 @@ priv fn bt_apply_mx_events(
                     app.wins[wi].mx.session_id = 0u64
                     app.wins[wi].mx.pending_create_req = 0u64
                     app.wins[wi].mx.pending_attach_req = 0u64
+                    app.wins[wi].mx.has_held_state = false
                     app.wins[wi].mx.pending_ops.clear()
                     app.wins[wi].mx.replacing_session = true
                     let pi: u64 = 0u64
@@ -7109,7 +7127,29 @@ priv fn bt_apply_mx_events(
             },
             .HostMsg(msg) => match move msg {
                 .Ok { request_id } => {
-                    let _ = bt_mx_take_pending_op(mut app.wins, request_id)
+                    if bt_mx_take_pending_op(mut app.wins, request_id) is .Some((win_id, op)) {
+                        if op.kind is .Layout {
+                            let held: Option<session.MxSessionState> = match bt_find_win_idx(app.wins.view_of(), win_id) {
+                                .Some(wi) => {
+                                    if app.wins[wi].mx.has_held_state
+                                        && !bt_mx_has_pending_layout(app.wins[wi].mx.pending_ops.view_of())
+                                    {
+                                        app.wins[wi].mx.has_held_state = false
+                                        match app.wins[wi].mx.last_host_state {
+                                            .Some(st) => .Some(bt_mx_clone_session_state(st)),
+                                            .None => .None,
+                                        }
+                                    } else {
+                                        .None
+                                    }
+                                },
+                                .None => .None,
+                            }
+                            if held is .Some(st) {
+                                bt_mx_apply_state_to_win(mut app, win_id, st, false, false, mux, now_ns)
+                            }
+                        }
+                    }
                 },
                 .PaneCreated { request_id, .. } => {
                     let _ = bt_mx_take_pending_op(mut app.wins, request_id)
@@ -7210,6 +7250,7 @@ priv fn bt_apply_mx_events(
                             behind = bt_mx_is_behind(app.wins[wi].mx.pending_ops.view_of(), shown.view_of(), state)
                             if behind {
                                 app.wins[wi].mx.last_host_state = .Some(bt_mx_clone_session_state(state))
+                                app.wins[wi].mx.has_held_state = true
                             }
                         }
                         if !behind {
