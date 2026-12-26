@@ -47,6 +47,12 @@ EDITOR = "nvim"
 | --- | --- | --- |
 | `theme` | `"Blood"` | Built-in `"Blood"`, or the name of a `themes/<name>.toml` file next to `config.toml`. `bloodterm +list-themes` lists them. |
 | `background_opacity` | `1.0` | 0.1 to 1. Lower values let the desktop show through. |
+| `background_blur` | `"none"` | `"none"`, `"blur"`, `"acrylic"` or `"mica"` when `background_opacity` is below 1. On Windows 11 uses DWM backdrops (`"blur"` and `"acrylic"` use Acrylic; `"mica"` uses Mica). On Windows 10 `"blur"` and `"acrylic"` use `SetWindowCompositionAttribute`, and `"mica"` falls back to plain transparency. |
+| `background_image` | `""` | Path to a PNG or JPEG image drawn once behind all splits (`~` expands to your home folder). |
+| `background_image_opacity` | `1.0` | 0 to 1. Blends the background image over the background color. |
+| `background_image_fit` | `"cover"` | How the image fits the window: `"cover"`, `"contain"`, `"stretch"` or `"none"`. |
+| `background_image_position` | `"center"` | Anchor for the image: `"center"`, `"top left"`, `"top"`, `"top right"`, `"left"`, `"right"`, `"bottom left"`, `"bottom"`, `"bottom right"`. |
+| `background_image_repeat` | `false` | Tiles the image across the window when smaller than it. |
 | `unfocused_split_opacity` | `0.6` | 0.1 to 1. Fades the splits you are not in. |
 
 Bloodterm includes one built-in theme, Blood (in the colors of [blood-lang.org](https://blood-lang.org)), and loads extra themes from `themes/<name>.toml` beside `config.toml` using the same keys as `[colors]`. The `[colors]` table overrides the active theme:
@@ -66,6 +72,7 @@ A light background also turns the tabs and settings light. `bloodterm +list-colo
 - `link`
 - `search`, `search_active`
 - `split`: the line between splits
+- `window_border`: window border color (Windows 11 only; ignored elsewhere)
 - `palette`: up to 16 colors in the usual terminal order. An empty `""` keeps Blood's color.
 
 ## Cursor
@@ -82,11 +89,30 @@ A light background also turns the tabs and settings light. `bloodterm +list-colo
 | `title_bar` | `false` | Shows the Windows title bar above the tabs. |
 | `window_columns`, `window_rows` | `100`, `30` | Size of a new window. |
 | `window_maximized` | `false` | Opens windows maximized. |
+| `window_fullscreen` | `false` | Opens windows in fullscreen. |
+| `window_position` | `[]` | `[x, y]` screen pixels for the first window. Clamped onto the nearest screen if off-screen. |
+| `window_corners` | `"round"` | `"round"`, `"small"` or `"square"` corners (Windows 11 only; ignored elsewhere). |
 | `padding_x`, `padding_y` | `0` | Extra space around the text, 0 to 64. |
 | `split_width` | `1` | Width of the line between splits, 0 to 16. |
 | `prompt_marks` | `false` | Shows a dot beside each prompt: green when the command worked, red when it failed. |
 
-`F11` switches fullscreen.
+`F11` switches fullscreen. The action `toggle_always_on_top` (in the command palette or `[keys]`) pins the window above others.
+
+Example with a subtle wallpaper, blur and window styling:
+
+```toml
+background_opacity = 0.9
+background_blur = "acrylic"
+background_image = "~/Pictures/wallpaper.jpg"
+background_image_opacity = 0.2
+background_image_fit = "cover"
+background_image_position = "center"
+window_corners = "small"
+window_position = [120, 80]
+
+[colors]
+window_border = "#dc1f3a"
+```
 
 ## Mouse
 
