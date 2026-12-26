@@ -25,10 +25,12 @@ pub enum CmdHelpTopic {
     Main,
     Attach,
     New,
+    NewTab,
     Split,
     Send,
     Read,
     List,
+    Rename,
     Kill,
     Detach,
     Pick,
@@ -131,6 +133,28 @@ pub struct DetachCmd {
 }
 
 @derive(Eq, Show)
+pub struct NewTabCmd {
+    pub target: Option<str> = .None,
+    pub title: Option<str> = .None,
+    pub dir_folder: Option<str> = .None,
+    pub json: bool = false,
+    pub pipe_name: Option<str> = .None,
+    pub config_path: Option<str> = .None,
+    pub program: str = "",
+    pub args: Vec<str> = Vec.new<str>(),
+}
+
+@derive(Eq, Show)
+pub struct RenameCmd {
+    pub target: Option<str> = .None,
+    pub tab: bool = false,
+    pub name: str = "",
+    pub json: bool = false,
+    pub pipe_name: Option<str> = .None,
+    pub config_path: Option<str> = .None,
+}
+
+@derive(Eq, Show)
 pub struct PickCmd {
     pub pipe_name: Option<str> = .None,
     pub config_path: Option<str> = .None,
@@ -141,10 +165,12 @@ pub enum BmuxCommand {
     Help(CmdHelpTopic),
     Attach(AttachCmd),
     New(NewCmd),
+    NewTab(NewTabCmd),
     Split(SplitCmd),
     Send(SendCmd),
     Read(ReadCmd),
     List(ListCmd),
+    Rename(RenameCmd),
     Kill(KillCmd),
     Detach(DetachCmd),
     Pick(PickCmd),
@@ -180,14 +206,16 @@ pub struct PaneRow {
 /// Returns short main help or per-command help text.
 pub fn cmd_help_text(topic: CmdHelpTopic) -> str {
     match topic {
-        .Main => "usage: bmux [--pipe <name>] [--config <file>] [attach [name]]\n       bmux [--pipe <name>] [--config <file>] <command> [options]\n       bmux [--pipe <name>] [--config <file>] --cmd <program> [args...]\n       bmux --session-host [--session-pipe <name>]\n\ncommands:\n  attach  attach to a session on screen (or switch inside bmux/Bloodterm)\n  pick    open the session and project picker (or trigger it inside bmux/Bloodterm)\n  new     create a new session (attached by default, -d for detached)\n  split   split a pane (top/bottom by default, -h for side-by-side)\n  send    send text, keys, or stdin to a pane\n  read    read pane text or wait for exit, command, or idle\n  list    list sessions or panes\n  kill    close a pane, session, or all sessions\n  detach  detach the active client from a session\n\nrun 'bmux <command> --help' for command options.\n",
+        .Main => "usage: bmux [--pipe <name>] [--config <file>] [attach [name]]\n       bmux [--pipe <name>] [--config <file>] <command> [options]\n       bmux [--pipe <name>] [--config <file>] --cmd <program> [args...]\n       bmux [-V|--version] [-h|--help]\n\ncommands:\n  attach   attach to a session on screen (or switch inside bmux/Bloodterm)\n  pick     open the session and project picker (or trigger it inside bmux/Bloodterm)\n  new      create a new session (attached by default, -d for detached)\n  new-tab  open a new tab in an existing session\n  split    split a pane (top/bottom by default, -h for side-by-side)\n  send     send text, keys, or stdin to a pane\n  read     read pane text or wait for exit, command, or idle\n  list     list sessions or panes\n  rename   rename a session or tab\n  kill     close a pane, session, or all sessions\n  detach   detach the active client from a session\n\nrun 'bmux <command> --help' for command options.\n",
         .Attach => "usage: bmux [attach] [name] [--pipe <name>] [--config <file>]\n\nAttach to a session on screen (starts the host if needed).\n  name             session to attach (takes over if open elsewhere)\n  --pipe <name>    connect to a specific host pipe\n  --config <file>  use an alternate config file (or set $$BMUX_CONFIG)\n\nWithout a name, opens the most recently active unattached session or creates one.\n",
         .Pick => "usage: bmux pick [--pipe <name>] [--config <file>]\n\nOpen the interactive session and project picker (or trigger the outer picker inside bmux/Bloodterm).\n  --pipe <name>    connect to a specific host pipe\n  --config <file>  use an alternate config file (or set $$BMUX_CONFIG)\n",
         .New => "usage: bmux new [name] [-d] [-c <dir>] [--cols N] [--rows N] [--json] [--pipe <name>] [--config <file>] [-- cmd...]\n\nCreate a new session in the background host (starts the host if needed).\n  -d               create detached instead of attaching on screen\n  -c <dir>         starting directory (resolved from current directory)\n  --cols N         terminal width for -d (1..4096, default 100)\n  --rows N         terminal height for -d (1..4096, default 30)\n  --json           print JSON {\"session_id\",\"name\",\"tab_id\",\"pane_id\"} (requires -d)\n  --pipe <name>    connect to a specific host pipe\n  --config <file>  use an alternate config file (or set $$BMUX_CONFIG)\n  -- cmd...        run a program instead of the default shell\n",
+        .NewTab => "usage: bmux new-tab [-t <session>] [-n <title>] [-c <dir>] [--json] [--pipe <name>] [--config <file>] [-- cmd...]\n\nOpen a new tab in an existing session.\n  -t <session>     target session by name or id (default $$BMUX_SESSION)\n  -n <title>       optional tab title\n  -c <dir>         starting directory (resolved from current directory)\n  --json           print JSON {\"session_id\",\"tab_id\",\"pane_id\"}\n  --pipe <name>    connect to a specific host pipe\n  --config <file>  use an alternate config file (or set $$BMUX_CONFIG)\n  -- cmd...        run a program instead of the default shell\n",
         .Split => "usage: bmux split [-t <target>] [-h|--right|-v|--down] [-c <dir>] [-p <10..90>] [--json] [--pipe <name>] [--config <file>] [-- cmd...]\n\nSplit a pane (defaults to top/bottom, like tmux).\n  -t <target>      target pane (<id>, %<id>, <session>, <session>:<tab>; default $$BMUX_PANE)\n  -v, --down       split top and bottom (default)\n  -h, --right      split left and right\n  -c <dir>         starting directory (resolved from current directory)\n  -p <10..90>      new pane size in percent (default 50)\n  --json           print JSON {\"session_id\",\"tab_id\",\"pane_id\"}\n  --pipe <name>    connect to a specific host pipe\n  --config <file>  use an alternate config file (or set $$BMUX_CONFIG)\n  -- cmd...        run a program instead of the default shell\n",
-        .Send => "usage: bmux send [-t <target>] [-e|--enter] [--key <name>] [--json] [--pipe <name>] [--config <file>] [<text | ->]\n\nSend UTF-8 bytes, named keys, or stdin to a pane.\n  -t <target>      target pane (default $$BMUX_PANE)\n  -e, --enter      append carriage return (\\r)\n  --key <name>     Enter, C-c, C-d, C-z, Esc, Tab, BSpace, Up, Down, Left, Right\n  -                read bytes from stdin (4 MiB limit; also used if text omitted on a pipe)\n  --json           print JSON {\"pane_id\",\"bytes\"}\n  --pipe <name>    connect to a specific host pipe\n  --config <file>  use an alternate config file (or set $$BMUX_CONFIG)\n",
+        .Send => "usage: bmux send [-t <target>] [-e|--enter] [--key <name>] [--json] [--pipe <name>] [--config <file>] [<text | ->]\n\nSend UTF-8 bytes, named keys, or stdin to a pane.\n  -t <target>      target pane (default $$BMUX_PANE)\n  -e, --enter      append carriage return (\\r)\n  --key <name>     Enter, C-a..C-z, Esc, Tab, BSpace, Space, Delete, Home, End, PageUp, PageDown, Up/Down/Left/Right, F1..F12\n  -                read stdin (4 MiB limit; implied on a pipe only with no text, --key, or --enter)\n  --json           print JSON {\"pane_id\",\"bytes\"}\n  --pipe <name>    connect to a specific host pipe\n  --config <file>  use an alternate config file (or set $$BMUX_CONFIG)\n",
         .Read => "usage: bmux read [-t <target>] [-n <lines>] [--scrollback] [--vt] [--wait-exit|--wait-command|--wait-idle <ms>] [--timeout <ms>] [--json] [--pipe <name>] [--config <file>]\n\nRead text from a pane, optionally waiting for it to finish.\n  -t <target>      target pane (default $$BMUX_PANE)\n  -n <lines>       return last N lines across scrollback and screen\n  --scrollback     return full retained scrollback and screen\n  --vt             return raw VT stream instead of plain text\n  --wait-exit      wait until the pane exits\n  --wait-command   wait for the last command mark (OSC 133)\n  --wait-idle <ms> wait until the pane is quiet for <ms> milliseconds\n  --timeout <ms>   exit 4 if the wait exceeds <ms> milliseconds\n  --json           print JSON {\"pane_id\",\"state\",\"exit_code\",\"alt_screen\",\"text\"}\n  --pipe <name>    connect to a specific host pipe\n  --config <file>  use an alternate config file (or set $$BMUX_CONFIG)\n",
-        .List => "usage: bmux list [--panes] [--session <name>] [--json] [--pipe <name>] [--config <file>]\n\nList hosted sessions or panes (exits 0 with empty output when no host is running).\n  --panes          list panes instead of sessions\n  --session <name> filter to one session (by name or id)\n  --json           print a JSON array\n  --pipe <name>    connect to a specific host pipe\n  --config <file>  use an alternate config file (or set $$BMUX_CONFIG)\n",
+        .List => "usage: bmux list [--panes] [--session <name>] [--json] [--pipe <name>] [--config <file>]\n\nList hosted sessions or panes (exits 0 with empty output when no host is running, unless --session is given).\n  --panes          list panes instead of sessions\n  --session <name> filter to one session (by name or id; exits 3 if not found)\n  --json           print a JSON array\n  --pipe <name>    connect to a specific host pipe\n  --config <file>  use an alternate config file (or set $$BMUX_CONFIG)\n",
+        .Rename => "usage: bmux rename [-t <target>] [--tab] [--json] [--pipe <name>] [--config <file>] <name>\n\nRename a session (default) or a tab (with --tab).\n  -t <target>      session (default $$BMUX_SESSION) or pane/tab with --tab (default $$BMUX_PANE)\n  --tab            rename a tab instead of a session (empty name resets to automatic title)\n  --json           print JSON {\"session_id\",\"name\"} or {\"session_id\",\"tab_id\",\"title\"}\n  --pipe <name>    connect to a specific host pipe\n  --config <file>  use an alternate config file (or set $$BMUX_CONFIG)\n",
         .Kill => "usage: bmux kill [-t <target> | --session <name> | --all] [--json] [--pipe <name>] [--config <file>]\n\nClose a pane, a session, or all sessions.\n  -t <target>      close a pane (default $$BMUX_PANE)\n  --session <name> kill a whole session (by name or id)\n  --all            kill all sessions\n  --json           print JSON {\"killed\":[...]}\n  --pipe <name>    connect to a specific host pipe\n  --config <file>  use an alternate config file (or set $$BMUX_CONFIG)\n",
         .Detach => "usage: bmux detach [-t <session>] [--json] [--pipe <name>] [--config <file>]\n\nDetach any client attached to a session while keeping its shells running.\n  -t <session>     target session by name or id (default $$BMUX_SESSION)\n  --json           print JSON {\"session_id\"}\n  --pipe <name>    connect to a specific host pipe\n  --config <file>  use an alternate config file (or set $$BMUX_CONFIG)\n",
     }
@@ -285,30 +313,44 @@ priv fn parse_config_value(val: str) -> Result<str, str> {
 
 /// Maps a `--key <name>` argument (case-insensitive) to PTY wire bytes.
 pub fn parse_key_name(name: str) -> Option<Vec<u8>> {
-    if std.text.eq_ignore_ascii_case(name, "Enter") {
-        .Some([0x0Du8])
-    } else if std.text.eq_ignore_ascii_case(name, "C-c") {
-        .Some([0x03u8])
-    } else if std.text.eq_ignore_ascii_case(name, "C-d") {
-        .Some([0x04u8])
-    } else if std.text.eq_ignore_ascii_case(name, "C-z") {
-        .Some([0x1Au8])
-    } else if std.text.eq_ignore_ascii_case(name, "Esc") {
-        .Some([0x1Bu8])
-    } else if std.text.eq_ignore_ascii_case(name, "Tab") {
-        .Some([0x09u8])
-    } else if std.text.eq_ignore_ascii_case(name, "BSpace") {
-        .Some([0x7Fu8])
-    } else if std.text.eq_ignore_ascii_case(name, "Up") {
-        .Some([0x1Bu8, '[', 'A'])
-    } else if std.text.eq_ignore_ascii_case(name, "Down") {
-        .Some([0x1Bu8, '[', 'B'])
-    } else if std.text.eq_ignore_ascii_case(name, "Right") {
-        .Some([0x1Bu8, '[', 'C'])
-    } else if std.text.eq_ignore_ascii_case(name, "Left") {
-        .Some([0x1Bu8, '[', 'D'])
-    } else {
-        .None
+    if name.len() == 3u64
+        && (name.byte(0u64) == 'C' || name.byte(0u64) == 'c')
+        && name.byte(1u64) == '-'
+    {
+        let ch: u8 = std.text.ascii_lower(name.byte(2u64))
+        if ch >= 'a' && ch <= 'z' {
+            return .Some([ch - 'a' + 1u8])
+        }
+    }
+    let lower: str = std.text.ascii_lower_str(name)
+    match lower {
+        "enter" => .Some([0x0Du8]),
+        "esc" | "escape" => .Some([0x1Bu8]),
+        "tab" => .Some([0x09u8]),
+        "bspace" | "backspace" => .Some([0x7Fu8]),
+        "space" => .Some([0x20u8]),
+        "up" => .Some([0x1Bu8, '[', 'A']),
+        "down" => .Some([0x1Bu8, '[', 'B']),
+        "right" => .Some([0x1Bu8, '[', 'C']),
+        "left" => .Some([0x1Bu8, '[', 'D']),
+        "home" => .Some([0x1Bu8, '[', 'H']),
+        "end" => .Some([0x1Bu8, '[', 'F']),
+        "delete" | "del" => .Some([0x1Bu8, '[', '3', '~']),
+        "pageup" | "pgup" => .Some([0x1Bu8, '[', '5', '~']),
+        "pagedown" | "pgdn" => .Some([0x1Bu8, '[', '6', '~']),
+        "f1" => .Some([0x1Bu8, 'O', 'P']),
+        "f2" => .Some([0x1Bu8, 'O', 'Q']),
+        "f3" => .Some([0x1Bu8, 'O', 'R']),
+        "f4" => .Some([0x1Bu8, 'O', 'S']),
+        "f5" => .Some([0x1Bu8, '[', '1', '5', '~']),
+        "f6" => .Some([0x1Bu8, '[', '1', '7', '~']),
+        "f7" => .Some([0x1Bu8, '[', '1', '8', '~']),
+        "f8" => .Some([0x1Bu8, '[', '1', '9', '~']),
+        "f9" => .Some([0x1Bu8, '[', '2', '0', '~']),
+        "f10" => .Some([0x1Bu8, '[', '2', '1', '~']),
+        "f11" => .Some([0x1Bu8, '[', '2', '3', '~']),
+        "f12" => .Some([0x1Bu8, '[', '2', '4', '~']),
+        _ => .None,
     }
 }
 
@@ -529,7 +571,7 @@ priv fn parse_send_cmd(raw: [str], initial_pipe: Option<str>, initial_cfg: Optio
             } else if flag == "--key" {
                 let v: str = take_opt_value(raw, mut i, flag, inline_val)?
                 let .Some(bytes) = parse_key_name(v) else {
-                    return .Err("unknown key '$v' (supported: Enter, C-c, C-d, C-z, Esc, Tab, BSpace, Up, Down, Left, Right)")
+                    return .Err("unknown key '$v' (supported: Enter, C-a..C-z, Esc, Tab, BSpace, Space, Delete, Home, End, PageUp, PageDown, Up/Down/Left/Right, F1..F12)")
                 }
                 cmd.items.push(.Key(move bytes))
                 i += 1u64
@@ -731,6 +773,128 @@ priv fn parse_kill_cmd(raw: [str], initial_pipe: Option<str>, initial_cfg: Optio
     .Ok(.Kill(KillCmd { mode, json, pipe_name, config_path }))
 }
 
+priv fn parse_new_tab_cmd(raw: [str], initial_pipe: Option<str>, initial_cfg: Option<str>) -> Result<BmuxCommand, str> {
+    let cmd: NewTabCmd = NewTabCmd { pipe_name: clone_opt_str(initial_pipe), config_path: clone_opt_str(initial_cfg) }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let arg: str = raw[i]
+        if arg == "--" {
+            if i + 1u64 >= raw.len() {
+                return .Err("expected a command after --")
+            }
+            cmd.program = raw[i + 1u64].clone()
+            let j: u64 = i + 2u64
+            while j < raw.len() {
+                cmd.args.push(raw[j].clone())
+                j += 1u64
+            }
+            break
+        }
+        let (flag, inline_val) = split_long_opt(arg)
+        if flag == "--help" || flag == "-h" {
+            reject_inline_value(flag, inline_val)?
+            return .Ok(.Help(.NewTab))
+        } else if flag == "-t" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            if v.trim().is_empty() {
+                return .Err("-t requires a non-empty session name or id")
+            }
+            cmd.target = .Some(v)
+        } else if flag == "-n" || flag == "--title" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            let trimmed: str = v.trim()
+            if trimmed.is_empty() {
+                return .Err("$flag requires a non-empty tab title")
+            }
+            cmd.title = .Some(trimmed)
+        } else if flag == "-c" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            if v.is_empty() {
+                return .Err("-c requires a non-empty directory")
+            }
+            cmd.dir_folder = .Some(v)
+        } else if flag == "--json" {
+            reject_inline_value(flag, inline_val)?
+            cmd.json = true
+        } else if flag == "--pipe" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            cmd.pipe_name = .Some(parse_pipe_value(v)?)
+        } else if flag == "--config" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            cmd.config_path = .Some(parse_config_value(v)?)
+        } else {
+            return .Err("unknown argument for 'new-tab': $arg")
+        }
+        i += 1u64
+    }
+    .Ok(.NewTab(cmd))
+}
+
+priv fn parse_rename_cmd(raw: [str], initial_pipe: Option<str>, initial_cfg: Option<str>) -> Result<BmuxCommand, str> {
+    let cmd: RenameCmd = RenameCmd { pipe_name: clone_opt_str(initial_pipe), config_path: clone_opt_str(initial_cfg) }
+    let saw_name: bool = false
+    let after_dd: bool = false
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let arg: str = raw[i]
+        if !after_dd && arg == "--" {
+            after_dd = true
+            i += 1u64
+            continue
+        }
+        if !after_dd {
+            let (flag, inline_val) = split_long_opt(arg)
+            if flag == "--help" || flag == "-h" {
+                reject_inline_value(flag, inline_val)?
+                return .Ok(.Help(.Rename))
+            } else if flag == "-t" {
+                let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+                if v.trim().is_empty() {
+                    return .Err("-t requires a non-empty target")
+                }
+                cmd.target = .Some(v)
+                i += 1u64
+                continue
+            } else if flag == "--tab" {
+                reject_inline_value(flag, inline_val)?
+                cmd.tab = true
+                i += 1u64
+                continue
+            } else if flag == "--json" {
+                reject_inline_value(flag, inline_val)?
+                cmd.json = true
+                i += 1u64
+                continue
+            } else if flag == "--pipe" {
+                let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+                cmd.pipe_name = .Some(parse_pipe_value(v)?)
+                i += 1u64
+                continue
+            } else if flag == "--config" {
+                let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+                cmd.config_path = .Some(parse_config_value(v)?)
+                i += 1u64
+                continue
+            } else if arg.starts_with("-") {
+                return .Err("unknown option for 'rename': $arg")
+            }
+        }
+        if saw_name {
+            return .Err("unexpected extra argument for 'rename': $arg")
+        }
+        saw_name = true
+        cmd.name = arg.clone()
+        i += 1u64
+    }
+    if !saw_name {
+        return .Err("rename requires a new name")
+    }
+    if !cmd.tab && cmd.name.trim().is_empty() {
+        return .Err("session name must not be empty")
+    }
+    .Ok(.Rename(cmd))
+}
+
 priv fn parse_detach_cmd(raw: [str], initial_pipe: Option<str>, initial_cfg: Option<str>) -> Result<BmuxCommand, str> {
     let cmd: DetachCmd = DetachCmd { pipe_name: clone_opt_str(initial_pipe), config_path: clone_opt_str(initial_cfg) }
     let i: u64 = 0u64
@@ -799,6 +963,8 @@ pub fn parse_subcommand(raw: [str]) -> Result<Option<BmuxCommand>, str> {
         return .Ok(.Some(parse_pick_cmd(rest, leading_pipe, leading_cfg)?))
     } else if head == "new" {
         return .Ok(.Some(parse_new_cmd(rest, leading_pipe, leading_cfg)?))
+    } else if head == "new-tab" {
+        return .Ok(.Some(parse_new_tab_cmd(rest, leading_pipe, leading_cfg)?))
     } else if head == "split" {
         return .Ok(.Some(parse_split_cmd(rest, leading_pipe, leading_cfg)?))
     } else if head == "send" {
@@ -807,6 +973,8 @@ pub fn parse_subcommand(raw: [str]) -> Result<Option<BmuxCommand>, str> {
         return .Ok(.Some(parse_read_cmd(rest, leading_pipe, leading_cfg)?))
     } else if head == "list" {
         return .Ok(.Some(parse_list_cmd(rest, leading_pipe, leading_cfg)?))
+    } else if head == "rename" {
+        return .Ok(.Some(parse_rename_cmd(rest, leading_pipe, leading_cfg)?))
     } else if head == "kill" {
         return .Ok(.Some(parse_kill_cmd(rest, leading_pipe, leading_cfg)?))
     } else if head == "detach" {
@@ -832,6 +1000,32 @@ pub fn resolve_pipe_override(flag: Option<str>, env_pipe: Option<str>) -> Option
         return .Some(p.clone())
     }
     .None
+}
+
+/// Returns `true` when inherited `$BMUX_PANE` and `$BMUX_SESSION` came from the pipe targeted by
+/// `pipe_flag` (or when `--pipe` was not given).
+pub fn env_matches_target_pipe(
+    pipe_flag: Option<str>,
+    env_pipe: Option<str>,
+    default_pipe: Option<str>,
+    is_windows: bool,
+) -> bool {
+    let .Some(flag) = pipe_flag else { return true }
+    if flag.is_empty() {
+        return true
+    }
+    let origin: str = if env_pipe is .Some(ep) && !ep.is_empty() {
+        ep
+    } else if default_pipe is .Some(dp) && !dp.is_empty() {
+        dp
+    } else {
+        return false
+    }
+    if is_windows {
+        std.text.eq_ignore_ascii_case(flag, origin)
+    } else {
+        flag == origin
+    }
 }
 
 /// Strips a Windows verbatim prefix (`\\?\` or `\\?\UNC\`) so ConPTY/shells receive normal paths.
@@ -941,6 +1135,18 @@ pub fn find_session(sessions: [session.MxSessionSummary], target: str) -> Result
         }
     }
     .Err(CmdFail { code: EXIT_NOT_FOUND, message: "session '$target' not found" })
+}
+
+/// Returns `true` when `bmux send` should read stdin: explicit `-`, or piped stdin with no text, `--key`, or `--enter`.
+pub fn send_needs_stdin(items: [SendItem], enter: bool, stdin_is_tty: bool) -> bool {
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i] is .Stdin {
+            return true
+        }
+        i += 1u64
+    }
+    items.len() == 0u64 && !enter && !stdin_is_tty
 }
 
 /// Builds the bytes for `bmux send`: the items in order (or stdin when there are none), then `--enter`.
@@ -1368,6 +1574,41 @@ pub fn format_detach_output(session_id: u64, json: bool) -> str {
     out.into_str_lossy()
 }
 
+/// Formats `bmux rename` session output (empty in text mode, JSON with `--json`).
+pub fn format_rename_session_output(session_id: u64, name: str, json: bool) -> str {
+    if !json {
+        return ""
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + name.len())
+    out.push_byte('{')
+    push_json_key(mut out, "session_id", true)
+    out.push_u64(session_id)
+    push_json_key(mut out, "name", false)
+    std.json.push_str(mut out, name)
+    out.push_str("}\n")
+    out.into_str_lossy()
+}
+
+/// Formats `bmux rename --tab` output (empty in text mode, JSON with `--json`).
+pub fn format_rename_tab_output(session_id: u64, tab_id: u64, title: Option<str>, json: bool) -> str {
+    if !json {
+        return ""
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64)
+    out.push_byte('{')
+    push_json_key(mut out, "session_id", true)
+    out.push_u64(session_id)
+    push_json_key(mut out, "tab_id", false)
+    out.push_u64(tab_id)
+    push_json_key(mut out, "title", false)
+    match title {
+        .Some(t) => { std.json.push_str(mut out, t) },
+        .None => { out.push_str("null") },
+    }
+    out.push_str("}\n")
+    out.into_str_lossy()
+}
+
 // ---------------------------------------------------------------------------
 // Running commands against the host
 // ---------------------------------------------------------------------------
@@ -1544,8 +1785,49 @@ priv fn run_new(cmd: NewCmd) -> Result<str, CmdFail> needs { pipe.Sys, std.sys.C
     .Ok(format_new_output(session_id, name, tab_id, pane_id, cmd.json))
 }
 
+/// Reads `$BMUX_PANE` or `$BMUX_SESSION` only when it belongs to the pipe `pipe_flag` targets.
+priv fn host_env_var(name: str, pipe_flag: Option<str>) -> Option<str> needs { pipe.Sys, std.sys.Env } {
+    let env_pipe: Option<str> = std.sys.Env.var("BMUX_PIPE")
+    let default_pipe: Option<str> = if pipe_flag is .Some(_) && !(env_pipe is .Some(ep) && !ep.is_empty()) {
+        try { .Some(session.mx_default_pipe_name()?) } catch { _ => .None }
+    } else {
+        .None
+    }
+    if !env_matches_target_pipe(pipe_flag, env_pipe, default_pipe, std.os.target() is .Windows) {
+        return .None
+    }
+    std.sys.Env.var(name)
+}
+
+priv fn run_new_tab(cmd: NewTabCmd) -> Result<str, CmdFail> needs { pipe.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let target: str = select_target(cmd.target, host_env_var("BMUX_SESSION", cmd.pipe_name), "$$BMUX_SESSION")?
+    let client: session.MxRpcClient = open_client(cmd.pipe_name, false)?
+    defer session.MxRpcClient.close(move client)
+    let sessions: Vec<session.MxSessionSummary> = fetch_sessions(mut client)?
+    let session_id: u64 = find_session(sessions.view_of(), target)?.session_id
+    let state: session.MxSessionState = inspect_session(mut client, session_id)?
+    let size: session.SpTermSize = session.SpTermSize { rows: CMD_DEFAULT_ROWS, cols: CMD_DEFAULT_COLS }
+    if state.panes.len() > 0u64 {
+        size = state.panes[0u64].size
+    }
+    let program: str = if cmd.program.is_empty() { load_command_shell(cmd.config_path) } else { cmd.program.clone() }
+    let rid: u64 = client.alloc_req_id()
+    let reply: session.MxHostMsg = ask(mut client, rid, .NewTab(session.MxNewTabReq {
+        request_id: rid,
+        session_id,
+        title: clone_opt_str(cmd.title),
+        folder: start_folder(cmd.dir_folder),
+        program,
+        args: cmd.args.clone(),
+        env: capture_spawn_env(),
+        size,
+    }))?
+    let .PaneCreated { session_id: sid, tab_id, pane_id, .. } = move reply else { return .Err(unexpected_reply()) }
+    .Ok(format_split_output(sid, tab_id, pane_id, cmd.json))
+}
+
 priv fn run_split(cmd: SplitCmd) -> Result<str, CmdFail> needs { pipe.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let target: str = select_target(cmd.target, std.sys.Env.var("BMUX_PANE"), "$$BMUX_PANE")?
+    let target: str = select_target(cmd.target, host_env_var("BMUX_PANE", cmd.pipe_name), "$$BMUX_PANE")?
     let client: session.MxRpcClient = open_client(cmd.pipe_name, false)?
     defer session.MxRpcClient.close(move client)
     let pane: PaneRow = locate_pane(mut client, target)?
@@ -1568,13 +1850,8 @@ priv fn run_split(cmd: SplitCmd) -> Result<str, CmdFail> needs { pipe.Sys, std.s
 }
 
 priv fn run_send(cmd: SendCmd) -> Result<str, CmdFail> needs { pipe.Sys, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } {
-    let target: str = select_target(cmd.target, std.sys.Env.var("BMUX_PANE"), "$$BMUX_PANE")?
-    let needs_stdin: bool = cmd.items.len() == 0u64 && !std.sys.Stdio.is_tty(0i32)
-    let i: u64 = 0u64
-    while i < cmd.items.len() {
-        if cmd.items[i] is .Stdin { needs_stdin = true }
-        i += 1u64
-    }
+    let target: str = select_target(cmd.target, host_env_var("BMUX_PANE", cmd.pipe_name), "$$BMUX_PANE")?
+    let needs_stdin: bool = send_needs_stdin(cmd.items.view_of(), cmd.enter, std.sys.Stdio.is_tty(0i32))
     if cmd.items.len() == 0u64 && !needs_stdin && !cmd.enter {
         return .Err(CmdFail { code: EXIT_USAGE, message: "nothing to send: pass text, --key, --enter, or pipe stdin" })
     }
@@ -1599,7 +1876,7 @@ priv fn run_send(cmd: SendCmd) -> Result<str, CmdFail> needs { pipe.Sys, std.sys
 }
 
 priv fn run_read(cmd: ReadCmd) -> Result<str, CmdFail> needs { pipe.Sys, std.sys.Clock, std.sys.Env, std.sys.Process } {
-    let target: str = select_target(cmd.target, std.sys.Env.var("BMUX_PANE"), "$$BMUX_PANE")?
+    let target: str = select_target(cmd.target, host_env_var("BMUX_PANE", cmd.pipe_name), "$$BMUX_PANE")?
     let client: session.MxRpcClient = open_client(cmd.pipe_name, false)?
     defer session.MxRpcClient.close(move client)
     let pane_id: u64 = target_pane_id(mut client, target)?
@@ -1632,8 +1909,13 @@ priv fn run_list(cmd: ListCmd) -> Result<str, CmdFail> needs { pipe.Sys, std.sys
     let client: session.MxRpcClient = match move open_client(cmd.pipe_name, false) {
         .Ok(c) => move c,
         .Err(f) => {
-            // No host means nothing to list.
-            return if f.code == EXIT_NOT_FOUND { .Ok(if cmd.json { "[]\n" } else { "" }) } else { .Err(f) }
+            if f.code == EXIT_NOT_FOUND {
+                if cmd.session is .Some(want) {
+                    return .Err(CmdFail { code: EXIT_NOT_FOUND, message: "session '$want' not found" })
+                }
+                return .Ok(if cmd.json { "[]\n" } else { "" })
+            }
+            return .Err(f)
         },
     }
     defer session.MxRpcClient.close(move client)
@@ -1649,9 +1931,36 @@ priv fn run_list(cmd: ListCmd) -> Result<str, CmdFail> needs { pipe.Sys, std.sys
     .Ok(format_list_panes_output(collect_pane_rows(states.view_of()).view_of(), cmd.json))
 }
 
+priv fn run_rename(cmd: RenameCmd) -> Result<str, CmdFail> needs { pipe.Sys, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    if cmd.tab {
+        let target: str = select_target(cmd.target, host_env_var("BMUX_PANE", cmd.pipe_name), "$$BMUX_PANE")?
+        let client: session.MxRpcClient = open_client(cmd.pipe_name, false)?
+        defer session.MxRpcClient.close(move client)
+        let pane: PaneRow = locate_pane(mut client, target)?
+        let trimmed: str = cmd.name.trim()
+        let title: Option<str> = if trimmed.is_empty() { .None } else { .Some(trimmed) }
+        let rid: u64 = client.alloc_req_id()
+        let _ = ask(mut client, rid, .LayoutOp {
+            request_id: rid,
+            session_id: pane.session_id,
+            op: .RenameTab { tab_id: pane.tab_id, title: clone_opt_str(title) },
+        })?
+        return .Ok(format_rename_tab_output(pane.session_id, pane.tab_id, title, cmd.json))
+    }
+    let target: str = select_target(cmd.target, host_env_var("BMUX_SESSION", cmd.pipe_name), "$$BMUX_SESSION")?
+    let client: session.MxRpcClient = open_client(cmd.pipe_name, false)?
+    defer session.MxRpcClient.close(move client)
+    let sessions: Vec<session.MxSessionSummary> = fetch_sessions(mut client)?
+    let session_id: u64 = find_session(sessions.view_of(), target)?.session_id
+    let new_name: str = cmd.name.trim()
+    let rid: u64 = client.alloc_req_id()
+    let _ = ask(mut client, rid, .RenameSession { request_id: rid, session_id, name: new_name.clone() })?
+    .Ok(format_rename_session_output(session_id, new_name, cmd.json))
+}
+
 priv fn run_kill(cmd: KillCmd) -> Result<str, CmdFail> needs { pipe.Sys, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let target: str = match cmd.mode {
-        .Pane(explicit) => select_target(explicit, std.sys.Env.var("BMUX_PANE"), "$$BMUX_PANE")?,
+        .Pane(explicit) => select_target(explicit, host_env_var("BMUX_PANE", cmd.pipe_name), "$$BMUX_PANE")?,
         .Session(name) => name.clone(),
         .All => "",
     }
@@ -1689,7 +1998,7 @@ priv fn run_kill(cmd: KillCmd) -> Result<str, CmdFail> needs { pipe.Sys, std.sys
 }
 
 priv fn run_detach(cmd: DetachCmd) -> Result<str, CmdFail> needs { pipe.Sys, std.sys.Clock, std.sys.Env, std.sys.Process } {
-    let target: str = select_target(cmd.target, std.sys.Env.var("BMUX_SESSION"), "$$BMUX_SESSION")?
+    let target: str = select_target(cmd.target, host_env_var("BMUX_SESSION", cmd.pipe_name), "$$BMUX_SESSION")?
     let client: session.MxRpcClient = open_client(cmd.pipe_name, false)?
     defer session.MxRpcClient.close(move client)
     let sessions: Vec<session.MxSessionSummary> = fetch_sessions(mut client)?
@@ -1714,10 +2023,12 @@ pub fn run_bmux_command(
         .Attach(_) => .Err(CmdFail { code: EXIT_ERROR, message: "internal error: attach must run via run_attach" }),
         .Pick(_) => .Err(CmdFail { code: EXIT_ERROR, message: "internal error: pick must run via run_attach" }),
         .New(c) => run_new(c),
+        .NewTab(c) => run_new_tab(c),
         .Split(c) => run_split(c),
         .Send(c) => run_send(c),
         .Read(c) => run_read(c),
         .List(c) => run_list(c),
+        .Rename(c) => run_rename(c),
         .Kill(c) => run_kill(c),
         .Detach(c) => run_detach(c),
     }
