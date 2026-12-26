@@ -152,6 +152,22 @@ test "dm_should_defer_snapshot_tick guards pending snapshots outside DEC 2026 ho
     assert !dm_should_defer_snapshot_tick(pane)
 }
 
+test "bt_report_focus answers only programs that asked, with the current focus" {
+    let pane: ui.terminal.PaneState = ui.terminal.PaneState.new(4u64, 16u64, .Dark)
+    let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    pane.focused = true
+    bt_report_focus(pane, mut actions)
+    assert actions.len() == 0u64
+    pane.feed(std.bytes.of_str("\x1b[?1004h"), 1u64, mut actions)
+    assert actions.len() == 0u64
+    bt_report_focus(pane, mut actions)
+    pane.focused = false
+    bt_report_focus(pane, mut actions)
+    assert actions.len() == 2u64
+    assert (actions[0] is .SendBytes(b)) && std.text.from_utf8_lossy(b.view_of()) == "\x1b[I"
+    assert (actions[1] is .SendBytes(b)) && std.text.from_utf8_lossy(b.view_of()) == "\x1b[O"
+}
+
 test "dm_exit_status_to_u8 maps normal, signaled, out-of-range, and unknown statuses" {
     assert dm_exit_status_to_u8(pty.ExitStatus.Exited(0u32)) == 0u8
     assert dm_exit_status_to_u8(pty.ExitStatus.Exited(42u32)) == 42u8

@@ -6699,6 +6699,17 @@ priv fn bt_closes_on_exit(cfg: BtConfig, clean: bool) -> bool {
     }
 }
 
+/// Tells a program that asked for focus reports whether its pane has the focus right now, as it may
+/// already have had it. The Windows console asks at the start of every shell and lets Windows run the
+/// programs inside at full speed only while it knows they are in front.
+priv fn bt_report_focus(state: ui.terminal.PaneState, mut actions: Vec<ui.terminal.PaneAction>) {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    vt.encode_focus_into(state.focused, state.term.modes(), mut out)
+    if out.len() > 0u64 {
+        actions.push(ui.terminal.PaneAction.SendBytes(move out))
+    }
+}
+
 priv fn bt_apply_mux_events(
     mut app: BtApp,
     move events: Vec<BtMuxEvent>,
@@ -6720,12 +6731,16 @@ priv fn bt_apply_mux_events(
                     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { continue }
                     let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane_id) else { continue }
                     let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+                    let knew_focus: bool = app.wins[wi].model.panes[pi].state.term.modes().focus_events
                     app.wins[wi].model.panes[pi].state.feed_local_deferred(
                         bytes.view_of(),
                         now_ns,
                         app.kitty_limits,
                         mut actions,
                     )
+                    if !knew_focus {
+                        bt_report_focus(app.wins[wi].model.panes[pi].state, mut actions)
+                    }
                     bt_keep_cursor(mut app.wins[wi].model.panes[pi].state, app.cfg, bytes.view_of(), now_ns)
                     app.wins[wi].model.panes[pi].tidy_at_ns = .Some(now_ns.saturating_add(bt_TIDY_DELAY_NS))
                     let is_active_tab: bool = match session.ly_find_pane(app.wins[wi].model.ws, pane_id) {
@@ -7990,6 +8005,7 @@ priv fn bt_apply_mx_events(
                             }
                             if !more {
                                 app.wins[wi].model.panes[pi].in_snapshot = false
+                                bt_report_focus(app.wins[wi].model.panes[pi].state, mut actions)
                                 if bt_has_plain_cursor(app.wins[wi].model.panes[pi].state) {
                                     bt_reset_cursor(mut app.wins[wi].model.panes[pi].state, app.cfg, now_ns)
                                 }
