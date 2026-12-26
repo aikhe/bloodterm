@@ -27,7 +27,7 @@ if (-not $Exe) {
     try {
         blood pkg fetch
         if ($LASTEXITCODE -eq 0) { blood build --release bloodterm.main -o $Exe }
-        if ($LASTEXITCODE -eq 0) { blood build --release bmux.main -o (Join-Path (Split-Path $Exe) "bmux.exe") }
+        if ($LASTEXITCODE -eq 0) { blood build --release --opt z bmux_launcher.main -o (Join-Path (Split-Path $Exe) "bmux.exe") }
     } finally { Pop-Location }
     if ($LASTEXITCODE -ne 0) { throw "The build failed." }
 }

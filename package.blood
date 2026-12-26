@@ -10,6 +10,7 @@ Package {
         Dep { name: "desktop", source: .Path { path: "pkg/desktop" }, allow_ffi: true }
         Dep { name: "pipe", source: .Path { path: "pkg/pipe" }, allow_ffi: true }
         Dep { name: "session", source: .Path { path: "pkg/session" }, caps: [.Clock, .Env, .Fs, .Process], allow_ffi: true }
+        Dep { name: "bmux", source: .Path { path: "apps/bmux" }, caps: [.Clock, .Env, .Fs, .Process, .Stdio], allow_ffi: true }
         Dep { name: "ui.tokens", source: .Git { url: "https://github.com/aikhe/blood.git", rev: "cd41c9a4af35a88d4752ba7fd6dd7c7d79f71bee", path: "pkg/ui/tokens" } }
         Dep { name: "vt", source: .Git { url: "https://github.com/aikhe/blood.git", rev: "cd41c9a4af35a88d4752ba7fd6dd7c7d79f71bee", path: "pkg/vt" } }
         Dep { name: "pty", source: .Git { url: "https://github.com/aikhe/blood.git", rev: "cd41c9a4af35a88d4752ba7fd6dd7c7d79f71bee", path: "pkg/pty" }, allow_ffi: true }

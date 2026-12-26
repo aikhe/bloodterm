@@ -1,0 +1,13 @@
+/// Entry point of `bmux.exe` on Windows.
+namespace bmux_launcher
+
+extern service LaunchSys {
+    @target(os = "windows")
+    fn launch() -> u8 = "bmux_launch";
+}
+
+/// Returns the exit code of the bmux it ran.
+pub fn main() -> u8 {
+    if std.os.target_os() != 2u8 { return 1u8 }
+    provide { LaunchSys } { LaunchSys.launch() }
+}

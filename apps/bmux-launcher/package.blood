@@ -1,0 +1,15 @@
+/// `bmux.exe` on Windows (`bmux_launcher.main`): a tiny program that runs the bmux inside the
+/// `bloodterm.exe` beside it, so both share one copy of the code. Other platforms use `bmux.main`.
+Package {
+    name: "bmux_launcher"
+    src: "."
+    entry: "bmux_launcher.main"
+    ffi: Ffi {
+        symbols: ["bmux_launch"]
+        windows: Link {
+            c_sources: ["launch_win.c"]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DUNICODE", "-D_UNICODE", "-Wall", "-Wextra"]
+        }
+    }
+    batches: [Batch { name: "bmux_launcher", include: ["apps/bmux-launcher/*.blood"] }]
+}

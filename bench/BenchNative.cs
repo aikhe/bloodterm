@@ -397,12 +397,10 @@ namespace BloodtermBench {
         /// started first, inside the job.
         /// </summary>
         private static void StartSessionHost(IntPtr job, string exePath, string pipeName, string workDir) {
-            string bmux = Path.Combine(Path.GetDirectoryName(exePath), "bmux.exe");
-            string program = File.Exists(bmux) ? bmux : exePath;
             var si = new Win32.STARTUPINFO();
             si.cb = (uint)Marshal.SizeOf(si);
             Win32.PROCESS_INFORMATION host;
-            if (!Win32.CreateProcessW(program, new StringBuilder("\"" + program + "\" --session-host --session-pipe " + pipeName),
+            if (!Win32.CreateProcessW(exePath, new StringBuilder("\"" + exePath + "\" --session-host --session-pipe " + pipeName),
                 IntPtr.Zero, IntPtr.Zero, false, Win32.CREATE_SUSPENDED | Win32.DETACHED_PROCESS, IntPtr.Zero, workDir, ref si, out host)) {
                 throw new InvalidOperationException("The session host did not start: " + Marshal.GetLastWin32Error());
             }

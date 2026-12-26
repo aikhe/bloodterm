@@ -1,4 +1,4 @@
-/// Terminal output for the windowed build, which Windows starts without a console.
+/// Terminal input and output for the windowed build, which Windows starts without a console.
 namespace bloodterm
 
 shareable extern service ConsoleSys {
@@ -12,19 +12,21 @@ shareable extern service ConsoleSys {
     fn dup2(from: i32, to: i32) -> i32 = "_dup2";
 }
 
-/// Connects output to the terminal that started this process, if there is one. Redirected output
-/// is left alone.
+/// Connects this process to the terminal that started it, if there is one. Redirected input and
+/// output are left alone.
 fn console_attach_parent() needs { ConsoleSys } {
     let parent: u32 = 0xFFFF_FFFFu32
     if std.os.target_os() != 2u8 || ConsoleSys.attach_console(parent) == 0i32 {
         return
     }
-    let write_binary: i32 = 0x8001i32
-    for fd in [1i32, 2i32] {
+    // Full-screen programs also read the screen's settings, which a write-only one refuses.
+    let read_write_binary: i32 = 0x8002i32
+    for fd in [0i32, 1i32, 2i32] {
         if ConsoleSys.get_osfhandle(fd) < 0i64 {
-            let screen: i32 = ConsoleSys.open("CONOUT$\0", write_binary, 0i32)
-            if screen >= 0i32 {
-                let _ = ConsoleSys.dup2(screen, fd)
+            let device: str = if fd == 0i32 { "CONIN$\0" } else { "CONOUT$\0" }
+            let console: i32 = ConsoleSys.open(device, read_write_binary, 0i32)
+            if console >= 0i32 {
+                let _ = ConsoleSys.dup2(console, fd)
             }
         }
     }

@@ -54,6 +54,7 @@ To build without installing, for example while changing the code (`--dev` builds
 ```powershell
 blood pkg fetch
 blood build --dev bloodterm.main -o build\bloodterm.exe
+blood build bmux_launcher.main -o build\bmux.exe
 ```
 
 ## Settings
