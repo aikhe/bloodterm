@@ -63,12 +63,13 @@ priv struct BtChord {
 }
 
 /// Tri-state outcome of matching a `HostEvent` against `BtKeymap`.
-/// `Consumed` suppresses fallback shortcut dispatch for explicitly unbound chords and blocked repeats.
+/// `Consumed` suppresses blocked repeats; `Unbound` forwards explicitly unbound chords to the pane.
 @derive(Copy, Eq, Show)
 priv enum BtKeyMatch {
     Unmatched,
     Matched(BtAction),
     Consumed,
+    Unbound,
 }
 
 /// One resolved binding stored inside `BtKeymap`, keeping its original display chord string.
@@ -182,7 +183,7 @@ priv const BT_CLI_ACTIONS: [(BtAction, str); 51] = [
 
 /// Single source of truth for canonical named and punctuation key tokens, shared between
 /// `km_parse_key_name` and `km_push_key_name`.
-priv const KM_CANONICAL_KEYS: [(i32, str); 38] = [
+priv const KM_CANONICAL_KEYS: [(i32, str); 39] = [
     (59i32, "semicolon"),
     (39i32, "apostrophe"),
     (45i32, "minus"),
@@ -200,6 +201,7 @@ priv const KM_CANONICAL_KEYS: [(i32, str); 38] = [
     (ui.engine.HOST_KEY_ENTER, "enter"),
     (ui.engine.HOST_KEY_ESCAPE, "escape"),
     (ui.engine.HOST_KEY_BACKSPACE, "backspace"),
+    (ui.engine.HOST_KEY_INSERT, "insert"),
     (ui.engine.HOST_KEY_DELETE, "delete"),
     (ui.engine.HOST_KEY_UP, "up"),
     (ui.engine.HOST_KEY_DOWN, "down"),
@@ -271,6 +273,7 @@ priv fn km_parse_key_name(lower: str) -> Option<i32> {
         "backquote" | "`" => .Some(96i32),
         "return" => .Some(ui.engine.HOST_KEY_ENTER),
         "esc" => .Some(ui.engine.HOST_KEY_ESCAPE),
+        "ins" => .Some(ui.engine.HOST_KEY_INSERT),
         "del" => .Some(ui.engine.HOST_KEY_DELETE),
         "pageup" => .Some(ui.engine.HOST_KEY_PAGE_UP),
         "pagedown" => .Some(ui.engine.HOST_KEY_PAGE_DOWN),
@@ -482,6 +485,8 @@ priv fn km_default(platform: ui.terminal.HostPlatform) -> BtKeymap {
             km_set_default(mut bindings, "Ctrl+Shift+F", platform, .OpenFind)
             km_set_default(mut bindings, "Ctrl+Shift+C", platform, .Copy)
             km_set_default(mut bindings, "Ctrl+Shift+V", platform, .Paste)
+            km_set_default(mut bindings, "Ctrl+Insert", platform, .Copy)
+            km_set_default(mut bindings, "Shift+Insert", platform, .Paste)
             km_set_default(mut bindings, "Ctrl+=", platform, .FontIncrease)
             km_set_default(mut bindings, "Ctrl+Shift+=", platform, .FontIncrease)
             km_set_default(mut bindings, "Ctrl++", platform, .FontIncrease)
@@ -679,7 +684,7 @@ priv fn km_match_event_full(
         if km.bindings[i].chord == want {
             let action: BtAction = km.bindings[i].action
             if action == BtAction.Unbound {
-                return BtKeyMatch.Consumed
+                return BtKeyMatch.Unbound
             }
             if is_repeat && !km_action_allows_repeat(action) {
                 return BtKeyMatch.Consumed
@@ -700,7 +705,7 @@ priv fn km_match_event(
 ) -> Option<BtAction> {
     match km_match_event_full(km, ev, platform) {
         .Matched(action) => .Some(action),
-        .Unmatched | .Consumed => .None,
+        .Unmatched | .Consumed | .Unbound => .None,
     }
 }
 
@@ -726,7 +731,7 @@ priv fn km_is_plain_ctrl(ev: ui.engine.HostEvent, platform: ui.terminal.HostPlat
 /// Shortcuts that close something are left out, so a late Shift never triggers them.
 priv fn km_waits_for_shift(km: BtKeymap, ev: ui.engine.HostEvent, platform: ui.terminal.HostPlatform) -> bool {
     if !km_is_plain_ctrl(ev, platform) { return false }
-    if !(km_match_event_full(km, ev, platform) is .Unmatched) { return false }
+    if km_match_event_full(km, ev, platform) is .Matched(_) | .Consumed { return false }
     match km_match_event(km, ui.engine.HostEvent { mods: ev.mods | KM_HOST_SHIFT, ..ev }, platform) {
         .Some(.OpenPalette | .OpenFind | .NewTab | .NewWindow | .SplitRight | .SplitDown | .Copy | .Paste) => true,
         _ => false,
@@ -884,6 +889,7 @@ priv fn km_format_key_display(key: i32, is_mac: bool) -> str {
     if key == ui.engine.HOST_KEY_ENTER { return if is_mac { "\u{21A9}" } else { "Enter" } }
     if key == ui.engine.HOST_KEY_ESCAPE { return if is_mac { "\u{238B}" } else { "Esc" } }
     if key == ui.engine.HOST_KEY_BACKSPACE { return if is_mac { "\u{232B}" } else { "Backspace" } }
+    if key == ui.engine.HOST_KEY_INSERT { return "Insert" }
     if key == ui.engine.HOST_KEY_DELETE { return if is_mac { "\u{2326}" } else { "Del" } }
     if key == ui.engine.HOST_KEY_UP { return if is_mac { "\u{2191}" } else { "Up" } }
     if key == ui.engine.HOST_KEY_DOWN { return if is_mac { "\u{2193}" } else { "Down" } }
@@ -984,7 +990,9 @@ priv fn km_palette_entries_for(
     km_push_palette_cmd(mut out, bindings, platform, "New window", "Window", .NewWindow)
     km_push_palette_cmd(mut out, bindings, platform, "Close window", "Window", .CloseWindow)
     km_push_palette_cmd(mut out, bindings, platform, "Maximize window", "Window", .ToggleMaximize)
-    km_push_palette_cmd(mut out, bindings, platform, "Toggle quick terminal", "Window", .ToggleQuickTerminal)
+    if platform is ui.terminal.HostPlatform.MacOs {
+        km_push_palette_cmd(mut out, bindings, platform, "Toggle quick terminal", "Window", .ToggleQuickTerminal)
+    }
     km_push_palette_cmd(mut out, bindings, platform, "Quit Bloodterm", "Window", .QuitApp)
 
     km_push_palette_cmd(mut out, bindings, platform, "Copy", "Edit", .Copy)

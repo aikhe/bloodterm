@@ -3,7 +3,7 @@
 /// keybind formatting with escaping/OOB guards, and TOML config diff/show formatting.
 namespace bloodterm
 
-priv const CLIT_ROUNDTRIP_KEYS: [(str, i32); 42] = [
+priv const CLIT_ROUNDTRIP_KEYS: [(str, i32); 43] = [
     ("semicolon", 59i32),
     ("apostrophe", 39i32),
     ("minus", 45i32),
@@ -21,6 +21,7 @@ priv const CLIT_ROUNDTRIP_KEYS: [(str, i32); 42] = [
     ("enter", ui.engine.HOST_KEY_ENTER),
     ("escape", ui.engine.HOST_KEY_ESCAPE),
     ("backspace", ui.engine.HOST_KEY_BACKSPACE),
+    ("insert", ui.engine.HOST_KEY_INSERT),
     ("delete", ui.engine.HOST_KEY_DELETE),
     ("up", ui.engine.HOST_KEY_UP),
     ("down", ui.engine.HOST_KEY_DOWN),
@@ -160,7 +161,8 @@ test "bt_fmt_chord canonicalizes modifiers and keys and round-trips through km_p
     assert bt_fmt_chord(clit_chord(116i32, true, true, true, true)) == .Some("ctrl+alt+shift+super+t")
     assert bt_fmt_chord(clit_chord(65i32, false, false, false, false)) == .Some("a")
 
-    assert bt_fmt_chord(clit_chord(63271i32, true, false, false, false)) is .None
+    assert bt_fmt_chord(clit_chord(ui.engine.HOST_KEY_INSERT, true, false, false, false)) == .Some("ctrl+insert")
+    assert bt_fmt_chord(clit_chord(63270i32, true, false, false, false)) is .None
     assert bt_fmt_chord(clit_chord(ui.engine.HOST_KEY_F12 + 1i32, false, false, false, false)) is .None
     assert bt_fmt_chord(clit_chord(ui.engine.HOST_KEY_F1 + 23i32, false, false, false, false)) is .None
     assert bt_fmt_chord(clit_chord(1i32, true, false, false, false)) is .None
@@ -202,9 +204,9 @@ test "bt_fmt_cli_keybinds formats defaults, escapes SendText, and skips unsuppor
                 raw_chord: "ctrl+x",
             },
             BtBinding {
-                chord: clit_chord(63271i32, true, false, false, false),
+                chord: clit_chord(63270i32, true, false, false, false),
                 action: BtAction.Copy,
-                raw_chord: "ctrl+insert",
+                raw_chord: "ctrl+unknown",
             },
             BtBinding {
                 chord: clit_chord(116i32, true, false, false, false),

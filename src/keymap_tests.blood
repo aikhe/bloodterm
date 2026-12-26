@@ -47,6 +47,8 @@ test "km_parse_chord handles modifiers, platforms, prefixes, plus, named keys, a
     assert km_parse_chord("opt+space", mac) == .Some(kmt_chord(ui.engine.HOST_KEY_SPACE, false, true, false, false))
     assert km_parse_chord("option+left", mac) == .Some(kmt_chord(ui.engine.HOST_KEY_LEFT, false, true, false, false))
     assert km_parse_chord("control+alt+del", other) == .Some(kmt_chord(ui.engine.HOST_KEY_DELETE, true, true, false, false))
+    assert km_parse_chord("ctrl+insert", other) == .Some(kmt_chord(ui.engine.HOST_KEY_INSERT, true, false, false, false))
+    assert km_parse_chord("shift+ins", other) == .Some(kmt_chord(ui.engine.HOST_KEY_INSERT, false, false, true, false))
 
     assert km_parse_chord("global:ctrl+grave", mac) == .Some(kmt_chord(96i32, true, false, false, false))
     assert km_parse_chord("  GLOBAL: ctrl + backquote  ", other) == .Some(kmt_chord(96i32, true, false, false, false))
@@ -171,8 +173,10 @@ test "km_default has unique chords and km_build applies overrides, unbinds, and 
     kmt_assert_unique_chords(def_mac.bindings.view_of())
 
     let def_other: BtKeymap = km_default(other)
-    assert def_other.bindings.len() == 40u64
+    assert def_other.bindings.len() == 42u64
     kmt_assert_unique_chords(def_other.bindings.view_of())
+    assert km_match_event(def_other, kmt_key_ev(KMT_MOD_PRIMARY, ui.engine.HOST_KEY_INSERT), other) == .Some(BtAction.Copy)
+    assert km_match_event(def_other, kmt_key_ev(KMT_MOD_SHIFT, ui.engine.HOST_KEY_INSERT), other) == .Some(BtAction.Paste)
 
     let overrides: Vec<BtKeybind> = [
         BtKeybind { chord: "cmd+t", action: "new_window" },
@@ -189,7 +193,7 @@ test "km_default has unique chords and km_build applies overrides, unbinds, and 
 
     assert km_match_event(built, kmt_key_ev(KMT_MOD_PRIMARY, 116i32), mac) == .Some(BtAction.NewWindow)
     assert km_match_event(built, kmt_key_ev(KMT_MOD_PRIMARY, 107i32), mac) is .None
-    assert km_match_event_full(built, kmt_key_ev(KMT_MOD_PRIMARY, 107i32), mac) == BtKeyMatch.Consumed
+    assert km_match_event_full(built, kmt_key_ev(KMT_MOD_PRIMARY, 107i32), mac) == BtKeyMatch.Unbound
     assert km_match_event(built, kmt_key_ev(KMT_MOD_PRIMARY, 106i32), mac) == .Some(BtAction.SendText(0u64))
 }
 
@@ -281,7 +285,9 @@ test "km_palette_entries_for lists every command and km_filter_palette matches m
     let mac_entries = km_palette_entries_for(.MacOs, km_default(.MacOs))
     let other_entries = km_palette_entries_for(.Other, km_default(.Other))
     assert mac_entries.len() == 39
-    assert other_entries.len() == 39
+    assert other_entries.len() == 38
+    assert km_filter_palette(mac_entries.view_of(), "quick terminal").len() == 1
+    assert km_filter_palette(other_entries.view_of(), "quick terminal").len() == 0
     assert mac_entries[0u64].shortcut == "⌘T"
     assert other_entries[0u64].shortcut == "Ctrl+Shift+T"
 
@@ -342,8 +348,8 @@ test "km_match_event_full consumes blocked repeats and explicit unbinds, and mat
         BtKeybind { chord: "cmd+y", action: "unbind" },
     ]
     let built: BtKeymap = km_build(mac, overrides.view_of())
-    assert km_match_event_full(built, kmt_key_ev(KMT_MOD_PRIMARY, 116i32), mac) == BtKeyMatch.Consumed
-    assert km_match_event_full(built, kmt_key_ev(KMT_MOD_PRIMARY, 121i32), mac) == BtKeyMatch.Consumed
+    assert km_match_event_full(built, kmt_key_ev(KMT_MOD_PRIMARY, 116i32), mac) == BtKeyMatch.Unbound
+    assert km_match_event_full(built, kmt_key_ev(KMT_MOD_PRIMARY, 121i32), mac) == BtKeyMatch.Unbound
     assert km_match_event(built, kmt_key_ev(KMT_MOD_PRIMARY, 116i32), mac) is .None
 
     let alt2_text: ui.engine.HostEvent = ui.engine.HostEvent {

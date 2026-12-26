@@ -1228,12 +1228,12 @@ priv fn bt_settings_general(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>
     if is_mac {
         ch_set_toggle(mut v, "bell_haptic", pal, "Haptic bell", m.cfg.bell_haptic, .ToggleBellHaptic)
         ch_set_row(mut v, "opt_alt", pal, "Option as Alt", ch_option_as_alt_label(m.cfg.option_as_alt), .CycleOptionAsAlt)
+        let hotkey = m.cfg.quick_terminal_hotkey.trim()
+        let at: u64 = 0u64
+        for i in 0..BT_HOTKEY_PRESETS.len() { if hotkey.eq_ignore_ascii_case(BT_HOTKEY_PRESETS[i]) { at = i } }
+        ch_set_row(mut v, "hotkey", pal, "Quick terminal shortcut", ch_hotkey_label(hotkey, m.platform),
+            .PickHotkeyPreset((at + 1u64) % BT_HOTKEY_PRESETS.len()))
     }
-    let hotkey = m.cfg.quick_terminal_hotkey.trim()
-    let at: u64 = 0u64
-    for i in 0..BT_HOTKEY_PRESETS.len() { if hotkey.eq_ignore_ascii_case(BT_HOTKEY_PRESETS[i]) { at = i } }
-    ch_set_row(mut v, "hotkey", pal, "Quick terminal shortcut", ch_hotkey_label(hotkey, m.platform),
-        .PickHotkeyPreset((at + 1u64) % BT_HOTKEY_PRESETS.len()))
     v.spacer("gap", .Fill, .Fixed { pt: 16.0 })
     ch_set_row(mut v, "config", pal, "Config file", ch_sanitize_long_middle(m.config_path, 40u64), .RevealConfig)
     ch_set_row(mut v, "reload", pal, "Reload config", "", .ReloadConfig)

@@ -684,6 +684,7 @@ test "bt_apply_pane_config restores cursor visibility when cursor_blink turns of
         ui.FACE_MONO,
         ui.FACE_MONO,
         ui.terminal.CellMetrics.default_mono(),
+        13.0,
         false,
         true,
         5_000u64,
@@ -693,4 +694,101 @@ test "bt_apply_pane_config restores cursor visibility when cursor_blink turns of
     assert pane.state.cursor_blink_on
     assert pane.state.term.primary.cursor.shape is vt.CursorShape.Bar
     assert !pane.state.term.primary.cursor.blink
+}
+
+test "bt_effective_font_size uses transient zoom override and resets to configured font_size" {
+    let cfg: BtConfig = cfg_default()
+    cfg.font_size = 16.0
+    assert bt_effective_font_size(cfg, .None) == 16.0
+    assert bt_effective_font_size(cfg, .Some(18.0)) == 18.0
+    assert bt_effective_font_size(cfg, .Some(2.0)) == 6.0
+    assert bt_effective_font_size(cfg, .Some(100.0)) == 72.0
+}
+
+test "bt_translate_unbound_key forwards unbound default chords directly as Key events" {
+    // Ctrl+Shift+C normally hits shortcut_from_host -> PaneInput.Copy; unbound must reach the PTY.
+    let ev: ui.engine.HostEvent = ui.engine.HostEvent {
+        kind: ui.engine.EV_KEY,
+        mods: 1u32 | 2u32,
+        a: 99i32,
+        b: 0i32,
+        t_ns: 0u64,
+    }
+    let inp: Option<ui.terminal.PaneInput> = bt_translate_unbound_key(ev, .Other)
+    assert inp is .Some(.Key(_))
+    // Alt+1 also forwards directly as a Key event.
+    let alt1: ui.engine.HostEvent = ui.engine.HostEvent {
+        kind: ui.engine.EV_KEY,
+        mods: 4u32,
+        a: 49i32,
+        b: 0i32,
+        t_ns: 0u64,
+    }
+    assert bt_translate_unbound_key(alt1, .Other) is .Some(.Key(_))
+}
+
+test "bt_is_smart_ctrl_c matches plain Ctrl+C only on Windows and bt_clear_selection clears selection" {
+    let ctrl_c: ui.engine.HostEvent = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 99i32, b: 0i32, t_ns: 0u64 }
+    let ctrl_c_c0: ui.engine.HostEvent = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32, a: 3i32, b: 0i32, t_ns: 0u64 }
+    let ctrl_shift_c: ui.engine.HostEvent = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 1u32 | 2u32, a: 99i32, b: 0i32, t_ns: 0u64 }
+    assert bt_is_smart_ctrl_c(ctrl_c, .Other, true)
+    assert bt_is_smart_ctrl_c(ctrl_c_c0, .Other, true)
+    assert !bt_is_smart_ctrl_c(ctrl_c, .Other, false)
+    assert !bt_is_smart_ctrl_c(ctrl_c, .MacOs, false)
+    assert !bt_is_smart_ctrl_c(ctrl_shift_c, .Other, true)
+
+    let pane: ui.terminal.PaneState = ui.terminal.PaneState.new(4u64, 40u64, .Dark)
+    let acts: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    pane.feed("hello world", 1_000u64, mut acts)
+    let sel: vt.Selection = vt.Selection {
+        anchor: vt.AbsPoint.new(0u64, 0u64),
+        focus: vt.AbsPoint.new(0u64, 5u64),
+        kind: .Char,
+    }
+    pane.term.set_selection(sel)
+    pane.selection = .Some(sel)
+    assert pane.selection is .Some(_)
+    bt_clear_selection(mut pane)
+    assert pane.selection is .None
+    assert pane.term.selection() is .None
+}
+
+test "bt_should_notify_pane allows notifications while Settings is open and bt_dismiss_for_notif closes overlays" {
+    let (ws, pid) = session.ly_workspace_new()
+    let m: BtWinModel = BtWinModel {
+        win_id: 1u64,
+        is_quick: false,
+        is_focused: true,
+        win_w: 800.0,
+        win_h: 600.0,
+        top_inset: 0.0,
+        ws,
+        panes: Vec.new<BtPaneEntry>(),
+        cfg: cfg_default(),
+        theme: bt_blood_theme(),
+        is_dark: true,
+        home: "",
+        platform: .Other,
+        overlay: .None,
+        palette_entries: Vec.new<BtPaletteEntry>(),
+        palette_filtered: Vec.new<u64>(),
+        config_error: "",
+        config_warn_count: 0u64,
+        config_path: "",
+        has_ghostty: false,
+        toast: "",
+        bell_flash: false,
+        native_title: "Bloodterm",
+        dirty: false,
+        pending_msgs: Vec.new<BtMsg>(),
+    }
+    assert !bt_should_notify_pane(m, pid)
+    m.overlay = .Settings { tab: .General }
+    assert bt_should_notify_pane(m, pid)
+    assert bt_dismiss_for_notif(mut m)
+    assert m.overlay is .None
+
+    m.overlay = .Palette { query: "test", selected: 0u64 }
+    assert bt_dismiss_for_notif(mut m)
+    assert m.overlay is .None
 }
