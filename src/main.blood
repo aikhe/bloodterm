@@ -8572,6 +8572,15 @@ priv fn bt_info_text(cmd: BtCliCmd, config_path: Option<str>) -> str needs { std
     bt_fmt_cli_colors(cfg.colors)
 }
 
+/// Program that keeps the sessions in the background: `bmux.exe` from the same folder, which loads
+/// no graphics code, or this app when it is missing.
+priv fn bt_session_host_program() -> str needs { std.sys.Fs, std.sys.Process } {
+    let own: str = try { std.sys.Process.self_path()? } catch { _ => return "" }
+    let folder: str = try { std.path.parent_in(.Windows, own)? } catch { _ => return own }
+    let bmux: str = std.path.join_in(.Windows, folder, "bmux.exe")
+    if cio_path_exists(bmux) { bmux } else { own }
+}
+
 priv fn bt_run_app(parsed: DmArgs) -> u8
     needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, ui.terminal.KittyTransferSys, DmHostPostSys, std.tasks.Tasks, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.Log, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
@@ -8635,7 +8644,7 @@ priv fn bt_run_app(parsed: DmArgs) -> u8
         if move pipe_opt is .Some(pipe_name) {
             let wake_opt: Option<pipe.WakeEvent> = try { .Some(pipe.WakeEvent.new()?) } catch { _ => .None }
             if move wake_opt is .Some(wake_ev) {
-                let exe_path: str = try { std.sys.Process.self_path()? } catch { _ => "" }
+                let exe_path: str = bt_session_host_program()
                 app.session_env = session.mx_capture_client_env(.Some("Bloodterm"))
                 app.session_dir = try { provide { std.sys.FsSys } { std.sys.cwd()? } } catch { _ => "" }
                 let wake_handle: u64 = wake_ev.raw_handle()

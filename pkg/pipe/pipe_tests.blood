@@ -705,7 +705,7 @@ test "spawn_detached requires an absolute existing file, handles job breakaway, 
             }
             assert got_denied
 
-            // Verify CreateProcessW helper (CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP,
+            // Verify CreateProcessW helper (DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
             // bInheritHandles=FALSE, cwd=program's folder) starts a running non-inheriting child.
             let inherit_name: str = unique_pipe_name("no-inherit-injob")
             let s_inh: Server = Server.listen(inherit_name)?
@@ -723,7 +723,7 @@ test "spawn_detached requires an absolute existing file, handles job breakaway, 
                     app_u16.view_of(),
                     cmd_u16.view_of(),
                     cwd_u16.view_of(),
-                    WIN_CREATE_NO_WINDOW | WIN_CREATE_NEW_PROCESS_GROUP,
+                    WIN_DETACHED_PROCESS | WIN_CREATE_NEW_PROCESS_GROUP,
                 )
                 let .Ok(pid) = spawned else { assert false; (move sc, 0u32) }
                 assert pid > 0u32 && pid != Sys.win_get_current_process_id()

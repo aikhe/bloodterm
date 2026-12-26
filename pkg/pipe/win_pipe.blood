@@ -134,7 +134,7 @@ priv const WIN_CP_UTF8: u32 = 65001u32
 
 priv const WIN_CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200u32
 priv const WIN_CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000u32
-priv const WIN_CREATE_NO_WINDOW: u32 = 0x0800_0000u32
+priv const WIN_DETACHED_PROCESS: u32 = 0x0000_0008u32
 priv const WIN_SI_BYTES: u64 = 104u64
 priv const WIN_JOB_EXTENDED_LIMIT_INFO: u32 = 9u32
 priv const WIN_JOB_EXT_BYTES: u32 = 144u32
@@ -1717,7 +1717,7 @@ priv fn win_spawn_detached(program: str, args: [str]) -> u32 needs { Sys } fails
     let cmd_u16: Vec<u16> = win_build_cmd_utf16(program, args)?
     let cwd_u16: Vec<u16> = std.sys.utf8_to_utf16_nul(prog_dir)
 
-    let base_flags: u32 = WIN_CREATE_NO_WINDOW | WIN_CREATE_NEW_PROCESS_GROUP
+    let base_flags: u32 = WIN_DETACHED_PROCESS | WIN_CREATE_NEW_PROCESS_GROUP
     let (in_job, query_ok, limit_flags): (bool, bool, u32) = win_query_current_job()
     let plan: BreakawayPlan = decide_breakaway_plan(in_job, query_ok, limit_flags)
     let pid: u32 = match plan {

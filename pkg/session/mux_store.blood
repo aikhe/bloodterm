@@ -152,12 +152,16 @@ priv struct MxSwitchRoute {
     attached_kind: Option<MxClientKind>,
 }
 
+priv const MX_TIDY_DELAY_NS: u64 = 50_000_000u64
+priv const MX_TIDY_BUDGET_NS: u64 = 2_000_000u64
+
 priv struct MxPaneRecord {
     pane_id: u64,
     session_id: u64,
     created_by: MxClientKind,
     started_ns: u64,
     last_output_ns: u64,
+    tidy_at_ns: Option<u64>,
     last_send_ns: u64,
     exited_at_ns: Option<u64>,
     cmd_seq: u64,
@@ -334,6 +338,7 @@ priv fn mx_new_pane_record(pane_id: u64, session_id: u64, created_by: MxClientKi
         created_by,
         started_ns: now_ns,
         last_output_ns: now_ns,
+        tidy_at_ns: .None,
         last_send_ns: 0u64,
         exited_at_ns: .None,
         cmd_seq: 0u64,
@@ -930,6 +935,7 @@ priv fn mx_feed_output(
     }
     if data.len() > 0u64 {
         store.pane_meta[mi].last_output_ns = now_ns
+        store.pane_meta[mi].tidy_at_ns = .Some(now_ns.saturating_add(MX_TIDY_DELAY_NS))
     }
 
     let cmd_finished: bool = false
@@ -973,6 +979,34 @@ priv fn mx_feed_output(
         cmd_finished,
         cmd_seq: store.pane_meta[mi].cmd_seq,
     })
+}
+
+/// Compresses the scrollback of panes that went quiet, for up to `MX_TIDY_BUDGET_NS`, so big output
+/// gives its memory back without holding up other panes.
+priv fn mx_tidy_scrollback(mut store: MxStore, now_ns: u64) needs { std.sys.Clock } {
+    let i: u64 = 0u64
+    while i < store.pane_meta.len() {
+        if store.pane_meta[i].tidy_at_ns is .Some(at_ns) && at_ns <= now_ns {
+            while ss_compress_scrollback(mut store.panes, store.pane_meta[i].pane_id, 1u64) {
+                if std.sys.Clock.now().saturating_sub(now_ns) >= MX_TIDY_BUDGET_NS {
+                    return
+                }
+            }
+            store.pane_meta[i].tidy_at_ns = .None
+        }
+        i += 1u64
+    }
+}
+
+/// When the next pane's scrollback is due for compression.
+priv fn mx_next_tidy_ns(store: MxStore) -> Option<u64> {
+    let next: Option<u64> = .None
+    for rec in store.pane_meta {
+        if rec.tidy_at_ns is .Some(at_ns) {
+            next = .Some(if next is .Some(cur) && cur < at_ns { cur } else { at_ns })
+        }
+    }
+    next
 }
 
 /// Records `SendInput` against `pane_id`, rejecting exited panes and remembering `cmd_seq`
@@ -1643,6 +1677,14 @@ priv fn ss_store_new(scrollback_lines: u64) -> SsStore {
         scrollback_lines,
         sessions: Vec.new<SsSession>(),
     }
+}
+
+/// Compresses up to `max_pages` of a session's old scrollback. Returns whether more is left.
+priv fn ss_compress_scrollback(mut store: SsStore, session_id: u64, max_pages: u64) -> bool {
+    let .Some(idx) = ss_find_index(store, session_id) else {
+        return false
+    }
+    store.sessions[idx].term.compress_cold_scrollback(max_pages).has_more
 }
 
 /// Returns the number of open sessions in `store`.

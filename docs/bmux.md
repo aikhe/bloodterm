@@ -85,7 +85,7 @@ Framing: 4-byte LE `payload_len`, 1-byte `msg_type`, payload; max frame 4 MiB + 
 
 Bloodterm maps `SessionState` to its windows in `src/session_bridge.blood`. `apps/bmux` pairs `pkg/session` with `pkg/terminal` (`terminal.Host` + `terminal.Wake`).
 
-**Host executable**: Both `bloodterm.exe` and `bmux.exe` run `session.mx_run_cli` for `--session-host` and connect to the same pipe `\\.\pipe\bmux-<sid>-<rid>-v2`. When `pipe.connect` returns `NotFound`, whichever binary started first spawns **itself** (`std.sys.Process.self_path()`) detached via `pipe.spawn_detached` with `--session-host`. `bloodterm.exe` does this before creating any window, GPU, or font state, and `FILE_FLAG_FIRST_PIPE_INSTANCE` guarantees one host per user and integrity level wherever either binary is installed, with zero `PATH` lookup. Rejected: a separate `bmux-host.exe` (adds a third binary to ship and version-match).
+**Host executable**: Both `bloodterm.exe` and `bmux.exe` run `session.mx_run_cli` for `--session-host` and connect to the same pipe `\\.\pipe\bmux-<sid>-<rid>-v2`. When `pipe.connect` returns `NotFound`, `bloodterm.exe` spawns the `bmux.exe` in its own folder (it loads no graphics code, so it needs less memory), or itself when that is missing; `bmux.exe` spawns itself. Both start it detached via `pipe.spawn_detached` with `--session-host`. `bloodterm.exe` does this before creating any window, GPU, or font state, and `FILE_FLAG_FIRST_PIPE_INSTANCE` guarantees one host per user and integrity level wherever either binary is installed, with zero `PATH` lookup. Rejected: a separate `bmux-host.exe` (adds a third binary to ship and version-match).
 
 ## 4. CLI commands
 
@@ -173,12 +173,12 @@ No `SessionState` or reply is ever sent on normal keystrokes or output; title/CW
 
 ## 9. SSH on Windows
 
-Verified in `pkg/pipe/win_pipe.blood:1674`: `win_spawn_detached` uses `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`, checks `IsProcessInJob` + `QueryInformationJobObject`, and uses `CREATE_BREAKAWAY_FROM_JOB` when inside a `KILL_ON_JOB_CLOSE` job (failing `Error.BreakawayDenied` if disallowed).
+Verified in `pkg/pipe/win_pipe.blood:1674`: `win_spawn_detached` uses `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`, checks `IsProcessInJob` + `QueryInformationJobObject`, and uses `CREATE_BREAKAWAY_FROM_JOB` when inside a `KILL_ON_JOB_CLOSE` job (failing `Error.BreakawayDenied` if disallowed).
 
 The following SSH behaviors are **guesses** until tested on a real Windows OpenSSH host:
 
 - **Guess 1 (Job Object)**: Windows `sshd` likely places SSH sessions in a Job Object with `KILL_ON_JOB_CLOSE`. If `BREAKAWAY_OK` is absent, `bmux` over SSH will fail to start a surviving host (`BreakawayDenied`), though it can still attach to an existing one.
-- **Guess 2 (Logon session teardown)**: Even after breakaway, closing the SSH logon session may terminate background processes bound to that logon token unless `CREATE_NO_WINDOW` and the service configuration allow it to outlive the session.
+- **Guess 2 (Logon session teardown)**: Even after breakaway, closing the SSH logon session may terminate background processes bound to that logon token unless `DETACHED_PROCESS` and the service configuration allow it to outlive the session.
 - **Guess 3 (Integrity RID mismatch)**: On Windows OpenSSH, an admin account often gets a **High** integrity token over SSH while the interactive desktop runs at **Medium**. Because the pipe name includes `<rid>`, SSH and local Bloodterm would land on different hosts and not see each other's sessions.
 
 **Tests to run on Windows**: (1) SSH in, run `bmux new -d ssh-test`, record host PID, disconnect both cleanly (`exit`) and abruptly (`~.`), reconnect and run `bmux list`. (2) Inspect the SSH shell's Job Object flags and `whoami /groups` integrity level vs local Bloodterm. (3) Start a session in local Bloodterm, then SSH in and run `bmux list` / `bmux attach`. (4) Repeat with the local desktop signed out.

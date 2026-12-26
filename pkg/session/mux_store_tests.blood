@@ -175,6 +175,38 @@ test "mx plain and VT reading covers viewport, last N lines, and full scrollback
     assert vt_out.text.contains("line1") && vt_out.text.contains("line7")
 }
 
+test "mx compresses a quiet pane's scrollback without changing what is read back" {
+    provide { std.sys.Clock.Live } {
+        let store: MxStore = mx_store_new(5000u64)
+        let .Ok(s) = mx_create_session(mut store, .Some("tidy"), "", mst_sz(), false, true, 1u64, .Gui, 10u64) else { assert false; return }
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        for i in 0u64..4000u64 {
+            out.push_str("\x1b[3${i % 8u64}mline ${i}\x1b[0m\r\n")
+        }
+        let fed_ns: u64 = std.sys.Clock.now()
+        let .Ok(_) = mx_feed_output(mut store, s.pane_id, out.view_of(), fed_ns) else { assert false; return }
+        let .Ok(before) = mx_read_pane(mut store, s.pane_id, 0u32, true, true, fed_ns) else { assert false; return }
+
+        // Nothing happens while the pane may still be printing.
+        let .Some(due_ns) = mx_next_tidy_ns(store) else { assert false; return }
+        assert due_ns > fed_ns
+        mx_tidy_scrollback(mut store, fed_ns)
+        assert mx_next_tidy_ns(store) == .Some(due_ns)
+
+        let turns: u64 = 0u64
+        while mx_next_tidy_ns(store) is .Some(_) && turns < 10_000u64 {
+            mx_tidy_scrollback(mut store, std.sys.Clock.now().saturating_add(due_ns - fed_ns))
+            turns += 1u64
+        }
+        assert mx_next_tidy_ns(store) is .None
+        let .Some(term) = ss_terminal_view(store.panes, s.pane_id) else { assert false; return }
+        assert term.scrollback_stats().cold_pages > 0u64
+
+        let .Ok(after) = mx_read_pane(mut store, s.pane_id, 0u32, true, true, fed_ns) else { assert false; return }
+        assert after.text == before.text
+    }
+}
+
 test "mx tracks OSC 133 cmd_seq, exit code, output range, and SendInput race protection" {
     let store: MxStore = mx_store_new(100u64)
     let .Ok(s) = mx_create_session(mut store, .Some("sh"), "", mst_sz(), false, true, 1u64, .Gui, 10u64) else { assert false; return }

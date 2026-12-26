@@ -1759,6 +1759,10 @@ priv fn mx_compute_wait_ns(host: MxHost, now_ns: u64, has_stop_flag: bool) -> u6
         ci += 1u64
     }
 
+    if mx_next_tidy_ns(host.store) is .Some(at_ns) {
+        wait_ns = sh_clamp_wait_ns(wait_ns, now_ns, at_ns)
+    }
+
     let wi: u64 = 0u64
     while wi < host.read_waiters.len() {
         let w: MxReadWaiter = host.read_waiters[wi]
@@ -1866,6 +1870,7 @@ priv fn mx_run_host_stoppable(
             continue
         }
 
+        mx_tidy_scrollback(mut host.store, now_ns)
         let wait_ns: u64 = mx_compute_wait_ns(host, std.sys.Clock.now(), has_stop)
         if wait_ns == 0u64 {
             continue
