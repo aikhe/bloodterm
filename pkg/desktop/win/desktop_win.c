@@ -794,9 +794,10 @@ static LRESULT CALLBACK desktop_frame_proc(HWND hwnd, UINT msg, WPARAM wp, LPARA
             f->pointer_left = false;
             break;
         case WM_MOUSELEAVE: {
-            // Reports the pointer as outside once, so a hovered tab does not stay lit.
+            // Reports the pointer as outside once, so a hovered tab does not stay lit. A drag that leaves
+            // the window keeps its own position.
             LRESULT res = CallWindowProcW(inner, hwnd, msg, wp, lp);
-            if (!f->pointer_left && own_bar) {
+            if (!f->pointer_left && own_bar && GetCapture() != hwnd) {
                 f->pointer_left = true;
                 (void)CallWindowProcW(inner, hwnd, WM_MOUSEMOVE, 0, MAKELPARAM(-1, -1));
             }
