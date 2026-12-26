@@ -83,6 +83,7 @@ A light background also turns the tabs and settings light. `bloodterm +list-colo
 | `window_maximized` | `false` | Opens windows maximized. |
 | `padding_x`, `padding_y` | `0` | Extra space around the text, 0 to 64. |
 | `split_width` | `1` | Width of the line between splits, 0 to 16. |
+| `prompt_marks` | `false` | Shows a dot beside each prompt: green when the command worked, red when it failed. |
 
 `F11` switches fullscreen.
 

@@ -114,6 +114,7 @@ priv struct BtConfig {
     bell_haptic: bool = true,
     cursor_blink: bool = true,
     cursor_style: vt.CursorShape = .Block,
+    prompt_marks: bool = false,
     quick_terminal_hotkey: str = "",
     colors: BtColors = BtColors {},
     env: Vec<BtEnvVar> = [],
@@ -517,6 +518,9 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
         },
         "cursor_blink" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
             cfg.cursor_blink = v
+        },
+        "prompt_marks" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
+            cfg.prompt_marks = v
         },
         "quick_terminal_hotkey" => match val {
             .Str(v) => cfg.quick_terminal_hotkey = v.clone(),
@@ -1173,6 +1177,7 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         bell_haptic,
         cursor_blink,
         cursor_style,
+        prompt_marks,
         quick_terminal_hotkey,
         colors,
         env,
@@ -1221,6 +1226,7 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         bell_haptic: d_bell_haptic,
         cursor_blink: d_cursor_blink,
         cursor_style: d_cursor_style,
+        prompt_marks: d_prompt_marks,
         quick_terminal_hotkey: d_quick_terminal_hotkey,
         colors: d_colors,
         env: d_env,
@@ -1357,6 +1363,9 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
     }
     if include_defaults || cursor_style != d_cursor_style {
         cfg_push_kv_str(mut out, "cursor_style", cfg_name_of(CFG_CURSORS, cursor_style))
+    }
+    if include_defaults || prompt_marks != d_prompt_marks {
+        cfg_push_kv_bool(mut out, "prompt_marks", prompt_marks)
     }
     if include_defaults || quick_terminal_hotkey != d_quick_terminal_hotkey {
         cfg_push_kv_str(mut out, "quick_terminal_hotkey", quick_terminal_hotkey)

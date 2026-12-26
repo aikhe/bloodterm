@@ -311,6 +311,7 @@ priv fn dm_shoot_command(parsed: DmArgs, command: str, shot_path: str) -> u8
     let metrics: ui.terminal.CellMetrics = dm_measure_metrics(sh, defaults, true)
     let size: vt.GridSize = metrics.grid_for(win_w, win_h)
     let pane: ui.terminal.PaneState = ui.terminal.PaneState.new(size.rows, size.cols, .Dark)
+    pane.prompt_marks_enabled = false
     pane.set_metrics(metrics, dm_FONT_SIZE_PT)
     pane.bold_face = dm_try_bind_bold(mut sh)
     pane.italic_face = dm_try_bind_italic(mut sh)
@@ -1753,6 +1754,7 @@ priv fn bt_apply_pane_config(
     pane.state.bg_alpha = bt_effective_bg_alpha(cfg)
     pane.state.cursor_blink_enabled = cfg.cursor_blink
     pane.state.copy_on_select = cfg.copy_on_select
+    pane.state.prompt_marks_enabled = cfg.prompt_marks
     pane.state.set_option_as_alt(cfg.option_as_alt)
     pane.state.mono_face = reg_face
     pane.state.bold_face = bold_face
@@ -2153,6 +2155,7 @@ priv fn bt_make_pane_state(
     state.bg_alpha = bt_effective_bg_alpha(cfg)
     state.cursor_blink_enabled = cfg.cursor_blink
     state.copy_on_select = cfg.copy_on_select
+    state.prompt_marks_enabled = cfg.prompt_marks
     state.set_option_as_alt(cfg.option_as_alt)
     state.mono_face = win.reg_face
     state.bold_face = win.bold_face
