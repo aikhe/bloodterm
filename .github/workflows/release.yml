@@ -87,5 +87,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create $env:GITHUB_REF_NAME (Get-ChildItem build/*.zip, build/*.sha256) --draft --verify-tag --generate-notes --title "Bloodterm $env:GITHUB_REF_NAME"
+          gh release create $env:GITHUB_REF_NAME (Get-ChildItem build/Bloodterm-*.zip, build/Bloodterm-*.sha256) --draft --verify-tag --generate-notes --title "Bloodterm $env:GITHUB_REF_NAME"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
