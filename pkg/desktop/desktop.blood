@@ -60,6 +60,15 @@ pub enum WindowCorners {
     Square,
 }
 
+/// Behind-window backdrop blur when the window is translucent.
+@derive(Copy, Eq, Show)
+pub enum WindowBlur {
+    None,
+    Blur,
+    Acrylic,
+    Mica,
+}
+
 /// How a window's top edge behaves. Without the system title bar, Windows still draws its buttons in
 /// the top right corner, which the app must leave transparent, and the top `bar_h` points between
 /// `drag_left` (from the left edge) and `drag_right` (from the right edge) move the window. Windows
@@ -76,6 +85,7 @@ pub struct WindowFrame {
     corners: WindowCorners = .Round,
     /// Packed `0xRRGGBB` border color on Windows 11 (`DWMWA_BORDER_COLOR`), or `.None` for the default.
     border_rgb: Option<u32> = .None,
+    blur: WindowBlur = .None,
 }
 
 /// A decoded straight-alpha RGBA8 image along with its decoded and original pixel sizes.

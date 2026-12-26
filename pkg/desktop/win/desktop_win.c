@@ -52,6 +52,9 @@
 #define DWMWCP_ROUND      2
 #define DWMWCP_ROUNDSMALL 3
 #endif
+#ifndef DWMSBT_TRANSIENTWINDOW
+#define DWMSBT_TRANSIENTWINDOW 3
+#endif
 
 // ---- Bounded SRWLOCK-guarded result token table ----
 
@@ -610,6 +613,12 @@ typedef struct {
     uint32_t corners;
     uint32_t has_border;
     uint32_t border_rgb;
+    uint32_t blur;
+    bool has_win11_backdrop;
+    bool in_size_move;
+    bool swca_set;
+    int swca_state;
+    uint32_t swca_grad;
 } desktop_frame_t;
 
 static UINT desktop_window_dpi(HWND hwnd) {
@@ -642,14 +651,72 @@ static bool desktop_has_native_buttons(const desktop_frame_t *f) {
     return !f->title_bar && !f->see_through;
 }
 
-// Lets Windows draw its buttons behind the app's bar. Windows 10 paints black or white behind them, and
-// Windows 11 a gray, with its backdrop below, unless told otherwise. Windows 10 ignores both settings.
-static void desktop_extend_frame(HWND hwnd, const desktop_frame_t *f) {
+typedef struct {
+    int state;
+    int flags;
+    uint32_t gradient;
+    int anim;
+} desktop_accent_t;
+
+typedef struct {
+    int attr;
+    const void *data;
+    size_t size;
+} desktop_comp_attr_t;
+
+typedef BOOL (WINAPI *desktop_swca_fn)(HWND, const desktop_comp_attr_t *);
+
+// Applies Windows 10 blur/acrylic via SetWindowCompositionAttribute when DWM system backdrops
+// are unavailable. Mica is unsupported on Windows 10 and falls back to plain transparency.
+// Acrylic steps down to plain blur while dragging/resizing so Windows 10 stays smooth.
+static void desktop_apply_blur(HWND hwnd, desktop_frame_t *f) {
+    if (f->has_win11_backdrop) return;
+    int state = 0;
+    uint32_t grad = 0u;
+    if (f->blur == 1u) {
+        state = 3; // ACCENT_ENABLE_BLURBEHIND
+    } else if (f->blur == 2u) {
+        if (f->in_size_move) {
+            state = 3;
+        } else {
+            state = 4; // ACCENT_ENABLE_ACRYLICBLURBEHIND
+            grad = 0x01000000u;
+        }
+    }
+    if (!f->swca_set && state == 0) return;
+    if (f->swca_set && f->swca_state == state && f->swca_grad == grad) return;
+    static desktop_swca_fn swca;
+    static bool looked_up;
+    if (!looked_up) {
+        looked_up = true;
+        HMODULE u32 = GetModuleHandleW(L"user32.dll");
+        if (u32) swca = (desktop_swca_fn)(void *)GetProcAddress(u32, "SetWindowCompositionAttribute");
+    }
+    if (!swca) return;
+    desktop_accent_t accent = { .state = state, .flags = 0, .gradient = grad, .anim = 0 };
+    desktop_comp_attr_t attr = { .attr = 19, .data = &accent, .size = sizeof(accent) };
+    if (swca(hwnd, &attr)) {
+        f->swca_set = true;
+        f->swca_state = state;
+        f->swca_grad = grad;
+    }
+}
+
+// Lets Windows draw its buttons behind the app's bar, and configures Windows 11 system backdrops.
+static void desktop_extend_frame(HWND hwnd, desktop_frame_t *f) {
     COLORREF behind = f->title_bar ? DWMWA_COLOR_DEFAULT : f->light ? RGB(255, 255, 255) : RGB(0, 0, 0);
     (void)DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &behind, sizeof(behind));
-    int backdrop = desktop_has_native_buttons(f) ? DWMSBT_NONE : DWMSBT_MAINWINDOW;
-    (void)DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
-    MARGINS over = { 0, 0, !desktop_has_native_buttons(f) ? 0 : (int)(f->bar_h * (float)desktop_window_dpi(hwnd) / 96.0f), 0 };
+    int backdrop = DWMSBT_NONE;
+    if (f->blur == 3u) backdrop = DWMSBT_MAINWINDOW;
+    else if (f->blur == 1u || f->blur == 2u) backdrop = DWMSBT_TRANSIENTWINDOW;
+    HRESULT sb_hr = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
+    f->has_win11_backdrop = SUCCEEDED(sb_hr);
+    MARGINS over;
+    if (f->has_win11_backdrop && f->blur != 0u) {
+        over = (MARGINS){ -1, -1, -1, -1 };
+    } else {
+        over = (MARGINS){ 0, 0, !desktop_has_native_buttons(f) ? 0 : (int)(f->bar_h * (float)desktop_window_dpi(hwnd) / 96.0f), 0 };
+    }
     (void)DwmExtendFrameIntoClientArea(hwnd, &over);
 }
 
@@ -703,6 +770,14 @@ static LRESULT CALLBACK desktop_frame_proc(HWND hwnd, UINT msg, WPARAM wp, LPARA
             desktop_extend_frame(hwnd, f);
             return res;
         }
+        case WM_ENTERSIZEMOVE:
+            f->in_size_move = true;
+            if (f->blur == 2u && !f->has_win11_backdrop) desktop_apply_blur(hwnd, f);
+            break;
+        case WM_EXITSIZEMOVE:
+            f->in_size_move = false;
+            if (f->blur == 2u && !f->has_win11_backdrop) desktop_apply_blur(hwnd, f);
+            break;
         case WM_NCHITTEST: {
             LRESULT res = CallWindowProcW(inner, hwnd, msg, wp, lp);
             return res == HTCLIENT && own_bar ? desktop_bar_hit(hwnd, f, lp) : res;
@@ -795,27 +870,35 @@ void blood_ui_desktop_window_frame(uint64_t window, uint32_t title_bar, uint32_t
     (void)SetWindowPos(hwnd, NULL, 0, 0, outer.right - outer.left, outer.bottom - outer.top + bar, flags);
 }
 
-// Applies Windows 11 corner rounding and border color via DWM; Windows 10 ignores both silently.
-void blood_ui_desktop_window_style(uint64_t window, uint32_t corners, uint32_t has_border, uint32_t border_rgb) {
+// Applies Windows 11 corner rounding/border color via DWM and behind-window blur backdrops.
+void blood_ui_desktop_window_style(uint64_t window, uint32_t corners, uint32_t has_border, uint32_t border_rgb, uint32_t blur) {
     HWND hwnd = (HWND)(uintptr_t)window;
     desktop_frame_t *f = hwnd ? (desktop_frame_t *)GetPropW(hwnd, DESKTOP_FRAME_PROP) : NULL;
     if (!hwnd) return;
-    if (f && f->style_set && f->corners == corners && f->has_border == has_border && f->border_rgb == border_rgb) {
+    if (f && f->style_set && f->corners == corners && f->has_border == has_border && f->border_rgb == border_rgb && f->blur == blur) {
         return;
     }
-    DWORD pref = corners == 1u ? (DWORD)DWMWCP_ROUNDSMALL
-        : corners == 2u ? (DWORD)DWMWCP_DONOTROUND
-        : (DWORD)DWMWCP_ROUND;
-    (void)DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref, sizeof(pref));
-    COLORREF border = has_border
-        ? RGB((border_rgb >> 16u) & 0xFFu, (border_rgb >> 8u) & 0xFFu, border_rgb & 0xFFu)
-        : DWMWA_COLOR_DEFAULT;
-    (void)DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border, sizeof(border));
+    if (!f || !f->style_set || f->corners != corners || f->has_border != has_border || f->border_rgb != border_rgb) {
+        DWORD pref = corners == 1u ? (DWORD)DWMWCP_ROUNDSMALL
+            : corners == 2u ? (DWORD)DWMWCP_DONOTROUND
+            : (DWORD)DWMWCP_ROUND;
+        (void)DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref, sizeof(pref));
+        COLORREF border = has_border
+            ? RGB((border_rgb >> 16u) & 0xFFu, (border_rgb >> 8u) & 0xFFu, border_rgb & 0xFFu)
+            : DWMWA_COLOR_DEFAULT;
+        (void)DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border, sizeof(border));
+    }
     if (f) {
+        bool blur_changed = !f->style_set || f->blur != blur;
         f->style_set = true;
         f->corners = corners;
         f->has_border = has_border;
         f->border_rgb = border_rgb;
+        f->blur = blur;
+        if (blur_changed) {
+            desktop_extend_frame(hwnd, f);
+            desktop_apply_blur(hwnd, f);
+        }
     }
 }
 

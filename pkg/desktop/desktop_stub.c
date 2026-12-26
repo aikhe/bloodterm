@@ -66,8 +66,8 @@ void blood_ui_desktop_window_position(uint64_t window, int32_t x, int32_t y) {
     (void)window; (void)x; (void)y;
 }
 
-void blood_ui_desktop_window_style(uint64_t window, uint32_t corners, uint32_t has_border, uint32_t border_rgb) {
-    (void)window; (void)corners; (void)has_border; (void)border_rgb;
+void blood_ui_desktop_window_style(uint64_t window, uint32_t corners, uint32_t has_border, uint32_t border_rgb, uint32_t blur) {
+    (void)window; (void)corners; (void)has_border; (void)border_rgb; (void)blur;
 }
 
 int32_t blood_ui_desktop_decode_image(

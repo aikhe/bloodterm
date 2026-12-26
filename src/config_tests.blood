@@ -546,3 +546,15 @@ test "window_corners and colors.window_border parse, merge, round-trip, and warn
     ]
     assert bad.config == cfg_default()
 }
+
+test "background_blur parses allowed modes, preserves glass, and warns on bad values" {
+    for (name, want) in [("none", desktop.WindowBlur.None), ("blur", .Blur), ("acrylic", .Acrylic), ("mica", .Mica)] {
+        let .Ok(load) = cfg_parse_toml("background_blur = \"${name}\"\nglass = true\n") else { assert false; return }
+        assert load.warnings.is_empty() && load.config.look.background_blur == want && load.config.glass
+        let .Ok(again) = cfg_parse_toml(cfg_render_toml(load.config)) else { assert false; return }
+        assert again.warnings.is_empty() && again.config == load.config
+    }
+    let .Ok(bad) = cfg_parse_toml("background_blur = \"glass\"\n") else { assert false; return }
+    assert bad.warnings == ["invalid value for background_blur: expected one of none, blur, acrylic, mica"]
+    assert bad.config == cfg_default()
+}

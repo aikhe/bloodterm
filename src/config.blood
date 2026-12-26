@@ -61,6 +61,7 @@ priv const CFG_TAB_ALIGNS: [(str, BtTabAlign); 2] = [("left", .Left), ("center",
 priv const CFG_SCROLLBARS: [(str, ui.terminal.ScrollbarMode); 3] = [("auto", .Auto), ("always", .Always), ("never", .Never)]
 priv const CFG_IMAGE_FITS: [(str, BtImageFit); 4] = [("cover", .Cover), ("contain", .Contain), ("stretch", .Stretch), ("none", .None)]
 priv const CFG_WINDOW_CORNERS: [(str, desktop.WindowCorners); 3] = [("round", .Round), ("small", .Small), ("square", .Square)]
+priv const CFG_BG_BLURS: [(str, desktop.WindowBlur); 4] = [("none", .None), ("blur", .Blur), ("acrylic", .Acrylic), ("mica", .Mica)]
 priv const CFG_IMAGE_POSITIONS: [(str, BtImagePos); 9] = [
     ("top left", .TopLeft),
     ("top", .Top),
@@ -143,6 +144,7 @@ priv struct BtLook {
     window_fullscreen: bool = false,
     window_position: Option<(i32, i32)> = .None,
     window_corners: desktop.WindowCorners = .Round,
+    background_blur: desktop.WindowBlur = .None,
 }
 
 @derive(Eq, Show)
@@ -648,6 +650,7 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
         "window_fullscreen" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg.look.window_fullscreen = v },
         "window_position" => if cfg_parse_toml_position(val, key, mut warnings) is .Some(v) { cfg.look.window_position = v },
         "window_corners" => if cfg_parse_toml_name(val, key, CFG_WINDOW_CORNERS, mut warnings) is .Some(v) { cfg.look.window_corners = v },
+        "background_blur" => if cfg_parse_toml_name(val, key, CFG_BG_BLURS, mut warnings) is .Some(v) { cfg.look.background_blur = v },
         "background_opacity" => if cfg_parse_toml_f32(val, key, 0.1, 1.0, mut warnings) is .Some(v) {
             cfg.background_opacity = v
         },
@@ -1407,6 +1410,7 @@ priv fn cfg_push_look(mut out: std.bytes.Bytes, look: BtLook, own: BtLook, all: 
         }
     }
     if all || look.window_corners != own.window_corners { cfg_push_kv_str(mut out, "window_corners", cfg_name_of(CFG_WINDOW_CORNERS, look.window_corners)) }
+    if all || look.background_blur != own.background_blur { cfg_push_kv_str(mut out, "background_blur", cfg_name_of(CFG_BG_BLURS, look.background_blur)) }
 }
 
 priv fn cfg_push_colors_table(mut out: std.bytes.Bytes, colors: BtColors) {

@@ -1772,16 +1772,17 @@ priv fn bt_sync_config_meta(mut app: BtApp) {
 }
 
 priv fn bt_apply_glass(mut win: BtWin, cfg: BtConfig, is_dark: bool, theme: ui.terminal.Theme) needs { ui.WindowHost } {
-    if win.glass_synced && win.last_glass == cfg.glass && win.last_light_chrome == !is_dark {
+    let want_glass: bool = cfg.glass || (!(cfg.look.background_blur is desktop.WindowBlur.None) && bt_effective_bg_alpha(cfg) < 1.0)
+    if win.glass_synced && win.last_glass == want_glass && win.last_light_chrome == !is_dark {
         return
     }
     win.glass_synced = true
-    win.last_glass = cfg.glass
+    win.last_glass = want_glass
     win.last_light_chrome = !is_dark
     if !win.sh.has_cap(ui.CAP_GLASS) {
         return
     }
-    if cfg.glass {
+    if want_glass {
         let appearance: ui.GlassAppearance = if is_dark {
             ui.GlassAppearance.Dark
         } else {
@@ -2141,6 +2142,11 @@ priv fn bt_sync_window_frame(mut win: BtWin) needs { desktop.Host } {
         .None => .None,
     }
     let corners: desktop.WindowCorners = win.model.cfg.look.window_corners
+    let blur: desktop.WindowBlur = if bt_effective_bg_alpha(win.model.cfg) < 1.0 {
+        win.model.cfg.look.background_blur
+    } else {
+        desktop.WindowBlur.None
+    }
     let next: desktop.WindowFrame = match win.scene.rect_of(bt_drag_area_id()) {
         .Some(area) => desktop.WindowFrame {
             title_bar: win.model.cfg.title_bar,
@@ -2151,6 +2157,7 @@ priv fn bt_sync_window_frame(mut win: BtWin) needs { desktop.Host } {
             drag_right: win.model.win_w - area.x - area.w,
             corners,
             border_rgb,
+            blur,
         },
         // Without a bar there is no place for Windows' buttons, so it must not react to clicks there.
         .None => desktop.WindowFrame {
@@ -2158,6 +2165,7 @@ priv fn bt_sync_window_frame(mut win: BtWin) needs { desktop.Host } {
             see_through: bt_hides_bar(win.model),
             corners,
             border_rgb,
+            blur,
         },
     }
     if next != win.applied_frame {

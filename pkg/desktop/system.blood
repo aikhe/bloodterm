@@ -54,7 +54,7 @@ pub extern service DesktopSys {
     fn window_frame(window: u64, title_bar: u32, see_through: u32, light: u32, bar_h: f32, drag_left: f32, drag_right: f32) = "blood_ui_desktop_window_frame"
 
     @target(os = "windows")
-    fn window_style(window: u64, corners: u32, has_border: u32, border_rgb: u32) = "blood_ui_desktop_window_style"
+    fn window_style(window: u64, corners: u32, has_border: u32, border_rgb: u32, blur: u32) = "blood_ui_desktop_window_style"
 
     @target(os = "windows")
     fn window_minimize(window: u64) = "blood_ui_desktop_window_minimize"
@@ -292,7 +292,8 @@ pub layer Host.Live: Host needs { DesktopSys } {
                 .Some(rgb) => (1u32, rgb),
                 .None => (0u32, 0u32),
             }
-            DesktopSys.window_style(window, corners, has_border, border_rgb)
+            let blur: u32 = match frame.blur { .None => 0u32, .Blur => 1u32, .Acrylic => 2u32, .Mica => 3u32 }
+            DesktopSys.window_style(window, corners, has_border, border_rgb, blur)
         }
     }
 
