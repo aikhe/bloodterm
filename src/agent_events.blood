@@ -1,0 +1,222 @@
+/// What happens when a coding agent, or another program that reports a status, needs the user.
+namespace bloodterm
+
+/// Agents can report a state for a moment while they start, so wait before saying something.
+priv const bt_AGENT_NOTIF_DELAY_NS: u64 = 1_500_000_000u64
+
+/// A program that waits for the user, in a window or in a session no window shows.
+priv struct BtAgentSpot {
+    id: str,
+    /// 0 when no window shows the session.
+    win_id: u64,
+    session_id: u64,
+    pane_id: u64,
+    in_use: bool,
+    seen: bool,
+    /// Whether this app should tell the user, and not another one that shows the session.
+    notify: bool,
+    place: str,
+    status: session.PsStatus,
+}
+
+priv fn bt_agent_id(win_id: u64, session_id: u64, pane_id: u64) -> str {
+    if session_id != 0u64 { "s${session_id}:${pane_id}:agent" } else { "${win_id}:${pane_id}:agent" }
+}
+
+priv fn bt_agent_spots(app: BtApp) -> Vec<BtAgentSpot> {
+    let out: Vec<BtAgentSpot> = []
+    for wi in 0u64..app.wins.len() {
+        for pi in 0u64..app.wins[wi].model.panes.len() {
+            let status: session.PsStatus = app.wins[wi].model.panes[pi].status
+            if !bt_wants_user(status.state) { continue }
+            let pane: session.PaneId = app.wins[wi].model.panes[pi].id
+            let win_id: u64 = app.wins[wi].model.win_id
+            let session_id: u64 = if app.wins[wi].model.panes[pi].is_hosted { app.wins[wi].mx.session_id } else { 0u64 }
+            out.push(BtAgentSpot {
+                id: bt_agent_id(win_id, session_id, pane.raw),
+                win_id,
+                session_id,
+                pane_id: pane.raw,
+                in_use: !bt_should_notify_pane(app.wins[wi].model, pane),
+                seen: false,
+                notify: true,
+                place: match session.ly_find_pane(app.wins[wi].model.ws, pane) {
+                    .Some(at) => bt_tab_label(app.wins[wi].model, app.wins[wi].model.ws.tabs[at.tab_idx], at.tab_idx),
+                    .None => "",
+                },
+                status: status.clone(),
+            })
+        }
+    }
+    for s in app.statuses {
+        if !bt_wants_user(s.status.state) || bt_mx_find_win_by_session(app.wins.view_of(), s.session_id) is .Some(_) { continue }
+        out.push(BtAgentSpot {
+            id: bt_agent_id(0u64, s.session_id, s.pane_id),
+            win_id: 0u64,
+            session_id: s.session_id,
+            pane_id: s.pane_id,
+            in_use: false,
+            seen: false,
+            notify: s.notify,
+            place: ch_sanitize_title(s.session_name),
+            status: s.status.clone(),
+        })
+    }
+    for i in 0u64..out.len() {
+        for note in app.agent_notes { if note.id == out[i].id && note.seen { out[i].seen = true } }
+    }
+    out
+}
+
+/// Copies what the host says about each pane into the windows.
+priv fn bt_sync_statuses(mut app: BtApp) {
+    if !app.host_tracks_status { return }
+    for wi in 0u64..app.wins.len() {
+        let session_id: u64 = app.wins[wi].mx.session_id
+        for pi in 0u64..app.wins[wi].model.panes.len() {
+            if !app.wins[wi].model.panes[pi].is_hosted { continue }
+            let next = session.PsStatus {}
+            for s in app.statuses {
+                if s.pane_id == app.wins[wi].model.panes[pi].session_id { next = s.status.clone() }
+            }
+            if next != app.wins[wi].model.panes[pi].status {
+                app.wins[wi].model.panes[pi].status = next
+                app.wins[wi].model.dirty = true
+            }
+        }
+        let away: Vec<session.MxPaneStatus> = []
+        for s in app.statuses {
+            if s.session_id != session_id { away.push(s.clone()) }
+        }
+        app.wins[wi].model.away = move away
+    }
+}
+
+/// Forgets everything a host reported once it is gone.
+priv fn bt_forget_statuses(mut app: BtApp) {
+    app.statuses.clear()
+    bt_sync_statuses(mut app)
+    app.host_tracks_status = false
+}
+
+/// Takes the mark off a result as soon as the user looks at it.
+priv fn bt_mark_agents_seen(mut app: BtApp) needs { pipe.Sys } {
+    for wi in 0u64..app.wins.len() {
+        let .Some(pane) = session.ly_active_pane(app.wins[wi].model.ws) else { continue }
+        let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane) else { continue }
+        let state: session.PsState = app.wins[wi].model.panes[pi].status.state
+        if !(state is .Done || state is .Failed) || bt_should_notify_pane(app.wins[wi].model, pane) { continue }
+        let _ = session.ps_mark_seen(mut app.wins[wi].model.panes[pi].reports)
+        app.wins[wi].model.panes[pi].status.state = .Idle
+        app.wins[wi].model.panes[pi].status.message = ""
+        app.wins[wi].model.dirty = true
+        if app.wins[wi].model.panes[pi].is_hosted && app.host_tracks_status && app.mx_session is .Some(mx) {
+            session.mx_push_cmd(mx, .SeenStatus { pane_id: app.wins[wi].model.panes[pi].session_id })
+        }
+    }
+}
+
+/// Says once that an agent needs the user or finished, and takes it back when that is over.
+priv fn bt_tick_agents(mut app: BtApp, now_ns: u64) needs { desktop.Host, pipe.Sys, std.Log } {
+    bt_mark_agents_seen(mut app)
+    let spots: Vec<BtAgentSpot> = bt_agent_spots(app)
+    let i: u64 = 0u64
+    while i < app.agent_notes.len() {
+        let current: bool = false
+        for s in spots {
+            if s.id == app.agent_notes[i].id && s.status == app.agent_notes[i].status { current = true }
+        }
+        if current { i += 1u64; continue }
+        if app.agent_notes[i].posted { dm_run_notif(.Dismiss(app.agent_notes[i].id.clone())) }
+        let _ = app.agent_notes.try_remove(i)
+    }
+    for s in spots {
+        let known: Option<u64> = .None
+        for ni in 0u64..app.agent_notes.len() { if app.agent_notes[ni].id == s.id { known = .Some(ni) } }
+        let .Some(ni) = known else {
+            app.agent_notes.push(BtAgentNote {
+                id: s.id.clone(), status: s.status.clone(),
+                due_ns: now_ns.saturating_add(bt_AGENT_NOTIF_DELAY_NS), told: s.in_use || !s.notify, seen: s.in_use,
+            })
+            continue
+        }
+        if s.in_use {
+            app.agent_notes[ni].told = true
+            app.agent_notes[ni].seen = true
+            if app.agent_notes[ni].posted {
+                app.agent_notes[ni].posted = false
+                dm_run_notif(.Dismiss(s.id.clone()))
+            }
+        } else if !app.agent_notes[ni].told && now_ns >= app.agent_notes[ni].due_ns {
+            app.agent_notes[ni].told = true
+            if app.cfg.notifications && app.cfg.agent_notifications {
+                app.agent_notes[ni].posted = true
+                dm_run_notif(.Post(bt_status_notif(s.status, s.place, s.id)))
+            }
+        }
+    }
+}
+
+/// Goes to a split. When no window shows its session, `win_id` or else the last used window switches to it.
+priv fn bt_show_pane(
+    mut app: BtApp,
+    win_id: u64,
+    session_id: u64,
+    pane_id: u64,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.Log, std.sys.Clock, std.sys.Fs } {
+    if app.wins.is_empty() { return }
+    let shown: Option<u64> = if session_id == 0u64 { .Some(win_id) } else { bt_mx_find_win_by_session(app.wins.view_of(), session_id) }
+    let target: u64 = shown ?? (if win_id != 0u64 { win_id } else { app.focused_win_id })
+    let wi: u64 = match bt_find_win_idx(app.wins.view_of(), target) {
+        .Some(at) => at,
+        .None => if session_id == 0u64 { return } else { 0u64 },
+    }
+    let id: u64 = app.wins[wi].model.win_id
+    let dismissed: bool = bt_dismiss_for_notif(mut app.wins[wi].model)
+    if !app.wins[wi].model.is_focused { desktop.Host.activate_window(app.wins[wi].model.frame) }
+    if shown is .None {
+        // The host moves the focus first, so the session opens with this split.
+        if app.mx_session is .Some(mx) {
+            session.mx_push_cmd(mx, .LayoutOp { request_id: session.sc_alloc_req_id(), session_id, op: .FocusPane { pane_id } })
+        }
+        bt_mx_switch_window_to_session(mut app, id, session_id, mux, now_ns)
+        return
+    }
+    let focused: bool = session.ly_focus_pane(mut app.wins[wi].model.ws, session.PaneId { raw: pane_id })
+    if focused { bt_mx_send_focus_pane(mut app, id) }
+    if focused || dismissed { bt_sync_window_layout(mut app, id, mux, now_ns, false) }
+}
+
+/// Picks the agent to go to: the most urgent one the user has not looked at, else the next one that still waits.
+priv fn bt_next_agent(spots: [BtAgentSpot]) -> Option<u64> {
+    let start: u64 = 0u64
+    for i in 0u64..spots.len() { if spots[i].in_use { start = i + 1u64 } }
+    let best: Option<u64> = .None
+    let best_rank: u8 = 0u8
+    for step in 0u64..spots.len() {
+        let i: u64 = (start + step) % spots.len()
+        let rank: u8 = if spots[i].seen { 1u8 } else { session.ps_rank(spots[i].status.state) }
+        // Going to a session that is open in another program would close it there.
+        if spots[i].in_use || !spots[i].notify || rank <= best_rank { continue }
+        best = .Some(i)
+        best_rank = rank
+    }
+    best
+}
+
+priv fn bt_go_to_next_agent(
+    mut app: BtApp,
+    win_id: u64,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.Log, std.sys.Clock, std.sys.Fs } {
+    let spots: Vec<BtAgentSpot> = bt_agent_spots(app)
+    let .Some(i) = bt_next_agent(spots.view_of()) else {
+        bt_set_toast(mut app, win_id, "No agent needs you", now_ns)
+        return
+    }
+    let target: u64 = if spots[i].win_id != 0u64 { spots[i].win_id } else { win_id }
+    bt_show_pane(mut app, target, spots[i].session_id, spots[i].pane_id, mux, now_ns)
+}

@@ -1,0 +1,166 @@
+/// What the programs in a pane report about themselves (OSC 7501), such as a coding agent that waits
+/// for an answer. See https://www.superlogical.com/rex/docs/build/program-status
+namespace session
+
+priv const PS_MAX_RECORDS: u64 = 64u64
+priv const PS_MAX_MESSAGE_BYTES: u64 = 256u64
+
+/// What a program is doing, from the least to the most urgent.
+@derive(Copy, Eq, Hash, Show)
+pub enum PsState {
+    None,
+    Idle,
+    Working,
+    Done,
+    Failed,
+    Blocked,
+}
+
+/// The report of a pane that matters most, ready to show. The text comes from the program, so clean it first.
+@derive(Eq, Show)
+pub struct PsStatus {
+    pub state: PsState = .None,
+    pub app: str = "",
+    pub message: str = "",
+}
+
+/// The last report under one id. A program without parallel tasks uses the empty id.
+@derive(Eq, Show)
+pub struct PsRecord {
+    id: str,
+    state: PsState,
+    app: str,
+    message: str,
+}
+
+/// How urgent `state` is, starting at 0.
+pub fn ps_rank(state: PsState) -> u8 {
+    match state {
+        .None => 0u8,
+        .Idle => 1u8,
+        .Working => 2u8,
+        .Done => 3u8,
+        .Failed => 4u8,
+        .Blocked => 5u8,
+    }
+}
+
+priv fn ps_state_from_u8(raw: u8) -> Option<PsState> {
+    match raw {
+        0u8 => .Some(.None),
+        1u8 => .Some(.Idle),
+        2u8 => .Some(.Working),
+        3u8 => .Some(.Done),
+        4u8 => .Some(.Failed),
+        5u8 => .Some(.Blocked),
+        _ => .None,
+    }
+}
+
+/// Decodes a base64 text and cuts it to `PS_MAX_MESSAGE_BYTES`, between two characters.
+priv fn ps_decode_text(encoded: str) -> str {
+    let raw: Vec<u8> = try {
+        std.enc.base64_decode_vec_with(std.bytes.of_str(encoded).view_of(), std.enc.Base64.Standard, std.enc.Base64Mode.Lenient)?
+    } catch {
+        _ => return "",
+    }
+    let end: u64 = raw.len()
+    if end > PS_MAX_MESSAGE_BYTES {
+        end = PS_MAX_MESSAGE_BYTES
+        while end > 0u64 && (raw[end] & 0xC0u8) == 0x80u8 { end -= 1u64 }
+    }
+    std.bytes.Bytes.from_vec(move raw).into_str_lossy()[0u64..end].clone()
+}
+
+/// Keeps `report` under its id, where it replaces the last one. `Clear` removes the id and everything below it.
+pub fn ps_apply(mut records: Vec<PsRecord>, report: vt.ProgramState, fields: [vt.KittyKv]) {
+    let id: str = ""
+    let app: str = ""
+    let kind: str = ""
+    let message: str = ""
+    for f in fields {
+        match f.key {
+            "id" => { id = f.value.clone() },
+            "app" => { app = f.value.clone() },
+            "kind" => { kind = f.value.clone() },
+            "msg" => { message = ps_decode_text(f.value) },
+            _ => {},
+        }
+    }
+    let state: PsState = match report {
+        .Clear => {
+            let below: str = "${id}/"
+            ps_keep(mut records, |r: PsRecord| -> bool { !id.is_empty() && r.id != id && !r.id.starts_with(below) })
+            return
+        },
+        .Idle => .Idle,
+        .Working => .Working,
+        .Done => .Done,
+        .Failed => .Failed,
+        .Waiting => .Blocked,
+    }
+    if state is .Blocked && message.is_empty() {
+        message = match kind {
+            "permission" => "Asks for permission",
+            "question" => "Has a question",
+            "auth" => "Asks you to sign in",
+            _ => "",
+        }
+    }
+    ps_keep(mut records, |r: PsRecord| -> bool { r.id != id })
+    if records.len() >= PS_MAX_RECORDS { let _ = records.try_remove(0u64) }
+    records.push(PsRecord { id, state, app, message })
+}
+
+priv fn ps_keep(mut records: Vec<PsRecord>, wanted: (PsRecord) -> bool) {
+    let i: u64 = 0u64
+    while i < records.len() {
+        if wanted(records[i]) { i += 1u64 } else { let _ = records.try_remove(i) }
+    }
+}
+
+/// Drops what only a running program can be, once the shell is back or gone. Results stay.
+pub fn ps_program_ended(mut records: Vec<PsRecord>) {
+    ps_keep(mut records, |r: PsRecord| -> bool { r.state is .Done || r.state is .Failed })
+}
+
+/// Marks results as seen. Returns whether there were any.
+pub fn ps_mark_seen(mut records: Vec<PsRecord>) -> bool {
+    let any: bool = false
+    for i in 0u64..records.len() {
+        if records[i].state is .Done || records[i].state is .Failed {
+            records[i].state = .Idle
+            records[i].message = ""
+            any = true
+        }
+    }
+    any
+}
+
+/// Picks the report to show. Parts that still work come before parts that finished, as the whole is not done.
+pub fn ps_status(records: [PsRecord]) -> PsStatus {
+    let best: Option<u64> = .None
+    let best_weight: u8 = 0u8
+    let main_app: str = ""
+    for i in 0u64..records.len() {
+        if records[i].id.is_empty() { main_app = records[i].app.clone() }
+        let weight: u8 = match records[i].state {
+            .None => 0u8,
+            .Idle => 1u8,
+            .Done => 2u8,
+            .Failed => 3u8,
+            .Working => 4u8,
+            .Blocked => 5u8,
+        }
+        if weight > best_weight {
+            best = .Some(i)
+            best_weight = weight
+        }
+    }
+    let .Some(at) = best else { return PsStatus {} }
+    PsStatus {
+        state: records[at].state,
+        app: if records[at].app.is_empty() { main_app } else { records[at].app.clone() },
+        message: records[at].message.clone(),
+    }
+}

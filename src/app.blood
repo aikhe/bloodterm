@@ -260,6 +260,17 @@ priv struct BtWin {
     mx: BtWinMux = BtWinMux {},
 }
 
+/// A program that waits for the user, and whether that was already said.
+priv struct BtAgentNote {
+    id: str,
+    status: session.PsStatus,
+    due_ns: u64,
+    told: bool,
+    posted: bool = false,
+    /// Whether the user has looked at it since.
+    seen: bool = false,
+}
+
 priv struct BtApp {
     is_demo: bool,
     is_headless: bool,
@@ -299,6 +310,10 @@ priv struct BtApp {
     mx_session: Option<session.MxClientHandle> = .None,
     mx_ready: bool = false,
     mx_sessions: Vec<session.MxSessionSummary> = [],
+    /// Whether the session host reports `statuses`. Older ones don't, so the app reads them from the output.
+    host_tracks_status: bool = false,
+    statuses: Vec<session.MxPaneStatus> = [],
+    agent_notes: Vec<BtAgentNote> = [],
     session_action: Option<(u64, BtAction)> = .None,
     /// The configured values while `toggle_background_opacity` and `toggle_tab_bar` override them.
     opacity_before: Option<f32> = .None,

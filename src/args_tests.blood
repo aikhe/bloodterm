@@ -398,6 +398,7 @@ test "plain notifications get a title and lead back to their split" {
     assert done == .Post(DmReadyNotif { title: "Bloodterm", body: "Build finished", identifier: .None })
     assert dm_notif_action(.Notification { title: "", body: "" }, mut buf) is .None
     let id: str = bt_notif_id(3u64, session.PaneId { raw: 7u64 }, "a:b")
-    assert bt_notif_source(id) == .Some((3u64, 7u64))
+    assert bt_notif_source(id) == .Some((3u64, 0u64, 7u64))
+    assert bt_notif_source("s12:7:agent") == .Some((0u64, 12u64, 7u64))
     assert bt_notif_source("a:b") is .None
 }

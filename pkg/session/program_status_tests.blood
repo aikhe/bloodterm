@@ -1,0 +1,55 @@
+/// Tests for `program_status.blood`, fed through the terminal like real reports.
+namespace session
+
+priv fn pst_feed(mut term: vt.Terminal, mut records: Vec<PsRecord>, body: str) {
+    term.feed(std.bytes.of_str("\x1b]7501;${body}\x1b\\").view_of())
+    let events: Vec<vt.Event> = []
+    term.drain_events(mut events)
+    for ev in events {
+        if ev is .OscExt(.ProgramStatus { status: .Report { state, fields }, .. }) {
+            ps_apply(mut records, state, fields.view_of())
+        }
+    }
+}
+
+test "a coding agent goes from working to blocked to done, and the result stays until it is seen" {
+    let term = sht_make_term(5u64, 40u64, 0u64)
+    let records: Vec<PsRecord> = []
+    assert ps_status(records.view_of()) == PsStatus {}
+    pst_feed(mut term, mut records, "state=working:app=claude-code")
+    assert ps_status(records.view_of()) == PsStatus { state: .Working, app: "claude-code" }
+    pst_feed(mut term, mut records, "state=blocked:app=claude-code:kind=permission:msg=YXBwcm92ZSBCYXNoOiBscw==")
+    assert ps_status(records.view_of()) == PsStatus { state: .Blocked, app: "claude-code", message: "approve Bash: ls" }
+    pst_feed(mut term, mut records, "state=blocked:kind=question")
+    assert ps_status(records.view_of()) == PsStatus { state: .Blocked, message: "Has a question" }
+    pst_feed(mut term, mut records, "state=done:app=claude-code")
+    ps_program_ended(mut records)
+    assert ps_status(records.view_of()).state is .Done
+    assert ps_mark_seen(mut records) && !ps_mark_seen(mut records)
+    assert ps_status(records.view_of()).state is .Idle
+    ps_program_ended(mut records)
+    assert ps_status(records.view_of()).state is .None
+}
+
+test "parallel tasks show the most urgent one, take the app of the main one, and clear with their parent" {
+    let term = sht_make_term(5u64, 40u64, 0u64)
+    let records: Vec<PsRecord> = []
+    pst_feed(mut term, mut records, "state=working:app=deploy")
+    pst_feed(mut term, mut records, "state=done:id=us")
+    assert ps_status(records.view_of()) == PsStatus { state: .Working, app: "deploy" }
+    pst_feed(mut term, mut records, "state=blocked:kind=auth:id=eu/west")
+    assert ps_status(records.view_of()) == PsStatus { state: .Blocked, app: "deploy", message: "Asks you to sign in" }
+    pst_feed(mut term, mut records, "state=clear:id=eu")
+    assert ps_status(records.view_of()).state is .Working
+    pst_feed(mut term, mut records, "state=clear")
+    assert records.is_empty()
+    for i in 0u64..70u64 { pst_feed(mut term, mut records, "state=idle:id=t${i}") }
+    assert records.len() == PS_MAX_RECORDS
+}
+
+test "long messages are cut between characters" {
+    let long: str = ""
+    for _ in 0u64..90u64 { long.push("55WM") }
+    assert ps_decode_text(long).len() == 255u64
+    assert ps_decode_text("****") == ""
+}

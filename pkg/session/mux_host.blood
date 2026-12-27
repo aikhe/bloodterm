@@ -67,6 +67,8 @@ priv struct MxClient {
     kind: MxClientKind,
     pending_pane_texts: Vec<MxPendingPaneText>,
     pending_pane_texts_head: u64,
+    /// The last `StatusList` sent, or `.None` for clients that did not ask for one.
+    statuses: Option<Vec<MxPaneStatus>> = .None,
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -916,7 +918,7 @@ priv fn mx_client_msg_request_id(msg: MxClientMsg) -> u64 {
         .SendInput { request_id, .. } => request_id,
         .ReadPane(req) => req.request_id,
         .RequestSwitch { request_id, .. } => request_id,
-        .Hello { .. } | .Input { .. } | .Resize { .. } | .AckExit { .. } => 0u64,
+        .Hello { .. } | .Input { .. } | .Resize { .. } | .AckExit { .. } | .WatchStatus | .SeenStatus { .. } => 0u64,
     }
 }
 
@@ -1229,7 +1231,7 @@ priv fn mx_dispatch_client_msg(
                 host.clients[client_idx].kind = client_kind
                 mx_send_control_to_idx(mut host, client_idx, .Welcome {
                     version: MX_PROTOCOL_VERSION,
-                    flags: 0u32,
+                    flags: MX_FLAG_STATUS,
                 })
             },
             other => {
@@ -1427,6 +1429,11 @@ priv fn mx_dispatch_client_msg(
                 }
             }
         },
+        .WatchStatus => {
+            host.clients[client_idx].statuses = .Some([])
+            mx_send_control_to_idx(mut host, client_idx, .StatusList { panes: [] })
+        },
+        .SeenStatus { pane_id } => { mx_seen_status(mut host.store, pane_id) },
         .ReadPane(req) => {
             mx_handle_read_pane(mut host, cid, req, now_ns)
         },
@@ -1714,6 +1721,20 @@ priv fn mx_poll_panes(mut host: MxHost, now_ns: u64) -> bool needs { pipe.Sys, p
     any_io
 }
 
+/// Tells every client that asked what the programs in the panes report, when it changed.
+priv fn mx_push_statuses(mut host: MxHost) needs { pipe.Sys } {
+    let is_first: bool = true
+    for i in 0u64..host.clients.len() {
+        if host.clients[i].pipe.dead || host.clients[i].pipe.closing { continue }
+        let .Some(last) = host.clients[i].statuses else { continue }
+        let next: Vec<MxPaneStatus> = mx_status_list(host.store, host.clients[i].pipe.id, is_first)
+        is_first = false
+        if next == last { continue }
+        mx_send_control_to_idx(mut host, i, .StatusList { panes: next.clone() })
+        host.clients[i].statuses = .Some(move next)
+    }
+}
+
 priv fn mx_update_stalls_and_flush(mut host: MxHost, now_ns: u64) needs { pipe.Sys } {
     let i: u64 = 0u64
     while i < host.clients.len() {
@@ -1845,6 +1866,7 @@ priv fn mx_run_host_stoppable(
         } else {
             false
         }
+        mx_push_statuses(mut host)
         let flushed_after: bool = mx_flush_all_delivery(mut host)
         mx_update_stalls_and_flush(mut host, now_ns)
         mx_sweep_dead_clients(mut host, now_ns)

@@ -46,6 +46,7 @@ background = "#101010"
 | Keys | Action |
 | --- | --- |
 | `Ctrl+Shift+P` | Find tabs, sessions, Git projects, and commands |
+| `Ctrl+Shift+A` | Go to the coding agent that needs you |
 | `Ctrl+Shift+T`, `Ctrl+Shift+W` | Open a tab, close a split or tab |
 | `Ctrl+Tab`, `Alt+1` to `Alt+9` | Switch tabs |
 | `Ctrl+Shift+O`, `Ctrl+Shift+E` | Split to the right, split down |

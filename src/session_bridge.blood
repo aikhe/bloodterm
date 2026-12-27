@@ -550,6 +550,41 @@ priv fn bt_mx_plan_switch(
     }
 }
 
+/// The `Ctrl+Shift+P` entry of tab `i`. It leads to the agent in it that is the most urgent.
+priv fn bt_tab_entry(m: BtWinModel, i: u64, session_id: u64) -> BtPaletteEntry {
+    let title: str = bt_tab_label(m, m.ws.tabs[i], i)
+    if bt_tab_agent(m, m.ws.tabs[i]) is .Some(pi) {
+        return BtPaletteEntry {
+            title, category: bt_status_text(m.panes[pi].status), shortcut: "", action: .Unbound,
+            place: .Pane { session_id, pane_id: m.panes[pi].id.raw }, urgency: bt_urgency(m.panes[pi].status.state),
+        }
+    }
+    let cwd: str = match bt_find_pane_idx(m.panes.view_of(), m.ws.tabs[i].focused) {
+        .Some(pi) => m.panes[pi].cwd.clone(),
+        .None => "",
+    }
+    let folder: str = session.short_cwd(cwd, m.home)
+    BtPaletteEntry {
+        category: if m.ws.tabs[i].unread { "New output" } else if folder == title { "Open" } else { folder },
+        title, shortcut: "", action: .Unbound, place: .Tab(session.ly_tab_raw(m.ws.tabs[i].id)),
+    }
+}
+
+/// How high an entry goes in the search. 0 keeps its place.
+priv fn bt_urgency(state: session.PsState) -> u8 { if bt_wants_user(state) { session.ps_rank(state) } else { 0u8 } }
+
+/// Moves the entries that need the user to the top, the most urgent first.
+priv fn bt_urgent_first(move entries: Vec<BtPaletteEntry>) -> Vec<BtPaletteEntry> {
+    let any: bool = false
+    for e in entries { if e.urgency > 0u8 { any = true } }
+    if !any { return entries }
+    let out: Vec<BtPaletteEntry> = Vec.with_capacity(entries.len())
+    for state in [session.PsState.Blocked, session.PsState.Failed, session.PsState.Done, session.PsState.None] {
+        for e in entries { if e.urgency == bt_urgency(state) { out.push(e.clone()) } }
+    }
+    out
+}
+
 /// Formats `Ctrl+Shift+P` entries for hosted sessions: (1) other tabs in the current window,
 /// (2) other open sessions, (3) unopen Git projects, (4) commands.
 priv fn bt_mx_search_entries_from_items(
@@ -560,21 +595,7 @@ priv fn bt_mx_search_entries_from_items(
 ) -> Vec<BtPaletteEntry> {
     let out: Vec<BtPaletteEntry> = Vec.new<BtPaletteEntry>()
     for i in 0u64..m.ws.tabs.len() {
-        if i != m.ws.active || bt_shows_settings(m) {
-            let cwd: str = match bt_find_pane_idx(m.panes.view_of(), m.ws.tabs[i].focused) {
-                .Some(pi) => m.panes[pi].cwd.clone(),
-                .None => "",
-            }
-            let title: str = bt_tab_label(m, m.ws.tabs[i], i)
-            let folder: str = session.short_cwd(cwd, m.home)
-            out.push(BtPaletteEntry {
-                category: if m.ws.tabs[i].unread { "New output" } else if folder == title { "Open" } else { folder },
-                title,
-                shortcut: "",
-                action: .Unbound,
-                place: .Tab(session.ly_tab_raw(m.ws.tabs[i].id)),
-            })
-        }
+        if i != m.ws.active || bt_shows_settings(m) { out.push(bt_tab_entry(m, i, current_session_id)) }
     }
     let si: u64 = 0u64
     while si < items.len() {
@@ -595,13 +616,27 @@ priv fn bt_mx_search_entries_from_items(
                     } else {
                         counts
                     }
-                    out.push(BtPaletteEntry {
-                        title: item.name.clone(),
-                        category: cat,
-                        shortcut: "",
-                        action: .Unbound,
-                        place: .Session(item.session_id),
-                    })
+                    let agent: Option<u64> = .None
+                    for ai in 0u64..m.away.len() {
+                        let rank: u8 = session.ps_rank(m.away[ai].status.state)
+                        if m.away[ai].session_id != item.session_id || rank <= session.ps_rank(.Idle) { continue }
+                        if agent is .None || (agent is .Some(at) && rank > session.ps_rank(m.away[at].status.state)) { agent = .Some(ai) }
+                    }
+                    if agent is .Some(at) {
+                        out.push(BtPaletteEntry {
+                            title: item.name.clone(), category: bt_status_text(m.away[at].status), shortcut: "", action: .Unbound,
+                            place: .Pane { session_id: item.session_id, pane_id: m.away[at].pane_id },
+                            urgency: bt_urgency(m.away[at].status.state),
+                        })
+                    } else {
+                        out.push(BtPaletteEntry {
+                            title: item.name.clone(),
+                            category: cat,
+                            shortcut: "",
+                            action: .Unbound,
+                            place: .Session(item.session_id),
+                        })
+                    }
                 }
             },
             .Project => {
@@ -630,5 +665,5 @@ priv fn bt_mx_search_entries_from_items(
     for entry in km_palette_entries_for(m.platform, km) {
         out.push(entry.clone())
     }
-    out
+    bt_urgent_first(move out)
 }

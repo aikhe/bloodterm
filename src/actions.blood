@@ -337,6 +337,7 @@ priv fn bt_exec_action(
                 }
             }
         }
+        .NextAgent => bt_go_to_next_agent(mut app, win_id, mux, now_ns),
         .RenameTab => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 let at: u64 = app.wins[wi].model.ws.active
@@ -727,6 +728,16 @@ priv fn bt_handle_msg(
                 app.cfg.notifications = prev
             }
         }
+        .ToggleAgentNotifications => {
+            let prev: bool = app.cfg.agent_notifications
+            app.cfg.agent_notifications = !prev
+            let raw: str = if app.cfg.agent_notifications { "true" } else { "false" }
+            if bt_persist_field(mut app, win_id, "agent_notifications", raw, false, now_ns) {
+                bt_apply_config_all(mut app, mux, now_ns, false)
+            } else {
+                app.cfg.agent_notifications = prev
+            }
+        }
         .ToggleBellHaptic => {
             let prev: bool = app.cfg.bell_haptic
             app.cfg.bell_haptic = !prev
@@ -861,6 +872,7 @@ priv fn bt_handle_msg(
                             bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                         }
                     }
+                    .Pane { session_id, pane_id } => bt_show_pane(mut app, win_id, session_id, pane_id, mux, now_ns),
                     .Session(target_sid) => bt_mx_switch_window_to_session(mut app, win_id, target_sid, mux, now_ns),
                     .Project { name, folder } => bt_mx_switch_window_to_project(mut app, win_id, name, folder, mux, now_ns),
                     .None => bt_exec_action(mut app, win_id, action, mux, now_ns),

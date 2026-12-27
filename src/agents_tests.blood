@@ -1,0 +1,65 @@
+/// Which agent is shown, said, and gone to.
+namespace bloodterm
+
+priv fn agt_status(state: session.PsState, message: str) -> session.PsStatus {
+    session.PsStatus { state, app: "claude-code", message: message.clone() }
+}
+
+priv fn agt_spot(id: str, state: session.PsState, in_use: bool) -> BtAgentSpot {
+    BtAgentSpot { id: id.clone(), win_id: 1u64, session_id: 0u64, pane_id: 1u64, in_use, seen: false, notify: true, place: "api", status: agt_status(state, "") }
+}
+
+test "an agent's status reads as one line and as a notification" {
+    assert bt_status_text(agt_status(.Blocked, "approve Bash: ls")) == "Needs you: Approve Bash: ls"
+    assert bt_status_text(agt_status(.Done, "")) == "Done"
+    assert bt_status_text(agt_status(.Idle, "x")) == ""
+    let n: DmReadyNotif = bt_status_notif(agt_status(.Blocked, "approve\u{202E} Bash"), "api", "1:2:agent")
+    assert n.title == "Claude Code needs you" && n.body == "Approve Bash · api"
+    let done: DmReadyNotif = bt_status_notif(session.PsStatus { state: .Done }, "api", "1:2:agent")
+    assert done.title == "A program is done" && done.body == "api"
+}
+
+test "a tab shows its most urgent agent, but not the split in use" {
+    let m: BtWinModel = cht_model()
+    let first: session.PaneId = m.ws.tabs[0u64].focused
+    let _ = session.ly_new_tab(mut m.ws)
+    let second: session.PaneId = m.ws.tabs[1u64].focused
+    m.panes = [cht_pane(first), cht_pane(second)]
+    m.panes[0u64].status = agt_status(.Blocked, "approve")
+    m.panes[1u64].status = agt_status(.Working, "")
+    assert bt_tab_agent(m, m.ws.tabs[0u64]) == .Some(0u64)
+    assert bt_tab_agent(m, m.ws.tabs[1u64]) is .None
+    m.is_focused = false
+    assert bt_tab_agent(m, m.ws.tabs[1u64]) == .Some(1u64)
+}
+
+test "agents that need the user come first in the search, also from other sessions" {
+    let m: BtWinModel = cht_model()
+    let first: session.PaneId = m.ws.tabs[0u64].focused
+    let _ = session.ly_new_tab(mut m.ws)
+    let second: session.PaneId = m.ws.tabs[1u64].focused
+    m.panes = [cht_pane(first), cht_pane(second)]
+    m.panes[0u64].status = agt_status(.Done, "")
+    m.away = [session.MxPaneStatus { session_id: 20u64, pane_id: 9u64, session_name: "web", notify: true, status: agt_status(.Blocked, "approve") }]
+    let items: Vec<session.SessionizerItem> = [session.SessionizerItem {
+        kind: .Session, session_id: 20u64, name: "web", folder: "", branch: "", tab_count: 1u32, pane_count: 1u32,
+        attached: false, attached_kind: .None, in_window: false, last_active_ns: 1u64,
+    }]
+    let entries: Vec<BtPaletteEntry> = bt_mx_search_entries_from_items(m, 10u64, items.view_of(), km_default(.Other))
+    assert entries[0u64].place == .Pane { session_id: 20u64, pane_id: 9u64 } && entries[0u64].category == "Needs you: Approve"
+    assert entries[1u64].place == .Pane { session_id: 10u64, pane_id: first.raw } && entries[1u64].category == "Done"
+}
+
+test "the shortcut goes to the most urgent agent, then to the ones not looked at yet" {
+    let spots: Vec<BtAgentSpot> = [agt_spot("a", .Done, false), agt_spot("b", .Blocked, false), agt_spot("c", .Blocked, false)]
+    assert bt_next_agent(spots.view_of()) == .Some(1u64)
+    spots[1u64].in_use = true
+    assert bt_next_agent(spots.view_of()) == .Some(2u64)
+    spots[2u64].notify = false
+    assert bt_next_agent(spots.view_of()) == .Some(0u64)
+    spots[0u64].in_use = true
+    spots[1u64].in_use = false
+    spots[1u64].seen = true
+    assert bt_next_agent(spots.view_of()) == .Some(1u64)
+    assert bt_next_agent([]) is .None
+}

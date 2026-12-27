@@ -57,6 +57,7 @@ priv enum BtAction {
     ToggleOpacity,
     ToggleTabBar,
     ToggleAlwaysOnTop,
+    NextAgent,
     SendText(u64),
 }
 
@@ -100,6 +101,8 @@ priv enum BtPlace {
     None,
     /// An open tab, by its raw id.
     Tab(u64),
+    /// A split, and its shared session or 0 for this window.
+    Pane { session_id: u64, pane_id: u64 },
     /// A folder to open in a new tab.
     Folder(str),
     /// An open shared session, by its `session_id`.
@@ -115,6 +118,8 @@ priv struct BtPaletteEntry {
     shortcut: str,
     action: BtAction,
     place: BtPlace = .None,
+    /// Entries whose program needs the user come first, the most urgent on top.
+    urgency: u8 = 0u8,
 }
 
 /// Returns `true` when `s` starts with ASCII `prefix`, compared without regard to ASCII case.
@@ -136,7 +141,7 @@ priv fn km_has_ascii_prefix_ci(s: str, prefix: str) -> bool {
 
 /// Single source of truth for canonical Ghostty-compatible action names, shared across
 /// `km_parse_action`, `bt_action_name`, and `bt_fmt_cli_actions`.
-priv const BT_CLI_ACTIONS: [(BtAction, str); 68] = [
+priv const BT_CLI_ACTIONS: [(BtAction, str); 69] = [
     (BtAction.Unbound, "unbind"),
     (BtAction.NewTab, "new_tab"),
     (BtAction.CloseTab, "close_tab"),
@@ -204,6 +209,7 @@ priv const BT_CLI_ACTIONS: [(BtAction, str); 68] = [
     (BtAction.ToggleOpacity, "toggle_background_opacity"),
     (BtAction.ToggleTabBar, "toggle_tab_bar"),
     (BtAction.ToggleAlwaysOnTop, "toggle_always_on_top"),
+    (BtAction.NextAgent, "next_agent"),
     (BtAction.SendText(0u64), "text:..."),
 ]
 
@@ -470,6 +476,7 @@ priv fn km_default(platform: ui.terminal.HostPlatform) -> BtKeymap {
             km_set_default(mut bindings, "Cmd+N", platform, .NewWindow)
             km_set_default(mut bindings, "Cmd+,", platform, .OpenSettings)
             km_set_default(mut bindings, "Cmd+Shift+P", platform, .OpenPalette)
+            km_set_default(mut bindings, "Cmd+Shift+A", platform, .NextAgent)
             km_set_default(mut bindings, "Cmd+F", platform, .OpenFind)
             km_set_default(mut bindings, "Cmd+C", platform, .Copy)
             km_set_default(mut bindings, "Cmd+V", platform, .Paste)
@@ -508,6 +515,7 @@ priv fn km_default(platform: ui.terminal.HostPlatform) -> BtKeymap {
             km_set_default(mut bindings, "Ctrl+Shift+N", platform, .NewWindow)
             km_set_default(mut bindings, "Ctrl+,", platform, .OpenSettings)
             km_set_default(mut bindings, "Ctrl+Shift+P", platform, .OpenPalette)
+            km_set_default(mut bindings, "Ctrl+Shift+A", platform, .NextAgent)
             km_set_default(mut bindings, "Ctrl+Shift+F", platform, .OpenFind)
             km_set_default(mut bindings, "Ctrl+Shift+C", platform, .Copy)
             km_set_default(mut bindings, "Ctrl+Shift+V", platform, .Paste)
@@ -682,6 +690,7 @@ priv fn km_action_allows_repeat(action: BtAction) -> bool {
         | .ToggleOpacity
         | .ToggleTabBar
         | .ToggleAlwaysOnTop
+        | .NextAgent
         | .SendText(_) => false,
     }
 }
@@ -1048,6 +1057,7 @@ priv fn km_palette_entries_for(
     km_push_palette_cmd(mut out, bindings, platform, "Toggle tab bar", "View", .ToggleTabBar)
     km_push_palette_cmd(mut out, bindings, platform, "Toggle background opacity", "View", .ToggleOpacity)
 
+    km_push_palette_cmd(mut out, bindings, platform, "Go to the agent that needs you", "Navigation", .NextAgent)
     km_push_palette_cmd(mut out, bindings, platform, "Jump to previous prompt", "Navigation", .JumpPrevPrompt)
     km_push_palette_cmd(mut out, bindings, platform, "Jump to next prompt", "Navigation", .JumpNextPrompt)
     km_push_palette_cmd(mut out, bindings, platform, "Scroll page up", "Navigation", .ScrollPageUp)

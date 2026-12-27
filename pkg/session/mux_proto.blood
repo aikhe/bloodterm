@@ -4,8 +4,8 @@
 /// Frame wire layout (every multi-byte integer is little-endian):
 /// - Bytes `0..4`: `payload_len: u32` — payload byte length ONLY (does NOT include
 ///   the 4-byte length field or the 1-byte type tag).
-/// - Byte `4`: `msg_type: u8` — message type tag (`0x01..=0x11` client->host,
-///   `0x81..=0x8F` host->client).
+/// - Byte `4`: `msg_type: u8` — message type tag (`0x01..=0x13` client->host,
+///   `0x81..=0x90` host->client).
 /// - Bytes `5..5 + payload_len`: message payload.
 ///
 /// Total wire frame size is `5 + payload_len` bytes and MUST NOT exceed `SP_MAX_FRAME_LEN`
@@ -15,6 +15,10 @@
 namespace session
 
 pub const MX_PROTOCOL_VERSION: u32 = 2u32
+
+/// Set in `Welcome.flags` by hosts that know `WatchStatus` and `SeenStatus`. Older hosts drop a client
+/// that sends a message they don't know.
+pub const MX_FLAG_STATUS: u32 = 1u32
 
 pub const SP_HEADER_LEN: u64 = 5u64
 pub const SP_MAX_HOST_FRAME_LEN: u64 = 1_048_576u64
@@ -72,6 +76,8 @@ priv const MX_TAG_RESIZE: u8 = 0x0Eu8
 priv const MX_TAG_ACK_EXIT: u8 = 0x0Fu8
 priv const MX_TAG_READ_PANE: u8 = 0x10u8
 priv const MX_TAG_REQUEST_SWITCH: u8 = 0x11u8
+priv const MX_TAG_WATCH_STATUS: u8 = 0x12u8
+priv const MX_TAG_SEEN_STATUS: u8 = 0x13u8
 
 // Host -> Client message type tags.
 priv const MX_TAG_WELCOME: u8 = 0x81u8
@@ -89,6 +95,7 @@ priv const MX_TAG_EXITED: u8 = 0x8Cu8
 priv const MX_TAG_SESSION_DETACHED: u8 = 0x8Du8
 priv const MX_TAG_PANE_TEXT: u8 = 0x8Eu8
 priv const MX_TAG_SWITCH_REQUESTED: u8 = 0x8Fu8
+priv const MX_TAG_STATUS_LIST: u8 = 0x90u8
 
 /// Terminal grid dimensions plus optional pixel dimensions (`0` means unspecified).
 @derive(Copy, Eq, Hash, Show)
@@ -268,6 +275,17 @@ pub struct MxSessionState {
     pub panes: Vec<MxPaneInfo>,
 }
 
+/// What the program in one pane reports, sent in `MxHostMsg.StatusList`.
+@derive(Eq, Show)
+pub struct MxPaneStatus {
+    pub session_id: u64,
+    pub pane_id: u64,
+    pub session_name: str,
+    /// Whether this client is the one that should tell the user.
+    pub notify: bool,
+    pub status: PsStatus,
+}
+
 /// Typed messages sent from a client to the session host.
 @derive(Eq, Show)
 pub enum MxClientMsg {
@@ -288,6 +306,10 @@ pub enum MxClientMsg {
     AckExit { pane_id: u64 },
     ReadPane(MxReadPaneReq),
     RequestSwitch { request_id: u64, from_pane_id: u64, target_session_id: u64 },
+    /// Asks for a `StatusList` now and after every change.
+    WatchStatus,
+    /// The user has looked at the result in this pane.
+    SeenStatus { pane_id: u64 },
 }
 
 /// Typed messages sent from the session host to a client.
@@ -316,6 +338,8 @@ pub enum MxHostMsg {
         data: Vec<u8>,
     },
     SwitchRequested { from_session_id: u64, target_session_id: u64 },
+    /// Every pane of every session whose program reports a status.
+    StatusList { panes: Vec<MxPaneStatus> },
 }
 
 /// Fatal protocol errors that terminate a single client connection.
@@ -493,11 +517,11 @@ priv fn mx_split_dir_from_u8(raw: u8) -> Result<SplitDir, MxError> {
 }
 
 priv fn mx_is_client_tag(tag: u8) -> bool {
-    tag >= MX_TAG_HELLO && tag <= MX_TAG_REQUEST_SWITCH
+    tag >= MX_TAG_HELLO && tag <= MX_TAG_SEEN_STATUS
 }
 
 priv fn mx_is_host_tag(tag: u8) -> bool {
-    tag >= MX_TAG_WELCOME && tag <= MX_TAG_SWITCH_REQUESTED
+    tag >= MX_TAG_WELCOME && tag <= MX_TAG_STATUS_LIST
 }
 
 priv fn mx_check_payload_cap(out: std.bytes.Bytes, start: u64) -> Result<(), MxError> {
@@ -962,6 +986,15 @@ pub fn mx_encode_client(msg: MxClientMsg, mut out: std.bytes.Bytes) -> Result<()
             out.push_u64_le(target_session_id)
             mx_finish_frame(mut out, start)
         },
+        .WatchStatus => {
+            let start: u64 = sp_begin_frame(mut out, MX_TAG_WATCH_STATUS)
+            mx_finish_frame(mut out, start)
+        },
+        .SeenStatus { pane_id } => {
+            let start: u64 = sp_begin_frame(mut out, MX_TAG_SEEN_STATUS)
+            out.push_u64_le(pane_id)
+            mx_finish_frame(mut out, start)
+        },
     }
     if res is .Err(_) {
         out.truncate(mark)
@@ -1000,6 +1033,22 @@ priv fn mx_encode_session_list(request_id: u64, sessions: [MxSessionSummary], mu
         out.push_u64_le(s.last_active_ns)
         mx_check_payload_cap(out, start)?
         i += 1u64
+    }
+    mx_finish_frame(mut out, start)
+}
+
+priv fn mx_encode_status_list(panes: [MxPaneStatus], mut out: std.bytes.Bytes) -> Result<(), MxError> {
+    let start: u64 = sp_begin_frame(mut out, MX_TAG_STATUS_LIST)
+    out.push_u32_le(panes.len().to_u32())
+    for p in panes {
+        out.push_u64_le(p.session_id)
+        out.push_u64_le(p.pane_id)
+        mx_push_str(mut out, p.session_name)?
+        out.push_byte(if p.notify { 1u8 } else { 0u8 })
+        out.push_byte(ps_rank(p.status.state))
+        mx_push_str(mut out, p.status.app)?
+        mx_push_str(mut out, p.status.message)?
+        mx_check_payload_cap(out, start)?
     }
     mx_finish_frame(mut out, start)
 }
@@ -1152,6 +1201,7 @@ pub fn mx_encode_host(msg: MxHostMsg, mut out: std.bytes.Bytes) -> Result<(), Mx
             out.push_u64_le(target_session_id)
             mx_finish_frame(mut out, start)
         },
+        .StatusList { panes } => mx_encode_status_list(panes.view_of(), mut out),
     }
     if res is .Err(_) {
         out.truncate(mark)
@@ -1556,6 +1606,15 @@ priv fn mx_decode_client_payload(tag: u8, payload: [u8]) -> Result<MxClientMsg, 
             mx_expect_eof(r)?
             .Ok(.RequestSwitch { request_id, from_pane_id, target_session_id })
         },
+        MX_TAG_WATCH_STATUS => {
+            mx_expect_eof(r)?
+            .Ok(.WatchStatus)
+        },
+        MX_TAG_SEEN_STATUS => {
+            let pane_id: u64 = mx_read_u64(mut r)?
+            mx_expect_eof(r)?
+            .Ok(.SeenStatus { pane_id })
+        },
         _ => .Err(.UnknownType { tag }),
     }
 }
@@ -1604,6 +1663,28 @@ priv fn mx_decode_session_list_payload(mut r: std.bytes.Reader) -> Result<MxHost
     }
     mx_expect_eof(r)?
     .Ok(.SessionList { request_id, sessions })
+}
+
+priv fn mx_decode_status_list_payload(mut r: std.bytes.Reader) -> Result<MxHostMsg, MxError> {
+    let count: u64 = mx_read_u32(mut r)?.to_u64()
+    // Minimum encoded size per MxPaneStatus: 16(ids)+4(name)+1(notify)+1(state)+4(app)+4(message) = 30B.
+    if count * 30u64 > r.remaining() {
+        return .Err(.TruncatedPayload)
+    }
+    let panes: Vec<MxPaneStatus> = Vec.with_capacity<MxPaneStatus>(count)
+    for _ in 0u64..count {
+        let session_id: u64 = mx_read_u64(mut r)?
+        let pane_id: u64 = mx_read_u64(mut r)?
+        let session_name: str = mx_read_str(mut r)?
+        let notify: bool = mx_read_bool(mut r)?
+        let raw: u8 = mx_read_u8(mut r)?
+        let .Some(state) = ps_state_from_u8(raw) else { return .Err(.InvalidTag { raw }) }
+        let app: str = mx_read_str(mut r)?
+        let message: str = mx_read_str(mut r)?
+        panes.push(MxPaneStatus { session_id, pane_id, session_name, notify, status: PsStatus { state, app, message } })
+    }
+    mx_expect_eof(r)?
+    .Ok(.StatusList { panes })
 }
 
 priv fn mx_decode_session_state_payload(mut r: std.bytes.Reader) -> Result<MxHostMsg, MxError> {
@@ -1772,6 +1853,7 @@ priv fn mx_decode_host_payload(tag: u8, payload: [u8]) -> Result<MxHostMsg, MxEr
             mx_expect_eof(r)?
             .Ok(.SwitchRequested { from_session_id, target_session_id })
         },
+        MX_TAG_STATUS_LIST => mx_decode_status_list_payload(mut r),
         _ => .Err(.UnknownType { tag }),
     }
 }

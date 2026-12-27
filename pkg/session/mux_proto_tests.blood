@@ -139,6 +139,8 @@ test "mx round trip all client messages in bulk and split at every byte boundary
     msgs.push(.SendInput { request_id: 22u64, pane_id: 12u64, data: mpt_bytes([0x65u8, 0x63u8, 0x68u8, 0x6Fu8, 0x0Du8]) })
     msgs.push(.Resize { pane_id: 12u64, size: SpTermSize { rows: 40u16, cols: 160u16 } })
     msgs.push(.AckExit { pane_id: 12u64 })
+    msgs.push(.WatchStatus)
+    msgs.push(.SeenStatus { pane_id: 12u64 })
     msgs.push(.ReadPane(MxReadPaneReq {
         request_id: 23u64,
         pane_id: 12u64,
@@ -311,6 +313,11 @@ test "mx round trip all host messages including split trees in bulk and byte-by-
         data: Vec.new<u8>(),
     })
     msgs.push(.SwitchRequested { from_session_id: 1u64, target_session_id: 2u64 })
+    msgs.push(.StatusList { panes: [] })
+    msgs.push(.StatusList { panes: [MxPaneStatus {
+        session_id: 1u64, pane_id: 10u64, session_name: "work", notify: true,
+        status: PsStatus { state: .Blocked, app: "codex", message: "approve" },
+    }] })
 
     let wire: std.bytes.Bytes = std.bytes.Bytes.new()
     let i: u64 = 0u64

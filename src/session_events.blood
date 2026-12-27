@@ -111,6 +111,8 @@ priv fn bt_apply_mux_events(
                     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { continue }
                     let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane_id) else { continue }
                     let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+                    let has_reports: bool = !app.wins[wi].model.panes[pi].reports.is_empty()
+                    let prompt: Option<u64> = if has_reports { bt_last_prompt(app.wins[wi].model.panes[pi].state) } else { .None }
                     let knew_focus: bool = app.wins[wi].model.panes[pi].state.term.modes().focus_events
                     app.wins[wi].model.panes[pi].state.feed_local_deferred(
                         bytes.view_of(),
@@ -127,8 +129,13 @@ priv fn bt_apply_mux_events(
                         .Some(loc) => loc.tab_idx == app.wins[wi].model.ws.active,
                         .None => true,
                     }
+                    if has_reports && bt_last_prompt(app.wins[wi].model.panes[pi].state) is .Some(row) && prompt != .Some(row) {
+                        bt_end_reports(mut app.wins[wi].model.panes[pi])
+                        app.wins[wi].model.dirty = true
+                    }
                     if !is_active_tab {
-                        if session.ly_set_unread(mut app.wins[wi].model.ws, pane_id, true) {
+                        // Agents redraw all the time. Their status says more than new output does.
+                        if app.wins[wi].model.panes[pi].status.state is .None && session.ly_set_unread(mut app.wins[wi].model.ws, pane_id, true) {
                             app.wins[wi].model.dirty = true
                         }
                     } else {
@@ -154,6 +161,7 @@ priv fn bt_apply_mux_events(
                     if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                         if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane_id) is .Some(pi) {
                             app.wins[wi].model.panes[pi].running = false
+                            bt_end_reports(mut app.wins[wi].model.panes[pi])
                             app.wins[wi].model.panes[pi].state.set_password_input(false)
                             app.wins[wi].model.panes[pi].exit_status = status.clone()
                         }
@@ -367,6 +375,7 @@ priv fn bt_mx_apply_state_to_win(
     app.wins[wi].mx.replacing_session = false
     app.wins[wi].mx.expecting_reattach_snapshots = false
     app.wins[wi].mx.last_host_state = .Some(bt_mx_clone_session_state(state))
+    bt_sync_statuses(mut app)
 
     if early_from_placeholder.len() > 0u64 {
         if session.ly_active_pane(app.wins[wi].model.ws) is .Some(act_pid) {
@@ -426,6 +435,7 @@ priv fn bt_mx_fallback_to_local(
     }
     app.mx_ready = false
     app.mx_sessions.clear()
+    bt_forget_statuses(mut app)
     let fallback_targets: Vec<(u64, session.PaneId, str, str, bool)> = Vec.new<(u64, session.PaneId, str, str, bool)>()
     let wi: u64 = 0u64
     while wi < app.wins.len() {
@@ -692,6 +702,17 @@ priv fn bt_apply_mx_events(
                 },
                 .PaneCreated { request_id, .. } => {
                     let _ = bt_mx_take_pending_op(mut app.wins, request_id)
+                },
+                .StatusList { panes } => {
+                    app.host_tracks_status = true
+                    app.statuses = move panes
+                    bt_sync_statuses(mut app)
+                    for wi in 0u64..app.wins.len() {
+                        if app.wins[wi].model.overlay is BtOverlay.Palette { .. } {
+                            bt_refresh_palette_entries_win(mut app.wins[wi], app.platform, app.keymap, true, app.mx_sessions.view_of())
+                            app.wins[wi].model.dirty = true
+                        }
+                    }
                 },
                 .SessionList { sessions, .. } => {
                     app.mx_sessions = move sessions

@@ -23,6 +23,7 @@ Package {
         Batch { name: "pty_shell", include: ["pkg/session/pty_shell.blood"] }
         Batch { name: "shell_env", include: ["pkg/session/shell_env.blood"] }
         Batch { name: "layout", include: ["pkg/session/layout.blood"] }
+        Batch { name: "program_status", include: ["pkg/session/program_status.blood"] }
         Batch { name: "mux_proto", include: ["pkg/session/mux_proto.blood"] }
         Batch { name: "mux_store", include: ["pkg/session/mux_store.blood"] }
         Batch { name: "projects", include: ["pkg/session/projects.blood"] }

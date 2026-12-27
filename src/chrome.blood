@@ -134,6 +134,7 @@ priv enum BtMsg {
     TogglePersistSessions,
     ToggleBellVisual,
     ToggleNotifications,
+    ToggleAgentNotifications,
     ToggleBellHaptic,
     PickFont(u64),
     PickHotkeyPreset(u64),
@@ -181,6 +182,10 @@ priv struct BtPaneEntry {
     spawned_px_w: u32 = 0u32,
     spawned_px_h: u32 = 0u32,
     pending_input: Vec<u8> = [],
+    /// What the program says it is doing.
+    status: session.PsStatus = session.PsStatus {},
+    /// The reports behind `status`, unless the session host keeps them.
+    reports: Vec<session.PsRecord> = [],
     /// When to compress the scrollback of finished output.
     tidy_at_ns: Option<u64> = .None,
 }
@@ -213,6 +218,8 @@ priv struct BtWinModel {
     dirty: bool,
     pending_msgs: Vec<BtMsg>,
     config_is_default: bool = true,
+    /// What programs in the other shared sessions say they are doing.
+    away: Vec<session.MxPaneStatus> = [],
     /// Fonts to pick from in Settings. Empty until the Text page opens, and where fonts can't be listed.
     fonts: Vec<str> = [],
     /// Handle from `desktop.Host.adopt_window`, or 0 when the system title bar can't be hidden.
@@ -281,6 +288,12 @@ priv fn bt_draws_window_buttons(m: BtWinModel) -> bool {
 
 priv fn bt_shows_settings(m: BtWinModel) -> bool {
     m.overlay is BtOverlay.Settings { .. }
+}
+
+/// Reports whether a program in `pane_id` may notify (suppressed only when its pane is visible and focused).
+priv fn bt_should_notify_pane(m: BtWinModel, pane_id: session.PaneId) -> bool {
+    let in_use: bool = m.is_focused && !bt_shows_settings(m) && session.ly_active_pane(m.ws) == .Some(pane_id)
+    !in_use
 }
 
 priv fn bt_tab_count(m: BtWinModel) -> u64 {
@@ -485,6 +498,21 @@ priv fn bt_tab_progress(m: BtWinModel, tab: session.LyTab) -> desktop.WindowProg
         if first == .Hidden { first = progress.shown }
     }
     first
+}
+
+/// The split of a tab whose program is the most urgent. Skips idle ones and the split in use.
+priv fn bt_tab_agent(m: BtWinModel, tab: session.LyTab) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_rank: u8 = session.ps_rank(.Idle)
+    for pid in session.ly_tab_panes(tab) {
+        let .Some(pi) = bt_find_pane_idx(m.panes.view_of(), pid) else { continue }
+        let rank: u8 = session.ps_rank(m.panes[pi].status.state)
+        if rank > best_rank && bt_should_notify_pane(m, pid) {
+            best = .Some(pi)
+            best_rank = rank
+        }
+    }
+    best
 }
 
 /// The progress for the taskbar button: the open tab's, or else the first tab that has any.
@@ -772,6 +800,26 @@ priv fn ch_dot(mut v: ui.View<BtMsg>, key: str, size: f32, ink: ui.Color) {
     v.decorative()
 }
 
+/// The mark of a program's status: a ring while it works, a red dot when it needs the user, a check mark
+/// when it is done, and an exclamation mark when it failed.
+priv fn ch_status_mark(mut v: ui.View<BtMsg>, pal: ChPalette, alert: ui.Color, state: session.PsState) {
+    v.row("status", ui.Box { w: .Fixed { pt: 11.0 }, h: .Fixed { pt: 14.0 }, align: .Center }) { mut v =>
+        match state {
+            .Working => {
+                v.rect("ring", ui.Box {
+                    w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 },
+                    style: v.style(ui.Style { border: .Some(ch_quiet(pal)), border_w: 1.5, corners: .Circle }),
+                })
+                v.decorative()
+            }
+            .Blocked => ch_dot(mut v, "dot", 8.0, alert)
+            .Done => ch_symbol(mut v, "checkmark.circle.fill", 11.0, 12.0, ch_ink(pal))
+            .Failed => ch_symbol(mut v, "exclamationmark.triangle.fill", 11.0, 13.0, alert)
+            .Idle | .None => {}
+        }
+    }
+}
+
 priv fn ch_selection(selected: bool) -> u8 {
     if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
 }
@@ -949,6 +997,8 @@ priv struct ChTabStyles {
     many: bool,
     closes: bool,
     active_bg: Option<ui.StyleId>,
+    /// The theme's red, for programs that need the user.
+    alert: ui.Color,
 }
 
 priv fn bt_draw_tabs(m: BtWinModel, pal: ChPalette, room: f32, mut v: ui.View<BtMsg>) {
@@ -1008,6 +1058,7 @@ priv fn ch_tab_styles(m: BtWinModel, pal: ChPalette, max_w: f32, beside: bool, m
         many,
         closes,
         active_bg: if active_fill is .Some(bg) { .Some(v.style(ui.Style { bg: .Some(bg), radius: look.tab_radius })) } else { .None },
+        alert: ui.terminal.srgb_to_ui(m.theme.ansi[if pal.is_dark { 9u64 } else { 1u64 }], 1.0),
     }
 }
 
@@ -1015,10 +1066,14 @@ priv fn ch_draw_tab_list(m: BtWinModel, pal: ChPalette, st: ChTabStyles, mut v: 
     let in_settings = bt_shows_settings(m)
     for i in 0..m.ws.tabs.len() {
         let is_active = i == m.ws.active && !in_settings
-        ch_tab(mut v, pal, st, i, bt_tab_text(m, m.ws.tabs[i], i), is_active, m.ws.tabs[i].unread && !is_active, ch_progress_text(bt_tab_progress(m, m.ws.tabs[i])), .SelectTab(i), .CloseTab(i))
+        let status: session.PsState = match bt_tab_agent(m, m.ws.tabs[i]) {
+            .Some(pi) => m.panes[pi].status.state,
+            .None => .None,
+        }
+        ch_tab(mut v, pal, st, i, bt_tab_text(m, m.ws.tabs[i], i), is_active, m.ws.tabs[i].unread && !is_active && status is .None, status, ch_progress_text(bt_tab_progress(m, m.ws.tabs[i])), .SelectTab(i), .CloseTab(i))
     }
     if m.settings is .Some(page) {
-        ch_tab(mut v, pal, st, m.ws.tabs.len(), "Settings", in_settings, false, "", .SettingsTab(page), .CloseSettings)
+        ch_tab(mut v, pal, st, m.ws.tabs.len(), "Settings", in_settings, false, .None, "", .SettingsTab(page), .CloseSettings)
     }
 }
 
@@ -1030,6 +1085,7 @@ priv fn ch_tab(
     label: str,
     is_active: bool,
     unread: bool,
+    status: session.PsState,
     progress: str,
     select: BtMsg,
     close: BtMsg,
@@ -1042,13 +1098,17 @@ priv fn ch_tab(
     let look: Option<ui.StyleId> = if is_active { st.active_bg } else { .None }
     v.row_ix(i, if look is .Some(style) { shape.with_style(style) } else { shape }) { mut v =>
         v.on_click(select)
-        v.describe(ch_selection(is_active), if progress.is_empty() { label.clone() } else { "${label}, ${progress}" })
+        let spoken: str = if progress.is_empty() { label.clone() } else { "${label}, ${progress}" }
+        let doing: str = bt_status_text(session.PsStatus { state: status })
+        v.describe(ch_selection(is_active), if doing.is_empty() { spoken } else { "${spoken}, ${doing}" })
         let chars: u64 = if progress.is_empty() { st.chars } else { st.chars.saturating_sub(progress.len() + 1u64) }
+        if !doing.is_empty() { chars = chars.saturating_sub(2u64) }
         if st.lead {
             // As much room as the close button takes, so the name sits in the middle.
             if has_slot { v.spacer("even", .Fixed { pt: CH_TAB_SLOT_PT }, .Fill) }
             v.spacer("lead", .Fill, .Fill)
         }
+        if !doing.is_empty() { ch_status_mark(mut v, pal, st.alert, status) }
         v.text("tab_lbl", ch_truncate_utf8(label, chars), if is_active { st.active } else { st.idle })
         if !progress.is_empty() { v.text("progress", progress, st.idle) }
         if st.rest { v.spacer("rest", .Fill, .Fill) }
@@ -1565,6 +1625,9 @@ priv fn bt_settings_general(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>
     ch_set_stepper(mut v, "scrollback", pal, "History lines", ch_fmt_u64(m.cfg.scrollback_lines), .StepScrollback(-1), .StepScrollback(1))
     ch_set_toggle(mut v, "bell_visual", pal, "Flash on bell", m.cfg.bell_visual, .ToggleBellVisual)
     ch_set_toggle(mut v, "notifications", pal, "Notifications from programs", m.cfg.notifications, .ToggleNotifications)
+    if m.cfg.notifications {
+        ch_set_toggle(mut v, "agent_notifications", pal, "Say when a coding agent needs you or is done", m.cfg.agent_notifications, .ToggleAgentNotifications)
+    }
     if is_mac {
         ch_set_toggle(mut v, "bell_haptic", pal, "Haptic bell", m.cfg.bell_haptic, .ToggleBellHaptic)
         ch_set_row(mut v, "opt_alt", pal, "Option as Alt", ch_option_as_alt_label(m.cfg.option_as_alt), .CycleOptionAsAlt)

@@ -64,12 +64,6 @@ priv fn dm_run_notif(move action: DmNotifAction) needs { desktop.Host, std.Log }
     }
 }
 
-/// Reports whether a program in `pane_id` may notify (suppressed only when its pane is visible and focused).
-priv fn bt_should_notify_pane(m: BtWinModel, pane_id: session.PaneId) -> bool {
-    let in_use: bool = m.is_focused && !bt_shows_settings(m) && session.ly_active_pane(m.ws) == .Some(pane_id)
-    !in_use
-}
-
 /// Shows a program's notification, unless its split is the one in use. A click on it leads to that split.
 priv fn bt_run_pane_notif(app: BtApp, wi: u64, pane_id: session.PaneId, move action: DmNotifAction) needs { desktop.Host, std.Log } {
     let win_id: u64 = app.wins[wi].model.win_id
@@ -83,6 +77,25 @@ priv fn bt_run_pane_notif(app: BtApp, wi: u64, pane_id: session.PaneId, move act
         }
         .Dismiss(id) => dm_run_notif(.Dismiss(bt_notif_id(win_id, pane_id, id))),
     }
+}
+
+/// Whether the app itself follows what the program in `pane` reports, as no session host does it.
+priv fn bt_reads_reports(app: BtApp, pane: BtPaneEntry) -> bool { !pane.is_hosted || !app.host_tracks_status }
+
+/// Drops what only a running program can be, once its shell is back or gone.
+priv fn bt_end_reports(mut pane: BtPaneEntry) {
+    session.ps_program_ended(mut pane.reports)
+    pane.status = session.ps_status(pane.reports.view_of())
+}
+
+/// The row of the last shell prompt, to notice a new one.
+priv fn bt_last_prompt(state: ui.terminal.PaneState) -> Option<u64> {
+    let i: u64 = state.term.prompt_marks_len()
+    while i > 0u64 {
+        i -= 1u64
+        if state.term.prompt_mark_at(i) is .Some(mark) && mark.phase is .Prompt { return .Some(mark.abs_row) }
+    }
+    .None
 }
 
 priv const bt_BELL_FLASH_NS: u64 = 140_000_000u64
@@ -257,6 +270,13 @@ priv fn bt_dispatch_pane_actions(
                 .PointerShape(name) => {
                     app.wins[wi].model.panes[pi].pointer_shape = bt_next_pointer(app.wins[wi].model.panes[pi].pointer_shape, name)
                     app.wins[wi].model.dirty = true
+                }
+                .ProgramStatus { status: .Report { state, fields }, .. } => {
+                    if bt_reads_reports(app, app.wins[wi].model.panes[pi]) {
+                        session.ps_apply(mut app.wins[wi].model.panes[pi].reports, state, fields.view_of())
+                        app.wins[wi].model.panes[pi].status = session.ps_status(app.wins[wi].model.panes[pi].reports.view_of())
+                        app.wins[wi].model.dirty = true
+                    }
                 }
                 _ => {
                     let action: DmNotifAction = dm_notif_action(ext, mut app.wins[wi].model.panes[pi].notif_buf)

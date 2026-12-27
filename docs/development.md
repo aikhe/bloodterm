@@ -31,6 +31,7 @@ The main files in `src`:
 | `input`, `actions` | Keys and mouse, and what they do |
 | `windows`, `panes`, `shells` | Opening, closing, and resizing them |
 | `session_ops`, `session_events` | Requests to the session host, and its answers |
+| `agents`, `agent_events` | What coding agents say they are doing, and telling you about it |
 | `look`, `fonts`, `frame` | Colors, fonts, and drawing |
 | `chrome`, `overlays` | Tabs and splits, and what opens over them |
 | `config`, `config_io`, `settings_edit` | Reading and changing settings |

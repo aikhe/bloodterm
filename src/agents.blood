@@ -1,0 +1,53 @@
+/// The words for what coding agents, and other programs that report a status, are doing.
+namespace bloodterm
+
+priv const BT_STATUS_MAX_BYTES: u64 = 200u64
+
+/// Whether the user should look at a program in `state`.
+priv fn bt_wants_user(state: session.PsState) -> bool {
+    state is .Blocked || state is .Failed || state is .Done
+}
+
+/// The name of a program from its `app` identifier.
+priv fn bt_app_name(app: str) -> str {
+    match app {
+        "claude-code" => "Claude Code",
+        "codex" => "Codex",
+        "antigravity" => "Antigravity",
+        "" => "A program",
+        _ => app.clone(),
+    }
+}
+
+/// The program's message, cleaned and with a capital letter.
+priv fn bt_status_message(status: session.PsStatus) -> str {
+    let clean: str = dm_sanitize_line_bounded(status.message, BT_STATUS_MAX_BYTES, true)
+    if clean.is_empty() || clean.byte(0u64) >= 0x80u8 { return clean }
+    "${clean[0u64..1u64].upper()}${clean[1u64..clean.len()]}"
+}
+
+/// The status as one line, such as `Needs you: Approve Bash: ls`. Empty while there is nothing to say.
+priv fn bt_status_text(status: session.PsStatus) -> str {
+    let label: str = match status.state {
+        .Blocked => "Needs you",
+        .Failed => "Failed",
+        .Done => "Done",
+        .Working => "Working",
+        .Idle | .None => return "",
+    }
+    let message: str = bt_status_message(status)
+    if message.is_empty() { label } else { "${label}: ${message}" }
+}
+
+/// The notification for a program in the tab or session called `place`.
+priv fn bt_status_notif(status: session.PsStatus, place: str, id: str) -> DmReadyNotif {
+    let name: str = bt_app_name(status.app)
+    let title: str = match status.state {
+        .Blocked => "${name} needs you",
+        .Failed => "${name} failed",
+        _ => "${name} is done",
+    }
+    let message: str = bt_status_message(status)
+    let body: str = if message.is_empty() || place.is_empty() { "${message}${place}" } else { "${message} · ${place}" }
+    DmReadyNotif { title, body, identifier: .Some(id.clone()) }
+}

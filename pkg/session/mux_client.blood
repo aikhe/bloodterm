@@ -42,6 +42,7 @@ priv struct MxConnection {
     conn: pipe.Conn,
     dec: MxDecoder,
     server_pid: u32,
+    flags: u32,
 }
 
 /// Sleeps until the pipe or `wake_handle` (when not `0`) signals, at most 50 ms so the caller can
@@ -131,7 +132,7 @@ priv fn mx_recv_blocking(
     }
 }
 
-/// Says Hello on a fresh pipe and waits for the host's Welcome.
+/// Says Hello on a fresh pipe, waits for the host's Welcome and returns its flags.
 priv fn mx_handshake(
     cfg: MxConnectConfig,
     mut conn: pipe.Conn,
@@ -140,14 +141,15 @@ priv fn mx_handshake(
     deadline_ns: u64,
     wake_handle: u64,
     cancelled: () -> bool,
-) needs { pipe.Sys, std.sys.Clock } fails { MxRpcError } {
+) -> u32 needs { pipe.Sys, std.sys.Clock } fails { MxRpcError } {
     let hello: MxClientMsg = .Hello { version: MX_PROTOCOL_VERSION, client_kind: cfg.client_kind }
     mx_send_blocking(mut conn, hello, deadline_ns, wake_handle, cancelled)?
     match mx_recv_blocking(mut conn, mut dec, mut rx, deadline_ns, wake_handle, cancelled)? {
-        .Welcome { version, .. } => {
+        .Welcome { version, flags } => {
             if version != MX_PROTOCOL_VERSION {
                 fail .VersionMismatch { host_version: version }
             }
+            flags
         },
         .Failed { code: .VersionMismatch, .. } => { fail .VersionMismatch { host_version: 0u32 } },
         .Failed { code, message, .. } => { fail .HostFailed { code, message: message.clone() } },
@@ -191,16 +193,15 @@ priv fn mx_open(
                 conn.set_write_cap(SC_CLIENT_PIPE_WRITE_CAP)
                 let dec: MxDecoder = mx_decoder_new()
                 let hello_dl: u64 = std.sys.Clock.now().saturating_add(cfg.hello_timeout_ns)
-                let shaken: Result<(), MxRpcError> = try {
-                    mx_handshake(cfg, mut conn, mut dec, mut rx, hello_dl, wake_handle, cancelled)?
-                    .Ok(())
+                let shaken: Result<u32, MxRpcError> = try {
+                    .Ok(mx_handshake(cfg, mut conn, mut dec, mut rx, hello_dl, wake_handle, cancelled)?)
                 } catch {
                     err => .Err(err),
                 }
                 match shaken {
-                    .Ok(_) => {
+                    .Ok(flags) => {
                         let server_pid: u32 = conn.peer_pid()
-                        return MxConnection { conn: move conn, dec, server_pid }
+                        return MxConnection { conn: move conn, dec, server_pid, flags }
                     },
                     .Err(err) => {
                         pipe.Conn.close(move conn)
@@ -272,7 +273,8 @@ priv fn mx_host_msg_request_id(msg: MxHostMsg) -> Option<u64> {
         | .Password { .. }
         | .Exited { .. }
         | .SessionDetached { .. }
-        | .SwitchRequested { .. } => .None,
+        | .SwitchRequested { .. }
+        | .StatusList { .. } => .None,
     }
 }
 
@@ -280,7 +282,7 @@ pub fn MxRpcClient.connect(
     cfg: MxConnectConfig,
 ) -> MxRpcClient needs { pipe.Sys, std.sys.Clock } fails { MxRpcError } {
     let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_536u64)
-    let MxConnection { conn, dec, server_pid } = mx_open(cfg, cfg.connect_budget_ns, mut rx, 0u64, { => false })?
+    let MxConnection { conn, dec, server_pid, .. } = mx_open(cfg, cfg.connect_budget_ns, mut rx, 0u64, { => false })?
     MxRpcClient {
         conn: move conn,
         dec,
@@ -720,11 +722,15 @@ priv fn mx_worker_connect(
         .Err(.Pipe(.Os { code, detail })) => { return .Unavailable { notice: "Session host failed ($detail, code $code)" } },
         .Err(_) => { return .Unavailable { notice: "Session host unavailable" } },
     }
-    let MxConnection { conn, dec, server_pid } = move connection
+    let MxConnection { conn, dec, server_pid, flags } = move connection
     let deadline_ns: u64 = std.sys.Clock.now().saturating_add(cfg.connect.hello_timeout_ns)
     let listed: Result<MxHostMsg, MxRpcError> = try {
         mx_send_blocking(mut conn, .ListSessions { request_id: SC_INTERNAL_REQ_BASE }, deadline_ns, wake_handle, { => mx_worker_is_shutdown(shared) })?
-        .Ok(mx_recv_blocking(mut conn, mut dec, mut rx, deadline_ns, wake_handle, { => mx_worker_is_shutdown(shared) })?)
+        let list: MxHostMsg = mx_recv_blocking(mut conn, mut dec, mut rx, deadline_ns, wake_handle, { => mx_worker_is_shutdown(shared) })?
+        if cfg.connect.client_kind is .Gui && (flags & MX_FLAG_STATUS) != 0u32 {
+            mx_send_blocking(mut conn, .WatchStatus, deadline_ns, wake_handle, { => mx_worker_is_shutdown(shared) })?
+        }
+        .Ok(move list)
     } catch {
         err => .Err(err),
     }

@@ -25,6 +25,7 @@ Package {
         Batch { name: "console", include: ["src/console.blood"] }
         Batch { name: "args", include: ["src/args.blood"] }
         Batch { name: "notif", include: ["src/notif.blood"] }
+        Batch { name: "agents", include: ["src/agents.blood"] }
         Batch { name: "theme", include: ["src/theme.blood"] }
         Batch { name: "config", include: ["src/config.blood"] }
         Batch { name: "stdio", include: ["src/stdio.blood"] }
@@ -44,6 +45,7 @@ Package {
         Batch { name: "shells", include: ["src/shells.blood"] }
         Batch { name: "session_ops", include: ["src/session_ops.blood"] }
         Batch { name: "panes", include: ["src/panes.blood"] }
+        Batch { name: "agent_events", include: ["src/agent_events.blood"] }
         Batch { name: "frame", include: ["src/frame.blood"] }
         Batch { name: "windows", include: ["src/windows.blood"] }
         Batch { name: "settings_edit", include: ["src/settings_edit.blood"] }

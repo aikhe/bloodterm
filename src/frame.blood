@@ -426,6 +426,9 @@ priv fn bt_compute_wait_ms(app: BtApp, now_ns: u64) -> u64 {
     if !app.cfg_store.path.is_empty() {
         wait = dm_clamp_deadline_ms(wait, now_ns, .Some(app.last_cfg_poll_ns.saturating_add(bt_CONFIG_POLL_NS)))
     }
+    for note in app.agent_notes {
+        if !note.told { wait = dm_clamp_deadline_ms(wait, now_ns, .Some(note.due_ns)) }
+    }
     if app.held_key is .Some(held) {
         wait = dm_clamp_deadline_ms(wait, now_ns, .Some(held.until_ns))
     }

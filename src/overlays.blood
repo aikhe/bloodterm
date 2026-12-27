@@ -44,14 +44,7 @@ priv fn bt_search_entries(m: BtWinModel, km: BtKeymap) -> Vec<BtPaletteEntry> ne
             .Some(pi) => m.panes[pi].cwd.clone(),
             .None => "",
         }
-        if i != m.ws.active || bt_shows_settings(m) {
-            let title = bt_tab_label(m, m.ws.tabs[i], i)
-            let folder = session.short_cwd(cwd, m.home)
-            out.push(BtPaletteEntry {
-                category: if m.ws.tabs[i].unread { "New output" } else if folder == title { "Open" } else { folder },
-                title, shortcut: "", action: .Unbound, place: .Tab(session.ly_tab_raw(m.ws.tabs[i].id)),
-            })
-        }
+        if i != m.ws.active || bt_shows_settings(m) { out.push(bt_tab_entry(m, i, 0u64)) }
         cwds.push(cwd)
     }
     let found: Vec<session.BtProject> = if m.cfg.projects.is_empty() {
@@ -75,7 +68,7 @@ priv fn bt_search_entries(m: BtWinModel, km: BtKeymap) -> Vec<BtPaletteEntry> ne
         })
     }
     for entry in km_palette_entries_for(m.platform, km) { out.push(entry.clone()) }
-    out
+    bt_urgent_first(move out)
 }
 
 priv fn bt_search_entries_for_win(

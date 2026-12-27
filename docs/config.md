@@ -165,6 +165,7 @@ The `[env]` table sets environment variables for new shells.
 | `clipboard_write` | `"allow"` | Whether apps can set the clipboard: `"allow"`, `"ask"` or `"deny"`. |
 | `bell_visual` | `true` | Flashes the window when an app rings the bell. |
 | `notifications` | `true` | Shows notifications from programs, unless you are looking at that split. |
+| `agent_notifications` | `true` | Also says when a coding agent needs you, is done, or failed. |
 
 ## Keys
 

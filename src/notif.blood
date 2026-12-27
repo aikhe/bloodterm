@@ -263,11 +263,13 @@ priv fn bt_notif_id(win_id: u64, pane_id: session.PaneId, id: str) -> str {
     "${win_id}:${session.ly_pane_raw(pane_id)}:${id}"
 }
 
-/// Reads the window and pane back from `bt_notif_id`.
-priv fn bt_notif_source(id: str) -> Option<(u64, u64)> {
+/// Reads the window, session and pane back from `bt_notif_id` or `bt_agent_id`. The window or session is 0
+/// when the id has none.
+priv fn bt_notif_source(id: str) -> Option<(u64, u64, u64)> {
     let parts = std.text.split(id, ":")
     if parts.len() < 3u64 { return .None }
-    let .Some(win_id) = dm_parse_u64(parts[0u64]) else { return .None }
+    let shared: bool = parts[0u64].starts_with("s")
+    let .Some(owner) = dm_parse_u64(if shared { parts[0u64][1u64..parts[0u64].len()] } else { parts[0u64] }) else { return .None }
     let .Some(pane) = dm_parse_u64(parts[1u64]) else { return .None }
-    .Some((win_id, pane))
+    .Some(if shared { (0u64, owner, pane) } else { (owner, 0u64, pane) })
 }

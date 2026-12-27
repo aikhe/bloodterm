@@ -141,6 +141,26 @@ test "mx attach/detach in_window and auto_restore rules and active-tab-first sna
     assert att.snapshots[1u64].pane_id == s1.pane_id
 }
 
+test "mx status list says who tells the user, and drops what a finished program left behind" {
+    let store: MxStore = mx_store_new(100u64)
+    let .Ok(a) = mx_create_session(mut store, .Some("work"), "", mst_sz(), false, true, 1u64, .Cli, 1u64) else { assert false; return }
+    let .Ok(_) = mx_feed_output(mut store, a.pane_id, b"\x1b]7501;state=blocked:app=codex:kind=question\x1b\\", 2u64) else { assert false; return }
+    let away: Vec<MxPaneStatus> = mx_status_list(store, 7u64, true)
+    assert away.len() == 1u64 && away[0u64].session_name == "work" && away[0u64].notify
+    assert away[0u64].status == PsStatus { state: .Blocked, app: "codex", message: "Has a question" }
+    assert !mx_status_list(store, 8u64, false)[0u64].notify
+
+    assert mx_attach_session(mut store, a.session_id, 8u64, .Gui, 3u64) is .Ok(_)
+    assert !mx_status_list(store, 7u64, true)[0u64].notify && mx_status_list(store, 8u64, false)[0u64].notify
+
+    let .Ok(_) = mx_feed_output(mut store, a.pane_id, b"\x1b]133;A\x07$ ", 4u64) else { assert false; return }
+    assert mx_status_list(store, 7u64, true).is_empty()
+    let .Ok(_) = mx_feed_output(mut store, a.pane_id, b"\x1b]7501;state=done\x1b\\\x1b]133;A\x07$ ", 5u64) else { assert false; return }
+    assert mx_status_list(store, 7u64, true)[0u64].status.state is .Done
+    mx_seen_status(mut store, a.pane_id)
+    assert mx_status_list(store, 7u64, true)[0u64].status.state is .Idle
+}
+
 test "mx plain and VT reading covers viewport, last N lines, and full scrollback" {
     let store: MxStore = mx_store_new(100u64)
     let sz: SpTermSize = SpTermSize { rows: 4u16, cols: 20u16 }
