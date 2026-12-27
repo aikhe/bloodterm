@@ -6,13 +6,13 @@ A terminal for Windows with tabs, splits, and shells that keep running after you
 
 ## Install
 
-Download the zip from the [latest release](https://github.com/aikhe/bloodterm/releases/latest), unpack it, and run this in the folder:
+Needs [Blood](https://github.com/anomalyco/blood) 0.0.23, Clang 16 or newer, and the Visual Studio C++ build tools. Run this in the repo:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File install.ps1
+powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 ```
 
-It adds Bloodterm to the Start menu and the `bloodterm` and `bmux` commands to new terminals. `bloodterm.exe` also runs without installing. The files are unsigned, so Windows may warn before the first start. Uninstall from Windows Settings > Apps.
+It builds Bloodterm, then adds it to the Start menu and the `bloodterm` and `bmux` commands to new terminals. Uninstall from Windows Settings > Apps. [Development](docs/development.md) covers tests and faster builds.
 
 ## How it works
 
@@ -63,16 +63,6 @@ bmux split -h     # split the current pane
 ```
 
 `Ctrl+B` starts every shortcut, and `Ctrl+B ?` lists them. A session started in Bloodterm opens in bmux with the same tabs and splits, and the other way around. [Commands and settings](docs/bmux.md)
-
-## Build
-
-Needs Blood 0.0.23, Clang 16 or newer, and the Visual Studio C++ build tools.
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\install.ps1
-```
-
-This builds and installs Bloodterm. [Development](docs/development.md) covers tests and faster builds.
 
 ## Feedback & Bug Reports
 

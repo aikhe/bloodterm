@@ -36,7 +36,6 @@ blood test pkg/session/   # on its own, it measures time
 
 `scripts\check-shared-sessions.py` checks a finished build: Bloodterm and bmux open, share, and restore sessions.
 
-## Release
+## Version
 
-1. Change the version in `pkg/session/shell_env.blood` and `src/args.blood`.
-2. Push a tag. GitHub builds the zip and attaches it to a draft release.
+Change it in `pkg/session/shell_env.blood`, `src/args.blood`, and `src/args_tests.blood`. `scripts\package.ps1` builds a zip to install on another PC.
