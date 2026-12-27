@@ -119,6 +119,7 @@ priv fn bt_pane_look(look: BtLook, c: BtColors) -> ui.terminal.PaneLook {
         scrollbar: look.scrollbar,
         scrollbar_color: c.scrollbar,
         dim_color: c.unfocused_split,
+        popups: false,
     }
 }
 

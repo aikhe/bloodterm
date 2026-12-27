@@ -209,7 +209,7 @@ test "normalize_reveal_path follows Windows OSC 7 drive paths" {
     }
 }
 
-test "bterm macOS titlebar inset geometry and title sanitization" {
+test "macOS titlebar inset geometry and title sanitization" {
     assert dm_top_inset_pt(.MacOs, false) == 32.0
     assert dm_top_inset_pt(.MacOs, true) == 0.0
     assert dm_top_inset_pt(.Other, false) == 0.0

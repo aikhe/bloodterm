@@ -242,6 +242,7 @@ priv fn bt_dispatch_pane_actions(
                             now_ns,
                             mut follow,
                         )
+                        bt_ask_paste(mut app.wins[wi], pi, app.cfg, mut follow)
                         if follow.len() > 0u64 {
                             bt_dispatch_pane_actions(mut app, win_id, pane_id, mut follow, mux, now_ns, false, true)
                         }
@@ -470,9 +471,35 @@ priv fn bt_spawn_pane(
     true
 }
 
-/// Pastes right away when `paste_protection` is off, instead of asking first.
-priv fn bt_skip_paste_prompt(mut state: ui.terminal.PaneState, cfg: BtConfig, mut actions: Vec<ui.terminal.PaneAction>) {
-    if !cfg.paste_protection && state.overlay is ui.terminal.Overlay.SafePaste(_) { state.confirm_paste(mut actions) }
+/// Asks before pasting text that could run commands, or pastes it right away when `paste_protection` is off.
+priv fn bt_ask_paste(mut win: BtWin, pi: u64, cfg: BtConfig, mut actions: Vec<ui.terminal.PaneAction>) needs { ui.WindowHost } {
+    let .SafePaste(prompt) = win.model.panes[pi].state.overlay else { return }
+    if !cfg.paste_protection {
+        win.model.panes[pi].state.confirm_paste(mut actions)
+        return
+    }
+    win.pending_clipboard = prompt.text.clone()
+    win.question_shown = false
+    let title = bt_clipboard_preview(prompt.text)
+    let lines = if prompt.has_control || prompt.has_bracket_end { 0u64 } else { prompt.line_count }
+    win.model.panes[pi].state.cancel_overlay()
+    bt_clear_win_pointer_state(mut win)
+    win.model.overlay = BtOverlay.Confirm { kind: .Paste(session.ly_pane_raw(win.model.panes[pi].id)), running_count: lines, title }
+    win.model.dirty = true
+}
+
+/// Pastes the text the user just agreed to.
+priv fn bt_paste_pending(mut app: BtApp, win_id: u64, raw: u64, mux: view BtMux, now_ns: u64)
+    needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.Log, std.sys.Clock }
+{
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let text: str = std.mem.replace(mut app.wins[wi].pending_clipboard, "")
+    let .Some(pid) = bt_find_pane_by_raw(app.wins[wi].model.panes.view_of(), raw) else { return }
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) else { return }
+    let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    app.wins[wi].model.panes[pi].state.handle_input(.Paste(text), now_ns, mut actions)
+    app.wins[wi].model.panes[pi].state.confirm_paste(mut actions)
+    bt_dispatch_pane_actions(mut app, win_id, pid, mut actions, mux, now_ns, false, true)
 }
 
 priv fn bt_scroll_pane(mut app: BtApp, win_id: u64, target: vt.ScrollTarget) {
@@ -500,7 +527,7 @@ priv fn bt_send_focused_input(
     }
     let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
     app.wins[wi].model.panes[pi].state.handle_input(inp, now_ns, mut actions)
-    bt_skip_paste_prompt(mut app.wins[wi].model.panes[pi].state, app.cfg, mut actions)
+    bt_ask_paste(mut app.wins[wi], pi, app.cfg, mut actions)
     if actions.len() > 0u64 {
         bt_dispatch_pane_actions(mut app, win_id, pid, mut actions, mux, now_ns, true, true)
     }

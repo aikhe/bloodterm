@@ -158,7 +158,7 @@ priv fn bt_forward_ev_to_pane(
             bt_use_plain_keys(mut app.wins[wi].model.panes[pi].state)
         }
         app.wins[wi].model.panes[pi].state.handle_input(inp, now_ns, mut actions)
-        bt_skip_paste_prompt(mut app.wins[wi].model.panes[pi].state, app.cfg, mut actions)
+        bt_ask_paste(mut app.wins[wi], pi, app.cfg, mut actions)
         if actions.len() > 0u64 {
             bt_dispatch_pane_actions(mut app, win_id, pane_id, mut actions, mux, now_ns, true, true)
         }
@@ -358,7 +358,7 @@ priv fn bt_handle_overlay_event(
         } else if app.wins[wi].model.overlay is BtOverlay.Confirm { .. } {
             if ev.a == ui.engine.HOST_KEY_ESCAPE {
                 bt_handle_msg(mut app, win_id, BtMsg.ConfirmCancel, mux, now_ns)
-            } else if ev.a == ui.engine.HOST_KEY_ENTER && (ev.mods & ui.engine.MOD_REPEAT) == 0u32 {
+            } else if ev.a == ui.engine.HOST_KEY_ENTER && (ev.mods & ui.engine.MOD_REPEAT) == 0u32 && app.wins[wi].question_shown {
                 bt_handle_msg(mut app, win_id, BtMsg.ConfirmAccept, mux, now_ns)
             }
         }

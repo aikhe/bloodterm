@@ -239,7 +239,10 @@ priv struct BtWin {
     toast_until_ns: u64 = 0u64,
     taskbar_progress: desktop.WindowProgress = .Hidden,
     prev_app_pid: i32 = 0i32,
+    /// The text an open question would copy or paste.
     pending_clipboard: str = "",
+    /// Whether the open question was on screen, so an early Enter can't answer it unseen.
+    question_shown: bool = false,
     visible: bool = false,
     pending_show: bool = false,
     first_frame: bool = true,
@@ -415,9 +418,7 @@ priv fn bt_any_win_confirming_quit(wins: [BtWin]) -> bool {
 }
 
 priv fn bt_clear_pending_clipboard_if_overlay(mut app: BtApp, wi: u64) {
-    if bt_overlay_is_confirm_kind(app.wins[wi].model.overlay, BtConfirmKind.ClipboardWrite) {
-        app.wins[wi].pending_clipboard = ""
-    }
+    if app.wins[wi].model.overlay is BtOverlay.Confirm { .. } { app.wins[wi].pending_clipboard = "" }
 }
 
 priv fn bt_clear_win_pointer_state(mut win: BtWin) needs { ui.WindowHost } {

@@ -272,6 +272,27 @@ test "chrome exposes toast and error text in the accessibility tree" {
     assert spoken.contains(m.config_error)
 }
 
+test "a paste is asked about with its lines and first line" {
+    let m = cht_model()
+    m.overlay = BtOverlay.Confirm { kind: .Paste(1u64), running_count: 3u64, title: "git status (+more lines)" }
+    let (_, spoken) = cht_render_a11y(m)
+    assert spoken.contains("Paste 3 lines?") && spoken.contains("git status") && spoken.contains("Cancel")
+    assert ch_confirm_detail(.Paste(1u64), 0u64, "x").contains("hidden control characters")
+}
+
+test "the find bar counts matches from one" {
+    let find = ui.terminal.FindBar { query: "", matches: [], active: 0u64, case_sensitive: false }
+    assert ch_find_count(find) == ""
+    find.query = "no such text"
+    assert ch_find_count(find) == "No results"
+    let pane = ui.terminal.PaneState.new(2, 20, .Dark)
+    let actions = Vec.new<ui.terminal.PaneAction>()
+    dm_feed_text(mut pane, "a b a", 0u64, mut actions)
+    pane.set_find_query("a")
+    let .Find(open) = pane.overlay else { assert false; return }
+    assert ch_find_count(open) == "1 of 2"
+}
+
 test "ch_confirm_detail ImportGhostty middle-elides paths longer than 255 bytes keeping the basename" {
     let prefix = std.text.with_capacity(300u64)
     for _ in 0..30 { prefix.push("/segment01") }

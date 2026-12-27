@@ -939,6 +939,7 @@ priv fn bt_handle_msg(
                             bt_set_toast(mut app, win_id, "Copied to clipboard", now_ns)
                         }
                     }
+                    .Paste(raw) => bt_paste_pending(mut app, win_id, raw, mux, now_ns),
                 }
             }
         }
@@ -950,7 +951,7 @@ priv fn bt_handle_msg(
                         .ImportGhostty => {
                             bt_show_settings(mut app.wins[wi], BtSettingsTab.General)
                         }
-                        .ClipboardWrite => {
+                        .ClipboardWrite | .Paste(_) => {
                             app.wins[wi].pending_clipboard = ""
                         }
                         .ClosePane(_) | .CloseTab(_) | .CloseWindow | .QuitApp | .CloseSession(_) => {}

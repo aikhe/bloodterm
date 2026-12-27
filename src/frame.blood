@@ -269,6 +269,7 @@ priv fn bt_step_present_window(
         win.has_presented = true
         win.echo_wait = bt_echo_wait_on_present(win.echo_wait, pres_end_ns)
         if !offscreen && !win.sh.has_pending_submit() {
+            win.question_shown = win.model.overlay is BtOverlay.Confirm { .. }
             let k: u64 = 0u64
             while k < win.model.panes.len() {
                 if bt_pane_in_active_tab(win.model.ws, win.model.panes[k].id) {

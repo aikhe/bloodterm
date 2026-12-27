@@ -43,6 +43,10 @@ priv const CH_NATIVE_BUTTONS_W_PT: f32 = 148.0
 priv const CH_DRAG_MIN_W_PT: f32 = 60.0
 priv const CH_TAB_LABEL_CHARS: u64 = 64u64
 priv const CH_FIND_ROW_H_PT: f32 = 32.0
+priv const CH_FIND_BAR_W_PT: f32 = 300.0
+priv const CH_FIND_BAR_H_PT: f32 = 34.0
+/// Space between a split's edges and what opens in its corners.
+priv const CH_POPUP_GAP_PT: f32 = 8.0
 priv const CH_SET_ROW_H_PT: f32 = 34.0
 priv const CH_SET_PAD_PT: f32 = 10.0
 priv const CH_WINDOW_BUTTON_W_PT: f32 = 46.0
@@ -77,6 +81,8 @@ priv enum BtConfirmKind {
     ImportGhostty,
     ClipboardWrite,
     CloseSession(u64),
+    /// Pasting into the split with this id.
+    Paste(u64),
 }
 
 /// What the rename box names: a session or a tab, by id.
@@ -771,17 +777,29 @@ priv fn ch_symbol(
     v.decorative()
 }
 
-priv fn ch_scrim_box(mut v: ui.View<BtMsg>, pal: ChPalette) -> ui.Box {
-    ui.Box {
-        h: .Fill,
-        style: v.style(ui.Style {
-            overlay: true, blocks_input: true,
-            bg: .Some(ui.Color.from_rgb(0x000000, if pal.is_dark { 0.45 } else { 0.16 })),
-        }),
-    }
+priv fn ch_scrim_box(mut v: ui.View<BtMsg>) -> ui.Box {
+    ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }
 }
 
-priv fn ch_backdrop(mut v: ui.View<BtMsg>, msg: BtMsg) {
+/// Dims the window behind a box. Clicking it sends `msg`.
+priv fn ch_backdrop(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>, msg: BtMsg) {
+    let dim: f32 = if pal.is_dark { 0.45 } else { 0.16 }
+    let shade = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0x000000, dim)) })
+    v.col("shade", ui.Box.fill()) { mut v =>
+        v.decorative()
+        if bt_owns_title_bar(m) && !bt_draws_window_buttons(m) {
+            // Windows mixes colors behind its own buttons without gamma, where the same black comes out darker.
+            let corner = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0x000000, 1.0 - std.f32.pow(1.0 - dim, 1.0 / 2.2))) })
+            v.row("bar", ui.Box { h: .Fixed { pt: bt_chrome_bar_height(m) } }) { mut v =>
+                v.rect("tabs", ui.Box.fill().with_style(shade))
+                v.decorative()
+                v.rect("buttons", ui.Box { w: .Fixed { pt: CH_NATIVE_BUTTONS_W_PT }, h: .Fill, style: corner })
+                v.decorative()
+            }
+        }
+        v.rect("rest", ui.Box.fill().with_style(shade))
+        v.decorative()
+    }
     v.rect("backdrop", ui.Box.fill())
     v.on_click(msg)
     v.decorative()
@@ -1220,6 +1238,64 @@ priv fn bt_draw_active_lines(m: BtWinModel, color: ui.terminal.Srgb, avail_w: f3
     }
 }
 
+/// Draws what opens over one split: where the link under the pointer leads, and the find bar.
+priv fn ch_pane_popups(mut v: ui.View<BtMsg>, pal: ChPalette, pane: ui.terminal.PaneState, pane_w: f32) {
+    if pane.hover is .Some(link) {
+        let cells: u64 = (std.f32.max(pane_w - 2.0 * CH_POPUP_GAP_PT - 20.0, 0.0) / 7.0).to_u64()
+        let label = if cells < 8u64 { "" } else { ui.terminal.format_link_preview(link.target, std.num.min<u64>(cells, 96u64), pane.snap_width_method) }
+        // The bottom corner would cover a link in the last two rows.
+        let is_low: bool = link.row + 2u64 >= pane.snap.rows.len()
+        if !label.is_empty() {
+            v.col("link", ui.Box { h: .Fill, justify: if is_low { .Start } else { .End }, pad: ui.Insets.all(CH_POPUP_GAP_PT) }) { mut v =>
+                v.decorative()
+                v.row("preview", ui.Box {
+                    w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style: ch_popup_style(mut v, pal),
+                }) { mut v =>
+                    v.text("target", label, ch_text_style(mut v, ch_ink(pal), 12.0, ch_face(pal, ui.FACE_REGULAR)))
+                }
+            }
+        }
+    }
+    if pane.overlay is ui.terminal.Overlay.Find(find) { ch_find_bar(mut v, pal, find, pane_w) }
+}
+
+priv fn ch_popup_style(mut v: ui.View<BtMsg>, pal: ChPalette) -> ui.StyleId {
+    v.style(ui.Style { overlay: true, blocks_input: false, clip_children: true, bg: .Some(ch_panel(pal)), radius: 8.0 })
+}
+
+/// How many matches the find bar shows, such as `2 of 9`.
+priv fn ch_find_count(find: ui.terminal.FindBar) -> str {
+    if find.query.is_empty() { return "" }
+    if find.matches.is_empty() { return "No results" }
+    "${find.active + 1u64} of ${find.matches.len()}"
+}
+
+priv fn ch_find_bar(mut v: ui.View<BtMsg>, pal: ChPalette, find: ui.terminal.FindBar, pane_w: f32) {
+    let width: f32 = std.f32.min(CH_FIND_BAR_W_PT, std.f32.max(pane_w - 2.0 * CH_POPUP_GAP_PT, 0.0))
+    v.col("find", ui.Box { h: .Hug, align: .End, pad: ui.Insets.all(CH_POPUP_GAP_PT) }) { mut v =>
+        v.row("bar", ui.Box {
+            w: .Fixed { pt: width }, h: .Fixed { pt: CH_FIND_BAR_H_PT }, align: .Center, gap: 10.0,
+            pad: ui.Insets.xy(12.0, 0.0), style: ch_popup_style(mut v, pal),
+        }) { mut v =>
+            v.describe(0u8, ui.terminal.a11y_find_desc(find))
+            let cells: u64 = (std.f32.max(width - 124.0, 9.0) / 8.0).to_u64()
+            let marked: Option<ui.Color> = if find.all_selected { .Some(ch_mix(pal, 0.25)) } else { .None }
+            v.row("query", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+                v.row("typed", ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center, style: v.style(ui.Style { bg: marked, radius: 4.0 }) }) { mut v =>
+                    v.text("text", ui.tokens.fit(find.query, cells, .Left), ch_text_style(mut v, ch_ink(pal), 13.0, ch_face(pal, ui.FACE_REGULAR)))
+                }
+                v.rect("caret", ui.Box { w: .Fixed { pt: 1.5 }, h: .Fixed { pt: 15.0 }, style: v.style(ui.Style { bg: .Some(ch_ink(pal)) }) })
+                v.decorative()
+                if find.query.is_empty() {
+                    v.text("hint", "Find", ch_text_style(mut v, ch_quiet(pal), 13.0, ch_face(pal, ui.FACE_REGULAR)))
+                }
+            }
+            if find.case_sensitive { v.text("case", "Aa", ch_text_style(mut v, ch_ink(pal), 12.0, ch_face(pal, ui.FACE_REGULAR))) }
+            v.text("count", ch_find_count(find), ch_text_style(mut v, ch_quiet(pal), 12.0, ch_face(pal, ui.FACE_REGULAR)))
+        }
+    }
+}
+
 priv fn bt_draw_split_node(
     m: BtWinModel,
     pal: ChPalette,
@@ -1243,9 +1319,12 @@ priv fn bt_draw_split_node(
             // Fading a split also fades its background, so this puts back what is lost.
             let back: Option<ui.Color> = if shown < 1.0 && !bt_has_bg_image(m) { .Some(ui.terminal.srgb_to_ui(m.colors.unfocused_split ?? pal.bg, a * (1.0 - shown) / (1.0 - a * shown))) } else { .None }
             v.col_ix(session.ly_pane_raw(pane), ui.Box { style: v.style(ui.Style { clip_children: true, bg: back }), w: w_sz, h: h_sz }) { mut v =>
-                v.col("faded", ui.Box.fill().with_style(v.style(ui.Style { opacity: shown }))) { mut v =>
-                    if bt_find_pane_idx(m.panes.view_of(), pane) is .Some(pi) {
-                        ui.terminal.view_pane(m.panes[pi].state, mut v)
+                if bt_find_pane_idx(m.panes.view_of(), pane) is .Some(pi) {
+                    v.stack("popups", ui.Box.fill()) { mut v =>
+                        v.col("faded", ui.Box.fill().with_style(v.style(ui.Style { opacity: shown }))) { mut v =>
+                            ui.terminal.view_pane(m.panes[pi].state, mut v)
+                        }
+                        ch_pane_popups(mut v, pal, m.panes[pi].state, w_pt)
                     }
                 }
             }
@@ -1302,7 +1381,10 @@ priv fn bt_draw_workspace(
             v.stack("bt_zoom_stack", ui.Box.fill()) { mut v =>
                 v.col_ix(session.ly_pane_raw(zp), ui.Box.fill()) { mut v =>
                     if bt_find_pane_idx(m.panes.view_of(), zp) is .Some(pi) {
-                        ui.terminal.view_pane(m.panes[pi].state, mut v)
+                        v.stack("popups", ui.Box.fill()) { mut v =>
+                            ui.terminal.view_pane(m.panes[pi].state, mut v)
+                            ch_pane_popups(mut v, pal, m.panes[pi].state, avail_w)
+                        }
                     }
                 }
                 let wrap_st: ui.StyleId = v.style(ui.Style {
@@ -1363,7 +1445,7 @@ priv fn ch_draw_toast(mut v: ui.View<BtMsg>, key: str, pal: ChPalette, message: 
     if text.is_empty() { return }
     v.row(key, ui.Box {
         w: .Hug, max_w: width, min_h: 32.0, align: .Center, pad: ui.Insets.xy(12.0, 7.0),
-        style: v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(ch_panel(pal)), radius: 8.0 }),
+        style: ch_popup_style(mut v, pal),
     }) { mut v =>
         v.text("msg", text, v.style(ui.Style { color: .Some(ch_ink(pal)), font: ui.Font.sized(13.0, ch_face(pal, ui.FACE_REGULAR)) }))
     }
@@ -1373,9 +1455,11 @@ priv fn bt_draw_toasts(m: BtWinModel, pal: ChPalette, bar_h: f32, mut v: ui.View
     let show_error = !m.config_error.is_empty() && !(m.overlay is BtOverlay.Settings { .. })
     if m.toast.is_empty() && !show_error { return }
     let width = ch_clamp_dim(m.win_w, 380.0)
+    let finds: bool = for p in m.panes { if p.state.overlay is ui.terminal.Overlay.Find(_) { break true } } else { false }
+    let below: f32 = if finds { CH_FIND_BAR_H_PT + CH_POPUP_GAP_PT } else { 0.0 }
     v.col("bt_toast_wrap", ui.Box {
         h: .Fill, align: .End, gap: 7.0,
-        pad: ui.Insets { left: 12.0, top: bar_h + 10.0, right: 12.0, bottom: 0.0 },
+        pad: ui.Insets { left: 12.0, top: bar_h + 10.0 + below, right: 12.0, bottom: 0.0 },
     }) { mut v =>
         if show_error {
             ch_draw_toast(mut v, "cfg_err", pal, m.config_error, width)
@@ -1388,7 +1472,7 @@ priv fn bt_draw_toasts(m: BtWinModel, pal: ChPalette, bar_h: f32, mut v: ui.View
 
 priv fn ch_find_input(mut v: ui.View<BtMsg>, pal: ChPalette, query: str, hint: str, card_w: f32) {
     v.row("input", ui.Box {
-        h: .Fixed { pt: 40.0 }, align: .Center, gap: 1.0, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 4.0 },
+        h: .Fixed { pt: 40.0 }, align: .Center, gap: 2.0, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 4.0 },
         style: v.style(ui.Style { clip_children: true }),
     }) { mut v =>
         let cells = (std.f32.max(9.0, card_w - 48.0) / 9.0).to_u64()
@@ -1437,8 +1521,8 @@ priv fn bt_draw_palette(
     let rows: u64 = std.num.min<u64>(shown, std.num.min<u64>(room, 10u64))
     let sel: u64 = std.num.min<u64>(selected, shown.saturating_sub(1u64))
     let start: u64 = (sel + 1u64).saturating_sub(rows)
-    v.stack("bt_pal_overlay", ch_scrim_box(mut v, pal)) { mut v =>
-        ch_backdrop(mut v, .CloseOverlay)
+    v.stack("bt_pal_overlay", ch_scrim_box(mut v)) { mut v =>
+        ch_backdrop(m, pal, mut v, .CloseOverlay)
         v.col("anchor", ui.Box {
             h: .Fill, align: .Center, pad: ui.Insets { left: 0.0, top, right: 0.0, bottom: 0.0 },
         }) { mut v =>
@@ -1476,8 +1560,8 @@ priv fn bt_draw_rename(
     let card_w = ch_clamp_dim(m.win_w, 460.0)
     let top: f32 = bt_chrome_bar_height(m) + ch_clamp_f32(m.win_h * 0.06, 8.0, 64.0)
     let what = if target is .Session(_) { "session" } else { "tab" }
-    v.stack("bt_rename_overlay", ch_scrim_box(mut v, pal)) { mut v =>
-        ch_backdrop(mut v, .CloseOverlay)
+    v.stack("bt_rename_overlay", ch_scrim_box(mut v)) { mut v =>
+        ch_backdrop(m, pal, mut v, .CloseOverlay)
         v.col("anchor", ui.Box {
             h: .Fill, align: .Center, pad: ui.Insets { left: 0.0, top, right: 0.0, bottom: 0.0 },
         }) { mut v =>
@@ -1819,6 +1903,10 @@ priv fn ch_confirm_detail(kind: BtConfirmKind, running_count: u64, title: str) -
             let preview = ch_truncate_utf8(clean, 96u64)
             "A terminal program wants to copy this text to your clipboard: “${preview}”"
         }
+        .Paste(_) => {
+            let why = if running_count == 0u64 { "It contains hidden control characters." } else { "The shell may run each line right away." }
+            if clean.is_empty() { why } else { "${why}\n“${ch_truncate_utf8(clean, 96u64)}”" }
+        }
         .ClosePane(_) | .CloseTab(_) | .CloseWindow | .QuitApp | .CloseSession(_) => {
             let name = ch_truncate_utf8(clean, CH_TAB_LABEL_CHARS)
             let location = if name.is_empty() { "" } else { " in “${name}”" }
@@ -1831,9 +1919,9 @@ priv fn ch_confirm_detail(kind: BtConfirmKind, running_count: u64, title: str) -
 }
 
 priv fn ch_confirm_button(mut v: ui.View<BtMsg>, pal: ChPalette, primary: bool) -> ui.StyleId {
-    let bg = if primary { ch_ink(pal) } else { ch_line(pal, 0.10) }
+    let bg = if primary { ch_ink(pal) } else { ch_mix(pal, 0.15) }
     v.style(ui.Style {
-        bg: .Some(bg), hover_bg: .Some(if primary { ch_ink(pal) } else { ch_line(pal, 0.16) }), radius: 6.0,
+        bg: .Some(bg), hover_bg: .Some(if primary { ch_ink(pal) } else { ch_mix(pal, 0.21) }), radius: 6.0,
         pad: ui.Insets.zero(), color: .Some(if primary { ch_bg(pal, 1.0) } else { ch_ink(pal) }),
         font: ui.Font.aligned(13.0, ch_face(pal, ui.FACE_MEDIUM), .Center), text_trim: .Cap,
     })
@@ -1855,18 +1943,20 @@ priv fn bt_draw_confirm(
         .ImportGhostty => "Replace existing config?",
         .ClipboardWrite => "Allow clipboard write?",
         .CloseSession(_) => "Close session?",
+        .Paste(_) => if running_count > 1u64 { "Paste ${running_count} lines?" } else { "Paste this text?" },
     }
     let action: str = match kind {
         .QuitApp => "Quit",
         .ImportGhostty => "Replace",
         .ClipboardWrite => "Allow",
+        .Paste(_) => "Paste",
         .ClosePane(_) | .CloseTab(_) | .CloseWindow | .CloseSession(_) => "Close",
     }
     let detail = ch_confirm_detail(kind, running_count, title)
     let card_w = ch_clamp_dim(m.win_w, 360.0)
     let body_h = std.f32.max(54.0, ch_clamp_dim(m.win_h, 480.0) - 142.0)
-    v.stack("bt_cfm_overlay", ch_scrim_box(mut v, pal)) { mut v =>
-        ch_backdrop(mut v, .ConfirmCancel)
+    v.stack("bt_cfm_overlay", ch_scrim_box(mut v)) { mut v =>
+        ch_backdrop(m, pal, mut v, .ConfirmCancel)
         v.col("anchor", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.col("card", ui.Box {
                 w: .Fixed { pt: card_w }, h: .Hug, style: ch_sheet_style(mut v, pal), pad: ui.Insets.all(20.0), gap: 18.0,
