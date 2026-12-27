@@ -156,8 +156,8 @@ priv fn bt_colon_list_contains(list: str, item: str) -> bool {
 }
 
 /// Stages shell integration scripts for PowerShell (Windows) and Zsh/Bash/Fish (macOS/Linux) when
-/// enabled and returns extra env pairs plus the shell hook kind. Always sets `TERM_PROGRAM` and
-/// `TERM_PROGRAM_VERSION`.
+/// enabled and returns extra env pairs plus the shell hook kind. Always sets `TERM_PROGRAM`,
+/// and clears the version another terminal may have left behind.
 priv fn bt_prepare_shell_env_for(
     shell: session.Shell,
     command: str,
@@ -168,7 +168,7 @@ priv fn bt_prepare_shell_env_for(
 ) -> (Vec<(str, str)>, session.ShellHook) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let env: Vec<(str, str)> = [
         ("TERM_PROGRAM", "Bloodterm"),
-        ("TERM_PROGRAM_VERSION", session.VERSION_TRIPLE),
+        ("TERM_PROGRAM_VERSION", ""),
     ]
     if !enable_integration || command.len() > 0u64 || !shell.args.is_empty() {
         return (move env, .None)

@@ -2,8 +2,6 @@
 /// shared by the session host and terminal clients (`namespace session`).
 namespace session
 
-pub const VERSION_TRIPLE: str = "0.1.0"
-
 /// A shell program together with any explicit launch arguments.
 @derive(Eq, Show)
 pub struct Shell {

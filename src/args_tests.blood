@@ -371,14 +371,7 @@ test "dm_local_shell_command selects cmd raw_win_args, PowerShell, POSIX, and no
     assert gb_c.args == ["-c", "echo hi"] && gb_c.raw_win_args is .None
 }
 
-test "dm_parse_args handles version, config, dir, headless-mode, and -psn_" {
-    let v: DmArgs = dm_parse_args(["--version"])
-    assert v.show_version && !v.show_help && (v.error is .None)
-    let vs: DmArgs = dm_parse_args(["-V"])
-    assert vs.show_version && (vs.error is .None)
-    let verr: DmArgs = dm_parse_args(["--version", "--bogus"])
-    assert !verr.show_version && (verr.error is .Some(_))
-
+test "dm_parse_args handles config, dir, headless-mode, and -psn_" {
     let opts: DmArgs = dm_parse_args(["-psn_0_12345", "--config", "/tmp/c.toml", "--dir", "/tmp", "--headless-mode", "settings"])
     assert opts.error is .None
     assert opts.config_path == .Some("/tmp/c.toml")
@@ -389,7 +382,6 @@ test "dm_parse_args handles version, config, dir, headless-mode, and -psn_" {
     assert dm_parse_args(["--dir"]).error is .Some(_)
     assert dm_parse_args(["--headless-mode"]).error is .Some(_)
     assert dm_parse_args(["--headless-mode", "nope"]).error is .Some(_)
-    assert session.VERSION_TRIPLE == "0.1.0" && VERSION == "bloodterm 0.1.0"
 }
 
 test "plain notifications get a title and lead back to their split" {

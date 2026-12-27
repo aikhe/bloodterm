@@ -260,16 +260,15 @@ test "mx_capture_client_env filters BMUX_* and sets or preserves TERM_PROGRAM" {
     provide { std.sys.SystemEnv } {
         let gui_env: Vec<SpEnvVar> = mx_capture_client_env(.Some("Bloodterm"))
         let saw_tp: bool = false
-        let saw_tpv: bool = false
         for v in gui_env {
             assert !sh_is_bmux_env_key(v.key)
             assert !std.text.eq_ignore_ascii_case(v.key, "TERM")
             assert !std.text.eq_ignore_ascii_case(v.key, "COLORTERM")
             assert !std.text.eq_ignore_ascii_case(v.key, "BLOODTERM_PS_HOOK")
             if v.key == "TERM_PROGRAM" && v.value == "Bloodterm" { saw_tp = true }
-            if v.key == "TERM_PROGRAM_VERSION" && v.value == VERSION_TRIPLE { saw_tpv = true }
+            assert v.key != "TERM_PROGRAM_VERSION"
         }
-        assert saw_tp && saw_tpv
+        assert saw_tp
     }
 }
 

@@ -67,7 +67,7 @@ bmux split -h     # split the current pane
 
 ## Feedback & Bug Reports
 
-[Open an issue](https://github.com/aikhe/bloodterm/issues/new) with your Windows version, `bloodterm --version`, and the steps to reproduce it.
+[Open an issue](https://github.com/aikhe/bloodterm/issues/new) with your Windows version and the steps to reproduce it.
 
 ## License
 

@@ -18,8 +18,7 @@ if (-not $build) {
 $buildDir = Split-Path (Resolve-Path -LiteralPath $build).ProviderPath
 $launcher = Join-Path $buildDir "bmux.exe"
 
-$version = Get-BloodtermVersion -RootDir $root
-$name = "Bloodterm-$version-win-x64"
+$name = "Bloodterm-win-x64"
 $folder = Join-Path $OutDir $name
 if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force }
 New-Item -ItemType Directory -Force $folder | Out-Null

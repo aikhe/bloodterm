@@ -169,7 +169,7 @@ test "parse_subcommand parses new, split, send, read, list, kill, detach, and he
     let .Ok(.Some(.Detach(dt))) = parse_subcommand(["detach", "-t", "work", "--json"]) else { assert false; return }
     assert dt.target == .Some("work") && dt.json
 
-    // rename (session and --tab), new-tab, --version, and hidden --session-host in help
+    // rename (session and --tab), new-tab, and hidden --session-host in help
     let .Ok(.Some(.Rename(rn1))) = parse_subcommand(["rename", "-t", "work", "dev", "--json"]) else { assert false; return }
     assert rn1.target == .Some("work") && !rn1.tab && rn1.name == "dev" && rn1.json
     let .Ok(.Some(.Rename(rn2))) = parse_subcommand(["rename", "--tab", "-t", "work:2", "logs"]) else { assert false; return }
@@ -182,9 +182,6 @@ test "parse_subcommand parses new, split, send, read, list, kill, detach, and he
     let .Ok(.Some(.NewTab(nt))) = parse_subcommand(["new-tab", "-t", "work", "-n", "build", "-c", "sub", "--json", "--", "cmd.exe"]) else { assert false; return }
     assert nt.target == .Some("work") && nt.title == .Some("build") && nt.dir_folder == .Some("sub") && nt.json && nt.program == "cmd.exe"
 
-    assert parse_cli(["--version"]) == .Ok(.Version)
-    assert parse_cli(["-V"]) == .Ok(.Version)
-    assert parse_cli(["--version", "--extra"]) is .Err(_)
     assert !cmd_help_text(.Main).contains("--session-host")
 }
 

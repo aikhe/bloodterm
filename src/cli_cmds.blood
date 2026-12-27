@@ -1,5 +1,5 @@
 /// Pure Ghostty-style CLI info command parser and formatters (`+list-keybinds`,
-/// `+list-actions`, `+list-colors`, `+show-config`, `+version`) for `bloodterm` (`namespace bloodterm`).
+/// `+list-actions`, `+list-colors`, `+show-config`) for `bloodterm` (`namespace bloodterm`).
 /// Kept free of I/O and `WindowHost` so `cli_cmds_tests.blood` runs without host service layers.
 namespace bloodterm
 
@@ -11,7 +11,6 @@ priv enum BtCliCmd {
     ListColors,
     ListThemes,
     ShowConfig,
-    Version,
 }
 
 /// Parses an exact, case-sensitive Ghostty-style `+` CLI info subcommand.
@@ -22,14 +21,8 @@ priv fn bt_parse_cli_cmd(arg: str) -> Option<BtCliCmd> {
         "+list-colors" => .Some(BtCliCmd.ListColors),
         "+list-themes" => .Some(BtCliCmd.ListThemes),
         "+show-config" => .Some(BtCliCmd.ShowConfig),
-        "+version" => .Some(BtCliCmd.Version),
         _ => .None,
     }
-}
-
-/// Returns the formatted single-line `+version` banner.
-priv fn bt_fmt_cli_version() -> str {
-    "Bloodterm ${session.VERSION_TRIPLE}\n"
 }
 
 priv fn cli_push_hex_byte(mut out: std.bytes.Bytes, b: u8) {

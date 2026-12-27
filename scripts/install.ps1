@@ -92,40 +92,6 @@ public static extern void NotifyAll(int change, uint flags, IntPtr item, IntPtr 
     }
 }
 
-# Reads the Bloodterm version from source, folder name, or bloodterm.com.
-function Get-BloodtermVersion {
-    param(
-        [string]$RootDir,
-        [string]$ExeDir
-    )
-    if ($RootDir) {
-        $shellEnv = Join-Path $RootDir "pkg\session\shell_env.blood"
-        if (Test-Path -LiteralPath $shellEnv) {
-            $text = [IO.File]::ReadAllText($shellEnv)
-            if ($text -match 'VERSION_TRIPLE:\s*str\s*=\s*"([^"]+)"') {
-                return $Matches[1]
-            }
-        }
-    }
-    if ($ExeDir) {
-        $leaf = Split-Path $ExeDir -Leaf
-        if ($leaf -match '^Bloodterm-(.+)-win-x64$') {
-            return $Matches[1]
-        }
-        $com = Join-Path $ExeDir "bloodterm.com"
-        if (Test-Path -LiteralPath $com) {
-            try {
-                $out = & $com --version 2>$null
-                if ($LASTEXITCODE -eq 0 -and ($out -join " ") -match 'bloodterm\s+(\S+)') {
-                    return $Matches[1]
-                }
-            } catch {
-            }
-        }
-    }
-    return ""
-}
-
 # Builds release binaries for Bloodterm.exe and its sibling bmux.exe launcher.
 function Invoke-BloodtermBuild {
     param(
@@ -426,14 +392,12 @@ if ($MyInvocation.InvocationName -ne '.') {
         # Register in Windows "Installed apps" for the current user.
         $uninstallReg = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Bloodterm"
         New-Item $uninstallReg -Force | Out-Null
-        $version = Get-BloodtermVersion -RootDir $root -ExeDir $exeDir
         $uninstallCmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$installedUninstaller`" -InstallDir `"$InstallDir`""
         if ($StartMenu) { $uninstallCmd += " -StartMenu `"$StartMenu`"" }
         $sizeBytes = 0L
         Get-ChildItem -LiteralPath $InstallDir -Recurse -File -ErrorAction SilentlyContinue | Where-Object Name -notmatch "\.old-" | ForEach-Object { $sizeBytes += $_.Length }
         $sizeKb = [int][Math]::Ceiling($sizeBytes / 1024.0)
         Set-ItemProperty $uninstallReg DisplayName "Bloodterm"
-        if ($version) { Set-ItemProperty $uninstallReg DisplayVersion $version }
         Set-ItemProperty $uninstallReg Publisher "Bloodterm"
         Set-ItemProperty $uninstallReg DisplayIcon "$target,0"
         Set-ItemProperty $uninstallReg InstallLocation $InstallDir

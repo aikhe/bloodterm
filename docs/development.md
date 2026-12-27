@@ -50,6 +50,6 @@ blood test pkg/session/   # on its own, it measures time
 
 `scripts\check-shared-sessions.py` checks a finished build: Bloodterm and bmux open, share, and restore sessions.
 
-## Version
+## Packaging
 
-Change it in `pkg/session/shell_env.blood`, `src/args.blood`, and `src/args_tests.blood`. `scripts\package.ps1` builds a zip to install on another PC.
+`scripts\package.ps1` builds a zip to install on another PC.

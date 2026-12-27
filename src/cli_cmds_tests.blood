@@ -1,4 +1,4 @@
-/// Unit tests for `cli_cmds.blood`: `+` subcommand parsing, version banner,
+/// Unit tests for `cli_cmds.blood`: `+` subcommand parsing, 
 /// color formatting (plain and ANSI swatches), chord and action formatting round-trips,
 /// keybind formatting with escaping/OOB guards, and TOML config diff/show formatting.
 namespace bloodterm
@@ -76,7 +76,6 @@ test "bt_parse_cli_cmd accepts exact plus subcommands and rejects invalid spelli
     assert bt_parse_cli_cmd("+list-actions") == .Some(BtCliCmd.ListActions)
     assert bt_parse_cli_cmd("+list-colors") == .Some(BtCliCmd.ListColors)
     assert bt_parse_cli_cmd("+show-config") == .Some(BtCliCmd.ShowConfig)
-    assert bt_parse_cli_cmd("+version") == .Some(BtCliCmd.Version)
 
     assert bt_parse_cli_cmd("") is .None
     assert bt_parse_cli_cmd("+") is .None
@@ -85,16 +84,6 @@ test "bt_parse_cli_cmd accepts exact plus subcommands and rejects invalid spelli
     assert bt_parse_cli_cmd("list-colors") is .None
     assert bt_parse_cli_cmd("--list-colors") is .None
     assert bt_parse_cli_cmd("+LIST-COLORS") is .None
-    assert bt_parse_cli_cmd("+Version") is .None
-    assert bt_parse_cli_cmd(" +version") is .None
-    assert bt_parse_cli_cmd("+version ") is .None
-}
-
-test "bt_fmt_cli_version includes VERSION_TRIPLE and ends with a newline" {
-    let out: str = bt_fmt_cli_version()
-    assert out.contains(session.VERSION_TRIPLE)
-    assert out == "Bloodterm ${session.VERSION_TRIPLE}\n"
-    assert out.ends_with("\n")
 }
 
 test "bt_fmt_cli_colors reads back as the same theme" {
