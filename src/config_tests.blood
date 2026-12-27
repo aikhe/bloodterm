@@ -461,7 +461,7 @@ tab_active = "#202020"
     let look = load.config.look
     assert load.warnings.is_empty()
     assert load.config.padding_x == 4.0 && look.padding_right == .Some(12.0) && look.padding_bottom is .None && look.padding_balance
-    assert (look.tab_bar is BtTabBar.Always) && (look.tab_bar_position is BtBarSide.Bottom) && (look.tab_align is BtTabAlign.Center)
+    assert (look.tab_bar is BtTabBar.Always) && (look.tab_bar_position is BtBarSide.Bottom) && cfg_place_of(look.bar, .Tabs) == .Some(.Center)
     assert look.window_padding_x == BtSides { first: 8.0, second: .Some(16.0) } && look.tab_bar_padding_y == BtSides { first: 4.0 } && look.tab_radius == 6.0
     assert look.ui_font_size == 15.0 && look.ui_radius == 0.0 && !look.ui_shadow && look.search_rows == 6u64 && (look.search_position is BtSearchPos.Center)
     assert load.config.colors.ui_panel == .Some(bt_hex(0x303030)) && load.config.colors.ui_selected == .Some(bt_hex(0xDC1F3A))
@@ -582,4 +582,34 @@ test "background_blur parses allowed modes, preserves glass, and warns on bad va
     let .Ok(bad) = cfg_parse_toml("background_blur = \"glass\"\n") else { assert false; return }
     assert bad.warnings == ["invalid value for background_blur: expected one of none, blur, acrylic, mica"]
     assert bad.config == cfg_default()
+}
+
+test "the places of the bar load in any order, and settings from before them still work" {
+    let .Ok(load) = cfg_parse_toml("bar_left = [\"sessions\"]\nbar_center = [\"tabs\", \"new_tab\"]\nnew_tab_button = false\nsession_list = \"all\"\nsession_numbers = true\nsession_width = 120\n\n[colors]\nsession_active = \"#202020\"\n") else { assert false; return }
+    let look = load.config.look
+    assert load.warnings.is_empty()
+    assert look.bar == BtBar { left: [.Sessions], center: [.Tabs, .NewTab], right: [] }
+    assert (look.session_list is BtSessionList.All) && look.session_numbers && look.session_width == 120.0
+    let .Ok(again) = cfg_parse_toml(cfg_render_toml(load.config)) else { assert false; return }
+    assert again.warnings.is_empty() && again.config == load.config && cfg_clone(load.config) == load.config
+
+    let .Ok(old) = cfg_parse_toml("new_tab_button = false\nsession_name = false\ntab_align = \"fill\"\n") else { assert false; return }
+    assert old.warnings.is_empty() && old.config.look.tab_fill && old.config.look.bar == BtBar { left: [.Tabs], center: [], right: [] }
+
+    let .Ok(bad) = cfg_parse_toml("bar_left = [\"clock\", \"tabs\"]\nbar_right = \"tabs\"\n") else { assert false; return }
+    assert bad.warnings.len() == 2u64 && bad.config.look.bar.left == [BtBarItem.Tabs]
+}
+
+test "Settings move the sessions and tabs through the places of the bar" {
+    let bar = BtBar {}
+    st_step_bar(mut bar, .Sessions)
+    assert bar == BtBar { left: [.Tabs, .NewTab], center: [], right: [] }
+    st_step_bar(mut bar, .Sessions)
+    assert bar.left == [BtBarItem.Sessions, BtBarItem.Tabs, BtBarItem.NewTab]
+    st_step_bar(mut bar, .Tabs)
+    assert bar == BtBar { left: [.Sessions], center: [.Tabs, .NewTab], right: [] }
+    st_step_bar(mut bar, .NewTab)
+    assert bar.center == [BtBarItem.Tabs]
+    st_step_bar(mut bar, .NewTab)
+    assert bar.center == [BtBarItem.Tabs, BtBarItem.NewTab]
 }

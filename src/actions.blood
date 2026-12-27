@@ -463,6 +463,7 @@ priv fn bt_handle_msg(
             bt_exec_action(mut app, win_id, BtAction.NewTab, mux, now_ns)
         }
         .OpenPalette => bt_exec_action(mut app, win_id, BtAction.OpenPalette, mux, now_ns),
+        .SwitchSession(id) => bt_mx_switch_window_to_session(mut app, win_id, id, mux, now_ns),
         .CloseOverlay => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 bt_clear_pending_clipboard_if_overlay(mut app, wi)
@@ -527,6 +528,22 @@ priv fn bt_handle_msg(
             let at = st_dial(app.cfg, dial)
             let next: f32 = bt_round_2(st_dial_next(at, dir))
             bt_change_setting(mut app, win_id, at.key, .Float(next.to_f64()), bt_fmt_f32_toml(next), mux, now_ns)
+        }
+        .StepBar(item) => {
+            let prev: BtBar = app.cfg.look.bar.clone()
+            st_step_bar(mut app.cfg.look.bar, item)
+            let rows: [(str, str)] = [
+                ("bar_left", cfg_fmt_bar(app.cfg.look.bar.left.view_of())),
+                ("bar_center", cfg_fmt_bar(app.cfg.look.bar.center.view_of())),
+                ("bar_right", cfg_fmt_bar(app.cfg.look.bar.right.view_of())),
+            ]
+            for i in 0u64..3u64 {
+                if !bt_persist_field(mut app, win_id, rows[i].0, rows[i].1, false, now_ns) {
+                    app.cfg.look.bar = move prev
+                    return
+                }
+            }
+            bt_apply_config_all(mut app, mux, now_ns, true)
         }
         .CycleSetting(pick) => {
             let at = st_pick(app.cfg, pick)

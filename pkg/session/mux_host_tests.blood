@@ -469,7 +469,11 @@ test "mx host: sessions, tabs, splits, attach, takeover, switch and kill" {
             assert !sht_term_all_text(term2).contains("ghost")
 
             // A command inside a pane asks the terminal showing it to switch.
+            gui.send(.WatchStatus, MXT_WAIT_NS)?
             let (other, _other_pane): (u64, u64) = mxt_create(mut cli, "other", "cmd.exe", [], false)?
+            // A window that watches hears about the new session without asking.
+            let .SessionList { sessions: listed, .. } = mxt_wait_msg(mut gui, { m => m is .SessionList { .. } })? else { assert false; return }
+            assert listed.len() == 2u64 && listed[1u64].name == "other"
             let sw: u64 = cli.alloc_req_id()
             let _ = cli.request(.RequestSwitch { request_id: sw, from_pane_id: pane, target_session_id: other }, sw, MXT_WAIT_NS)?
             let asked: MxHostMsg = mxt_wait_msg(mut tui, { m => m is .SwitchRequested { .. } })?

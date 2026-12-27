@@ -375,7 +375,14 @@ priv fn bt_mx_apply_state_to_win(
     app.wins[wi].mx.replacing_session = false
     app.wins[wi].mx.expecting_reattach_snapshots = false
     app.wins[wi].mx.last_host_state = .Some(bt_mx_clone_session_state(state))
-    app.wins[wi].model.session_name = ch_sanitize_title(state.name)
+    let name: str = ch_sanitize_title(state.name)
+    // Another session or name also changes what the bar lists.
+    let is_new: bool = app.wins[wi].model.session_name != name || app.wins[wi].model.session_id != state.session_id
+    app.wins[wi].model.session_name = move name
+    if is_new {
+        bt_sync_sessions(mut app)
+        bt_mx_request_session_list(app)
+    }
     bt_sync_statuses(mut app)
 
     if early_from_placeholder.len() > 0u64 {
@@ -436,6 +443,7 @@ priv fn bt_mx_fallback_to_local(
     }
     app.mx_ready = false
     app.mx_sessions.clear()
+    bt_sync_sessions(mut app)
     bt_forget_statuses(mut app)
     for i in 0u64..app.wins.len() { app.wins[i].model.session_name = "" }
     let fallback_targets: Vec<(u64, session.PaneId, str, str, bool)> = Vec.new<(u64, session.PaneId, str, str, bool)>()
@@ -525,6 +533,7 @@ priv fn bt_apply_mx_events(
                 let explicit: bool = !app.initial_cmd.is_empty() || !app.initial_cwd.is_empty()
                 let plan: BtMxStartupPlan = bt_mx_plan_startup_restore(sessions.view_of())
                 app.mx_sessions = move sessions
+                bt_sync_sessions(mut app)
                 if explicit {
                     if app.wins.len() > 0u64 {
                         let wid: u64 = app.wins[0u64].model.win_id
@@ -626,6 +635,7 @@ priv fn bt_apply_mx_events(
                 app.mx_ready = true
                 app.session_action = .None
                 app.mx_sessions = move sessions
+                bt_sync_sessions(mut app)
             },
             .Snapshot { pane_id, is_first, more, data } => {
                 if bt_find_pane_by_session(app.wins.view_of(), pane_id) is .Some((win_id, ly_pid)) {
@@ -718,6 +728,7 @@ priv fn bt_apply_mx_events(
                 },
                 .SessionList { sessions, .. } => {
                     app.mx_sessions = move sessions
+                    bt_sync_sessions(mut app)
                     if app.session_action is .Some((win_id, action)) {
                         app.session_action = .None
                         bt_run_session_action(mut app, win_id, action, mux, now_ns)

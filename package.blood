@@ -34,6 +34,7 @@ Package {
         Batch { name: "cli_cmds", include: ["src/cli_cmds.blood"] }
         Batch { name: "transport", include: ["src/transport.blood"] }
         Batch { name: "chrome", include: ["src/chrome.blood"] }
+        Batch { name: "bar", include: ["src/bar.blood"] }
         Batch { name: "settings", include: ["src/settings.blood"] }
         Batch { name: "shortcuts", include: ["src/shortcuts.blood"] }
         Batch { name: "worker", include: ["src/worker.blood"] }

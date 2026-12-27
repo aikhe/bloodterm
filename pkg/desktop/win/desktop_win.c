@@ -606,7 +606,7 @@ typedef struct {
     bool see_through;
     bool light;
     bool pointer_left;
-    float bar_h, drag_left, drag_right;
+    float bar_h, drag_left, drag_right, keep_left, keep_right;
     desktop_click_t clicks[DESKTOP_MAX_CLICKS];
     uint32_t click_count;
     bool style_set;
@@ -642,7 +642,8 @@ static LRESULT desktop_bar_hit(HWND hwnd, const desktop_frame_t *f, LPARAM lp) {
         return at.x >= client.right - grip ? HTTOPRIGHT : HTTOP;
     }
     bool drags = (float)at.y < f->bar_h * scale && (float)at.x >= f->drag_left * scale
-        && (float)at.x < (float)client.right - f->drag_right * scale;
+        && (float)at.x < (float)client.right - f->drag_right * scale
+        && !((float)at.x >= f->keep_left * scale && (float)at.x < (float)client.right - f->keep_right * scale);
     return drags ? HTCAPTION : HTCLIENT;
 }
 
@@ -838,13 +839,15 @@ uint64_t blood_ui_desktop_adopt_window(void) {
     return (uint64_t)(uintptr_t)hwnd;
 }
 
-void blood_ui_desktop_window_frame(uint64_t window, uint32_t title_bar, uint32_t see_through, uint32_t light, float bar_h, float drag_left, float drag_right) {
+void blood_ui_desktop_window_frame(uint64_t window, uint32_t title_bar, uint32_t see_through, uint32_t light, float bar_h, float drag_left, float drag_right, float keep_left, float keep_right) {
     HWND hwnd = (HWND)(uintptr_t)window;
     desktop_frame_t *f = hwnd ? (desktop_frame_t *)GetPropW(hwnd, DESKTOP_FRAME_PROP) : NULL;
     if (!f) return;
     f->bar_h = bar_h;
     f->drag_left = drag_left;
     f->drag_right = drag_right;
+    f->keep_left = keep_left;
+    f->keep_right = keep_right;
     bool show = title_bar != 0u, was_shown = f->title_bar;
     f->title_bar = show;
     f->see_through = see_through != 0u;

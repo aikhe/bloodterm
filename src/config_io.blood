@@ -207,6 +207,7 @@ priv fn cfg_clone(cfg: BtConfig) -> BtConfig {
         quick_terminal_hotkey: cfg.quick_terminal_hotkey.clone(),
         look: BtLook {
             tab_title: cfg.look.tab_title.clone(),
+            bar: cfg.look.bar.clone(),
             ui_font_family: cfg.look.ui_font_family.clone(),
             background_image: cfg.look.background_image.clone(),
             ..cfg.look

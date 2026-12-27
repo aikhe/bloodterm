@@ -49,9 +49,6 @@ priv enum BtTabBar { Auto, Always, Never }
 priv enum BtBarSide { Top, Bottom, Left, Right }
 
 @derive(Copy, Eq, Show)
-priv enum BtTabAlign { Left, Center, Fill }
-
-@derive(Copy, Eq, Show)
 priv enum BtImageFit { Cover, Contain, Stretch, None }
 
 @derive(Copy, Eq, Show)
@@ -68,7 +65,8 @@ priv enum BtSearchPos { Top, Center }
 priv const CFG_SEARCH_POSITIONS: [(str, BtSearchPos); 2] = [("top", .Top), ("center", .Center)]
 priv const CFG_TAB_BARS: [(str, BtTabBar); 3] = [("auto", .Auto), ("always", .Always), ("never", .Never)]
 priv const CFG_BAR_SIDES: [(str, BtBarSide); 4] = [("top", .Top), ("bottom", .Bottom), ("left", .Left), ("right", .Right)]
-priv const CFG_TAB_ALIGNS: [(str, BtTabAlign); 3] = [("left", .Left), ("center", .Center), ("fill", .Fill)]
+priv const CFG_BAR_ITEMS: [(str, BtBarItem); 3] = [("sessions", .Sessions), ("tabs", .Tabs), ("new_tab", .NewTab)]
+priv const CFG_SESSION_LISTS: [(str, BtSessionList); 2] = [("current", .Current), ("all", .All)]
 priv const CFG_SCROLLBARS: [(str, ui.terminal.ScrollbarMode); 3] = [("auto", .Auto), ("always", .Always), ("never", .Never)]
 priv const CFG_IMAGE_FITS: [(str, BtImageFit); 4] = [("cover", .Cover), ("contain", .Contain), ("stretch", .Stretch), ("none", .None)]
 priv const CFG_WINDOW_CORNERS: [(str, desktop.WindowCorners); 3] = [("round", .Round), ("small", .Small), ("square", .Square)]
@@ -103,6 +101,9 @@ priv struct BtColors {
     tab_text: Option<ui.terminal.Srgb> = .None,
     tab_active: Option<ui.terminal.Srgb> = .None,
     tab_active_text: Option<ui.terminal.Srgb> = .None,
+    session_text: Option<ui.terminal.Srgb> = .None,
+    session_active: Option<ui.terminal.Srgb> = .None,
+    session_active_text: Option<ui.terminal.Srgb> = .None,
     split_active: Option<ui.terminal.Srgb> = .None,
     gap: Option<ui.terminal.Srgb> = .None,
     unfocused_split: Option<ui.terminal.Srgb> = .None,
@@ -139,6 +140,25 @@ priv struct BtSides {
     second: Option<f32> = .None,
 }
 
+/// What the bar with the tabs can hold.
+@derive(Copy, Eq, Show)
+priv enum BtBarItem { Sessions, Tabs, NewTab }
+
+@derive(Copy, Eq, Show)
+priv enum BtBarPlace { Left, Center, Right }
+
+/// The items in each place of the bar, in order. Beside the terminal, the places are its top, middle and bottom.
+@derive(Eq, Show)
+priv struct BtBar {
+    left: Vec<BtBarItem> = [.Tabs, .NewTab],
+    center: Vec<BtBarItem> = [],
+    right: Vec<BtBarItem> = [.Sessions],
+}
+
+/// Which sessions the bar shows.
+@derive(Copy, Eq, Show)
+priv enum BtSessionList { Current, All }
+
 /// Settings for style and layout. Settings > Look and Layout change the common ones. The defaults are Bloodterm's own look.
 @derive(Eq, Show)
 priv struct BtLook {
@@ -168,12 +188,17 @@ priv struct BtLook {
     tab_gap: f32 = 0.0,
     tab_radius: f32 = 0.0,
     tab_width: f32 = 220.0,
-    tab_align: BtTabAlign = .Left,
+    /// Whether the tabs share the whole bar.
+    tab_fill: bool = false,
     tab_title: str = "{title}",
     tab_font_size: f32 = 13.0,
     tab_close_button: bool = true,
-    new_tab_button: bool = true,
-    session_name: bool = true,
+    bar: BtBar = BtBar {},
+    session_list: BtSessionList = .Current,
+    /// The number that `goto_session` takes.
+    session_numbers: bool = false,
+    /// The widest a session gets.
+    session_width: f32 = 200.0,
     ui_font_family: str = "",
     ui_font_size: f32 = 13.0,
     /// Corners of the search and questions. What is smaller gets rounded less.
@@ -516,6 +541,92 @@ priv fn cfg_parse_toml_sides(val: toml.Value, key: str, mut warnings: Vec<str>) 
     .Some((first, if first == second { .None } else { .Some(second) }))
 }
 
+priv fn cfg_parse_toml_bar(val: toml.Value, key: str, mut warnings: Vec<str>) -> Option<Vec<BtBarItem>> {
+    let .Array(names) = val else {
+        warnings.push("invalid value for ${key}: expected a list such as [\"sessions\", \"tabs\", \"new_tab\"]")
+        return .None
+    }
+    let items: Vec<BtBarItem> = []
+    for i in 0u64..names.len() {
+        if cfg_parse_toml_name(names[i], key, CFG_BAR_ITEMS, mut warnings) is .Some(item) && !cfg_has_item(items.view_of(), item) { items.push(item) }
+    }
+    .Some(items)
+}
+
+priv fn cfg_has_item(items: [BtBarItem], want: BtBarItem) -> bool {
+    for item in items { if item == want { return true } }
+    false
+}
+
+priv fn cfg_without_items(from: [BtBarItem], gone: [BtBarItem]) -> Vec<BtBarItem> {
+    let kept: Vec<BtBarItem> = []
+    for item in from { if !cfg_has_item(gone, item) { kept.push(item) } }
+    kept
+}
+
+/// Takes `items` out of the bar.
+priv fn cfg_take_items(mut bar: BtBar, items: [BtBarItem]) {
+    bar.left = cfg_without_items(bar.left.view_of(), items)
+    bar.center = cfg_without_items(bar.center.view_of(), items)
+    bar.right = cfg_without_items(bar.right.view_of(), items)
+}
+
+/// Replaces what one place of the bar holds. An item shows once, so it leaves the other places.
+priv fn cfg_fill_place(mut bar: BtBar, place: BtBarPlace, move items: Vec<BtBarItem>) {
+    cfg_take_items(mut bar, items.view_of())
+    match place {
+        .Left => bar.left = move items,
+        .Center => bar.center = move items,
+        .Right => bar.right = move items,
+    }
+}
+
+priv fn cfg_place_of(bar: BtBar, item: BtBarItem) -> Option<BtBarPlace> {
+    if cfg_has_item(bar.left.view_of(), item) { return .Some(.Left) }
+    if cfg_has_item(bar.center.view_of(), item) { return .Some(.Center) }
+    if cfg_has_item(bar.right.view_of(), item) { .Some(.Right) } else { .None }
+}
+
+/// Moves the sessions to the outer end of a place, or the tabs with their button to its inner end. `.None` hides them.
+priv fn cfg_move_item(mut bar: BtBar, item: BtBarItem, to: Option<BtBarPlace>) {
+    if cfg_place_of(bar, item) == to { return }
+    let moved: Vec<BtBarItem> = [item]
+    if item == BtBarItem.Tabs && cfg_place_of(bar, .NewTab) is .Some(_) { moved.push(.NewTab) }
+    cfg_take_items(mut bar, moved.view_of())
+    let .Some(place) = to else { return }
+    let there: Vec<BtBarItem> = match place { .Left => bar.left.clone(), .Center => bar.center.clone(), .Right => bar.right.clone() }
+    let all: Vec<BtBarItem> = []
+    // Reading from the left, only the right place has its outer end last.
+    let first: bool = (item == BtBarItem.Sessions) != (place == BtBarPlace.Right)
+    if first { for x in moved { all.push(x) } }
+    for x in there { all.push(x) }
+    if !first { for x in moved { all.push(x) } }
+    cfg_fill_place(mut bar, place, move all)
+}
+
+/// Shows the button for a new tab right after the tabs, or hides it.
+priv fn cfg_show_new_tab(mut bar: BtBar, show: bool) {
+    if (cfg_place_of(bar, .NewTab) is .Some(_)) == show { return }
+    cfg_take_items(mut bar, [.NewTab])
+    if !show { return }
+    let place: BtBarPlace = cfg_place_of(bar, .Tabs) ?? .Left
+    let all: Vec<BtBarItem> = []
+    let there: Vec<BtBarItem> = match place { .Left => bar.left.clone(), .Center => bar.center.clone(), .Right => bar.right.clone() }
+    for x in there {
+        all.push(x)
+        if x == BtBarItem.Tabs { all.push(.NewTab) }
+    }
+    if !cfg_has_item(all.view_of(), .NewTab) { all.push(.NewTab) }
+    cfg_fill_place(mut bar, place, move all)
+}
+
+/// The items as a list for the config file.
+priv fn cfg_fmt_bar(items: [BtBarItem]) -> str {
+    let out = "["
+    for i in 0u64..items.len() { out = if i == 0u64 { "[\"${cfg_name_of(CFG_BAR_ITEMS, items[i])}\"" } else { "${out}, \"${cfg_name_of(CFG_BAR_ITEMS, items[i])}\"" } }
+    "${out}]"
+}
+
 priv fn cfg_parse_toml_count(val: toml.Value, key: str, lo: i64, hi: i64, mut warnings: Vec<str>) -> Option<u64> {
     if val is .Int(n) && n >= lo && n <= hi { return .Some(n.to_u64()) }
     warnings.push("invalid value for ${key}: expected a whole number from ${lo} to ${hi}")
@@ -546,6 +657,9 @@ priv fn cfg_apply_color(mut colors: BtColors, mut warnings: Vec<str>, name: str,
         "tab_text" => colors.tab_text = cfg_parse_toml_color(val, key, mut warnings),
         "tab_active" => colors.tab_active = cfg_parse_toml_color(val, key, mut warnings),
         "tab_active_text" => colors.tab_active_text = cfg_parse_toml_color(val, key, mut warnings),
+        "session_text" => colors.session_text = cfg_parse_toml_color(val, key, mut warnings),
+        "session_active" => colors.session_active = cfg_parse_toml_color(val, key, mut warnings),
+        "session_active_text" => colors.session_active_text = cfg_parse_toml_color(val, key, mut warnings),
         "split_active" => colors.split_active = cfg_parse_toml_color(val, key, mut warnings),
         "unfocused_split" => colors.unfocused_split = cfg_parse_toml_color(val, key, mut warnings),
         "scrollbar" => colors.scrollbar = cfg_parse_toml_color(val, key, mut warnings),
@@ -706,12 +820,25 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
         "tab_bar_position" => if cfg_parse_toml_name(val, key, CFG_BAR_SIDES, mut warnings) is .Some(v) { cfg.look.tab_bar_position = v },
         "tab_bar_height" => if cfg_parse_toml_f32(val, key, 0.0, 100.0, mut warnings) is .Some(v) { cfg.look.tab_bar_height = v },
         "tab_width" => if cfg_parse_toml_f32(val, key, 60.0, 1000.0, mut warnings) is .Some(v) { cfg.look.tab_width = v },
-        "tab_align" => if cfg_parse_toml_name(val, key, CFG_TAB_ALIGNS, mut warnings) is .Some(v) { cfg.look.tab_align = v },
+        "tab_fill" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg.look.tab_fill = v },
+        "bar_left" => if cfg_parse_toml_bar(val, key, mut warnings) is .Some(items) { cfg_fill_place(mut cfg.look.bar, .Left, move items) },
+        "bar_center" => if cfg_parse_toml_bar(val, key, mut warnings) is .Some(items) { cfg_fill_place(mut cfg.look.bar, .Center, move items) },
+        "bar_right" => if cfg_parse_toml_bar(val, key, mut warnings) is .Some(items) { cfg_fill_place(mut cfg.look.bar, .Right, move items) },
+        "session_list" => if cfg_parse_toml_name(val, key, CFG_SESSION_LISTS, mut warnings) is .Some(v) { cfg.look.session_list = v },
+        "session_numbers" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg.look.session_numbers = v },
+        "session_width" => if cfg_parse_toml_f32(val, key, 40.0, 1000.0, mut warnings) is .Some(v) { cfg.look.session_width = v },
+        // The names from before the bar had places.
+        "tab_align" => match val {
+            .Str("left") => cfg_move_item(mut cfg.look.bar, .Tabs, .Some(.Left)),
+            .Str("center") => cfg_move_item(mut cfg.look.bar, .Tabs, .Some(.Center)),
+            .Str("fill") => cfg.look.tab_fill = true,
+            _ => warnings.push("invalid value for tab_align: expected one of left, center, fill"),
+        },
         "tab_title" => if cfg_parse_toml_str(val, key, mut warnings) is .Some(v) { cfg.look.tab_title = v },
         "tab_font_size" => if cfg_parse_toml_f32(val, key, 8.0, 32.0, mut warnings) is .Some(v) { cfg.look.tab_font_size = v },
         "tab_close_button" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg.look.tab_close_button = v },
-        "session_name" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg.look.session_name = v },
-        "new_tab_button" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg.look.new_tab_button = v },
+        "session_name" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg_move_item(mut cfg.look.bar, .Sessions, if v { .Some(.Right) } else { .None }) },
+        "new_tab_button" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg_show_new_tab(mut cfg.look.bar, v) },
         "ui_font_family" => if cfg_parse_toml_str(val, key, mut warnings) is .Some(v) { cfg.look.ui_font_family = v },
         "ui_font_size" => if cfg_parse_toml_f32(val, key, 8.0, 24.0, mut warnings) is .Some(v) { cfg.look.ui_font_size = v },
         "ui_radius" => if cfg_parse_toml_f32(val, key, 0.0, 32.0, mut warnings) is .Some(v) { cfg.look.ui_radius = v },
@@ -894,10 +1021,12 @@ priv fn cfg_decode_doc(doc: toml.Value) -> BtConfigLoad {
         warnings.push("expected top-level TOML table")
         return BtConfigLoad { config: cfg, warnings }
     }
-    let i: u64 = 0u64
-    while i < entries.len() {
-        cfg_apply_toml_entry(mut cfg, mut warnings, entries[i].key, entries[i].value)
-        i += 1u64
+    // The places of the bar come last, so they win over the older settings for it wherever those are in the file.
+    for places in [false, true] {
+        for i in 0u64..entries.len() {
+            let key: str = entries[i].key
+            if (key == "tab_fill" || key.starts_with("bar_")) == places { cfg_apply_toml_entry(mut cfg, mut warnings, key, entries[i].value) }
+        }
     }
     BtConfigLoad { config: cfg, warnings }
 }
@@ -1482,12 +1611,18 @@ priv fn cfg_push_look(mut out: std.bytes.Bytes, look: BtLook, own: BtLook, all: 
     if all || look.tab_gap != own.tab_gap { cfg_push_kv_f32(mut out, "tab_gap", look.tab_gap) }
     if all || look.tab_radius != own.tab_radius { cfg_push_kv_f32(mut out, "tab_radius", look.tab_radius) }
     if all || look.tab_width != own.tab_width { cfg_push_kv_f32(mut out, "tab_width", look.tab_width) }
-    if all || look.tab_align != own.tab_align { cfg_push_kv_str(mut out, "tab_align", cfg_name_of(CFG_TAB_ALIGNS, look.tab_align)) }
+    if all || look.tab_fill != own.tab_fill { cfg_push_kv_bool(mut out, "tab_fill", look.tab_fill) }
     if all || look.tab_title != own.tab_title { cfg_push_kv_str(mut out, "tab_title", look.tab_title) }
     if all || look.tab_font_size != own.tab_font_size { cfg_push_kv_f32(mut out, "tab_font_size", look.tab_font_size) }
     if all || look.tab_close_button != own.tab_close_button { cfg_push_kv_bool(mut out, "tab_close_button", look.tab_close_button) }
-    if all || look.new_tab_button != own.new_tab_button { cfg_push_kv_bool(mut out, "new_tab_button", look.new_tab_button) }
-    if all || look.session_name != own.session_name { cfg_push_kv_bool(mut out, "session_name", look.session_name) }
+    if all || look.bar != own.bar {
+        out.push_str("bar_left = ${cfg_fmt_bar(look.bar.left.view_of())}\n")
+        out.push_str("bar_center = ${cfg_fmt_bar(look.bar.center.view_of())}\n")
+        out.push_str("bar_right = ${cfg_fmt_bar(look.bar.right.view_of())}\n")
+    }
+    if all || look.session_list != own.session_list { cfg_push_kv_str(mut out, "session_list", cfg_name_of(CFG_SESSION_LISTS, look.session_list)) }
+    if all || look.session_numbers != own.session_numbers { cfg_push_kv_bool(mut out, "session_numbers", look.session_numbers) }
+    if all || look.session_width != own.session_width { cfg_push_kv_f32(mut out, "session_width", look.session_width) }
     if all || look.ui_font_family != own.ui_font_family { cfg_push_kv_str(mut out, "ui_font_family", look.ui_font_family) }
     if all || look.ui_font_size != own.ui_font_size { cfg_push_kv_f32(mut out, "ui_font_size", look.ui_font_size) }
     if all || look.ui_radius != own.ui_radius { cfg_push_kv_f32(mut out, "ui_radius", look.ui_radius) }
@@ -1531,6 +1666,9 @@ priv fn cfg_push_colors_table(mut out: std.bytes.Bytes, colors: BtColors) {
     cfg_push_color(mut out, "tab_text", colors.tab_text)
     cfg_push_color(mut out, "tab_active", colors.tab_active)
     cfg_push_color(mut out, "tab_active_text", colors.tab_active_text)
+    cfg_push_color(mut out, "session_text", colors.session_text)
+    cfg_push_color(mut out, "session_active", colors.session_active)
+    cfg_push_color(mut out, "session_active_text", colors.session_active_text)
     cfg_push_color(mut out, "split_active", colors.split_active)
     cfg_push_color(mut out, "unfocused_split", colors.unfocused_split)
     cfg_push_color(mut out, "scrollbar", colors.scrollbar)

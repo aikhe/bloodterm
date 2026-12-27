@@ -71,7 +71,8 @@ pub enum WindowBlur {
 
 /// How a window's top edge behaves. Without the system title bar, Windows still draws its buttons in
 /// the top right corner, which the app must leave transparent, and the top `bar_h` points between
-/// `drag_left` (from the left edge) and `drag_right` (from the right edge) move the window. Windows
+/// `drag_left` (from the left edge) and `drag_right` (from the right edge) move the window, except
+/// between `keep_left` and `keep_right`, which the app keeps for itself. Windows
 /// always paints a solid strip behind its buttons, so a `see_through` window has to draw its own.
 @derive(Copy, Eq, Show)
 pub struct WindowFrame {
@@ -82,6 +83,8 @@ pub struct WindowFrame {
     bar_h: f32 = 0.0,
     drag_left: f32 = 0.0,
     drag_right: f32 = 0.0,
+    keep_left: f32 = 0.0,
+    keep_right: f32 = 0.0,
     corners: WindowCorners = .Round,
     /// Packed `0xRRGGBB` border color on Windows 11 (`DWMWA_BORDER_COLOR`), or `.None` for the default.
     border_rgb: Option<u32> = .None,

@@ -51,7 +51,7 @@ pub extern service DesktopSys {
     fn adopt_window() -> u64 = "blood_ui_desktop_adopt_window"
 
     @target(os = "windows")
-    fn window_frame(window: u64, title_bar: u32, see_through: u32, light: u32, bar_h: f32, drag_left: f32, drag_right: f32) = "blood_ui_desktop_window_frame"
+    fn window_frame(window: u64, title_bar: u32, see_through: u32, light: u32, bar_h: f32, drag_left: f32, drag_right: f32, keep_left: f32, keep_right: f32) = "blood_ui_desktop_window_frame"
 
     @target(os = "windows")
     fn window_style(window: u64, corners: u32, has_border: u32, border_rgb: u32, blur: u32) = "blood_ui_desktop_window_style"
@@ -286,7 +286,8 @@ pub layer Host.Live: Host needs { DesktopSys } {
     fn set_window_frame(window: u64, frame: WindowFrame) {
         if std.os.target() is .Windows {
             DesktopSys.window_frame(window, if frame.title_bar { 1u32 } else { 0u32 },
-                if frame.see_through { 1u32 } else { 0u32 }, if frame.light { 1u32 } else { 0u32 }, frame.bar_h, frame.drag_left, frame.drag_right)
+                if frame.see_through { 1u32 } else { 0u32 }, if frame.light { 1u32 } else { 0u32 }, frame.bar_h, frame.drag_left, frame.drag_right,
+                frame.keep_left, frame.keep_right)
             let corners: u32 = match frame.corners { .Round => 0u32, .Small => 1u32, .Square => 2u32 }
             let (has_border, border_rgb): (u32, u32) = match frame.border_rgb {
                 .Some(rgb) => (1u32, rgb),

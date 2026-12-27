@@ -18,6 +18,7 @@ priv enum BtDial {
     TabGap,
     TabRadius,
     TabFontSize,
+    SessionWidth,
     ImageOpacity,
     UiFontSize,
     UiRowHeight,
@@ -50,10 +51,10 @@ priv enum BtPick {
     PaddingBalance,
     TabBar,
     TabBarPosition,
-    TabAlign,
+    TabFill,
     TabCloseButton,
-    NewTabButton,
-    SessionName,
+    SessionList,
+    SessionNumbers,
     UiShadow,
     SearchPosition,
 }
@@ -83,6 +84,7 @@ priv fn st_dial(cfg: BtConfig, dial: BtDial) -> BtDialAt {
         .TabGap => BtDialAt { key: "tab_gap", label: "Between tabs", value: look.tab_gap, step: 1.0, lo: 0.0, hi: 64.0 },
         .TabRadius => BtDialAt { key: "tab_radius", label: "Round corners", value: look.tab_radius, step: 1.0, lo: 0.0, hi: 32.0 },
         .TabFontSize => BtDialAt { key: "tab_font_size", label: "Text size", value: look.tab_font_size, step: 1.0, lo: 8.0, hi: 32.0 },
+        .SessionWidth => BtDialAt { key: "session_width", label: "Widest session", value: look.session_width, step: 20.0, lo: 40.0, hi: 1000.0 },
         .ImageOpacity => BtDialAt { key: "background_image_opacity", label: "Background image opacity", value: look.background_image_opacity, step: 0.05, lo: 0.0, hi: 1.0, percent: true },
         .UiFontSize => BtDialAt { key: "ui_font_size", label: "Text size", value: look.ui_font_size, step: 1.0, lo: 8.0, hi: 24.0 },
         .UiRowHeight => BtDialAt { key: "ui_row_height", label: "Row height", value: look.ui_row_height, step: 2.0, lo: 20.0, hi: 64.0 },
@@ -121,12 +123,26 @@ priv fn st_pick(cfg: BtConfig, pick: BtPick) -> BtPickAt {
         .PaddingBalance => BtPickAt { key: "padding_balance", label: "Center the text", is_on: look.padding_balance },
         .TabBar => st_names("tab_bar", "Show", CFG_TAB_BARS, look.tab_bar),
         .TabBarPosition => st_names("tab_bar_position", "Position", CFG_BAR_SIDES, look.tab_bar_position),
-        .TabAlign => st_names("tab_align", "Align", CFG_TAB_ALIGNS, look.tab_align),
+        .TabFill => BtPickAt { key: "tab_fill", label: "Tabs share the whole bar", is_on: look.tab_fill },
         .TabCloseButton => BtPickAt { key: "tab_close_button", label: "Close button", is_on: look.tab_close_button },
-        .NewTabButton => BtPickAt { key: "new_tab_button", label: "New tab button", is_on: look.new_tab_button },
-        .SessionName => BtPickAt { key: "session_name", label: "Session name", is_on: look.session_name },
+        .SessionList => st_names("session_list", "Show sessions", CFG_SESSION_LISTS, look.session_list),
+        .SessionNumbers => BtPickAt { key: "session_numbers", label: "Session numbers", is_on: look.session_numbers },
         .UiShadow => BtPickAt { key: "ui_shadow", label: "Shadow", is_on: look.ui_shadow },
         .SearchPosition => st_names("search_position", "Search position", CFG_SEARCH_POSITIONS, look.search_position),
+    }
+}
+
+/// Moves an item of the bar one place on. The sessions can also hide, and the button for a new tab
+/// stays with the tabs, so it only shows or hides.
+priv fn st_step_bar(mut bar: BtBar, item: BtBarItem) {
+    if item == BtBarItem.NewTab { cfg_show_new_tab(mut bar, cfg_place_of(bar, .NewTab) is .None) }
+    else {
+        cfg_move_item(mut bar, item, match cfg_place_of(bar, item) {
+            .None => .Some(.Left),
+            .Some(.Left) => .Some(.Center),
+            .Some(.Center) => .Some(.Right),
+            .Some(.Right) => if item == BtBarItem.Tabs { .Some(.Left) } else { .None },
+        })
     }
 }
 

@@ -41,6 +41,7 @@ The `[colors]` table overrides the theme. Colors you leave out are made from `ba
 - `search`, `search_active`
 - `bold`: bold text without a color of its own
 - `tab_bar`, `tab_text`, `tab_active`, `tab_active_text`: the bar, the text on its tabs, and the background and text of the open tab
+- `session_text`, `session_active`, `session_active_text`: the text of the sessions in the bar, and with `session_list = "all"` the background and text of the open one
 - `split`: the line between splits
 - `split_active`: the lines around the split you are in
 - `unfocused_split`: what the other splits fade toward
@@ -111,7 +112,7 @@ A list sets each side of a padding: `padding_x = [left, right]`, `padding_y = [t
 
 `F11` switches fullscreen, and the action `toggle_always_on_top` keeps a window above the others.
 
-## Tabs
+## Tabs and sessions
 
 | Setting | Default | What it does |
 | --- | --- | --- |
@@ -122,14 +123,22 @@ A list sets each side of a padding: `padding_x = [left, right]`, `padding_y = [t
 | `tab_bar_padding_x`, `tab_bar_padding_y` | `7`, `0` | Space around the tabs in the bar, 0 to 64. A list sets each side. |
 | `tab_title` | `"{title}"` | Text on a tab, from `{index}`, `{title}` and `{folder}`, such as `"{index}: {folder}"`. |
 | `tab_width` | `220` | The widest a tab gets, 60 to 1000. |
-| `tab_align` | `"left"` | `"left"`, `"center"`, or `"fill"` to share the whole bar. |
+| `tab_fill` | `false` | The tabs share the whole bar. |
 | `tab_padding` | `11` | Space beside the name inside a tab, 0 to 64. |
 | `tab_gap` | `0` | Space between tabs, 0 to 64. |
 | `tab_radius` | `0` | Rounds the corners of the open tab, 0 to 32. |
 | `tab_font_size` | `13` | 8 to 32. |
 | `tab_close_button` | `true` | Shows a close button on the tab under the pointer. |
-| `new_tab_button` | `true` | Shows the button that opens a tab. |
-| `session_name` | `true` | Shows the session's name beside the window buttons. A click opens the search, which lists the others. |
+| `bar_left` | `["tabs", "new_tab"]` | What is on the left of the bar, in order. |
+| `bar_center` | `[]` | What is in the middle of the window. |
+| `bar_right` | `["sessions"]` | What is on the right, before the window buttons. |
+| `session_list` | `"current"` | `"all"` lists every session, and a click switches to it. A click on the open one opens the search. |
+| `session_numbers` | `false` | Shows the number that `goto_session` takes. |
+| `session_width` | `200` | The widest a session gets, 40 to 1000. |
+
+The three places hold `"sessions"`, `"tabs"` and `"new_tab"`, the button that opens a tab. Each shows once, and one that is in no list is hidden. With the bar on the left or right of the window, the places are its top, middle and bottom. Sessions use the padding, gap, corners and text size of the tabs. When they don't all fit, the open one stays, and `+2` leads to the others.
+
+`tab_align`, `new_tab_button` and `session_name` from older configs still work.
 
 The bar also holds the window buttons and is what you drag the window by. Without it, use `Win` with the arrow keys, or `Alt+Space`. `title_bar = true` brings back the Windows title bar.
 
@@ -232,8 +241,17 @@ tab_bar_height = 24
 tab_font_size = 12
 tab_title = "{index} {title}"
 tab_close_button = false
-new_tab_button = false
+bar_left = ["tabs"]
 scrollbar = "never"
+```
+
+Every session on the left, with the tabs in the middle:
+
+```toml
+bar_left = ["sessions"]
+bar_center = ["tabs", "new_tab"]
+session_list = "all"
+session_numbers = true
 ```
 
 Tabs on the left, with splits that stand apart:
@@ -259,7 +277,7 @@ Round tabs that share the whole bar:
 
 ```toml
 tab_bar = "always"
-tab_align = "fill"
+tab_fill = true
 tab_radius = 8
 tab_gap = 4
 tab_bar_height = 40

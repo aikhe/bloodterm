@@ -47,12 +47,12 @@ void blood_ui_desktop_use_app_icon(void);
  *
  * `window_frame` shows or hides the title bar of an adopted window, keeping the content size. While it
  * is hidden, the top `bar_h` points between `drag_left` (from the left edge) and `drag_right` (from the
- * right edge) move the window. Windows draws its buttons in the top right corner, over black in dark
+ * right edge) move the window, except between `keep_left` and `keep_right`, measured the same way. Windows draws its buttons in the top right corner, over black in dark
  * mode and white with `light`, so the app must leave that corner transparent. With `see_through` it
  * draws none, because it always paints a solid strip behind them, and the app draws its own.
  */
 uint64_t blood_ui_desktop_adopt_window(void);
-void blood_ui_desktop_window_frame(uint64_t window, uint32_t title_bar, uint32_t see_through, uint32_t light, float bar_h, float drag_left, float drag_right);
+void blood_ui_desktop_window_frame(uint64_t window, uint32_t title_bar, uint32_t see_through, uint32_t light, float bar_h, float drag_left, float drag_right, float keep_left, float keep_right);
 /* Windows 11 DWM corners/border (`corners`: 0 round, 1 small, 2 square; `border_rgb`: 0xRRGGBB)
  * and behind-window blur (`blur`: 0 none, 1 blur, 2 acrylic, 3 mica). Unsupported attributes are ignored. */
 void blood_ui_desktop_window_style(uint64_t window, uint32_t corners, uint32_t has_border, uint32_t border_rgb, uint32_t blur);

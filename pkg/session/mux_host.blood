@@ -69,6 +69,8 @@ priv struct MxClient {
     pending_pane_texts_head: u64,
     /// The last `StatusList` sent, or `.None` for clients that did not ask for one.
     statuses: Option<Vec<MxPaneStatus>> = .None,
+    /// The ids and names of the sessions this client knows, kept for the same clients.
+    sessions: Vec<(u64, str)> = [],
 }
 
 @derive(Copy, Eq, Hash, Show)
@@ -1255,14 +1257,7 @@ priv fn mx_dispatch_client_msg(
             }, now_ns)
         },
         .ListSessions { request_id } => {
-            let sessions: Vec<MxSessionSummary> = mx_build_session_list(host.store)
-            let is_win: bool = std.os.target() is .Windows
-            let li: u64 = 0u64
-            while li < sessions.len() {
-                sessions[li].folder = sh_normalize_session_folder(sessions[li].folder, is_win, host.env.local_host)
-                li += 1u64
-            }
-            mx_send_control_to_idx(mut host, client_idx, .SessionList { request_id, sessions })
+            mx_send_session_list(mut host, client_idx, request_id)
         },
         .InspectSession { request_id, session_id } => {
             match mx_build_session_state(host.store, session_id, request_id) {
@@ -1431,6 +1426,7 @@ priv fn mx_dispatch_client_msg(
         },
         .WatchStatus => {
             host.clients[client_idx].statuses = .Some([])
+            host.clients[client_idx].sessions = mx_session_names(host.store)
             mx_send_control_to_idx(mut host, client_idx, .StatusList { panes: [] })
         },
         .SeenStatus { pane_id } => { mx_seen_status(mut host.store, pane_id) },
@@ -1729,10 +1725,38 @@ priv fn mx_push_statuses(mut host: MxHost) needs { pipe.Sys } {
         let .Some(last) = host.clients[i].statuses else { continue }
         let next: Vec<MxPaneStatus> = mx_status_list(host.store, host.clients[i].pipe.id, is_first)
         is_first = false
-        if next == last { continue }
-        mx_send_control_to_idx(mut host, i, .StatusList { panes: next.clone() })
-        host.clients[i].statuses = .Some(move next)
+        if next != last {
+            mx_send_control_to_idx(mut host, i, .StatusList { panes: next.clone() })
+            host.clients[i].statuses = .Some(move next)
+        }
+        if !mx_knows_sessions(host.store, host.clients[i].sessions.view_of()) {
+            host.clients[i].sessions = mx_session_names(host.store)
+            mx_send_session_list(mut host, i, 0u64)
+        }
     }
+}
+
+priv fn mx_session_names(store: MxStore) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = Vec.with_capacity(store.sessions.len())
+    for i in 0u64..store.sessions.len() { out.push((store.sessions[i].session_id, store.sessions[i].name.clone())) }
+    out
+}
+
+priv fn mx_knows_sessions(store: MxStore, known: [(u64, str)]) -> bool {
+    if known.len() != store.sessions.len() { return false }
+    for i in 0u64..known.len() {
+        if known[i].0 != store.sessions[i].session_id || known[i].1 != store.sessions[i].name { return false }
+    }
+    true
+}
+
+priv fn mx_send_session_list(mut host: MxHost, client_idx: u64, request_id: u64) needs { pipe.Sys } {
+    let sessions: Vec<MxSessionSummary> = mx_build_session_list(host.store)
+    let is_win: bool = std.os.target() is .Windows
+    for i in 0u64..sessions.len() {
+        sessions[i].folder = sh_normalize_session_folder(sessions[i].folder, is_win, host.env.local_host)
+    }
+    mx_send_control_to_idx(mut host, client_idx, .SessionList { request_id, sessions })
 }
 
 priv fn mx_update_stalls_and_flush(mut host: MxHost, now_ns: u64) needs { pipe.Sys } {

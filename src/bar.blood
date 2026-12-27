@@ -1,0 +1,260 @@
+/// The places of the bar and the sessions in it (`namespace bloodterm`).
+namespace bloodterm
+
+/// A shared session as the bar shows it.
+@derive(Eq, Show)
+priv struct BtSessionRef {
+    id: u64,
+    name: str,
+}
+
+/// One session in the bar.
+priv struct ChSession {
+    id: u64,
+    /// What `goto_session` takes, or empty when numbers are off.
+    number: str,
+    name: str,
+    is_current: bool,
+    state: session.PsState,
+    w: f32,
+}
+
+/// The part of a list that fits, from `from` up to but not including `to`, and the space it takes.
+@derive(Copy, Eq, Show)
+priv struct ChFit {
+    from: u64,
+    to: u64,
+    size: f32,
+}
+
+/// Picks what fits into `room` around the item at `keep`, which always shows. When something is left out,
+/// `more` is kept free for a button that says so.
+priv fn ch_fit(sizes: [f32], gap: f32, keep: u64, room: f32, more: f32) -> ChFit {
+    let n: u64 = sizes.len()
+    if n == 0u64 { return ChFit { from: 0u64, to: 0u64, size: 0.0 } }
+    let all: f32 = gap * (n - 1u64).to_f32()
+    for size in sizes { all += size }
+    if all <= room { return ChFit { from: 0u64, to: n, size: all } }
+    let at: u64 = std.num.min(keep, n - 1u64)
+    let (from, to): (u64, u64) = (0u64, at + 1u64)
+    let used: f32 = more
+    for i in 0u64..to { used += sizes[i] + gap }
+    while from < at && used > room {
+        used -= sizes[from] + gap
+        from += 1u64
+    }
+    while to < n && used + sizes[to] + gap <= room {
+        used += sizes[to] + gap
+        to += 1u64
+    }
+    ChFit { from, to, size: if n == 1u64 { sizes[0u64] } else { used } }
+}
+
+priv fn ch_total_of(count: u64, size: f32, gap: f32) -> f32 {
+    if count == 0u64 { 0.0 } else { count.to_f32() * (size + gap) - gap }
+}
+
+/// Reports whether two items beside each other need space between them, so sessions don't read as tabs.
+priv fn ch_needs_gap(a: BtBarItem, b: BtBarItem) -> bool {
+    (a == BtBarItem.Sessions) != (b == BtBarItem.Sessions)
+}
+
+priv fn ch_gap_key(before: BtBarItem) -> str {
+    match before { .Sessions => "before_sessions", .Tabs => "before_tabs", .NewTab => "before_new_tab" }
+}
+
+priv fn ch_gaps_in(items: [BtBarItem]) -> f32 {
+    let total: f32 = 0.0
+    for i in 1u64..std.num.max(items.len(), 1u64) { if ch_needs_gap(items[i - 1u64], items[i]) { total += CH_BAR_GAP_PT } }
+    total
+}
+
+priv fn ch_place_gaps(bar: BtBar) -> f32 {
+    ch_gaps_in(bar.left.view_of()) + ch_gaps_in(bar.center.view_of()) + ch_gaps_in(bar.right.view_of())
+}
+
+priv fn ch_session_font(m: BtWinModel, pal: ChPalette, strong: bool) -> ui.Font {
+    ui.Font.sized(m.cfg.look.tab_font_size, ch_face(pal, if strong { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }))
+}
+
+/// What the programs in another session need most.
+priv fn ch_session_state(m: BtWinModel, id: u64) -> session.PsState {
+    let state: session.PsState = .None
+    for pane in m.away {
+        if pane.session_id == id && session.ps_rank(pane.status.state) > session.ps_rank(state) { state = pane.status.state }
+    }
+    if session.ps_rank(state) > session.ps_rank(.Idle) { state } else { .None }
+}
+
+/// The sessions to show, each at most `widest` wide: the open one, or all of them.
+priv fn ch_sessions(m: BtWinModel, pal: ChPalette, widest: f32, mut v: ui.View<BtMsg>) -> Vec<ChSession> {
+    let look: view BtLook = m.cfg.look
+    let out: Vec<ChSession> = []
+    if m.session_name.is_empty() { return out }
+    let lists_all: bool = look.session_list is BtSessionList.All
+    let found: bool = false
+    for i in 0u64..m.sessions.len() {
+        let is_current: bool = m.sessions[i].id == m.session_id
+        found = found || is_current
+        if !lists_all && !is_current { continue }
+        out.push(ChSession {
+            id: m.sessions[i].id, number: if look.session_numbers { "${i + 1u64}" } else { "" }, name: m.sessions[i].name.clone(), is_current,
+            state: if is_current { .None } else { ch_session_state(m, m.sessions[i].id) }, w: 0.0,
+        })
+    }
+    // A session that just opened is not in the host's list yet.
+    if !found { out.push(ChSession { id: m.session_id, number: "", name: m.session_name.clone(), is_current: true, state: .None, w: 0.0 }) }
+    let char_w: f32 = 7.0 * look.tab_font_size / 13.0
+    for i in 0u64..out.len() {
+        let extra: f32 = 2.0 * look.tab_padding
+        if !out[i].number.is_empty() { extra += v.measure_text(out[i].number, ch_session_font(m, pal, false)) + CH_NUMBER_GAP_PT }
+        if !(out[i].state is .None) { extra += CH_MARK_W_PT + CH_NUMBER_GAP_PT }
+        out[i].name = ch_truncate_utf8(out[i].name, (std.f32.max(std.f32.min(widest, look.session_width) - extra, char_w) / char_w).to_u64())
+        out[i].w = extra + v.measure_text(out[i].name, ch_session_font(m, pal, lists_all && out[i].is_current))
+    }
+    out
+}
+
+priv const CH_NUMBER_GAP_PT: f32 = 6.0
+
+priv fn ch_current_at(list: [ChSession]) -> u64 {
+    for i in 0u64..list.len() { if list[i].is_current { return i } }
+    0u64
+}
+
+/// Draws the sessions in `shown`, and a button for the others when some don't fit. `row_h` is for a bar
+/// beside the terminal, where they are below each other.
+priv fn ch_draw_sessions(m: BtWinModel, pal: ChPalette, list: [ChSession], shown: ChFit, row_h: Option<f32>, mut v: ui.View<BtMsg>) {
+    if list.is_empty() { return }
+    let look: view BtLook = m.cfg.look
+    let lists_all: bool = look.session_list is BtSessionList.All
+    let shape = ui.Box {
+        w: if row_h is .Some(_) { .Fill } else { .Hug }, h: if row_h is .Some(h) { .Fixed { pt: h } } else { .Fill },
+        gap: CH_NUMBER_GAP_PT, align: .Center, pad: ui.Insets.xy(look.tab_padding, 0.0),
+    }
+    let fill: Option<ui.Color> = if !lists_all {
+        .None
+    } else if m.colors.session_active is .Some(c) {
+        .Some(ch_solid(c))
+    } else if look.tab_radius > 0.0 {
+        .Some(ch_mix(pal, 0.12))
+    } else {
+        .None
+    }
+    let idle_ink: ui.Color = ch_or(m.colors.session_text, ch_quiet(pal))
+    let idle = v.style(ui.Style {
+        color: .Some(idle_ink), hover_color: .Some(ch_ink(pal)), inherit_hover: true, font: ch_session_font(m, pal, false), text_trim: .Cap,
+    })
+    let active_ink: ui.Color = ch_or(m.colors.session_active_text, if pal.focused { ch_ink(pal) } else { ch_quiet(pal) })
+    let active = if lists_all { ch_text_style(mut v, active_ink, look.tab_font_size, ch_face(pal, ui.FACE_SEMIBOLD)) } else { idle }
+    let group = ui.Box { w: if row_h is .Some(_) { .Fill } else { .Hug }, h: if row_h is .Some(_) { .Hug } else { .Fill }, gap: look.tab_gap }
+    let hidden: u64 = list.len() - (shown.to - shown.from)
+    if row_h is .Some(_) {
+        v.col("sessions", group) { mut v => ch_session_items(m, pal, list, shown, hidden, shape, fill, idle, active, mut v) }
+    } else {
+        v.row("sessions", group) { mut v => ch_session_items(m, pal, list, shown, hidden, shape, fill, idle, active, mut v) }
+    }
+}
+
+priv fn ch_session_items(
+    m: BtWinModel, pal: ChPalette, list: [ChSession], shown: ChFit, hidden: u64, shape: ui.Box,
+    fill: Option<ui.Color>, idle: ui.StyleId, active: ui.StyleId, mut v: ui.View<BtMsg>,
+) {
+    for i in shown.from..shown.to {
+        let one: view ChSession = list[i]
+        let box = if one.is_current && fill is .Some(bg) { shape.with_style(v.style(ui.Style { bg: .Some(bg), radius: m.cfg.look.tab_radius })) } else { shape }
+        v.row_ix(i, box) { mut v =>
+            v.on_click(if one.is_current { .OpenPalette } else { .SwitchSession(one.id) })
+            let doing: str = bt_status_text(session.PsStatus { state: one.state })
+            let spoken: str = "Session ${one.name}"
+            v.describe(ch_selection(one.is_current), if doing.is_empty() { spoken } else { "${spoken}, ${doing}" })
+            if !(one.state is .None) { ch_status_mark(mut v, pal, ch_alert(m, pal), one.state) }
+            if !one.number.is_empty() { v.text("number", one.number, idle) }
+            v.text("name", one.name, if one.is_current { active } else { idle })
+        }
+    }
+    if hidden > 0u64 {
+        v.row("more", shape) { mut v =>
+            v.on_click(.OpenPalette)
+            v.describe(0u8, "${hidden} more sessions")
+            v.text("count", "+${hidden}", idle)
+        }
+    }
+}
+
+/// Lays out the bar in a row from `from` to `to`, with at least `free` empty. What is in the center sits in
+/// the middle of the window, or as near as the sides leave room for.
+priv fn ch_draw_places(m: BtWinModel, pal: ChPalette, bar: BtBar, from: f32, to: f32, free: f32, mut v: ui.View<BtMsg>) {
+    let gap: f32 = m.cfg.look.tab_gap
+    let has_tabs: bool = cfg_place_of(bar, .Tabs) is .Some(_)
+    let button_w: f32 = if cfg_place_of(bar, .NewTab) is .Some(_) { CH_ICON_BTN_PT } else { 0.0 }
+    let room: f32 = std.f32.max(to - from - free - button_w - ch_place_gaps(bar), 0.0)
+
+    // Tabs come first for half of the room, and the sessions also get what the tabs don't need.
+    let tabs: Vec<ChTab> = if has_tabs { ch_tabs(m) } else { [] }
+    let wanted: f32 = if m.cfg.look.tab_fill {
+        room
+    } else {
+        ch_tabs_width(ch_tab_styles(m, pal, ch_tab_max_w(m, room), false, mut v), tabs.view_of(), gap, mut v)
+    }
+    // A narrow window keeps its bar for the tabs.
+    let has_sessions: bool = (cfg_place_of(bar, .Sessions) is .Some(_)) && m.win_w >= 480.0
+    let list: Vec<ChSession> = if has_sessions { ch_sessions(m, pal, m.cfg.look.session_width, mut v) } else { [] }
+    let widths: Vec<f32> = []
+    for one in list { widths.push(one.w) }
+    let more: f32 = 2.0 * m.cfg.look.tab_padding + v.measure_text("+${list.len()}", ch_session_font(m, pal, false))
+    let shown: ChFit = ch_fit(widths.view_of(), gap, ch_current_at(list.view_of()), if has_tabs { std.f32.max(room * 0.5, room - wanted) } else { room }, more)
+
+    let tabs_room: f32 = std.f32.max(room - shown.size, 0.0)
+    let st: ChTabStyles = ch_tab_styles(m, pal, ch_tab_max_w(m, tabs_room), false, mut v)
+    let tabs_w: f32 = if !has_tabs { 0.0 } else { std.f32.min(ch_tabs_width(st, tabs.view_of(), gap, mut v), tabs_room) }
+    if has_tabs && m.cfg.look.tab_fill { tabs_w = tabs_room }
+
+    for place in [BtBarPlace.Left, BtBarPlace.Center, BtBarPlace.Right] {
+        let items: Vec<BtBarItem> = match place { .Left => bar.left.clone(), .Center => bar.center.clone(), .Right => bar.right.clone() }
+        if place == BtBarPlace.Center {
+            if items.is_empty() {
+                v.spacer("drag", .Fill, .Fill)
+                continue
+            }
+            let left_w: f32 = ch_items_width(bar.left.view_of(), shown.size, tabs_w)
+            let right_w: f32 = ch_items_width(bar.right.view_of(), shown.size, tabs_w)
+            let w: f32 = ch_items_width(items.view_of(), shown.size, tabs_w)
+            let most: f32 = std.f32.max(to - from - left_w - w - right_w, 0.0)
+            v.spacer("drag", .Fixed { pt: ch_clamp_f32((m.win_w - w) * 0.5 - from - left_w, std.f32.min(CH_BAR_GAP_PT, most), most) }, .Fill)
+        }
+        if place == BtBarPlace.Right && !bar.center.is_empty() { v.spacer("rest", .Fill, .Fill) }
+        for i in 0u64..items.len() {
+            if i > 0u64 && ch_needs_gap(items[i - 1u64], items[i]) { v.spacer(ch_gap_key(items[i]), .Fixed { pt: CH_BAR_GAP_PT }, .Fill) }
+            match items[i] {
+                .Sessions => ch_draw_sessions(m, pal, list.view_of(), shown, .None, mut v),
+                .Tabs => v.row("bt_tabs", ui.Box { w: .Hug, h: .Fill, max_w: tabs_room, gap, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                    ch_draw_tab_list(m, pal, st, mut v)
+                },
+                .NewTab => ch_bar_button(mut v, "new_tab", pal, "plus", "New Tab", .NewTab, CH_ICON_BTN_PT, 14.0),
+            }
+        }
+    }
+}
+
+priv fn ch_items_width(items: [BtBarItem], sessions_w: f32, tabs_w: f32) -> f32 {
+    let total: f32 = ch_gaps_in(items)
+    for item in items { total += match item { .Sessions => sessions_w, .Tabs => tabs_w, .NewTab => CH_ICON_BTN_PT } }
+    total
+}
+
+/// Gives every window the sessions of the host, in the order that `goto_session` counts.
+priv fn bt_sync_sessions(mut app: BtApp) {
+    let order: Vec<u64> = bt_mx_session_order(app.mx_sessions.view_of())
+    for wi in 0u64..app.wins.len() {
+        let next: Vec<BtSessionRef> = []
+        for id in order {
+            for s in app.mx_sessions { if s.session_id == id { next.push(BtSessionRef { id, name: ch_sanitize_title(s.name) }) } }
+        }
+        let id: u64 = app.wins[wi].mx.session_id
+        if next == app.wins[wi].model.sessions && id == app.wins[wi].model.session_id { continue }
+        app.wins[wi].model.sessions = move next
+        app.wins[wi].model.session_id = id
+        app.wins[wi].model.dirty = true
+    }
+}
