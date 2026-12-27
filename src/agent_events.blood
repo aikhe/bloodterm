@@ -157,6 +157,11 @@ priv fn bt_tick_agents(mut app: BtApp, now_ns: u64) needs { desktop.Host, pipe.S
     }
 }
 
+/// Takes back what is still shown when the app closes, as a click could no longer lead anywhere.
+priv fn bt_dismiss_agent_notifs(app: BtApp) needs { desktop.Host, std.Log } {
+    for note in app.agent_notes { if note.posted { dm_run_notif(.Dismiss(note.id.clone())) } }
+}
+
 /// Goes to a split. When no window shows its session, `win_id` or else the last used window switches to it.
 priv fn bt_show_pane(
     mut app: BtApp,

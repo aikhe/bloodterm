@@ -58,6 +58,7 @@ typedef struct {
 } toast_job_t;
 
 static SRWLOCK g_toast_lock = SRWLOCK_INIT;
+static volatile LONG g_jobs = 0;
 // Windows reports a click only while the app still holds the notification.
 static Toast *g_shown[TOAST_KEEP];
 static uint32_t g_shown_next;
@@ -261,7 +262,13 @@ static DWORD WINAPI toast_worker(void *arg) {
     // The kept notifications need this thread's COM setup to stay, so it is only undone for hiding.
     if (SUCCEEDED(init) && !job->xml) RoUninitialize();
     toast_job_free(job);
+    InterlockedDecrement(&g_jobs);
     return 0;
+}
+
+// Lets queued work finish when the app exits, so a removed notification does not stay behind.
+static void toast_finish(void) {
+    for (int i = 0; i < 100 && InterlockedCompareExchange(&g_jobs, 0, 0) > 0; i++) Sleep(5);
 }
 
 // Appends `text` with XML's special characters escaped and control characters dropped.
@@ -309,7 +316,12 @@ static bool toast_queue(wchar_t *xml, const uint8_t *id, size_t id_len) {
         return false;
     }
     *job = (toast_job_t){ .ui_thread = GetCurrentThreadId(), .id = toast_id_new(id, id_len), .xml = xml };
+    // Only the UI thread queues work.
+    static bool finishes = false;
+    if (!finishes) finishes = atexit(toast_finish) == 0;
+    InterlockedIncrement(&g_jobs);
     if (job->id && QueueUserWorkItem(toast_worker, job, WT_EXECUTELONGFUNCTION)) return true;
+    InterlockedDecrement(&g_jobs);
     toast_job_free(job);
     return false;
 }

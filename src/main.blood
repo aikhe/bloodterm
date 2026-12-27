@@ -217,6 +217,7 @@ priv fn bt_run_app_inner(
         }
         bt_reconcile_hotkey_and_liveness(mut app, mux, post_ns)
     }
+    bt_dismiss_agent_notifs(app)
     bt_close_all(mut app, mux)
     dm_finish_cmd_exit_code(true, app.initial_cmd_exit_code)
 }
