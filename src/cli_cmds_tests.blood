@@ -89,7 +89,9 @@ test "bt_parse_cli_cmd accepts exact plus subcommands and rejects invalid spelli
 test "bt_fmt_cli_colors reads back as the same theme" {
     for own in [BtColors {}, BtColors { background: .Some(bt_hex(0x1E1E2E)), split: .Some(bt_hex(0x333333)) }] {
         let .Ok(load) = cfg_parse_toml(bt_fmt_cli_colors(own)) else { assert false; return }
-        assert load.warnings.is_empty() && load.config.colors.split == own.split
+        let shown = load.config.colors
+        assert load.warnings.is_empty() && shown.split == .Some(own.split ?? bt_hex(0x1D1D1D))
+        assert shown.ui_text is .Some(_) && shown.ui_muted is .Some(_) && shown.ui_panel is .Some(_) && shown.ui_button is .Some(_)
         assert bt_with_colors(bt_blood_theme(), load.config.colors) == bt_with_colors(bt_blood_theme(), own)
         assert bt_selection_text(load.config.colors) == bt_selection_text(own)
     }
@@ -251,7 +253,7 @@ test "bt_fmt_cli_show_config diffs defaults, lists all fields, clamps, and forma
 
     let full: str = bt_fmt_cli_show_config(cfg_default(), true, defs)
     let full_lines: Vec<str> = std.text.lines(full)
-    assert full_lines.len() == 82u64
+    assert full_lines.len() == 91u64
     assert full.contains("title_bar = false\n")
     assert full.contains("font_family = \"\"\n")
     assert full.contains("font_size = 13.0\n")

@@ -32,7 +32,7 @@ Plain settings go above tables such as `[colors]`. `bloodterm +show-config` prin
 | `background_image_position` | `"center"` | `"center"`, `"top"`, `"bottom"`, `"left"`, `"right"`, or a corner such as `"top left"`. |
 | `background_image_repeat` | `false` | Repeats an image that is smaller than the window. |
 
-The `[colors]` table overrides the theme. A light background also turns the tabs and settings light. `bloodterm +list-colors` prints every color in use as a table you can copy:
+The `[colors]` table overrides the theme. Colors you leave out are made from `background`, so a new background alone already changes the tabs, search and settings with it. `bloodterm +list-colors` prints every color in use as a table you can copy:
 
 - `foreground`, `background`
 - `cursor`, `cursor_text`
@@ -47,6 +47,12 @@ The `[colors]` table overrides the theme. A light background also turns the tabs
 - `gap`: the space around and between splits
 - `scrollbar`
 - `window_border`: the border of the window. Windows 11 only
+- `ui_text`, `ui_muted`: the text of the tabs, search, settings and questions, and the quieter text beside it
+- `ui_panel`, `ui_border`: the background of the search, questions, find bar and messages, and a line around them. There is no line until you set a color
+- `ui_selected`, `ui_selected_text`: the chosen row and the main button
+- `ui_hover`: the row or button under the pointer
+- `ui_button`: the other button of a question
+- `ui_alert`: the mark on a tab when a coding agent needs you
 - `palette`: up to 16 colors in the usual terminal order. An empty `""` keeps Blood's color.
 
 ### Themes
@@ -63,6 +69,11 @@ split_active = "#a3c76d"
 tab_bar = "#0c0f0a"
 tab_text = "#7d8a70"
 tab_active_text = "#eef3e6"
+ui_text = "#eef3e6"
+ui_muted = "#7d8a70"
+ui_panel = "#1b2117"
+ui_border = "#2f3a27"
+ui_selected = "#a3c76d"
 
 palette = [
     "#262e1f", "#d9705f", "#a3c76d", "#d9b451", "#7fa7c4", "#b98fc0", "#78bba6", "#c3cbb7",
@@ -119,9 +130,25 @@ A list sets each side of a padding: `padding_x = [left, right]`, `padding_y = [t
 | `tab_close_button` | `true` | Shows a close button on the tab under the pointer. |
 | `new_tab_button` | `true` | Shows the button that opens a tab. |
 | `session_name` | `true` | Shows the session's name beside the window buttons. A click opens the search, which lists the others. |
-| `ui_font_family` | `""` | Font of the tabs, search and settings. Empty means the one Windows uses. |
 
 The bar also holds the window buttons and is what you drag the window by. Without it, use `Win` with the arrow keys, or `Alt+Space`. `title_bar = true` brings back the Windows title bar.
+
+## Search, questions and settings
+
+These also style the find bar, the messages and the preview of a link. Their colors are in `[colors]`.
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| `ui_font_family` | `""` | Their font, which the tabs also use. Empty means the one Windows uses. |
+| `ui_font_size` | `13` | 8 to 24. |
+| `ui_row_height` | `32` | Height of a row in the search, 20 to 64. The other rows and bars follow it. |
+| `ui_radius` | `10` | Rounds the corners, 0 to 32. |
+| `ui_border_width` | `1` | 0 to 8. The border shows once `ui_border` has a color. |
+| `ui_shadow` | `true` | Shows a shadow around the search and questions. |
+| `ui_dim` | `0.45` | 0 to 0.9. How much they darken the window behind them. |
+| `search_width` | `460` | 200 to 1600. |
+| `search_rows` | `10` | How many results show at once, 3 to 40. |
+| `search_position` | `"top"` | `"top"` or `"center"`. |
 
 ## Splits
 
@@ -248,6 +275,19 @@ padding_y = 20
 
 [keys]
 "ctrl+alt+b" = "toggle_tab_bar"
+```
+
+A square search in the middle, with a red row and a thin line around it:
+
+```toml
+search_position = "center"
+search_width = 560
+ui_radius = 0
+ui_shadow = false
+
+[colors]
+ui_border = "#2a2a2a"
+ui_selected = "#dc1f3a"
 ```
 
 Glass over a faint picture:

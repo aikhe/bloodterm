@@ -19,6 +19,11 @@ priv enum BtDial {
     TabRadius,
     TabFontSize,
     ImageOpacity,
+    UiFontSize,
+    UiRowHeight,
+    UiRadius,
+    UiDim,
+    SearchWidth,
 }
 
 priv struct BtDialAt {
@@ -49,6 +54,8 @@ priv enum BtPick {
     TabCloseButton,
     NewTabButton,
     SessionName,
+    UiShadow,
+    SearchPosition,
 }
 
 priv struct BtPickAt {
@@ -77,6 +84,11 @@ priv fn st_dial(cfg: BtConfig, dial: BtDial) -> BtDialAt {
         .TabRadius => BtDialAt { key: "tab_radius", label: "Round corners", value: look.tab_radius, step: 1.0, lo: 0.0, hi: 32.0 },
         .TabFontSize => BtDialAt { key: "tab_font_size", label: "Text size", value: look.tab_font_size, step: 1.0, lo: 8.0, hi: 32.0 },
         .ImageOpacity => BtDialAt { key: "background_image_opacity", label: "Background image opacity", value: look.background_image_opacity, step: 0.05, lo: 0.0, hi: 1.0, percent: true },
+        .UiFontSize => BtDialAt { key: "ui_font_size", label: "Text size", value: look.ui_font_size, step: 1.0, lo: 8.0, hi: 24.0 },
+        .UiRowHeight => BtDialAt { key: "ui_row_height", label: "Row height", value: look.ui_row_height, step: 2.0, lo: 20.0, hi: 64.0 },
+        .UiRadius => BtDialAt { key: "ui_radius", label: "Round corners", value: look.ui_radius, step: 1.0, lo: 0.0, hi: 32.0 },
+        .UiDim => BtDialAt { key: "ui_dim", label: "Darken the window behind", value: look.ui_dim, step: 0.05, lo: 0.0, hi: 0.9, percent: true },
+        .SearchWidth => BtDialAt { key: "search_width", label: "Search width", value: look.search_width, step: 20.0, lo: 200.0, hi: 1600.0 },
     }
 }
 
@@ -113,6 +125,8 @@ priv fn st_pick(cfg: BtConfig, pick: BtPick) -> BtPickAt {
         .TabCloseButton => BtPickAt { key: "tab_close_button", label: "Close button", is_on: look.tab_close_button },
         .NewTabButton => BtPickAt { key: "new_tab_button", label: "New tab button", is_on: look.new_tab_button },
         .SessionName => BtPickAt { key: "session_name", label: "Session name", is_on: look.session_name },
+        .UiShadow => BtPickAt { key: "ui_shadow", label: "Shadow", is_on: look.ui_shadow },
+        .SearchPosition => st_names("search_position", "Search position", CFG_SEARCH_POSITIONS, look.search_position),
     }
 }
 

@@ -61,6 +61,11 @@ priv enum BtImagePos {
     BottomLeft, Bottom, BottomRight,
 }
 
+/// Where the search and the rename box open.
+@derive(Copy, Eq, Show)
+priv enum BtSearchPos { Top, Center }
+
+priv const CFG_SEARCH_POSITIONS: [(str, BtSearchPos); 2] = [("top", .Top), ("center", .Center)]
 priv const CFG_TAB_BARS: [(str, BtTabBar); 3] = [("auto", .Auto), ("always", .Always), ("never", .Never)]
 priv const CFG_BAR_SIDES: [(str, BtBarSide); 4] = [("top", .Top), ("bottom", .Bottom), ("left", .Left), ("right", .Right)]
 priv const CFG_TAB_ALIGNS: [(str, BtTabAlign); 3] = [("left", .Left), ("center", .Center), ("fill", .Fill)]
@@ -103,6 +108,15 @@ priv struct BtColors {
     unfocused_split: Option<ui.terminal.Srgb> = .None,
     scrollbar: Option<ui.terminal.Srgb> = .None,
     window_border: Option<ui.terminal.Srgb> = .None,
+    ui_text: Option<ui.terminal.Srgb> = .None,
+    ui_muted: Option<ui.terminal.Srgb> = .None,
+    ui_panel: Option<ui.terminal.Srgb> = .None,
+    ui_border: Option<ui.terminal.Srgb> = .None,
+    ui_selected: Option<ui.terminal.Srgb> = .None,
+    ui_selected_text: Option<ui.terminal.Srgb> = .None,
+    ui_hover: Option<ui.terminal.Srgb> = .None,
+    ui_button: Option<ui.terminal.Srgb> = .None,
+    ui_alert: Option<ui.terminal.Srgb> = .None,
     palette: [Option<ui.terminal.Srgb>; 16] = [.None; 16],
 }
 
@@ -161,6 +175,18 @@ priv struct BtLook {
     new_tab_button: bool = true,
     session_name: bool = true,
     ui_font_family: str = "",
+    ui_font_size: f32 = 13.0,
+    /// Corners of the search and questions. What is smaller gets rounded less.
+    ui_radius: f32 = 10.0,
+    /// Only shows with `colors.ui_border`.
+    ui_border_width: f32 = 1.0,
+    ui_shadow: bool = true,
+    /// How much a box darkens the window behind it.
+    ui_dim: f32 = 0.45,
+    ui_row_height: f32 = 32.0,
+    search_width: f32 = 460.0,
+    search_rows: u64 = 10u64,
+    search_position: BtSearchPos = .Top,
     background_image: str = "",
     background_image_opacity: f32 = 1.0,
     background_image_fit: BtImageFit = .Cover,
@@ -525,6 +551,15 @@ priv fn cfg_apply_color(mut colors: BtColors, mut warnings: Vec<str>, name: str,
         "scrollbar" => colors.scrollbar = cfg_parse_toml_color(val, key, mut warnings),
         "gap" => colors.gap = cfg_parse_toml_color(val, key, mut warnings),
         "window_border" => colors.window_border = cfg_parse_toml_color(val, key, mut warnings),
+        "ui_text" => colors.ui_text = cfg_parse_toml_color(val, key, mut warnings),
+        "ui_muted" => colors.ui_muted = cfg_parse_toml_color(val, key, mut warnings),
+        "ui_panel" => colors.ui_panel = cfg_parse_toml_color(val, key, mut warnings),
+        "ui_border" => colors.ui_border = cfg_parse_toml_color(val, key, mut warnings),
+        "ui_selected" => colors.ui_selected = cfg_parse_toml_color(val, key, mut warnings),
+        "ui_selected_text" => colors.ui_selected_text = cfg_parse_toml_color(val, key, mut warnings),
+        "ui_hover" => colors.ui_hover = cfg_parse_toml_color(val, key, mut warnings),
+        "ui_button" => colors.ui_button = cfg_parse_toml_color(val, key, mut warnings),
+        "ui_alert" => colors.ui_alert = cfg_parse_toml_color(val, key, mut warnings),
         "palette" => match val {
             .Array(items) => {
                 if items.len() > 16u64 { warnings.push("colors.palette has more than 16 colors; extra ones ignored") }
@@ -678,6 +713,15 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
         "session_name" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg.look.session_name = v },
         "new_tab_button" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg.look.new_tab_button = v },
         "ui_font_family" => if cfg_parse_toml_str(val, key, mut warnings) is .Some(v) { cfg.look.ui_font_family = v },
+        "ui_font_size" => if cfg_parse_toml_f32(val, key, 8.0, 24.0, mut warnings) is .Some(v) { cfg.look.ui_font_size = v },
+        "ui_radius" => if cfg_parse_toml_f32(val, key, 0.0, 32.0, mut warnings) is .Some(v) { cfg.look.ui_radius = v },
+        "ui_border_width" => if cfg_parse_toml_f32(val, key, 0.0, 8.0, mut warnings) is .Some(v) { cfg.look.ui_border_width = v },
+        "ui_shadow" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg.look.ui_shadow = v },
+        "ui_dim" => if cfg_parse_toml_f32(val, key, 0.0, 0.9, mut warnings) is .Some(v) { cfg.look.ui_dim = v },
+        "ui_row_height" => if cfg_parse_toml_f32(val, key, 20.0, 64.0, mut warnings) is .Some(v) { cfg.look.ui_row_height = v },
+        "search_width" => if cfg_parse_toml_f32(val, key, 200.0, 1600.0, mut warnings) is .Some(v) { cfg.look.search_width = v },
+        "search_rows" => if cfg_parse_toml_count(val, key, 3i64, 40i64, mut warnings) is .Some(v) { cfg.look.search_rows = v },
+        "search_position" => if cfg_parse_toml_name(val, key, CFG_SEARCH_POSITIONS, mut warnings) is .Some(v) { cfg.look.search_position = v },
         "background_image" => if cfg_parse_toml_str(val, key, mut warnings) is .Some(v) { cfg.look.background_image = v },
         "background_image_opacity" => if cfg_parse_toml_f32(val, key, 0.0, 1.0, mut warnings) is .Some(v) { cfg.look.background_image_opacity = v },
         "background_image_fit" => if cfg_parse_toml_name(val, key, CFG_IMAGE_FITS, mut warnings) is .Some(v) { cfg.look.background_image_fit = v },
@@ -1445,6 +1489,15 @@ priv fn cfg_push_look(mut out: std.bytes.Bytes, look: BtLook, own: BtLook, all: 
     if all || look.new_tab_button != own.new_tab_button { cfg_push_kv_bool(mut out, "new_tab_button", look.new_tab_button) }
     if all || look.session_name != own.session_name { cfg_push_kv_bool(mut out, "session_name", look.session_name) }
     if all || look.ui_font_family != own.ui_font_family { cfg_push_kv_str(mut out, "ui_font_family", look.ui_font_family) }
+    if all || look.ui_font_size != own.ui_font_size { cfg_push_kv_f32(mut out, "ui_font_size", look.ui_font_size) }
+    if all || look.ui_radius != own.ui_radius { cfg_push_kv_f32(mut out, "ui_radius", look.ui_radius) }
+    if all || look.ui_border_width != own.ui_border_width { cfg_push_kv_f32(mut out, "ui_border_width", look.ui_border_width) }
+    if all || look.ui_shadow != own.ui_shadow { cfg_push_kv_bool(mut out, "ui_shadow", look.ui_shadow) }
+    if all || look.ui_dim != own.ui_dim { cfg_push_kv_f32(mut out, "ui_dim", look.ui_dim) }
+    if all || look.ui_row_height != own.ui_row_height { cfg_push_kv_f32(mut out, "ui_row_height", look.ui_row_height) }
+    if all || look.search_width != own.search_width { cfg_push_kv_f32(mut out, "search_width", look.search_width) }
+    if all || look.search_rows != own.search_rows { cfg_push_kv_u64(mut out, "search_rows", look.search_rows) }
+    if all || look.search_position != own.search_position { cfg_push_kv_str(mut out, "search_position", cfg_name_of(CFG_SEARCH_POSITIONS, look.search_position)) }
     if all || look.background_image != own.background_image { cfg_push_kv_str(mut out, "background_image", look.background_image) }
     if all || !cfg_f32_eq(look.background_image_opacity, own.background_image_opacity) { cfg_push_kv_f32(mut out, "background_image_opacity", look.background_image_opacity) }
     if all || look.background_image_fit != own.background_image_fit { cfg_push_kv_str(mut out, "background_image_fit", cfg_name_of(CFG_IMAGE_FITS, look.background_image_fit)) }
@@ -1483,6 +1536,15 @@ priv fn cfg_push_colors_table(mut out: std.bytes.Bytes, colors: BtColors) {
     cfg_push_color(mut out, "scrollbar", colors.scrollbar)
     cfg_push_color(mut out, "gap", colors.gap)
     cfg_push_color(mut out, "window_border", colors.window_border)
+    cfg_push_color(mut out, "ui_text", colors.ui_text)
+    cfg_push_color(mut out, "ui_muted", colors.ui_muted)
+    cfg_push_color(mut out, "ui_panel", colors.ui_panel)
+    cfg_push_color(mut out, "ui_border", colors.ui_border)
+    cfg_push_color(mut out, "ui_selected", colors.ui_selected)
+    cfg_push_color(mut out, "ui_selected_text", colors.ui_selected_text)
+    cfg_push_color(mut out, "ui_hover", colors.ui_hover)
+    cfg_push_color(mut out, "ui_button", colors.ui_button)
+    cfg_push_color(mut out, "ui_alert", colors.ui_alert)
     if colors.palette == [.None; 16] { return }
     out.push_str("palette = [")
     for i in 0u64..16u64 {

@@ -79,6 +79,15 @@ priv fn bt_merge_colors(base: BtColors, over: BtColors) -> BtColors {
         scrollbar: bt_or(over.scrollbar, base.scrollbar),
         gap: bt_or(over.gap, base.gap),
         window_border: bt_or(over.window_border, base.window_border),
+        ui_text: bt_or(over.ui_text, base.ui_text),
+        ui_muted: bt_or(over.ui_muted, base.ui_muted),
+        ui_panel: bt_or(over.ui_panel, base.ui_panel),
+        ui_border: bt_or(over.ui_border, base.ui_border),
+        ui_selected: bt_or(over.ui_selected, base.ui_selected),
+        ui_selected_text: bt_or(over.ui_selected_text, base.ui_selected_text),
+        ui_hover: bt_or(over.ui_hover, base.ui_hover),
+        ui_button: bt_or(over.ui_button, base.ui_button),
+        ui_alert: bt_or(over.ui_alert, base.ui_alert),
         palette,
     }
 }

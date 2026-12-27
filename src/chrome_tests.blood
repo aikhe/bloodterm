@@ -280,6 +280,20 @@ test "a paste is asked about with its lines and first line" {
     assert ch_confirm_detail(.Paste(1u64), 0u64, "x").contains("hidden control characters")
 }
 
+test "colors for the interface follow the theme until they are set" {
+    let pal = ChPalette { bg: bt_hex(0x0A0A0A), fg: bt_hex(0xE3E1DD), is_dark: true, focused: true, own_font: false }
+    assert ch_ui_colors(pal).ui_selected_text == .Some(bt_hex(0x0A0A0A))
+    // Text on a color of your own stays readable.
+    pal.ui.colors.ui_selected = .Some(bt_hex(0xDC1F3A))
+    assert ch_selected(pal) == ch_solid(bt_hex(0xDC1F3A)) && ch_ui_colors(pal).ui_selected_text == .Some(bt_hex(0xF2F2F2))
+    pal.ui.colors.ui_selected = .Some(bt_hex(0xFFE6A3))
+    assert ch_ui_colors(pal).ui_selected_text == .Some(bt_hex(0x111111))
+    // The see-through version of a gray is as strong as the solid one.
+    let tint = ch_tint(pal, 0.09)
+    let bg = ch_bg(pal, 1.0)
+    assert std.f32.abs(bg.r + (ch_ink(pal).r - bg.r) * tint.a - ch_mix(pal, 0.09).r) < 0.002
+}
+
 test "the find bar counts matches from one" {
     let find = ui.terminal.FindBar { query: "", matches: [], active: 0u64, case_sensitive: false }
     assert ch_find_count(find) == ""
@@ -573,9 +587,10 @@ test "settings steps stay in range and names wrap around" {
 
 test "every setting on the Look and Layout pages has a name the config file knows" {
     let dials: [BtDial] = [.WindowPaddingX, .WindowPaddingY, .SplitGap, .SplitWidth, .TabBarHeight, .TabBarWidth, .TabBarPaddingX,
-        .TabBarPaddingY, .TabWidth, .TabPadding, .TabGap, .TabRadius, .TabFontSize, .ImageOpacity]
+        .TabBarPaddingY, .TabWidth, .TabPadding, .TabGap, .TabRadius, .TabFontSize, .ImageOpacity,
+        .UiFontSize, .UiRowHeight, .UiRadius, .UiDim, .SearchWidth]
     let picks: [BtPick] = [.Blur, .Corners, .CursorStyle, .Scrollbar, .PromptMarks, .ImageFit, .PaddingBalance, .TabBar,
-        .TabBarPosition, .TabAlign, .TabCloseButton, .NewTabButton, .SessionName]
+        .TabBarPosition, .TabAlign, .TabCloseButton, .NewTabButton, .SessionName, .UiShadow, .SearchPosition]
     let warnings: Vec<str> = []
     for dial in dials {
         let cfg = cfg_default()

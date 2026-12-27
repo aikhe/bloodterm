@@ -443,8 +443,16 @@ tab_gap = 3
 tab_radius = 6
 scrollbar = "never"
 cursor_blink_interval = 300
+ui_font_size = 15
+ui_radius = 0
+ui_shadow = false
+ui_dim = 0.2
+search_rows = 6
+search_position = "center"
 
 [colors]
+ui_panel = "#303030"
+ui_selected = "#dc1f3a"
 split_active = "#ff0000"
 gap = "#101010"
 tab_active = "#202020"
@@ -455,6 +463,8 @@ tab_active = "#202020"
     assert load.config.padding_x == 4.0 && look.padding_right == .Some(12.0) && look.padding_bottom is .None && look.padding_balance
     assert (look.tab_bar is BtTabBar.Always) && (look.tab_bar_position is BtBarSide.Bottom) && (look.tab_align is BtTabAlign.Center)
     assert look.window_padding_x == BtSides { first: 8.0, second: .Some(16.0) } && look.tab_bar_padding_y == BtSides { first: 4.0 } && look.tab_radius == 6.0
+    assert look.ui_font_size == 15.0 && look.ui_radius == 0.0 && !look.ui_shadow && look.search_rows == 6u64 && (look.search_position is BtSearchPos.Center)
+    assert load.config.colors.ui_panel == .Some(bt_hex(0x303030)) && load.config.colors.ui_selected == .Some(bt_hex(0xDC1F3A))
     assert load.config.colors.split_active == .Some(bt_hex(0xFF0000)) && load.config.colors.gap == .Some(bt_hex(0x101010))
     let .Ok(again) = cfg_parse_toml(cfg_render_toml(load.config)) else { assert false; return }
     assert again.warnings.is_empty() && again.config == load.config && cfg_clone(load.config) == load.config

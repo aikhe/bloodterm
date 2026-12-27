@@ -116,7 +116,7 @@ priv fn bt_fmt_cli_colors(own: BtColors) -> str {
         search: .Some(theme.match_bg),
         search_active: .Some(theme.active_match_bg),
         palette,
-        ..own
+        ..ch_ui_colors(ChPalette { bg: theme.bg, fg: theme.fg, is_dark: bt_srgb_is_dark(theme.bg), focused: true, own_font: false, ui: ChUi { colors: own } })
     })
     out.into_str_lossy().trim_start()
 }
