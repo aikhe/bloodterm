@@ -2,6 +2,32 @@
 /// working-directory decoding for `bloodterm` (`namespace bloodterm`).
 namespace bloodterm
 
+priv const dm_POLL_BUDGET_NS: u64 = 4_000_000u64
+priv const dm_MAX_POLL_BYTES: u64 = 4_194_304u64
+priv const dm_POSIX_RETRY_READS: u64 = 8u64
+priv const dm_POSIX_FULL_READ_HINT: u64 = 1024u64
+
+// `ui.WindowHost` is intentionally non-`shareable` (most calls require the UI thread); bind the
+// thread-safe, ABA-guarded `blood_ui_post_event` wake entry directly for the background PTY worker.
+priv shareable extern service DmHostPostSys {
+    fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+    @target(os = "windows")
+    fn use_app_icon() = "blood_ui_desktop_use_app_icon"
+}
+
+@derive(Copy)
+priv struct DmPollStats {
+    got_bytes: u64 = 0u64,
+    reads: u64 = 0u64,
+    sent_tx: bool = false,
+    hit_budget: bool = false,
+    feed_ns: u64 = 0u64,
+}
+
+priv fn dm_elapsed_ns(start_ns: u64, end_ns: u64) -> u64 {
+    if end_ns >= start_ns { end_ns - start_ns } else { 0u64 }
+}
+
 priv enum DmPollOutcome {
     Running,
     StreamClosed,

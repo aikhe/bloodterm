@@ -1,0 +1,673 @@
+/// State of the running app: its windows, panes, and timers, and the lookups the other files share.
+namespace bloodterm
+
+priv const dm_EVENT_BUF_CAP: u64 = 32u64
+priv const dm_IME_BUF_CAP: u64 = 1024u64
+priv const dm_LOCAL_RX_CAP: u64 = 65_536u64
+priv const dm_MIN_FRAME_NS: u64 = 8_000_000u64
+
+/// Reports whether `overlay` has a text box, such as the search or the rename box.
+priv fn bt_overlay_takes_text(overlay: BtOverlay) -> bool {
+    (overlay is .Palette { .. }) || (overlay is .Rename { .. })
+}
+
+/// Closes Settings, the search or the rename box so a split targeted by a notification click is visible.
+priv fn bt_dismiss_for_notif(mut m: BtWinModel) -> bool {
+    if bt_shows_settings(m) {
+        m.overlay = BtOverlay.None
+        m.recording = .None
+        m.dirty = true
+        return true
+    }
+    if bt_overlay_takes_text(m.overlay) {
+        m.overlay = BtOverlay.None
+        m.dirty = true
+        return true
+    }
+    false
+}
+
+priv const bt_CONFIG_POLL_NS: u64 = 500_000_000u64
+priv const bt_TOAST_NS: u64 = 2_800_000_000u64
+priv const bt_ECHO_WAIT_NS: u64 = 6_000_000u64
+
+@derive(Copy, Eq)
+priv struct BtEchoWait {
+    pane: Option<session.PaneId> = .None,
+    wait_until_ns: u64 = 0u64,
+    flood_hold_until_ns: u64 = 0u64,
+    arrived: bool = false,
+}
+
+@derive(Copy, Eq)
+priv struct BtInputEffect {
+    visual_dirty: bool = false,
+    pty_tx_pane: Option<session.PaneId> = .None,
+}
+
+/// Arms short echo polling and a bounded flood-only hold after sending input bytes to `pane`.
+/// An existing flood hold deadline is never extended so rapid un-echoed input cannot stall output.
+priv fn bt_echo_wait_arm(ew: BtEchoWait, pane: session.PaneId, now_ns: u64) -> BtEchoWait {
+    let wait_until: u64 = now_ns.saturating_add(bt_ECHO_WAIT_NS)
+    let hold_until: u64 = if ew.flood_hold_until_ns > 0u64 {
+        ew.flood_hold_until_ns
+    } else {
+        wait_until
+    }
+    BtEchoWait {
+        pane: .Some(pane),
+        wait_until_ns: wait_until,
+        flood_hold_until_ns: hold_until,
+        arrived: ew.arrived,
+    }
+}
+
+/// Marks the awaited echo as arrived when PTY output lands on the waiting pane within the wait window.
+priv fn bt_echo_wait_on_output(ew: BtEchoWait, pane: session.PaneId, now_ns: u64) -> BtEchoWait {
+    if ew.pane == .Some(pane) && now_ns < ew.wait_until_ns {
+        BtEchoWait {
+            pane: .None,
+            wait_until_ns: 0u64,
+            flood_hold_until_ns: 0u64,
+            arrived: true,
+        }
+    } else {
+        ew
+    }
+}
+
+/// Clears flood hold and delivered-echo state after presenting a frame; preserves an unexpired
+/// echo wait if the present happened before the echo arrived (e.g. cursor blink reset).
+priv fn bt_echo_wait_on_present(ew: BtEchoWait, now_ns: u64) -> BtEchoWait {
+    if ew.arrived || now_ns >= ew.wait_until_ns {
+        BtEchoWait {}
+    } else {
+        BtEchoWait {
+            pane: ew.pane,
+            wait_until_ns: ew.wait_until_ns,
+            flood_hold_until_ns: 0u64,
+            arrived: false,
+        }
+    }
+}
+
+priv fn bt_echo_wait_is_active(ew: BtEchoWait, now_ns: u64) -> bool {
+    (ew.pane is .Some(_)) && now_ns < ew.wait_until_ns
+}
+
+/// Decides whether a window should step and present on this tick.
+priv fn bt_should_present_now(
+    offscreen: bool,
+    chrome_dirty: bool,
+    active_pane_dirty: bool,
+    other_pane_dirty: bool,
+    submit_pending: bool,
+    has_presented: bool,
+    last_present_ns: u64,
+    ew: BtEchoWait,
+    now_ns: u64,
+) -> bool {
+    let any_pane_dirty: bool = active_pane_dirty || other_pane_dirty
+    let need_draw: bool = chrome_dirty || any_pane_dirty || (offscreen && !has_presented)
+    if !need_draw && !submit_pending {
+        return false
+    }
+    if offscreen || chrome_dirty || submit_pending || !has_presented {
+        return true
+    }
+    if ew.arrived && active_pane_dirty {
+        return true
+    }
+    if !active_pane_dirty && other_pane_dirty && ew.flood_hold_until_ns > 0u64 && now_ns < ew.flood_hold_until_ns {
+        return false
+    }
+    dm_elapsed_ns(last_present_ns, now_ns) >= dm_MIN_FRAME_NS
+}
+
+/// Returns the next present deadline for dirty panes in the active tab, or `.None` when clean.
+/// `.Some(0u64)` means a frame is due immediately.
+priv fn bt_pane_present_deadline_ns(
+    active_pane_dirty: bool,
+    other_pane_dirty: bool,
+    has_presented: bool,
+    last_present_ns: u64,
+    ew: BtEchoWait,
+    now_ns: u64,
+) -> Option<u64> {
+    if !active_pane_dirty && !other_pane_dirty {
+        return .None
+    }
+    if !has_presented || (ew.arrived && active_pane_dirty) {
+        return .Some(0u64)
+    }
+    let pace_dl: u64 = last_present_ns.saturating_add(dm_MIN_FRAME_NS)
+    if !active_pane_dirty && other_pane_dirty && ew.flood_hold_until_ns > now_ns && ew.flood_hold_until_ns > pace_dl {
+        return .Some(ew.flood_hold_until_ns)
+    }
+    .Some(pace_dl)
+}
+
+/// On Windows with inline PTYs, `MsgWaitForMultipleObjectsEx` quantizes non-zero timeouts to the
+/// ~15.6 ms system clock tick. Use non-blocking window poll plus high-resolution 1 ms sleep only
+/// while actively draining saturated PTY bursts, awaiting a recent key echo, or pacing a dirty pane.
+priv fn bt_should_use_short_win_poll(
+    is_windows: bool,
+    has_inline_locals: bool,
+    wait_ms: u64,
+    pipe_saturated: bool,
+    any_echo_wait_active: bool,
+    any_pane_waiting: bool,
+) -> bool {
+    is_windows && has_inline_locals && wait_ms > 0u64
+        && (pipe_saturated || any_echo_wait_active || any_pane_waiting)
+}
+
+priv enum BtMux {
+    None,
+    Active {
+        shared: std.sync.Shared<std.sync.Mutex<Vec<BtMuxShared>>>,
+        waker: std.sys.Waker,
+    },
+}
+
+priv struct BtInlineLocal {
+    mux_id: u64,
+    local: ui.terminal.LocalSession,
+    tx_buf: std.bytes.Bytes,
+    tx_off: u64 = 0u64,
+    draining: bool = false,
+    closed_sent: bool = false,
+    last_pw: bool = false,
+    last_pw_check_ns: u64 = 0u64,
+}
+
+priv struct BtWinMux {
+    session_id: u64 = 0u64,
+    pending_create_req: u64 = 0u64,
+    pending_create_cwd: str = "",
+    pending_create_cmd: str = "",
+    pending_create_allow_cwd_fallback: bool = false,
+    pending_create_auto_restore: bool = true,
+    pending_create_name: Option<str> = .None,
+    pending_attach_req: u64 = 0u64,
+    switching_from_session_id: u64 = 0u64,
+    replacing_session: bool = false,
+    expecting_reattach_snapshots: bool = false,
+    has_state: bool = false,
+    has_held_state: bool = false,
+    last_host_state: Option<session.MxSessionState> = .None,
+    pending_ops: Vec<BtMxPendingOp> = [],
+}
+
+priv struct BtWin {
+    sh: ui.Window,
+    scene: ui.Scene<BtMsg>,
+    model: BtWinModel,
+    reg_face: u8,
+    bold_face: u8,
+    italic_face: u8,
+    bold_italic_face: u8,
+    fonts_bound: bool = false,
+    bound_ui_font: str = "",
+    bound_font_family: str,
+    bound_font_weight: u32 = 400u32,
+    bound_font_styles: str = "",
+    bound_font_features: str = "",
+    bound_font_features_raw: str = "",
+    ime_scratch: buf<u8>,
+    tracker: ui.terminal.InputTracker,
+    last_ime: DmCursorIme,
+    ime_has_state: bool = false,
+    last_cursor: ui.PointerCursor = .Default,
+    glass_synced: bool = false,
+    last_glass: bool = false,
+    last_light_chrome: bool = false,
+    chrome_theme_synced: bool = false,
+    last_chrome_dark: bool = true,
+    dragging: bool = false,
+    drag_split: Option<session.SplitId> = .None,
+    drag_dir: session.SplitDir = session.SplitDir.Horizontal,
+    drag_container_start: f32 = 0.0,
+    drag_container_span: f32 = 0.0,
+    bar_press_active: bool = false,
+    pane_drag_active: bool = false,
+    last_ptr_in_bar: bool = false,
+    has_ptr: bool = false,
+    pointer_x: f32 = 0.0,
+    pointer_y: f32 = 0.0,
+    bell_until_ns: u64 = 0u64,
+    toast_until_ns: u64 = 0u64,
+    taskbar_progress: desktop.WindowProgress = .Hidden,
+    prev_app_pid: i32 = 0i32,
+    pending_clipboard: str = "",
+    visible: bool = false,
+    pending_show: bool = false,
+    first_frame: bool = true,
+    input_dirty: bool = false,
+    has_presented: bool = false,
+    last_present_ns: u64 = 0u64,
+    echo_wait: BtEchoWait = BtEchoWait {},
+    applied_frame: desktop.WindowFrame = desktop.WindowFrame {},
+    /// Transient font size set by `Ctrl+=`/`Ctrl+-` for this window; `.None` uses `cfg.font_size`.
+    font_size_override: Option<f32> = .None,
+    bg_img_path: str = "",
+    bg_img_stamp: BtFileStamp = cio_empty_stamp(),
+    bg_img_cap_w: u32 = 0u32,
+    bg_img_cap_h: u32 = 0u32,
+    bg_img_cover: bool = false,
+    bg_img_failed_key: str = "",
+    always_on_top: bool = false,
+    mx: BtWinMux = BtWinMux {},
+}
+
+priv struct BtApp {
+    is_demo: bool,
+    is_headless: bool,
+    default_cols: u64,
+    default_rows: u64,
+    cols_given: bool = false,
+    rows_given: bool = false,
+    initial_cmd: str,
+    initial_cmd_mux_id: u64 = 0u64,
+    initial_cmd_exit_code: Option<u8> = .None,
+    initial_cwd: str,
+    platform: ui.terminal.HostPlatform,
+    home: str,
+    local_host: str,
+    kitty_limits: ui.terminal.KittyTransferLimits,
+    cfg: BtConfig,
+    cfg_store: BtConfigStore,
+    keymap: BtKeymap,
+    wins: Vec<BtWin>,
+    focused_win_id: u64 = 0u64,
+    next_win_id: u64 = 1u64,
+    next_mux_id: u64 = 1u64,
+    hotkey_win_id: u64 = 0u64,
+    hotkey_raw: str,
+    hotkey_needs_sync: bool = false,
+    last_cfg_poll_ns: u64 = 0u64,
+    held_key: Option<BtHeldKey> = .None,
+    last_quit_token: i32 = 0i32,
+    quit_prompted_this_tick: bool = false,
+    quitting: bool = false,
+    inline_locals: Vec<BtInlineLocal>,
+    ev_buf: buf<ui.engine.HostEvent>,
+    rx_buf: std.bytes.Bytes,
+    pty_tx_seq: u64 = 0u64,
+    session_env: Vec<session.SpEnvVar> = [],
+    session_dir: str = "",
+    mx_session: Option<session.MxClientHandle> = .None,
+    mx_ready: bool = false,
+    mx_sessions: Vec<session.MxSessionSummary> = [],
+    session_action: Option<(u64, BtAction)> = .None,
+    /// The configured values while `toggle_background_opacity` and `toggle_tab_bar` override them.
+    opacity_before: Option<f32> = .None,
+    tab_bar_before: Option<BtTabBar> = .None,
+    positioned_first_win: bool = false,
+}
+
+/// Records the first natural exit code of the initial `--cmd` pane (ignoring interactive shells
+/// where `tracked_mux_id == 0`, secondary panes, and duplicate exit events).
+priv fn dm_record_initial_cmd_exit(tracked_mux_id: u64, mux_id: u64, status: pty.ExitStatus, mut recorded: Option<u8>) {
+    if tracked_mux_id != 0u64 && mux_id == tracked_mux_id && (recorded is .None) {
+        recorded = .Some(dm_exit_status_to_u8(status))
+    }
+}
+
+/// Resolves the final exit code after a `--cmd` run (screenshot write failures always return `1`).
+priv fn dm_finish_cmd_exit_code(ok: bool, cmd_exit_code: Option<u8>) -> u8 {
+    if !ok {
+        return 1u8
+    }
+    match cmd_exit_code {
+        .Some(rc) => rc,
+        .None => 0u8,
+    }
+}
+
+priv fn bt_empty_config_store(path: str) -> BtConfigStore {
+    BtConfigStore {
+        path: path.clone(),
+        stamp: cio_empty_stamp(),
+        raw: "",
+        status: BtConfigStatus.Default,
+        warnings: Vec.new<str>(),
+        ghostty_path: .None,
+        save_seq: 0u64,
+    }
+}
+
+priv fn bt_find_win_idx(wins: [BtWin], win_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < wins.len() {
+        if wins[i].model.win_id == win_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn bt_find_quick_win_id(wins: [BtWin]) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < wins.len() {
+        if wins[i].model.is_quick {
+            return .Some(wins[i].model.win_id)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn bt_has_standard_win(wins: [BtWin]) -> bool {
+    let i: u64 = 0u64
+    while i < wins.len() {
+        if !wins[i].model.is_quick {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn bt_has_standard_or_visible_window(wins: [BtWin]) -> bool {
+    let i: u64 = 0u64
+    while i < wins.len() {
+        if !wins[i].model.is_quick || wins[i].visible {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn bt_overlay_is_confirm_kind(ov: BtOverlay, want: BtConfirmKind) -> bool {
+    match ov {
+        .Confirm { kind, .. } => kind == want,
+        _ => false,
+    }
+}
+
+priv fn bt_any_win_confirming_quit(wins: [BtWin]) -> bool {
+    let i: u64 = 0u64
+    while i < wins.len() {
+        if bt_overlay_is_confirm_kind(wins[i].model.overlay, BtConfirmKind.QuitApp) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn bt_clear_pending_clipboard_if_overlay(mut app: BtApp, wi: u64) {
+    if bt_overlay_is_confirm_kind(app.wins[wi].model.overlay, BtConfirmKind.ClipboardWrite) {
+        app.wins[wi].pending_clipboard = ""
+    }
+}
+
+priv fn bt_clear_win_pointer_state(mut win: BtWin) needs { ui.WindowHost } {
+    win.dragging = false
+    win.drag_split = .None
+    win.bar_press_active = false
+    if win.pane_drag_active {
+        let pi: u64 = 0u64
+        while pi < win.model.panes.len() {
+            win.model.panes[pi].state.drag = ui.terminal.DragState.None
+            pi += 1u64
+        }
+    }
+    win.pane_drag_active = false
+    win.last_ptr_in_bar = false
+    if win.last_cursor == .ResizeEW || win.last_cursor == .ResizeNS {
+        win.last_cursor = .Default
+        let _ = win.sh.set_cursor(ui.PointerCursor.Default)
+    }
+}
+
+priv fn bt_pane_in_active_tab(ws: session.LyWorkspace, pane_id: session.PaneId) -> bool {
+    if ws.active >= ws.tabs.len() {
+        return false
+    }
+    session.ly_find_pane_in_tab(ws.tabs[ws.active], pane_id) is .Some(_)
+}
+
+priv fn bt_sync_window_defaults(mut app: BtApp) {
+    if !app.cols_given { app.default_cols = app.cfg.window_columns }
+    if !app.rows_given { app.default_rows = app.cfg.window_rows }
+}
+
+priv fn bt_find_pane_by_raw(panes: [BtPaneEntry], raw: u64) -> Option<session.PaneId> {
+    let i: u64 = 0u64
+    while i < panes.len() {
+        if session.ly_pane_raw(panes[i].id) == raw {
+            return .Some(panes[i].id)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn bt_find_tab_by_raw(tabs: [session.LyTab], raw: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < tabs.len() {
+        if session.ly_tab_raw(tabs[i].id) == raw {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn bt_find_pane_by_mux(wins: [BtWin], mux_id: u64) -> Option<(u64, session.PaneId)> {
+    let wi: u64 = 0u64
+    while wi < wins.len() {
+        let pi: u64 = 0u64
+        while pi < wins[wi].model.panes.len() {
+            if wins[wi].model.panes[pi].mux_id == mux_id {
+                return .Some((wins[wi].model.win_id, wins[wi].model.panes[pi].id))
+            }
+            pi += 1u64
+        }
+        wi += 1u64
+    }
+    .None
+}
+
+priv fn bt_set_toast(mut app: BtApp, win_id: u64, msg: str, now_ns: u64) {
+    if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+        app.wins[wi].model.toast = msg.clone()
+        app.wins[wi].toast_until_ns = now_ns.saturating_add(bt_TOAST_NS)
+        app.wins[wi].model.dirty = true
+    } else if app.wins.len() > 0u64 {
+        app.wins[0u64].model.toast = msg.clone()
+        app.wins[0u64].toast_until_ns = now_ns.saturating_add(bt_TOAST_NS)
+        app.wins[0u64].model.dirty = true
+    }
+}
+
+/// Says which shell starts instead when the one in the config can't be found.
+priv fn bt_tell_missing_shell(mut app: BtApp, win_id: u64, now_ns: u64) needs { std.sys.Env, std.sys.Fs } {
+    let is_win = std.os.target() is .Windows
+    if !session.shell_is_missing(app.cfg.shell, is_win) { return }
+    let used = ch_shell_label(session.resolve_local_shell(app.cfg.shell, "", is_win).program, app.platform)
+    bt_set_toast(mut app, win_id, "Can't find ${app.cfg.shell.program.trim()}, using ${used} instead", now_ns)
+}
+
+/// Lists what was ignored in the config file.
+priv fn bt_config_warnings(app: BtApp) -> Vec<str> {
+    let out = sk_problems(app.cfg.keys.view_of(), app.platform)
+    for i in 0u64..app.cfg_store.warnings.len() { out.push(app.cfg_store.warnings[i].clone()) }
+    for i in 0u64..app.cfg_store.theme_warnings.len() { out.push(app.cfg_store.theme_warnings[i].clone()) }
+    out
+}
+
+priv fn bt_sync_config_meta_win(mut win: BtWin, store: BtConfigStore, warnings: [str]) {
+    let err_str: str = match store.status {
+        .Error(msg) => msg.clone(),
+        .Default | .Loaded => "",
+    }
+    win.model.config_error = err_str
+    win.model.config_warn_count = warnings.len()
+    win.model.config_warning = if warnings.is_empty() { "" } else { warnings[0].clone() }
+    win.model.config_path = store.path.clone()
+    win.model.has_ghostty = store.ghostty_path is .Some(_)
+    win.model.config_is_default = store.status is BtConfigStatus.Default
+    win.model.dirty = true
+}
+
+priv fn bt_sync_config_meta(mut app: BtApp) {
+    let warnings = bt_config_warnings(app)
+    let i: u64 = 0u64
+    while i < app.wins.len() {
+        bt_sync_config_meta_win(mut app.wins[i], app.cfg_store, warnings.view_of())
+        i += 1u64
+    }
+}
+
+priv fn bt_ws_bounds(m: BtWinModel) -> session.LyRect {
+    let taken: ui.Insets = bt_ws_insets(m)
+    let w: f32 = std.f32.max(1.0, (if std.f32.is_finite(m.win_w) { m.win_w } else { 1.0 }) - taken.left - taken.right)
+    let h: f32 = std.f32.max(1.0, (if std.f32.is_finite(m.win_h) { m.win_h } else { 1.0 }) - taken.top - taken.bottom)
+    session.LyRect { x: taken.left, y: taken.top, w, h }
+}
+
+priv fn bt_find_hosted_pane_by_mux(wins: [BtWin], mux_id: u64) -> Option<(u64, u64, u64)> {
+    let wi: u64 = 0u64
+    while wi < wins.len() {
+        let pi: u64 = 0u64
+        while pi < wins[wi].model.panes.len() {
+            if wins[wi].model.panes[pi].mux_id == mux_id && wins[wi].model.panes[pi].is_hosted {
+                return .Some((wi, pi, wins[wi].model.panes[pi].session_id))
+            }
+            pi += 1u64
+        }
+        wi += 1u64
+    }
+    .None
+}
+
+priv fn bt_find_pane_by_session(wins: [BtWin], session_id: u64) -> Option<(u64, session.PaneId)> {
+    if session_id == 0u64 {
+        return .None
+    }
+    let wi: u64 = 0u64
+    while wi < wins.len() {
+        let pi: u64 = 0u64
+        while pi < wins[wi].model.panes.len() {
+            if wins[wi].model.panes[pi].is_hosted && wins[wi].model.panes[pi].session_id == session_id {
+                return .Some((wins[wi].model.win_id, wins[wi].model.panes[pi].id))
+            }
+            pi += 1u64
+        }
+        wi += 1u64
+    }
+    .None
+}
+
+/// Reports whether `pane` has a program running that closing would interrupt.
+/// Uses OSC 133 marks when present (a shell idle at its prompt closes without asking) and falls
+/// back to treating an unmarked live shell or alternate-screen app as busy.
+priv fn bt_pane_is_busy(pane: BtPaneEntry) -> bool {
+    if !pane.running || pane.exited_banner {
+        return false
+    }
+    if pane.state.term.modes.screen is vt.ActiveScreen.Alternate {
+        return true
+    }
+    match pane.state.term.primary.semantic {
+        .Prompt | .Input => false,
+        .Output => true,
+        .None => pane.state.term.primary.marks.len() == 0u64,
+    }
+}
+
+priv fn bt_count_running_in_tab(m: BtWinModel, tab_idx: u64) -> u64 {
+    if tab_idx >= m.ws.tabs.len() {
+        return 0u64
+    }
+    let pids: Vec<session.PaneId> = session.ly_tab_panes(m.ws.tabs[tab_idx])
+    let count: u64 = 0u64
+    for pid in pids {
+        if bt_find_pane_idx(m.panes.view_of(), pid) is .Some(pi) {
+            if bt_pane_is_busy(m.panes[pi]) {
+                count += 1u64
+            }
+        }
+    }
+    count
+}
+
+priv fn bt_count_running_in_win(m: BtWinModel, persist_sessions: bool) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    let close_hosted: bool = session.sc_should_close_hosted_on_window_close(persist_sessions)
+    while i < m.panes.len() {
+        // Hosted shells outlive window close only while persist_sessions stays on.
+        if bt_pane_is_busy(m.panes[i]) && (!m.panes[i].is_hosted || close_hosted) {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+priv fn bt_count_running_all(wins: [BtWin], persist_sessions: bool) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < wins.len() {
+        count += bt_count_running_in_win(wins[i].model, persist_sessions)
+        i += 1u64
+    }
+    count
+}
+
+priv fn bt_hit_divider(dividers: [session.LyDivider], px: f32, py: f32) -> Option<session.LyDivider> {
+    let i: u64 = 0u64
+    while i < dividers.len() {
+        let d: session.LyDivider = dividers[i]
+        let r: session.LyRect = d.rect
+        let hit: bool = match d.dir {
+            .Horizontal => {
+                let cx: f32 = r.x + r.w * 0.5
+                let half: f32 = r.w * 0.5 + BT_DIVIDER_HIT_SLOP_PT
+                std.f32.abs(px - cx) <= half && py >= r.y && py <= r.y + r.h
+            }
+            .Vertical => {
+                let cy: f32 = r.y + r.h * 0.5
+                let half: f32 = r.h * 0.5 + BT_DIVIDER_HIT_SLOP_PT
+                std.f32.abs(py - cy) <= half && px >= r.x && px <= r.x + r.w
+            }
+        }
+        if hit {
+            return .Some(d)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn bt_hit_pane(panes: [session.LyPaneRect], px: f32, py: f32) -> Option<session.LyPaneRect> {
+    let i: u64 = 0u64
+    while i < panes.len() {
+        let pr: session.LyPaneRect = panes[i]
+        let r: session.LyRect = pr.rect
+        if px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h {
+            return .Some(pr)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn bt_pane_rect_for(m: BtWinModel, pane_id: session.PaneId) -> session.LyRect {
+    let bounds: session.LyRect = bt_ws_bounds(m)
+    let res: session.LyLayoutResult = session.ly_compute_rects(m.ws, bounds, bt_split_space(m.cfg))
+    let i: u64 = 0u64
+    while i < res.panes.len() {
+        if res.panes[i].pane == pane_id {
+            return res.panes[i].rect
+        }
+        i += 1u64
+    }
+    bounds
+}

@@ -1,0 +1,553 @@
+/// Panes: opening and closing them, their size in the window, and what their programs ask for.
+namespace bloodterm
+
+priv fn dm_open_link(target: ui.terminal.LinkTarget) needs { desktop.Host, std.Log } {
+    match target {
+        .Url(uri) => {
+            if !ui.terminal.is_safe_uri_scheme(uri) {
+                return
+            }
+            // `desktop.open_url` validates and permits only `https://`, `http://`, and
+            // `mailto:` without invoking a shell (rejecting `file://` with `InvalidUrl`).
+            let _ = try {
+                desktop.open_url(uri)?
+                true
+            } catch {
+                desktop.Error.Unsupported | desktop.Error.InvalidUrl { .. } => false
+                _ => {
+                    // The error can contain the address, which may hold a password.
+                    std.Log.log(.Warn, "bloodterm", "failed to open link", [])
+                    false
+                }
+            }
+        }
+        .File { path, .. } => {
+            if path.is_empty() || path.len() > desktop.MAX_INPUT_BYTES {
+                return
+            }
+            // `ui.terminal` already resolves relative paths against `pane.snap_cwd`; strip only
+            // the leading `/` from Windows OSC 7 `file:///C:/...` paths and let `reveal_file`
+            // reject non-absolute paths (such as `~/...` or `\foo`).
+            let is_windows: bool = std.os.target() is .Windows
+            let norm: str = session.normalize_reveal_path(path, is_windows)
+            let _ = try {
+                desktop.reveal_file(norm)?
+                true
+            } catch {
+                desktop.Error.Unsupported | desktop.Error.InvalidInput { .. } | desktop.Error.InvalidUrl { .. } => false
+                desktop.Error.Failed { message } => {
+                    std.Log.log(.Warn, "bloodterm", "failed to reveal file", [.Str("error", message)])
+                    false
+                }
+            }
+        }
+    }
+}
+
+priv fn dm_run_notif(move action: DmNotifAction) needs { desktop.Host, std.Log } {
+    let _ = try {
+        match move action {
+            .None => {}
+            .Post(ready) => {
+                let DmReadyNotif { title, body, identifier } = move ready
+                desktop.notify(desktop.Notification { title, body, identifier })?
+            }
+            .Dismiss(id) => desktop.dismiss_notification(id)?,
+        }
+        true
+    } catch {
+        desktop.Error.Unsupported | desktop.Error.InvalidInput { .. } | desktop.Error.InvalidUrl { .. } => false
+        desktop.Error.Failed { message } => {
+            std.Log.log(.Warn, "bloodterm", "notification failed", [.Str("error", message)])
+            false
+        }
+    }
+}
+
+/// Reports whether a program in `pane_id` may notify (suppressed only when its pane is visible and focused).
+priv fn bt_should_notify_pane(m: BtWinModel, pane_id: session.PaneId) -> bool {
+    let in_use: bool = m.is_focused && !bt_shows_settings(m) && session.ly_active_pane(m.ws) == .Some(pane_id)
+    !in_use
+}
+
+/// Shows a program's notification, unless its split is the one in use. A click on it leads to that split.
+priv fn bt_run_pane_notif(app: BtApp, wi: u64, pane_id: session.PaneId, move action: DmNotifAction) needs { desktop.Host, std.Log } {
+    let win_id: u64 = app.wins[wi].model.win_id
+    match move action {
+        .None => {}
+        .Post(ready) => {
+            if !app.cfg.notifications || !bt_should_notify_pane(app.wins[wi].model, pane_id) { return }
+            let DmReadyNotif { title, body, identifier } = move ready
+            let id: str = bt_notif_id(win_id, pane_id, identifier ?? "")
+            dm_run_notif(.Post(DmReadyNotif { title, body, identifier: .Some(id) }))
+        }
+        .Dismiss(id) => dm_run_notif(.Dismiss(bt_notif_id(win_id, pane_id, id))),
+    }
+}
+
+priv const bt_BELL_FLASH_NS: u64 = 140_000_000u64
+priv const bt_RESIZE_FLUSH_NS: u64 = 100_000_000u64
+
+priv fn bt_sync_window_layout(
+    mut app: BtApp,
+    win_id: u64,
+    mux: view BtMux,
+    now_ns: u64,
+    immediate: bool,
+) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
+    let res: session.LyLayoutResult = session.ly_compute_rects(app.wins[wi].model.ws, bounds, bt_split_space(app.cfg))
+    let active_pane: Option<session.PaneId> = session.ly_active_pane(app.wins[wi].model.ws)
+    let veil: f32 = if res.panes.len() > 1u64 { bt_split_veil(app.cfg) } else { 0.0 }
+    let win_focused: bool = app.wins[wi].model.is_focused
+    let ri: u64 = 0u64
+    while ri < res.panes.len() {
+        let pr: session.LyPaneRect = res.panes[ri]
+        let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+        let has_actions: bool = false
+        if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pr.pane) is .Some(pi) {
+            let want_dim: f32 = if active_pane == .Some(pr.pane) { 0.0 } else { veil }
+            if app.wins[wi].model.panes[pi].state.dim_alpha != want_dim {
+                app.wins[wi].model.panes[pi].state.dim_alpha = want_dim
+                app.wins[wi].model.panes[pi].state.dirty = true
+            }
+            if app.cfg.look.padding_balance {
+                let now: ui.terminal.CellMetrics = app.wins[wi].model.panes[pi].state.metrics
+                let even: ui.terminal.CellMetrics = bt_balance(now, bt_padding(app.cfg), pr.rect.w, pr.rect.h)
+                if even != now {
+                    let size: f32 = app.wins[wi].model.panes[pi].state.font_size_pt
+                    app.wins[wi].model.panes[pi].state.set_metrics(even, size)
+                }
+            }
+            // On shared sessions the resize waits until the restored screen is complete.
+            if (app.mx_session is .None) || (!app.wins[wi].model.panes[pi].in_snapshot && !app.wins[wi].model.panes[pi].needs_resize_after_snapshot) {
+                app.wins[wi].model.panes[pi].state.handle_input(
+                    ui.terminal.PaneInput.Resize { width_pt: pr.rect.w, height_pt: pr.rect.h },
+                    now_ns,
+                    mut actions,
+                )
+                if immediate {
+                    app.wins[wi].model.panes[pi].state.tick(now_ns.saturating_add(bt_RESIZE_FLUSH_NS), mut actions)
+                }
+            }
+            has_actions = actions.len() > 0u64
+        }
+        if has_actions {
+            bt_dispatch_pane_actions(mut app, win_id, pr.pane, mut actions, mux, now_ns, false, false)
+        }
+        ri += 1u64
+    }
+    let pane_ids: Vec<session.PaneId> = Vec.with_capacity<session.PaneId>(app.wins[wi].model.panes.len())
+    let pi0: u64 = 0u64
+    while pi0 < app.wins[wi].model.panes.len() {
+        pane_ids.push(app.wins[wi].model.panes[pi0].id)
+        pi0 += 1u64
+    }
+    let k: u64 = 0u64
+    while k < pane_ids.len() {
+        let pid: session.PaneId = pane_ids[k]
+        let want_focus: bool = win_focused && (active_pane == .Some(pid))
+        let f_actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+        let changed: bool = false
+        if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) is .Some(pi) {
+            if app.wins[wi].model.panes[pi].state.focused != want_focus {
+                app.wins[wi].model.panes[pi].state.handle_input(
+                    ui.terminal.PaneInput.Focus(want_focus),
+                    now_ns,
+                    mut f_actions,
+                )
+                changed = f_actions.len() > 0u64
+            }
+        }
+        if changed {
+            bt_dispatch_pane_actions(mut app, win_id, pid, mut f_actions, mux, now_ns, false, false)
+        }
+        k += 1u64
+    }
+    if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
+        bt_sync_native_title(mut app.wins[wi2])
+        app.wins[wi2].model.dirty = true
+    }
+}
+
+priv fn bt_dispatch_pane_actions(
+    mut app: BtApp,
+    win_id: u64,
+    pane_id: session.PaneId,
+    mut actions: Vec<ui.terminal.PaneAction>,
+    mux: view BtMux,
+    now_ns: u64,
+    allow_paste_request: bool,
+    from_user: bool,
+) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
+    if actions.len() == 0u64 {
+        return
+    }
+    let is_windows: bool = std.os.target() is .Windows
+    let drained: Vec<ui.terminal.PaneAction> = std.mem.replace(mut actions, Vec.new<ui.terminal.PaneAction>())
+    for act in move drained {
+        let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+        let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane_id) else { return }
+        let mux_id: u64 = app.wins[wi].model.panes[pi].mux_id
+        match move act {
+            .SendBytes(bytes) => {
+                bt_send_pty_bytes(mut app, mux_id, move bytes, mux)
+            }
+            .ResizePty { size, pixels } => {
+                bt_resize_pty(mut app, mux_id, size, pixels, mux)
+            }
+            .CopyText(text) => {
+                if from_user {
+                    let _ = app.wins[wi].sh.clipboard_write(text)
+                } else {
+                    match app.cfg.clipboard_write {
+                        .Allow => { let _ = app.wins[wi].sh.clipboard_write(text) }
+                        .Deny => {}
+                        .Ask => {
+                            let is_active: bool = session.ly_active_pane(app.wins[wi].model.ws) == .Some(pane_id)
+                            if (app.wins[wi].model.overlay is BtOverlay.None) && is_active {
+                                app.wins[wi].pending_clipboard = text.clone()
+                                bt_clear_win_pointer_state(mut app.wins[wi])
+                                app.wins[wi].model.overlay = BtOverlay.Confirm {
+                                    kind: BtConfirmKind.ClipboardWrite,
+                                    running_count: 0u64,
+                                    title: bt_clipboard_preview(text),
+                                }
+                                app.wins[wi].model.dirty = true
+                            }
+                        }
+                    }
+                }
+            }
+            .RequestPaste => {
+                if allow_paste_request {
+                    if app.wins[wi].sh.clipboard_read() is .Some(clip) && clip.len() > 0u64 {
+                        let follow: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+                        app.wins[wi].model.panes[pi].state.handle_input(
+                            ui.terminal.PaneInput.Paste(clip),
+                            now_ns,
+                            mut follow,
+                        )
+                        if follow.len() > 0u64 {
+                            bt_dispatch_pane_actions(mut app, win_id, pane_id, mut follow, mux, now_ns, false, true)
+                        }
+                    }
+                }
+            }
+            .Bell => {
+                if app.cfg.bell_visual {
+                    app.wins[wi].model.bell_flash = true
+                    app.wins[wi].bell_until_ns = now_ns.saturating_add(bt_BELL_FLASH_NS)
+                    app.wins[wi].model.dirty = true
+                }
+                if app.cfg.bell_haptic {
+                    let _ = app.wins[wi].sh.haptic(ui.HAPTIC_GENERIC)
+                }
+            }
+            .OpenLink(target) => {
+                dm_open_link(target)
+            }
+            .OscExt(ext) => match ext {
+                .Progress { state, progress } => {
+                    let next = bt_next_progress(app.wins[wi].model.panes[pi].progress, state, progress, now_ns)
+                    app.wins[wi].model.panes[pi].progress = next
+                    app.wins[wi].model.dirty = true
+                }
+                .PointerShape(name) => {
+                    app.wins[wi].model.panes[pi].pointer_shape = bt_next_pointer(app.wins[wi].model.panes[pi].pointer_shape, name)
+                    app.wins[wi].model.dirty = true
+                }
+                _ => {
+                    let action: DmNotifAction = dm_notif_action(ext, mut app.wins[wi].model.panes[pi].notif_buf)
+                    bt_run_pane_notif(app, wi, pane_id, move action)
+                }
+            }
+            .TitleChanged(raw_title) => {
+                let next_title: str = dm_sanitize_title(raw_title)
+                if next_title != app.wins[wi].model.panes[pi].title {
+                    app.wins[wi].model.panes[pi].title = move next_title
+                    app.wins[wi].model.dirty = true
+                    bt_sync_native_title(mut app.wins[wi])
+                }
+            }
+            .CwdChanged(raw_cwd) => {
+                if session.decode_osc7_cwd(raw_cwd, is_windows, app.local_host) is .Some(dir) {
+                    if dir != app.wins[wi].model.panes[pi].cwd {
+                        app.wins[wi].model.panes[pi].cwd = dir.clone()
+                        app.wins[wi].model.dirty = true
+                        bt_sync_native_title(mut app.wins[wi])
+                    }
+                }
+            }
+            .TmuxControl(_) => {}
+        }
+    }
+}
+
+priv fn bt_make_pane_state(
+    win: BtWin,
+    cfg: BtConfig,
+    size: vt.GridSize,
+    platform: ui.terminal.HostPlatform,
+    is_headless: bool,
+) -> ui.terminal.PaneState needs { ui.WindowHost } {
+    let colors: BtColors = win.model.colors
+    let (theme, theme_kind, _) = bt_active_theme(colors)
+    let state: ui.terminal.PaneState = ui.terminal.PaneState.with_scrollback(
+        size.rows,
+        size.cols,
+        theme_kind,
+        cfg.scrollback_lines,
+        platform,
+    )
+    let metrics: ui.terminal.CellMetrics = bt_measure_metrics(win.sh, cfg, win.reg_face, is_headless, win.font_size_override)
+    let font_size: f32 = bt_effective_font_size(cfg, win.font_size_override)
+    state.set_metrics(metrics, font_size)
+    state.set_custom_theme(move theme, theme_kind)
+    bt_apply_pane_options(mut state, cfg, colors, 0u64)
+    bt_reset_cursor(mut state, cfg, 0u64)
+    state.bg_alpha = if bt_has_bg_image(win.model) { 0.0 } else { bt_effective_bg_alpha(cfg) }
+    state.cursor_blink_enabled = cfg.cursor_blink
+    state.copy_on_select = cfg.copy_on_select
+    state.prompt_marks_enabled = cfg.prompt_marks
+    state.color0_bg_default = bt_color0_bg_default(colors)
+    state.set_option_as_alt(cfg.option_as_alt)
+    state.mono_face = win.reg_face
+    state.bold_face = win.bold_face
+    state.italic_face = win.italic_face
+    state.bold_italic_face = win.bold_italic_face
+    state.color_emoji_icons = win.sh.has_cap(ui.CAP_ICONS)
+    state
+}
+
+priv fn bt_spawn_pane(
+    mut app: BtApp,
+    win_id: u64,
+    pane_id: session.PaneId,
+    size: vt.GridSize,
+    cwd: str,
+    cmd: str,
+    allow_cwd_fallback: bool,
+    mux: view BtMux,
+    now_ns: u64,
+) -> bool needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Poll, std.sys.Clock } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
+    let state: ui.terminal.PaneState = bt_make_pane_state(
+        app.wins[wi],
+        app.cfg,
+        size,
+        app.platform,
+        app.is_headless,
+    )
+    if app.cfg.persist_sessions && (app.mx_session is .Some(_)) && !app.is_demo {
+        let mux_id: u64 = app.next_mux_id
+        app.next_mux_id += 1u64
+        let auto_restore: bool = !app.wins[wi].model.is_quick && cmd.is_empty()
+        let req_name: Option<str> = if cwd.is_empty() { .Some("default") } else { .None }
+        app.wins[wi].model.panes.push(BtPaneEntry {
+            id: pane_id,
+            mux_id,
+            state: move state,
+            title: dm_DEFAULT_TITLE.clone(),
+            cwd: cwd.clone(),
+            running: true,
+            exited_banner: false,
+            exit_status: "",
+            notif_buf: Vec.new<DmNotifPending>(),
+            a11y_tracker: DmA11yTracker {},
+            is_hosted: true,
+        })
+        return bt_mx_enqueue_create_session(mut app, win_id, req_name, size, cwd, cmd, allow_cwd_fallback, auto_restore, now_ns)
+    }
+    if !app.is_demo && cmd.is_empty() { bt_tell_missing_shell(mut app, win_id, now_ns) }
+    let mode: DmMode = if app.is_demo {
+        DmMode.Demo
+    } else {
+        DmMode.Local { command: cmd.clone() }
+    }
+    let login_shell: bool = !app.is_demo && std.os.target_os() == 1u8
+    let enable_si: bool = app.cfg.shell_integration && !app.is_demo
+    let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    let eff_cwd: str = if cwd.is_empty() && !app.is_demo { bt_start_folder(mut app, win_id, now_ns) } else { cwd.clone() }
+    let open_tr: Option<DmTransport> = dm_open_transport_in(
+        mode,
+        size,
+        eff_cwd,
+        app.cfg.shell,
+        enable_si,
+        login_shell,
+        app.cfg.env.view_of(),
+        mut state,
+        now_ns,
+        mut actions,
+    )
+    let tr: DmTransport = match move open_tr {
+        .Some(t) => move t,
+        .None => {
+            if !allow_cwd_fallback || eff_cwd.is_empty() || cmd.len() > 0u64 {
+                return false
+            }
+            eff_cwd = ""
+            actions.clear()
+            let retry_mode: DmMode = if app.is_demo {
+                DmMode.Demo
+            } else {
+                DmMode.Local { command: cmd.clone() }
+            }
+            let retry_tr: Option<DmTransport> = dm_open_transport_in(
+                retry_mode,
+                size,
+                "",
+                app.cfg.shell,
+                enable_si,
+                login_shell,
+                app.cfg.env.view_of(),
+                mut state,
+                now_ns,
+                mut actions,
+            )
+            let .Some(t2) = move retry_tr else {
+                return false
+            }
+            move t2
+        }
+    }
+    let mux_id: u64 = 0u64
+    let is_running: bool = false
+    match move tr {
+        .Local(local) | .LocalDraining(local) => {
+            mux_id = app.next_mux_id
+            app.next_mux_id += 1u64
+            is_running = true
+            if bt_mux_is_active(mux) {
+                bt_mux_send_cmd(mux, BtMuxCmd.Add { mux_id, local: move local })
+            } else {
+                app.inline_locals.push(BtInlineLocal {
+                    mux_id,
+                    local: move local,
+                    tx_buf: std.bytes.Bytes.new(),
+                })
+            }
+        }
+        .Static => {}
+    }
+    app.wins[wi].model.panes.push(BtPaneEntry {
+        id: pane_id,
+        mux_id,
+        state: move state,
+        title: dm_DEFAULT_TITLE.clone(),
+        cwd: eff_cwd,
+        running: is_running,
+        exited_banner: false,
+        exit_status: "",
+        notif_buf: Vec.new<DmNotifPending>(),
+        a11y_tracker: DmA11yTracker {},
+    })
+    if actions.len() > 0u64 {
+        bt_dispatch_pane_actions(mut app, win_id, pane_id, mut actions, mux, now_ns, false, false)
+    }
+    true
+}
+
+/// Pastes right away when `paste_protection` is off, instead of asking first.
+priv fn bt_skip_paste_prompt(mut state: ui.terminal.PaneState, cfg: BtConfig, mut actions: Vec<ui.terminal.PaneAction>) {
+    if !cfg.paste_protection && state.overlay is ui.terminal.Overlay.SafePaste(_) { state.confirm_paste(mut actions) }
+}
+
+priv fn bt_scroll_pane(mut app: BtApp, win_id: u64, target: vt.ScrollTarget) {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let .Some(pid) = session.ly_active_pane(app.wins[wi].model.ws) else { return }
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) else { return }
+    app.wins[wi].model.panes[pi].state.term.scroll(target)
+    app.wins[wi].model.panes[pi].state.snap_dirty = true
+    app.wins[wi].model.panes[pi].state.dirty = true
+    app.wins[wi].model.dirty = true
+}
+
+priv fn bt_send_focused_input(
+    mut app: BtApp,
+    win_id: u64,
+    inp: ui.terminal.PaneInput,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let .Some(pid) = session.ly_active_pane(app.wins[wi].model.ws) else { return }
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) else { return }
+    if app.wins[wi].model.panes[pi].state.has_pending_snapshot() {
+        app.wins[wi].model.panes[pi].state.flush_snapshot()
+    }
+    let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    app.wins[wi].model.panes[pi].state.handle_input(inp, now_ns, mut actions)
+    bt_skip_paste_prompt(mut app.wins[wi].model.panes[pi].state, app.cfg, mut actions)
+    if actions.len() > 0u64 {
+        bt_dispatch_pane_actions(mut app, win_id, pid, mut actions, mux, now_ns, true, true)
+    }
+}
+
+/// Tells a program that asked for focus reports whether its pane has the focus right now, as it may
+/// already have had it. The Windows console asks at the start of every shell and lets Windows run the
+/// programs inside at full speed only while it knows they are in front.
+priv fn bt_report_focus(state: ui.terminal.PaneState, mut actions: Vec<ui.terminal.PaneAction>) {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    vt.encode_focus_into(state.focused, state.term.modes(), mut out)
+    if out.len() > 0u64 {
+        actions.push(ui.terminal.PaneAction.SendBytes(move out))
+    }
+}
+
+priv fn bt_resize_pane_to_rect(
+    mut app: BtApp,
+    win_id: u64,
+    pane_id: session.PaneId,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let .Some(loc) = session.ly_find_pane(app.wins[wi].model.ws, pane_id) else { return }
+    let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
+    let rects: Vec<session.LyPaneRect> = sc_tab_pane_rects(app.wins[wi].model.ws.tabs[loc.tab_idx], bounds, bt_split_space(app.cfg))
+    let target_rect: session.LyRect = bounds
+    let i: u64 = 0u64
+    while i < rects.len() {
+        if rects[i].pane == pane_id {
+            target_rect = rects[i].rect
+            break
+        }
+        i += 1u64
+    }
+    let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane_id) is .Some(pi) {
+        app.wins[wi].model.panes[pi].state.handle_input(
+            ui.terminal.PaneInput.Resize { width_pt: target_rect.w, height_pt: target_rect.h },
+            now_ns,
+            mut actions,
+        )
+        app.wins[wi].model.panes[pi].state.tick(now_ns.saturating_add(bt_RESIZE_FLUSH_NS), mut actions)
+    }
+    if actions.len() > 0u64 {
+        bt_dispatch_pane_actions(mut app, win_id, pane_id, mut actions, mux, now_ns, false, false)
+    }
+}
+
+priv fn bt_end_hosted_pane_at(
+    mut app: BtApp,
+    wi: u64,
+    pi: u64,
+    msg: str,
+    close_hint: str,
+    now_ns: u64,
+) {
+    app.wins[wi].model.panes[pi].running = false
+    app.wins[wi].model.panes[pi].session_id = 0u64
+    app.wins[wi].model.panes[pi].pending_input.clear()
+    app.wins[wi].model.panes[pi].is_hosted = false
+    app.wins[wi].model.panes[pi].state.set_password_input(false)
+    if !app.wins[wi].model.panes[pi].exited_banner {
+        app.wins[wi].model.panes[pi].exited_banner = true
+        let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+        dm_feed_text(mut app.wins[wi].model.panes[pi].state, std.text.concat(msg, close_hint), now_ns, mut actions)
+        app.wins[wi].model.dirty = true
+    }
+}

@@ -1,0 +1,233 @@
+/// Shells that run inside the app: sending input, resizing, and removing them.
+namespace bloodterm
+
+priv fn bt_mux_is_active(mux: view BtMux) -> bool {
+    mux is BtMux.Active { .. }
+}
+
+priv fn bt_mux_release(move mux: BtMux) needs { pty.PtySys, std.sys.Poll, std.os.Libc, std.Log } {
+    match move mux {
+        .None => {}
+        .Active { shared, waker } => {
+            std.sys.Waker.release(move waker)
+            bt_mux_release_shared(move shared)
+        }
+    }
+}
+
+priv fn bt_mux_send_cmd(mux: view BtMux, move cmd: BtMuxCmd) needs { pty.PtySys, std.os.Libc } {
+    match mux {
+        .Active { shared, waker } => bt_mux_push_cmd(shared, waker, move cmd),
+        .None => {
+            match move cmd {
+                .Add { local, .. } => { let _ = ui.terminal.LocalSession.kill_and_close(move local) }
+                .Remove { .. } | .Send { .. } | .Resize { .. } => {}
+            }
+        }
+    }
+}
+
+priv fn bt_sync_mux_hosts(app: BtApp, mux: view BtMux, exclude_win_id: u64) {
+    match mux {
+        .Active { shared, .. } => {
+            let handles: Vec<u64> = Vec.with_capacity<u64>(app.wins.len())
+            let i: u64 = 0u64
+            while i < app.wins.len() {
+                if app.wins[i].model.win_id != exclude_win_id {
+                    let h: u64 = app.wins[i].sh.host_handle()
+                    if h != 0u64 {
+                        handles.push(h)
+                    }
+                }
+                i += 1u64
+            }
+            bt_mux_set_hosts(shared, handles.view_of())
+        }
+        .None => {}
+    }
+}
+
+priv fn bt_find_inline_idx(slots: [BtInlineLocal], mux_id: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < slots.len() {
+        if slots[i].mux_id == mux_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn bt_inline_queue_tx_bytes(mut slot: BtInlineLocal, data: [u8]) needs { std.Log } {
+    if data.len() == 0u64 {
+        return
+    }
+    let pending: u64 = if slot.tx_buf.len() > slot.tx_off {
+        slot.tx_buf.len() - slot.tx_off
+    } else {
+        0u64
+    }
+    if pending > bt_MUX_MAX_TX_PER_PANE || data.len() > bt_MUX_MAX_TX_PER_PANE - pending {
+        std.Log.log(.Warn, "bloodterm", "PTY outbound overflow buffer full; dropping write", [
+            .Uint("pending", pending),
+            .Uint("incoming", data.len()),
+            .Uint("limit", bt_MUX_MAX_TX_PER_PANE),
+        ])
+        return
+    }
+    slot.tx_buf.push_bytes(data)
+}
+
+priv fn bt_inline_flush_tx(mut slot: BtInlineLocal) needs { pty.PtySys, std.os.Libc, std.Log } {
+    bt_mux_flush_tx_parts(mut slot.local, mut slot.tx_buf, mut slot.tx_off)
+}
+
+priv fn bt_inline_send_tx(mut slot: BtInlineLocal, data: [u8]) needs { pty.PtySys, std.os.Libc, std.Log } {
+    if data.len() == 0u64 {
+        return
+    }
+    if slot.tx_off < slot.tx_buf.len() {
+        bt_inline_queue_tx_bytes(mut slot, data)
+        bt_inline_flush_tx(mut slot)
+        return
+    }
+    if slot.local.has_pending_tx() {
+        let (_, flush_err) = dm_flush_local_tx_status(mut slot.local)
+        if flush_err {
+            slot.local.clear_tx()
+            return
+        }
+    }
+    let sent: u64 = 0u64
+    while sent < data.len() {
+        let rem: u64 = data.len() - sent
+        let used_now: u64 = slot.local.pending_tx_len()
+        let room_now: u64 = if used_now < ui.terminal.TX_QUEUE_CAP_BYTES {
+            ui.terminal.TX_QUEUE_CAP_BYTES - used_now
+        } else {
+            0u64
+        }
+        let take_now: u64 = if room_now < rem { room_now } else { rem }
+        if take_now == 0u64 {
+            break
+        }
+        let hard_err: bool = false
+        let sent_ok: bool = dm_try_send_tx_slice(mut slot.local, data[sent..(sent + take_now)], mut hard_err)
+        if sent_ok {
+            sent += take_now
+        } else if hard_err {
+            slot.local.clear_tx()
+            return
+        } else {
+            break
+        }
+    }
+    if sent < data.len() {
+        bt_inline_queue_tx_bytes(mut slot, data[sent..data.len()])
+    }
+}
+
+priv fn bt_send_pty_bytes(
+    mut app: BtApp,
+    mux_id: u64,
+    move bytes: std.bytes.Bytes,
+    mux: view BtMux,
+) needs { pipe.Sys, pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
+    if mux_id == 0u64 || bytes.len() == 0u64 {
+        return
+    }
+    if bt_find_hosted_pane_by_mux(app.wins.view_of(), mux_id) is .Some((wi, pi, sid)) {
+        let win_id: u64 = app.wins[wi].model.win_id
+        if sid == 0u64 {
+            if !session.sc_buffer_early_input(mut app.wins[wi].model.panes[pi].pending_input, bytes.view_of()) {
+                bt_set_toast(mut app, win_id, "Input dropped while starting shell", std.sys.Clock.now())
+            }
+            return
+        }
+        if !session.sc_input_fits_hosted_queue(bytes.view_of(), 0u64) {
+            bt_set_toast(mut app, win_id, "Paste too large for session host", std.sys.Clock.now())
+            return
+        }
+        app.pty_tx_seq += 1u64
+        if app.mx_session is .Some(mx) {
+            session.mx_push_cmd(mx, .Input { pane_id: sid, data: bytes.into_vec() })
+        }
+        return
+    }
+    app.pty_tx_seq += 1u64
+    if bt_mux_is_active(mux) {
+        bt_mux_send_cmd(mux, BtMuxCmd.Send { mux_id, bytes: move bytes })
+    } else if bt_find_inline_idx(app.inline_locals.view_of(), mux_id) is .Some(idx) {
+        if !app.inline_locals[idx].draining {
+            bt_inline_send_tx(mut app.inline_locals[idx], bytes.view_of())
+        }
+    }
+}
+
+priv fn bt_resize_pty(
+    mut app: BtApp,
+    mux_id: u64,
+    size: vt.GridSize,
+    pixels: Option<vt.PixelSize>,
+    mux: view BtMux,
+) needs { pipe.Sys, pty.PtySys, std.os.Libc, std.Log } {
+    if mux_id == 0u64 {
+        return
+    }
+    if bt_find_hosted_pane_by_mux(app.wins.view_of(), mux_id) is .Some((_, _, sid)) {
+        if sid != 0u64 {
+            if app.mx_session is .Some(mx) {
+                session.mx_push_cmd(mx, .Resize { pane_id: sid, size: session.sc_term_size_from_grid(size, pixels) })
+            }
+        }
+        return
+    }
+    if bt_mux_is_active(mux) {
+        bt_mux_send_cmd(mux, BtMuxCmd.Resize { mux_id, size, pixels })
+    } else if bt_find_inline_idx(app.inline_locals.view_of(), mux_id) is .Some(idx) {
+        if !app.inline_locals[idx].draining {
+            try {
+                app.inline_locals[idx].local.resize(size, pixels)?
+            } catch {
+                err => dm_report_io("PTY resize failed", err)
+            }
+        }
+    }
+}
+
+priv fn bt_remove_pty(mut app: BtApp, mux_id: u64, mux: view BtMux) needs { pty.PtySys, std.os.Libc } {
+    if mux_id == 0u64 {
+        return
+    }
+    if bt_mux_is_active(mux) {
+        bt_mux_send_cmd(mux, BtMuxCmd.Remove { mux_id })
+    } else if bt_find_inline_idx(app.inline_locals.view_of(), mux_id) is .Some(idx) {
+        match app.inline_locals.try_remove(idx) {
+            .Some(slot) => {
+                let BtInlineLocal { local, .. } = move slot
+                let _ = ui.terminal.LocalSession.kill_and_close(move local)
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn bt_sync_session_hosts(app: BtApp, exclude_win_id: u64) {
+    if app.mx_session is .None {
+        return
+    }
+    let handles: Vec<u64> = Vec.with_capacity<u64>(app.wins.len())
+    let i: u64 = 0u64
+    while i < app.wins.len() {
+        if app.wins[i].model.win_id != exclude_win_id {
+            let h: u64 = app.wins[i].sh.host_handle()
+            if h != 0u64 {
+                handles.push(h)
+            }
+        }
+        i += 1u64
+    }
+    if app.mx_session is .Some(mx) {
+        session.mx_set_hosts(mx, handles.view_of())
+    }
+}

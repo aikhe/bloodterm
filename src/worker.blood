@@ -2,6 +2,11 @@
 /// `bt_mux_worker_main`) and poller watch synchronization for `bloodterm` (`namespace bloodterm`).
 namespace bloodterm
 
+priv const dm_LINE_MODE_CHECK_INTERVAL_NS: u64 = 50_000_000u64
+// Distinct from `ui.app.FD_WAKE_EVENT_KIND` (`0x4001u32`).
+priv const dm_EV_PTY_WAKE: u32 = 0x4002u32
+priv const dm_EXIT_REAP_POLL_NS: u64 = 20_000_000u64
+
 @derive(Copy)
 priv struct DmA11yTracker {
     paste_open: bool = false,

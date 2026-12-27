@@ -1,0 +1,903 @@
+/// Keyboard, mouse, and text input from a window, sent to its overlay, tabs, or panes.
+namespace bloodterm
+
+priv const bt_UI_QUIT_APP: u32 = ui.QUIT_APP
+priv const bt_UI_EV_REOPEN: u32 = ui.EV_REOPEN
+
+priv fn bt_scene_input(mut win: BtWin, ev: ui.engine.HostEvent, ptr_x: f32, ptr_y: f32) -> bool {
+    if ui.engine.HostEvent.input(ev, ptr_x, ptr_y) is .Some(inp) {
+        win.scene.input_with(mut win.model, inp, bt_draw_window, bt_on_msg)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn bt_pt_to_fx(v: f32) -> i32 {
+    if !std.f32.is_finite(v) {
+        return 0i32
+    }
+    let scaled: f32 = v * 16.0
+    if scaled >= 0.0 { (scaled + 0.5).to_i32() } else { (scaled - 0.5).to_i32() }
+}
+
+priv fn bt_shift_ev_xy(ev: ui.engine.HostEvent, ox_pt: f32, oy_pt: f32) -> ui.engine.HostEvent {
+    let dx: i32 = bt_pt_to_fx(ox_pt)
+    let dy: i32 = bt_pt_to_fx(oy_pt)
+    ui.engine.HostEvent {
+        a: dm_shift_y_fx(ev.a, dx),
+        b: dm_shift_y_fx(ev.b, dy),
+        ..ev
+    }
+}
+
+/// Translates an explicitly unbound `EV_KEY` straight to a `vt.KeyEvent`, bypassing
+/// `ui.terminal.shortcut_from_host` so unbound defaults such as `Ctrl+Shift+C` reach the program.
+priv fn bt_translate_unbound_key(ev: ui.engine.HostEvent, platform: ui.terminal.HostPlatform) -> Option<ui.terminal.PaneInput> {
+    if ev.kind != ui.engine.EV_KEY {
+        return .None
+    }
+    let mods: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods, platform)
+    let is_repeat: bool = (ev.mods & ui.engine.MOD_REPEAT) != 0u32
+    let action: vt.KeyAction = if is_repeat { vt.KeyAction.Repeat } else { vt.KeyAction.Press }
+    let .Some(key) = ui.terminal.key_from_host(ev.a, mods) else { return .None }
+    let text: str = if ev.a == ui.engine.HOST_KEY_SPACE && !mods.ctrl && !mods.alt && !mods.super_key {
+        " "
+    } else {
+        ""
+    }
+    .Some(ui.terminal.PaneInput.Key(vt.KeyEvent {
+        key,
+        mods,
+        action,
+        text,
+        shifted_key: .None,
+        base_layout_key: .None,
+    }))
+}
+
+/// Reports whether `ev` is a non-repeat plain `Ctrl+C` press on Windows.
+priv fn bt_is_smart_ctrl_c(ev: ui.engine.HostEvent, platform: ui.terminal.HostPlatform, is_windows: bool) -> bool {
+    if !is_windows || ev.kind != ui.engine.EV_KEY || (ev.mods & ui.engine.MOD_REPEAT) != 0u32 {
+        return false
+    }
+    let mods: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods, platform)
+    if !mods.ctrl || mods.alt || mods.shift || mods.super_key {
+        return false
+    }
+    km_normalize_host_key(ev.a, mods) == .Some(99i32)
+}
+
+/// Clears any active selection on `state` and refreshes its snapshot without sending mouse events.
+priv fn bt_clear_selection(mut state: ui.terminal.PaneState) {
+    state.selection = .None
+    state.sel_line_range = .None
+    state.selection_from_hold = false
+    state.term.clear_selection()
+    state.snap_dirty = true
+    state.flush_snapshot()
+}
+
+priv fn bt_translate_pane_ev(
+    mut win: BtWin,
+    pi: u64,
+    ev: ui.engine.HostEvent,
+    local_x: f32,
+    local_y: f32,
+    platform: ui.terminal.HostPlatform,
+    ime_text: str,
+    skip_shortcuts: bool = false,
+) -> Option<ui.terminal.PaneInput> {
+    if win.model.panes[pi].state.has_pending_snapshot() {
+        win.model.panes[pi].state.flush_snapshot()
+    }
+    if skip_shortcuts && ev.kind == ui.engine.EV_KEY && (win.model.panes[pi].state.overlay is ui.terminal.Overlay.None) {
+        return bt_translate_unbound_key(ev, platform)
+    }
+    let ctx: ui.terminal.InputContext = ui.terminal.InputContext {
+        overlay_open: !(win.model.panes[pi].state.overlay is ui.terminal.Overlay.None),
+        has_selection: win.model.panes[pi].state.selection is .Some(_),
+        platform,
+    }
+    let metrics: ui.terminal.CellMetrics = win.model.panes[pi].state.metrics
+    let term_size: vt.GridSize = win.model.panes[pi].state.term.size()
+    ui.terminal.translate_host_event(
+        ev,
+        metrics,
+        term_size,
+        local_x,
+        local_y,
+        ctx,
+        ime_text,
+        mut win.tracker,
+    )
+}
+
+/// Turns off the keyboard modes that apps such as Neovim ask for. The Windows console drops the key
+/// codes those modes use, so Shift with a letter would type nothing.
+priv fn bt_use_plain_keys(mut pane: ui.terminal.PaneState) {
+    pane.term.modes.modify_other_keys = .Off
+    pane.term.primary.kitty.reset()
+    pane.term.alt.kitty.reset()
+}
+
+priv fn bt_forward_ev_to_pane(
+    mut app: BtApp,
+    win_id: u64,
+    pane_id: session.PaneId,
+    ev: ui.engine.HostEvent,
+    local_x: f32,
+    local_y: f32,
+    ime_text: str,
+    mux: view BtMux,
+    now_ns: u64,
+    skip_shortcuts: bool = false,
+) -> BtInputEffect needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return BtInputEffect {} }
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane_id) else { return BtInputEffect {} }
+    let ev_mono: ui.engine.HostEvent = ui.engine.HostEvent { t_ns: now_ns, ..ev }
+    let inp_opt: Option<ui.terminal.PaneInput> = bt_translate_pane_ev(
+        mut app.wins[wi],
+        pi,
+        ev_mono,
+        local_x,
+        local_y,
+        app.platform,
+        ime_text,
+        skip_shortcuts,
+    )
+    if inp_opt is .Some(inp) {
+        let tx_before: u64 = app.pty_tx_seq
+        let was_dirty: bool = app.wins[wi].model.panes[pi].state.dirty
+        let was_snap_dirty: bool = app.wins[wi].model.panes[pi].state.snap_dirty
+        let was_model_dirty: bool = app.wins[wi].model.dirty
+        app.wins[wi].model.panes[pi].state.dirty = false
+        app.wins[wi].model.dirty = false
+        let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+        if std.os.target() is .Windows {
+            bt_use_plain_keys(mut app.wins[wi].model.panes[pi].state)
+        }
+        app.wins[wi].model.panes[pi].state.handle_input(inp, now_ns, mut actions)
+        bt_skip_paste_prompt(mut app.wins[wi].model.panes[pi].state, app.cfg, mut actions)
+        if actions.len() > 0u64 {
+            bt_dispatch_pane_actions(mut app, win_id, pane_id, mut actions, mux, now_ns, true, true)
+        }
+        let visual_dirty: bool = false
+        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
+            if app.wins[wi2].model.dirty {
+                visual_dirty = true
+            }
+            if was_model_dirty {
+                app.wins[wi2].model.dirty = true
+            }
+            if bt_find_pane_idx(app.wins[wi2].model.panes.view_of(), pane_id) is .Some(pi2) {
+                if app.wins[wi2].model.panes[pi2].state.dirty
+                    || (!was_snap_dirty && app.wins[wi2].model.panes[pi2].state.snap_dirty)
+                {
+                    visual_dirty = true
+                }
+                if was_dirty {
+                    app.wins[wi2].model.panes[pi2].state.dirty = true
+                }
+            }
+        }
+        return BtInputEffect {
+            visual_dirty,
+            pty_tx_pane: if app.pty_tx_seq != tx_before { .Some(pane_id) } else { .None },
+        }
+    }
+    BtInputEffect {}
+}
+
+priv fn bt_handle_overlay_event(
+    mut app: BtApp,
+    win_id: u64,
+    ev: ui.engine.HostEvent,
+    ime_text: str,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Poll, std.sys.Clock } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP {
+        let px: f32 = ev.a.to_f32() / 16.0
+        let py: f32 = ev.b.to_f32() / 16.0
+        app.wins[wi].has_ptr = true
+        app.wins[wi].pointer_x = px
+        app.wins[wi].pointer_y = py
+        let _ = bt_scene_input(mut app.wins[wi], ev, px, py)
+        app.wins[wi].model.dirty = true
+        bt_drain_win_msgs(mut app, win_id, mux, now_ns)
+        return
+    }
+    if ev.kind == ui.engine.EV_SCROLL {
+        let px: f32 = app.wins[wi].pointer_x
+        let py: f32 = app.wins[wi].pointer_y
+        let _ = bt_scene_input(mut app.wins[wi], ev, px, py)
+        app.wins[wi].model.dirty = true
+        bt_drain_win_msgs(mut app, win_id, mux, now_ns)
+        return
+    }
+    if app.wins[wi].model.recording is .Some(action) {
+        match sk_record(ev, app.platform) {
+            .Ignore => {}
+            .Cancel => {
+                app.wins[wi].model.recording = .None
+                app.wins[wi].model.dirty = true
+            }
+            .Clear => bt_set_shortcut(mut app, win_id, action, .None, now_ns),
+            .NeedsModifier => bt_set_toast(mut app, win_id, "Hold Ctrl or Alt with that key", now_ns),
+            .Chord(chord) => bt_set_shortcut(mut app, win_id, action, .Some(chord), now_ns),
+        }
+        return
+    }
+    if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT {
+        match km_match_event_full(app.keymap, ev, app.platform) {
+            .Matched(action) => {
+                match action {
+                    .OpenSettings | .OpenPalette | .QuitApp | .CloseWindow => {
+                        bt_exec_action(mut app, win_id, action, mux, now_ns)
+                        return
+                    }
+                    .Paste => {
+                        if bt_overlay_takes_text(app.wins[wi].model.overlay) {
+                            bt_exec_action(mut app, win_id, BtAction.Paste, mux, now_ns)
+                            return
+                        }
+                    }
+                    .NewTab | .SelectTab(_) | .NextTab | .PrevTab => {
+                        if bt_shows_settings(app.wins[wi].model) {
+                            bt_leave_settings(mut app.wins[wi])
+                            bt_exec_action(mut app, win_id, action, mux, now_ns)
+                            return
+                        }
+                    }
+                    .CloseTab | .ClosePane => {
+                        if bt_shows_settings(app.wins[wi].model) {
+                            bt_handle_msg(mut app, win_id, BtMsg.CloseSettings, mux, now_ns)
+                            return
+                        }
+                    }
+                    _ => {}
+                }
+                if ev.kind == ui.engine.EV_TEXT {
+                    return
+                }
+            }
+            .Consumed => {
+                return
+            }
+            .Unmatched | .Unbound => {}
+        }
+    }
+    if ev.kind == ui.engine.EV_KEY {
+        let mods: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods, app.platform)
+        let no_chord: bool = !mods.ctrl && !mods.alt && !mods.super_key
+        if app.wins[wi].model.overlay is BtOverlay.Palette { .. } {
+            if ev.a == ui.engine.HOST_KEY_ESCAPE {
+                app.wins[wi].model.overlay = BtOverlay.None
+                app.wins[wi].model.dirty = true
+                return
+            }
+            if ev.a == ui.engine.HOST_KEY_ENTER && (ev.mods & ui.engine.MOD_REPEAT) == 0u32 {
+                let sel: u64 = match app.wins[wi].model.overlay {
+                    .Palette { selected, .. } => selected,
+                    _ => 0u64,
+                }
+                let total: u64 = app.wins[wi].model.palette_filtered.len()
+                let shown: u64 = if total > CH_PALETTE_MAX_ROWS { CH_PALETTE_MAX_ROWS } else { total }
+                if shown > 0u64 && sel < shown {
+                    bt_handle_msg(mut app, win_id, BtMsg.PalettePick(sel), mux, now_ns)
+                }
+                return
+            }
+            let norm_ctrl: i32 = if mods.ctrl && !mods.alt && !mods.super_key {
+                match km_normalize_host_key(ev.a, mods) {
+                    .Some(k) => k,
+                    .None => 0i32,
+                }
+            } else {
+                0i32
+            }
+            if ev.a == ui.engine.HOST_KEY_UP || norm_ctrl == 112i32 || norm_ctrl == 107i32 {
+                let total: u64 = app.wins[wi].model.palette_filtered.len()
+                let shown: u64 = if total > CH_PALETTE_MAX_ROWS { CH_PALETTE_MAX_ROWS } else { total }
+                if shown > 0u64 {
+                    let prev: BtOverlay = std.mem.replace(mut app.wins[wi].model.overlay, BtOverlay.None)
+                    if move prev is .Palette { query, selected } {
+                        let next_sel: u64 = if selected == 0u64 { shown - 1u64 } else { selected - 1u64 }
+                        app.wins[wi].model.overlay = BtOverlay.Palette { query: move query, selected: next_sel }
+                        app.wins[wi].model.dirty = true
+                    }
+                }
+                return
+            }
+            if ev.a == ui.engine.HOST_KEY_DOWN || norm_ctrl == 110i32 || norm_ctrl == 106i32 {
+                let total: u64 = app.wins[wi].model.palette_filtered.len()
+                let shown: u64 = if total > CH_PALETTE_MAX_ROWS { CH_PALETTE_MAX_ROWS } else { total }
+                if shown > 0u64 {
+                    let prev: BtOverlay = std.mem.replace(mut app.wins[wi].model.overlay, BtOverlay.None)
+                    if move prev is .Palette { query, selected } {
+                        let next_sel: u64 = if selected + 1u64 >= shown { 0u64 } else { selected + 1u64 }
+                        app.wins[wi].model.overlay = BtOverlay.Palette { query: move query, selected: next_sel }
+                        app.wins[wi].model.dirty = true
+                    }
+                }
+                return
+            }
+            if ev.a == ui.engine.HOST_KEY_BACKSPACE {
+                let prev: BtOverlay = std.mem.replace(mut app.wins[wi].model.overlay, BtOverlay.None)
+                if move prev is .Palette { query, .. } {
+                    let next_q: str = bt_pop_utf8_scalar(query)
+                    app.wins[wi].model.palette_filtered = km_filter_palette(app.wins[wi].model.palette_entries.view_of(), next_q)
+                    app.wins[wi].model.overlay = BtOverlay.Palette { query: move next_q, selected: 0u64 }
+                    app.wins[wi].model.dirty = true
+                }
+                return
+            }
+            if no_chord && ev.a == ui.engine.HOST_KEY_SPACE {
+                bt_overlay_append(mut app.wins[wi], " ")
+            }
+        } else if app.wins[wi].model.overlay is BtOverlay.Rename { target, old_name, text } {
+            if ev.a == ui.engine.HOST_KEY_ESCAPE {
+                bt_handle_msg(mut app, win_id, BtMsg.CloseOverlay, mux, now_ns)
+            } else if ev.a == ui.engine.HOST_KEY_ENTER && (ev.mods & ui.engine.MOD_REPEAT) == 0u32 {
+                let new_name: str = text.trim().clone()
+                app.wins[wi].model.overlay = BtOverlay.None
+                app.wins[wi].model.dirty = true
+                bt_rename(mut app, win_id, target, new_name)
+            } else if ev.a == ui.engine.HOST_KEY_BACKSPACE {
+                app.wins[wi].model.overlay = BtOverlay.Rename { target, old_name: old_name.clone(), text: bt_pop_utf8_scalar(text) }
+                app.wins[wi].model.dirty = true
+            } else if no_chord && ev.a == ui.engine.HOST_KEY_SPACE {
+                bt_overlay_append(mut app.wins[wi], " ")
+            }
+        } else if app.wins[wi].model.overlay is BtOverlay.Settings { .. } {
+            if ev.a == ui.engine.HOST_KEY_ESCAPE {
+                bt_handle_msg(mut app, win_id, BtMsg.CloseSettings, mux, now_ns)
+            }
+        } else if app.wins[wi].model.overlay is BtOverlay.Confirm { .. } {
+            if ev.a == ui.engine.HOST_KEY_ESCAPE {
+                bt_handle_msg(mut app, win_id, BtMsg.ConfirmCancel, mux, now_ns)
+            } else if ev.a == ui.engine.HOST_KEY_ENTER && (ev.mods & ui.engine.MOD_REPEAT) == 0u32 {
+                bt_handle_msg(mut app, win_id, BtMsg.ConfirmAccept, mux, now_ns)
+            }
+        }
+        return
+    }
+    if ev.kind == ui.engine.EV_TEXT && bt_overlay_takes_text(app.wins[wi].model.overlay) {
+        let mods: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods, app.platform)
+        if !mods.ctrl && !mods.super_key
+            && ev.b >= 32i32 && ev.b != 127i32
+            && !(ev.b >= 0xD800i32 && ev.b <= 0xDFFFi32)
+            && !(ev.b >= 0xF700i32 && ev.b <= 0xF8FFi32)
+            && ev.b <= 0x10FFFFi32
+        {
+            bt_overlay_append(mut app.wins[wi], std.text.from_scalar(ev.b.to_u32()))
+        }
+        return
+    }
+    if ev.kind == ui.engine.EV_COMMIT && bt_overlay_takes_text(app.wins[wi].model.overlay) && ime_text.len() > 0u64 {
+        bt_overlay_append(mut app.wins[wi], ime_text)
+    }
+}
+
+priv fn bt_sync_tracker_mods(
+    mut tracker: ui.terminal.InputTracker,
+    ev: ui.engine.HostEvent,
+    platform: ui.terminal.HostPlatform,
+) {
+    let ctx: ui.terminal.InputContext = ui.terminal.InputContext {
+        overlay_open: true,
+        has_selection: false,
+        platform,
+    }
+    let _ = ui.terminal.translate_host_event(
+        ev,
+        ui.terminal.CellMetrics.default_mono(),
+        vt.GridSize.new(1u64, 1u64),
+        0.0,
+        0.0,
+        ctx,
+        "",
+        mut tracker,
+    )
+}
+
+/// Sends a right or middle click to an app that uses the mouse, or does what the config file says.
+priv fn bt_handle_click(
+    mut app: BtApp,
+    win_id: u64,
+    click: desktop.Click,
+    host_mods: u32,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Poll, std.sys.Clock } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if !(app.wins[wi].model.overlay is BtOverlay.None) { return }
+    let (x, y): (f32, f32) = (click.x, click.y)
+    let rects: session.LyLayoutResult = session.ly_compute_rects(app.wins[wi].model.ws, bt_ws_bounds(app.wins[wi].model), bt_split_space(app.cfg))
+    let .Some(hit) = bt_hit_pane(rects.panes.view_of(), x, y) else { return }
+    if click.down && session.ly_active_pane(app.wins[wi].model.ws) != .Some(hit.pane) && session.ly_focus_pane(mut app.wins[wi].model.ws, hit.pane) {
+        bt_mx_send_focus_pane(mut app, win_id)
+        bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+    }
+    if session.ly_active_pane(app.wins[wi].model.ws) != .Some(hit.pane) { return }
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), hit.pane) else { return }
+    let mods: vt.KeyMods = ui.terminal.mods_from_host_for(host_mods, app.platform)
+    let (x_pt, y_pt): (f32, f32) = (x - hit.rect.x, y - hit.rect.y)
+    let size: vt.GridSize = app.wins[wi].model.panes[pi].state.term.size()
+    let (col, row) = app.wins[wi].model.panes[pi].state.metrics.hit_cell(x_pt, y_pt, size)
+    if !(app.wins[wi].model.panes[pi].state.term.modes().mouse_tracking is vt.MouseTracking.None) && !mods.shift {
+        let button: vt.MouseButton = if click.right { .Right } else { .Middle }
+        let input: ui.terminal.PaneInput = if click.down {
+            .PointerDown { button, col, row, x_pt, y_pt, clicks: .Single, mods }
+        } else {
+            .PointerUp { button, col, row, x_pt, y_pt, mods }
+        }
+        bt_send_focused_input(mut app, win_id, input, mux, now_ns)
+        return
+    }
+    if !click.down { return }
+    let selected: bool = app.wins[wi].model.panes[pi].state.selection is .Some(_)
+    let copies: bool = match if click.right { app.cfg.right_click } else { app.cfg.middle_click } {
+        .None => return,
+        .Copy => true,
+        .Paste => false,
+        .CopyOrPaste => selected,
+    }
+    if !copies {
+        bt_exec_action(mut app, win_id, .Paste, mux, now_ns)
+    } else if selected {
+        bt_exec_action(mut app, win_id, .Copy, mux, now_ns)
+        // Clears the selection, so the next click can paste.
+        let plain: vt.KeyMods = vt.KeyMods {}
+        bt_send_focused_input(mut app, win_id, .PointerDown { button: .Left, col, row, x_pt, y_pt, clicks: .Single, mods: plain }, mux, now_ns)
+        bt_send_focused_input(mut app, win_id, .PointerUp { button: .Left, col, row, x_pt, y_pt, mods: plain }, mux, now_ns)
+    }
+}
+
+priv fn bt_handle_host_event(
+    mut app: BtApp,
+    win_id: u64,
+    ev: ui.engine.HostEvent,
+    ime_text: str,
+    mux: view BtMux,
+    now_ns: u64,
+) -> BtInputEffect needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Poll, std.sys.Clock } {
+    let vis_only: BtInputEffect = BtInputEffect { visual_dirty: true, pty_tx_pane: .None }
+    if ev.kind == dm_EV_PTY_WAKE {
+        return BtInputEffect {}
+    }
+    if ev.kind == bt_UI_EV_REOPEN {
+        if !bt_has_standard_win(app.wins.view_of()) {
+            if bt_open_window(mut app, mux, false, app.default_cols, app.default_rows, app.initial_cwd.clone(), "", true, now_ns) is .Some(new_id) {
+                if bt_find_win_idx(app.wins.view_of(), new_id) is .Some(nwi) {
+                    bt_step_present_window(mut app.wins[nwi], now_ns, false, true)
+                }
+            }
+        } else {
+            let i: u64 = 0u64
+            while i < app.wins.len() {
+                if !app.wins[i].model.is_quick {
+                    app.wins[i].pending_show = false
+                    app.wins[i].sh.set_visible(true)
+                    app.wins[i].visible = true
+                    app.wins[i].model.dirty = true
+                    break
+                }
+                i += 1u64
+            }
+        }
+        return vis_only
+    }
+    if ev.kind == ui.engine.EV_HOTKEY {
+        if ev.a > 0i32 && ev.a.to_u64() == bt_QUICK_HOTKEY_ID {
+            bt_toggle_quick_terminal(mut app, mux, now_ns)
+        }
+        return vis_only
+    }
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return BtInputEffect {} }
+    if ev.kind == ui.engine.EV_QUIT {
+        if (ev.mods & bt_UI_QUIT_APP) != 0u32 {
+            if app.quitting || bt_any_win_confirming_quit(app.wins.view_of()) || app.quit_prompted_this_tick {
+                return vis_only
+            }
+            if ev.a != 0i32 && ev.a == app.last_quit_token {
+                return vis_only
+            }
+            app.last_quit_token = ev.a
+            app.quit_prompted_this_tick = true
+            bt_request_quit(mut app, mux, now_ns)
+        } else if app.wins[wi].model.is_quick {
+            if !app.wins[wi].visible || !bt_has_standard_win(app.wins.view_of()) {
+                bt_request_quit(mut app, mux, now_ns)
+            } else {
+                bt_hide_quick_terminal(mut app, win_id, mux, now_ns)
+            }
+        } else {
+            bt_request_close_window(mut app, win_id, mux)
+        }
+        return vis_only
+    }
+    if ev.kind == ui.engine.EV_RESIZE {
+        let w: f32 = ev.a.to_f32() / 16.0
+        let h: f32 = ev.b.to_f32() / 16.0
+        app.wins[wi].ime_has_state = false
+        if w > 0.0 && h > 0.0 {
+            app.wins[wi].model.win_w = w
+            app.wins[wi].model.win_h = h
+            app.wins[wi].model.overhang = desktop.Host.window_overhang(app.wins[wi].model.frame)
+            let next_scale: f32 = dm_window_scale(app.wins[wi].sh, app.is_headless)
+            let cur_scale: f32 = if app.wins[wi].model.panes.len() > 0u64 {
+                app.wins[wi].model.panes[0u64].state.metrics.scale_factor
+            } else {
+                next_scale
+            }
+            if next_scale != cur_scale {
+                let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless, app.wins[wi].font_size_override)
+                let font_size: f32 = bt_effective_font_size(app.cfg, app.wins[wi].font_size_override)
+                let pi: u64 = 0u64
+                while pi < app.wins[wi].model.panes.len() {
+                    app.wins[wi].model.panes[pi].state.set_metrics(metrics, font_size)
+                    pi += 1u64
+                }
+            }
+            let _ = bt_sync_bg_image(mut app.wins[wi], app.cfg, app.cfg_store.path, app.home, app.is_headless)
+            let _ = bt_scene_input(mut app.wins[wi], ev, 0.0, 0.0)
+            bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+            bt_drain_win_msgs(mut app, win_id, mux, now_ns)
+        }
+        return vis_only
+    }
+    if ev.kind == ui.engine.EV_FOCUS {
+        app.wins[wi].model.is_focused = true
+        app.wins[wi].ime_has_state = false
+        if app.focused_win_id != win_id {
+            app.focused_win_id = win_id
+        }
+        bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+        return vis_only
+    }
+    if ev.kind == ui.engine.EV_BLUR {
+        let was_dragging: bool = app.wins[wi].dragging
+        let prev_drag_split: Option<session.SplitId> = app.wins[wi].drag_split
+        app.wins[wi].model.is_focused = false
+        app.wins[wi].ime_has_state = false
+        app.wins[wi].tracker = ui.terminal.InputTracker.new()
+        bt_clear_win_pointer_state(mut app.wins[wi])
+        if was_dragging {
+            if app.wins[wi].model.frame != 0u64 {
+                let frame: u64 = app.wins[wi].model.frame
+                while desktop.Host.take_click(frame) is .Some(_) {}
+            }
+            if prev_drag_split is .Some(sid) {
+                if bt_find_split_ratio(app.wins[wi].model.ws, sid) is .Some(ratio) {
+                    bt_mx_send_resize_split(mut app, win_id, sid, ratio)
+                }
+            }
+        }
+        let _ = bt_scene_input(mut app.wins[wi], ev, 0.0, 0.0)
+        bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
+            if app.wins[wi2].model.is_quick && app.wins[wi2].visible && (app.wins[wi2].model.overlay is BtOverlay.None) {
+                bt_hide_quick_terminal(mut app, win_id, mux, now_ns)
+            }
+        }
+        return vis_only
+    }
+    if app.wins[wi].dragging {
+        if app.wins[wi].model.frame != 0u64 {
+            let frame: u64 = app.wins[wi].model.frame
+            while desktop.Host.take_click(frame) is .Some(_) {}
+        }
+        if ev.kind == ui.engine.EV_MOVE {
+            let px: f32 = ev.a.to_f32() / 16.0
+            let py: f32 = ev.b.to_f32() / 16.0
+            app.wins[wi].has_ptr = true
+            app.wins[wi].pointer_x = px
+            app.wins[wi].pointer_y = py
+            let span: f32 = app.wins[wi].drag_container_span
+            if span > 1.0 {
+                if app.wins[wi].drag_split is .Some(sid) {
+                    let pos: f32 = match app.wins[wi].drag_dir {
+                        .Horizontal => px,
+                        .Vertical => py,
+                    }
+                    let ratio: f32 = (pos - app.wins[wi].drag_container_start) / span
+                    if session.ly_resize_split(mut app.wins[wi].model.ws, sid, ratio) {
+                        bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                    }
+                }
+            }
+            return vis_only
+        }
+        if ev.kind == ui.engine.EV_UP {
+            let ended_split: Option<session.SplitId> = app.wins[wi].drag_split
+            app.wins[wi].dragging = false
+            app.wins[wi].drag_split = .None
+            app.wins[wi].model.dirty = true
+            if ended_split is .Some(sid) {
+                if bt_find_split_ratio(app.wins[wi].model.ws, sid) is .Some(ratio) {
+                    bt_mx_send_resize_split(mut app, win_id, sid, ratio)
+                }
+            }
+            return vis_only
+        }
+    }
+    if ev.kind == ui.engine.EV_MOVE && app.wins[wi].model.frame != 0u64 {
+        let frame: u64 = app.wins[wi].model.frame
+        while desktop.Host.take_click(frame) is .Some(click) {
+            bt_handle_click(mut app, win_id, click, ev.mods, mux, now_ns)
+            if bt_find_win_idx(app.wins.view_of(), win_id) != .Some(wi) { return vis_only }
+        }
+    }
+    if !(app.wins[wi].model.overlay is BtOverlay.None) {
+        if ev.kind == ui.engine.EV_MODS {
+            bt_sync_tracker_mods(mut app.wins[wi].tracker, ev, app.platform)
+            return BtInputEffect {}
+        }
+        bt_handle_overlay_event(mut app, win_id, ev, ime_text, mux, now_ns)
+        return vis_only
+    }
+    if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT {
+        match km_match_event_full(app.keymap, ev, app.platform) {
+            .Matched(action) => {
+                if (action is BtAction.SendText(_)) || (action is BtAction.Paste) {
+                    let tx_before: u64 = app.pty_tx_seq
+                    let act_pid: Option<session.PaneId> = session.ly_active_pane(app.wins[wi].model.ws)
+                    let was_model_dirty: bool = app.wins[wi].model.dirty
+                    let was_pane_dirty: bool = false
+                    let was_snap_dirty: bool = false
+                    if act_pid is .Some(pid) {
+                        if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) is .Some(pi) {
+                            was_pane_dirty = app.wins[wi].model.panes[pi].state.dirty
+                            was_snap_dirty = app.wins[wi].model.panes[pi].state.snap_dirty
+                            app.wins[wi].model.panes[pi].state.dirty = false
+                        }
+                    }
+                    app.wins[wi].model.dirty = false
+                    bt_exec_action(mut app, win_id, action, mux, now_ns)
+                    let visual: bool = false
+                    if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
+                        if app.wins[wi2].model.dirty {
+                            visual = true
+                        }
+                        if was_model_dirty {
+                            app.wins[wi2].model.dirty = true
+                        }
+                        if act_pid is .Some(pid) {
+                            if bt_find_pane_idx(app.wins[wi2].model.panes.view_of(), pid) is .Some(pi2) {
+                                if app.wins[wi2].model.panes[pi2].state.dirty
+                                    || (!was_snap_dirty && app.wins[wi2].model.panes[pi2].state.snap_dirty)
+                                {
+                                    visual = true
+                                }
+                                if was_pane_dirty {
+                                    app.wins[wi2].model.panes[pi2].state.dirty = true
+                                }
+                            }
+                        }
+                    }
+                    return BtInputEffect {
+                        visual_dirty: visual,
+                        pty_tx_pane: if app.pty_tx_seq != tx_before { act_pid } else { .None },
+                    }
+                }
+                bt_exec_action(mut app, win_id, action, mux, now_ns)
+                return vis_only
+            }
+            .Consumed => {
+                return BtInputEffect {}
+            }
+            .Unbound => {
+                if session.ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
+                    let rect: session.LyRect = bt_pane_rect_for(app.wins[wi].model, pid)
+                    let lx: f32 = app.wins[wi].pointer_x - rect.x
+                    let ly: f32 = app.wins[wi].pointer_y - rect.y
+                    return bt_forward_ev_to_pane(mut app, win_id, pid, ev, lx, ly, ime_text, mux, now_ns, true)
+                }
+                return BtInputEffect {}
+            }
+            .Unmatched => {}
+        }
+    }
+    if bt_is_smart_ctrl_c(ev, app.platform, std.os.target() is .Windows) {
+        if session.ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
+            if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) is .Some(pi) {
+                if (app.wins[wi].model.panes[pi].state.overlay is ui.terminal.Overlay.None)
+                    && (app.wins[wi].model.panes[pi].state.selection is .Some(_))
+                {
+                    bt_send_focused_input(mut app, win_id, ui.terminal.PaneInput.Copy, mux, now_ns)
+                    if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
+                        if bt_find_pane_idx(app.wins[wi2].model.panes.view_of(), pid) is .Some(pi2) {
+                            bt_clear_selection(mut app.wins[wi2].model.panes[pi2].state)
+                            app.wins[wi2].model.dirty = true
+                        }
+                    }
+                    return vis_only
+                }
+            }
+        }
+    }
+    if ev.kind == ui.engine.EV_KEY {
+        if session.ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
+            if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) is .Some(pi) {
+                if app.wins[wi].model.panes[pi].exited_banner && (app.wins[wi].model.panes[pi].state.overlay is ui.terminal.Overlay.None) {
+                    let mods: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods, app.platform)
+                    let is_repeat: bool = (ev.mods & ui.engine.MOD_REPEAT) != 0u32
+                    if !is_repeat && !mods.ctrl && !mods.alt && !mods.super_key
+                        && (ev.a == ui.engine.HOST_KEY_ENTER || ev.a == ui.engine.HOST_KEY_SPACE)
+                    {
+                        bt_close_pane_force(mut app, win_id, pid, mux, now_ns)
+                        return vis_only
+                    }
+                }
+            }
+            let rect: session.LyRect = bt_pane_rect_for(app.wins[wi].model, pid)
+            let lx: f32 = app.wins[wi].pointer_x - rect.x
+            let ly: f32 = app.wins[wi].pointer_y - rect.y
+            return bt_forward_ev_to_pane(mut app, win_id, pid, ev, lx, ly, ime_text, mux, now_ns)
+        }
+        return BtInputEffect {}
+    }
+    if ev.kind == ui.engine.EV_TEXT || ev.kind == ui.engine.EV_COMMIT || ev.kind == ui.engine.EV_PREEDIT
+        || ev.kind == ui.engine.EV_KEY_UP || ev.kind == ui.engine.EV_MODS
+    {
+        if session.ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
+            let rect: session.LyRect = bt_pane_rect_for(app.wins[wi].model, pid)
+            let lx: f32 = app.wins[wi].pointer_x - rect.x
+            let ly: f32 = app.wins[wi].pointer_y - rect.y
+            return bt_forward_ev_to_pane(mut app, win_id, pid, ev, lx, ly, ime_text, mux, now_ns)
+        }
+        return BtInputEffect {}
+    }
+    if ev.kind == ui.engine.EV_DOWN {
+        let px: f32 = ev.a.to_f32() / 16.0
+        let py: f32 = ev.b.to_f32() / 16.0
+        app.wins[wi].has_ptr = true
+        app.wins[wi].pointer_x = px
+        app.wins[wi].pointer_y = py
+        if bt_in_bar(app.wins[wi].model, px, py) {
+            app.wins[wi].bar_press_active = true
+            app.wins[wi].last_ptr_in_bar = true
+            let _ = bt_scene_input(mut app.wins[wi], ev, px, py)
+            app.wins[wi].model.dirty = true
+            bt_drain_win_msgs(mut app, win_id, mux, now_ns)
+            return vis_only
+        }
+        let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
+        let res: session.LyLayoutResult = session.ly_compute_rects(app.wins[wi].model.ws, bounds, bt_split_space(app.cfg))
+        if bt_hit_divider(res.dividers.view_of(), px, py) is .Some(div) {
+            app.wins[wi].dragging = true
+            app.wins[wi].drag_split = .Some(div.split)
+            app.wins[wi].drag_dir = div.dir
+            app.wins[wi].drag_container_start = div.container_start
+            app.wins[wi].drag_container_span = div.container_span
+            return vis_only
+        }
+        if bt_hit_pane(res.panes.view_of(), px, py) is .Some(pr) {
+            let cur_active: Option<session.PaneId> = session.ly_active_pane(app.wins[wi].model.ws)
+            let focus_changed: bool = false
+            if cur_active != .Some(pr.pane) {
+                if session.ly_focus_pane(mut app.wins[wi].model.ws, pr.pane) {
+                    bt_mx_send_focus_pane(mut app, win_id)
+                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                    focus_changed = true
+                }
+            }
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
+                app.wins[wi2].pane_drag_active = true
+            }
+            let shifted: ui.engine.HostEvent = bt_shift_ev_xy(ev, pr.rect.x, pr.rect.y)
+            let eff: BtInputEffect = bt_forward_ev_to_pane(mut app, win_id, pr.pane, shifted, px - pr.rect.x, py - pr.rect.y, ime_text, mux, now_ns)
+            return BtInputEffect {
+                visual_dirty: focus_changed || eff.visual_dirty,
+                pty_tx_pane: eff.pty_tx_pane,
+            }
+        }
+        return BtInputEffect {}
+    }
+    if ev.kind == ui.engine.EV_MOVE {
+        let px: f32 = ev.a.to_f32() / 16.0
+        let py: f32 = ev.b.to_f32() / 16.0
+        // Windows repeats the last position when nothing moved, which must not undo a keyboard focus change.
+        let moved: bool = px != app.wins[wi].pointer_x || py != app.wins[wi].pointer_y
+        app.wins[wi].has_ptr = true
+        app.wins[wi].pointer_x = px
+        app.wins[wi].pointer_y = py
+        if app.wins[wi].pane_drag_active {
+            if session.ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
+                let rect: session.LyRect = bt_pane_rect_for(app.wins[wi].model, pid)
+                let shifted: ui.engine.HostEvent = bt_shift_ev_xy(ev, rect.x, rect.y)
+                return bt_forward_ev_to_pane(mut app, win_id, pid, shifted, px - rect.x, py - rect.y, ime_text, mux, now_ns)
+            }
+            return BtInputEffect {}
+        }
+        let in_bar: bool = bt_in_bar(app.wins[wi].model, px, py)
+        let bar_pressed: bool = app.wins[wi].bar_press_active
+        let bar_dirty: bool = false
+        if in_bar || bar_pressed || app.wins[wi].last_ptr_in_bar {
+            app.wins[wi].last_ptr_in_bar = in_bar
+            let _ = bt_scene_input(mut app.wins[wi], ev, px, py)
+            app.wins[wi].model.dirty = true
+            bar_dirty = true
+            bt_drain_win_msgs(mut app, win_id, mux, now_ns)
+        }
+        if !in_bar && !bar_pressed {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
+                if !app.wins[wi2].bar_press_active && (app.wins[wi2].model.overlay is BtOverlay.None) {
+                    let bounds: session.LyRect = bt_ws_bounds(app.wins[wi2].model)
+                    let res: session.LyLayoutResult = session.ly_compute_rects(app.wins[wi2].model.ws, bounds, bt_split_space(app.cfg))
+                    if bt_hit_pane(res.panes.view_of(), px, py) is .Some(pr) {
+                        if moved && app.cfg.focus_follows_mouse && app.wins[wi2].model.ws.tabs.len() > 0u64
+                            && session.ly_active_pane(app.wins[wi2].model.ws) != .Some(pr.pane) && session.ly_focus_pane(mut app.wins[wi2].model.ws, pr.pane)
+                        {
+                            bt_mx_send_focus_pane(mut app, win_id)
+                            bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                            bar_dirty = true
+                        }
+                        let shifted: ui.engine.HostEvent = bt_shift_ev_xy(ev, pr.rect.x, pr.rect.y)
+                        let eff: BtInputEffect = bt_forward_ev_to_pane(mut app, win_id, pr.pane, shifted, px - pr.rect.x, py - pr.rect.y, ime_text, mux, now_ns)
+                        return BtInputEffect {
+                            visual_dirty: bar_dirty || eff.visual_dirty,
+                            pty_tx_pane: eff.pty_tx_pane,
+                        }
+                    }
+                }
+            }
+        }
+        return BtInputEffect { visual_dirty: bar_dirty, pty_tx_pane: .None }
+    }
+    if ev.kind == ui.engine.EV_UP {
+        let px: f32 = ev.a.to_f32() / 16.0
+        let py: f32 = ev.b.to_f32() / 16.0
+        app.wins[wi].has_ptr = true
+        app.wins[wi].pointer_x = px
+        app.wins[wi].pointer_y = py
+        if app.wins[wi].bar_press_active {
+            app.wins[wi].bar_press_active = false
+            let _ = bt_scene_input(mut app.wins[wi], ev, px, py)
+            app.wins[wi].model.dirty = true
+            bt_drain_win_msgs(mut app, win_id, mux, now_ns)
+            return vis_only
+        }
+        if app.wins[wi].pane_drag_active {
+            app.wins[wi].pane_drag_active = false
+            if session.ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
+                let rect: session.LyRect = bt_pane_rect_for(app.wins[wi].model, pid)
+                let shifted: ui.engine.HostEvent = bt_shift_ev_xy(ev, rect.x, rect.y)
+                return bt_forward_ev_to_pane(mut app, win_id, pid, shifted, px - rect.x, py - rect.y, ime_text, mux, now_ns)
+            }
+            return BtInputEffect {}
+        }
+        return BtInputEffect {}
+    }
+    if ev.kind == ui.engine.EV_SCROLL {
+        let px: f32 = app.wins[wi].pointer_x
+        let py: f32 = app.wins[wi].pointer_y
+        if !app.wins[wi].has_ptr || !bt_in_bar(app.wins[wi].model, px, py) {
+            let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
+            let res: session.LyLayoutResult = session.ly_compute_rects(app.wins[wi].model.ws, bounds, bt_split_space(app.cfg))
+            let target_opt: Option<session.LyPaneRect> = if app.wins[wi].has_ptr {
+                match bt_hit_pane(res.panes.view_of(), px, py) {
+                    .Some(pr) => .Some(pr),
+                    .None => match session.ly_active_pane(app.wins[wi].model.ws) {
+                        .Some(pid) => .Some(session.LyPaneRect { pane: pid, rect: bt_pane_rect_for(app.wins[wi].model, pid) }),
+                        .None => .None,
+                    },
+                }
+            } else {
+                match session.ly_active_pane(app.wins[wi].model.ws) {
+                    .Some(pid) => .Some(session.LyPaneRect { pane: pid, rect: bt_pane_rect_for(app.wins[wi].model, pid) }),
+                    .None => .None,
+                }
+            }
+            if target_opt is .Some(pr) {
+                let scaled: ui.engine.HostEvent = ui.engine.HostEvent { b: (ev.b.to_f32() * app.cfg.scroll_speed).to_i32(), ..ev }
+                return bt_forward_ev_to_pane(mut app, win_id, pr.pane, scaled, px - pr.rect.x, py - pr.rect.y, ime_text, mux, now_ns)
+            }
+        }
+        return BtInputEffect {}
+    }
+    BtInputEffect {}
+}

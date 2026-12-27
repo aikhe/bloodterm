@@ -1,0 +1,969 @@
+/// Runs what a shortcut, the search, or a click in the window asks for.
+namespace bloodterm
+
+priv fn bt_find_parent_split(nodes: [session.LyNode], child_idx: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    let n: u64 = nodes.len()
+    while i < n {
+        if nodes[i] is session.LyNode.Split { first, second, .. } {
+            if first == child_idx || second == child_idx {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn bt_nudge_split_info(mut ws: session.LyWorkspace, want_dir: session.SplitDir, delta: f32) -> Option<(session.SplitId, f32)> {
+    if ws.tabs.len() == 0u64 || ws.active >= ws.tabs.len() {
+        return .None
+    }
+    let active: u64 = ws.active
+    let focused: session.PaneId = ws.tabs[active].focused
+    let .Some(loc) = session.ly_find_pane_in_tab(ws.tabs[active], focused) else {
+        return .None
+    }
+    let cur: u64 = loc.node_idx
+    let steps: u64 = 0u64
+    while steps < 64u64 {
+        let .Some(parent_idx) = bt_find_parent_split(ws.tabs[active].nodes.view_of(), cur) else {
+            return .None
+        }
+        if ws.tabs[active].nodes[parent_idx] is session.LyNode.Split { id, dir, ratio, .. } {
+            if dir == want_dir {
+                let next_ratio: f32 = session.ly_clamp_ratio(ratio + delta)
+                if session.ly_resize_split(mut ws, id, next_ratio) {
+                    return .Some((id, next_ratio))
+                }
+                return .None
+            }
+        }
+        cur = parent_idx
+        steps += 1u64
+    }
+    .None
+}
+
+priv fn bt_find_split_ratio(ws: session.LyWorkspace, target: session.SplitId) -> Option<f32> {
+    if ws.tabs.len() == 0u64 || ws.active >= ws.tabs.len() {
+        return .None
+    }
+    let nodes: [session.LyNode] = ws.tabs[ws.active].nodes.view_of()
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        if nodes[i] is session.LyNode.Split { id, ratio, .. } && id == target {
+            return .Some(ratio)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn bt_exec_new_tab(
+    mut app: BtApp,
+    win_id: u64,
+    cwd: str,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Poll, std.sys.Clock } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if (app.mx_session is .Some(_)) && app.wins[wi].mx.session_id != 0u64 {
+        bt_mx_enqueue_new_tab(mut app, win_id, cwd, true, now_ns)
+        return
+    }
+    let .Some(new_pane) = session.ly_new_tab(mut app.wins[wi].model.ws) else { return }
+    let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
+    let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless, app.wins[wi].font_size_override)
+    let size: vt.GridSize = metrics.grid_for(bounds.w, bounds.h)
+    if !bt_spawn_pane(mut app, win_id, new_pane, size, cwd, "", true, mux, now_ns) {
+        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
+            let _ = session.ly_close_pane(mut app.wins[wi2].model.ws, new_pane)
+        }
+        bt_set_toast(mut app, win_id, "Failed to start shell", now_ns)
+        return
+    }
+    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+}
+
+priv fn bt_exec_split(
+    mut app: BtApp,
+    win_id: u64,
+    dir: session.SplitDir,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Poll, std.sys.Clock } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let cwd: str = bt_focused_cwd(app, win_id)
+    if (app.mx_session is .Some(_)) && app.wins[wi].mx.session_id != 0u64 {
+        if session.ly_active_pane(app.wins[wi].model.ws) is .Some(target_pid) {
+            bt_mx_enqueue_split(mut app, win_id, target_pid.raw, dir, 0.5f32, cwd, true, now_ns)
+        }
+        return
+    }
+    let .Some(new_pane) = session.ly_split(mut app.wins[wi].model.ws, dir) else { return }
+    let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
+    let res: session.LyLayoutResult = session.ly_compute_rects(app.wins[wi].model.ws, bounds, bt_split_space(app.cfg))
+    let rect: session.LyRect = bounds
+    let i: u64 = 0u64
+    while i < res.panes.len() {
+        if res.panes[i].pane == new_pane {
+            rect = res.panes[i].rect
+            break
+        }
+        i += 1u64
+    }
+    let metrics: ui.terminal.CellMetrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless, app.wins[wi].font_size_override)
+    let size: vt.GridSize = metrics.grid_for(rect.w, rect.h)
+    if !bt_spawn_pane(mut app, win_id, new_pane, size, cwd, "", true, mux, now_ns) {
+        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
+            let _ = session.ly_close_pane(mut app.wins[wi2].model.ws, new_pane)
+        }
+        bt_set_toast(mut app, win_id, "Failed to start shell", now_ns)
+        return
+    }
+    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+}
+
+priv fn bt_exec_action(
+    mut app: BtApp,
+    win_id: u64,
+    action: BtAction,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Poll, std.sys.Clock } {
+    match action {
+        .Unbound => {}
+        .NewTab => bt_exec_new_tab(mut app, win_id, bt_focused_cwd(app, win_id), mux, now_ns),
+        .CloseTab => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                let active: u64 = app.wins[wi].model.ws.active
+                bt_request_close_tab(mut app, win_id, active, mux, now_ns)
+            }
+        }
+        .ClosePane => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                if session.ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
+                    bt_request_close_pane(mut app, win_id, pid, mux, now_ns)
+                }
+            }
+        }
+        .CloseWindow => bt_request_close_window(mut app, win_id, mux),
+        .QuitApp => bt_request_quit(mut app, mux, now_ns),
+        .NextTab => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                if session.ly_cycle_tab(mut app.wins[wi].model.ws, 1i64) {
+                    bt_mx_send_select_tab(mut app, win_id)
+                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                }
+            }
+        }
+        .PrevTab => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                if session.ly_cycle_tab(mut app.wins[wi].model.ws, -1i64) {
+                    bt_mx_send_select_tab(mut app, win_id)
+                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                }
+            }
+        }
+        .SelectTab(idx) => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                let n: u64 = app.wins[wi].model.ws.tabs.len()
+                let target: u64 = if idx < n {
+                    idx
+                } else if idx == 8u64 && n > 0u64 {
+                    n - 1u64
+                } else {
+                    n
+                }
+                if target < n && session.ly_select_tab(mut app.wins[wi].model.ws, target) {
+                    bt_mx_send_select_tab(mut app, win_id)
+                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                }
+            }
+        }
+        .MoveTabLeft => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                let cur: u64 = app.wins[wi].model.ws.active
+                if cur > 0u64 && session.ly_move_tab(mut app.wins[wi].model.ws, cur, cur - 1u64) {
+                    app.wins[wi].model.dirty = true
+                    bt_mx_send_move_tab(mut app, win_id, cur - 1u64)
+                }
+            }
+        }
+        .MoveTabRight => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                let cur: u64 = app.wins[wi].model.ws.active
+                if cur + 1u64 < app.wins[wi].model.ws.tabs.len() && session.ly_move_tab(mut app.wins[wi].model.ws, cur, cur + 1u64) {
+                    app.wins[wi].model.dirty = true
+                    bt_mx_send_move_tab(mut app, win_id, cur + 1u64)
+                }
+            }
+        }
+        .SplitRight => bt_exec_split(mut app, win_id, session.SplitDir.Horizontal, mux, now_ns),
+        .SplitDown => bt_exec_split(mut app, win_id, session.SplitDir.Vertical, mux, now_ns),
+        .FocusLeft => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
+                if session.ly_focus_dir(mut app.wins[wi].model.ws, session.NavDir.Left, bounds) {
+                    bt_mx_send_focus_pane(mut app, win_id)
+                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                }
+            }
+        }
+        .FocusRight => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
+                if session.ly_focus_dir(mut app.wins[wi].model.ws, session.NavDir.Right, bounds) {
+                    bt_mx_send_focus_pane(mut app, win_id)
+                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                }
+            }
+        }
+        .FocusUp => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
+                if session.ly_focus_dir(mut app.wins[wi].model.ws, session.NavDir.Up, bounds) {
+                    bt_mx_send_focus_pane(mut app, win_id)
+                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                }
+            }
+        }
+        .FocusDown => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
+                if session.ly_focus_dir(mut app.wins[wi].model.ws, session.NavDir.Down, bounds) {
+                    bt_mx_send_focus_pane(mut app, win_id)
+                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                }
+            }
+        }
+        .EqualizeSplits => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                if session.ly_equalize(mut app.wins[wi].model.ws) {
+                    bt_mx_send_equalize(mut app, win_id)
+                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                }
+            }
+        }
+        .ToggleZoom => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                if session.ly_toggle_zoom(mut app.wins[wi].model.ws) {
+                    bt_mx_send_toggle_zoom(mut app, win_id)
+                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                }
+            }
+        }
+        .ResizeLeft => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                if bt_nudge_split_info(mut app.wins[wi].model.ws, session.SplitDir.Horizontal, -0.05) is .Some((sid, ratio)) {
+                    bt_mx_send_resize_split(mut app, win_id, sid, ratio)
+                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                }
+            }
+        }
+        .ResizeRight => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                if bt_nudge_split_info(mut app.wins[wi].model.ws, session.SplitDir.Horizontal, 0.05) is .Some((sid, ratio)) {
+                    bt_mx_send_resize_split(mut app, win_id, sid, ratio)
+                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                }
+            }
+        }
+        .ResizeUp => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                if bt_nudge_split_info(mut app.wins[wi].model.ws, session.SplitDir.Vertical, -0.05) is .Some((sid, ratio)) {
+                    bt_mx_send_resize_split(mut app, win_id, sid, ratio)
+                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                }
+            }
+        }
+        .ResizeDown => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                if bt_nudge_split_info(mut app.wins[wi].model.ws, session.SplitDir.Vertical, 0.05) is .Some((sid, ratio)) {
+                    bt_mx_send_resize_split(mut app, win_id, sid, ratio)
+                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                }
+            }
+        }
+        .NewWindow => {
+            let cwd: str = bt_focused_cwd(app, win_id)
+            if bt_open_window(mut app, mux, false, app.default_cols, app.default_rows, cwd, "", true, now_ns) is .Some(new_id) {
+                if bt_find_win_idx(app.wins.view_of(), new_id) is .Some(nwi) {
+                    bt_step_present_window(mut app.wins[nwi], now_ns, false, true)
+                }
+            } else {
+                bt_set_toast(mut app, win_id, "Failed to open window", now_ns)
+            }
+        }
+        .ToggleQuickTerminal => bt_toggle_quick_terminal(mut app, mux, now_ns),
+        .OpenSettings => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                bt_clear_pending_clipboard_if_overlay(mut app, wi)
+                bt_open_settings(mut app.wins[wi])
+                bt_list_fonts(mut app.wins[wi])
+                bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+            }
+        }
+        .ToggleOpacity => {
+            if app.opacity_before is .Some(before) {
+                app.cfg.background_opacity = before
+                app.opacity_before = .None
+            } else if app.cfg.background_opacity < 1.0 {
+                app.opacity_before = .Some(app.cfg.background_opacity)
+                app.cfg.background_opacity = 1.0
+            } else {
+                bt_set_toast(mut app, win_id, "Set background_opacity below 1 first", now_ns)
+                return
+            }
+            bt_apply_config_all(mut app, mux, now_ns, false)
+        }
+        .ToggleTabBar => {
+            if app.tab_bar_before is .Some(before) {
+                app.cfg.look.tab_bar = before
+                app.tab_bar_before = .None
+            } else {
+                app.tab_bar_before = .Some(app.cfg.look.tab_bar)
+                app.cfg.look.tab_bar = if app.cfg.look.tab_bar is BtTabBar.Never { .Always } else { .Never }
+            }
+            bt_apply_config_all(mut app, mux, now_ns, false)
+        }
+        .ToggleAlwaysOnTop => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                let next: bool = !app.wins[wi].always_on_top
+                let level: ui.WindowLevel = if next { ui.WindowLevel.Floating } else { ui.WindowLevel.Normal }
+                if app.wins[wi].sh.set_window_level(level) {
+                    app.wins[wi].always_on_top = next
+                }
+            }
+        }
+        .RenameTab => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                let at: u64 = app.wins[wi].model.ws.active
+                if at < app.wins[wi].model.ws.tabs.len() {
+                    let tab_id: u64 = session.ly_tab_raw(app.wins[wi].model.ws.tabs[at].id)
+                    let label: str = bt_tab_label(app.wins[wi].model, app.wins[wi].model.ws.tabs[at], at)
+                    bt_open_rename(mut app, wi, .Tab(tab_id), label)
+                }
+            }
+        }
+        .NextSession | .PrevSession | .SelectSession(_) | .RenameSession | .CloseSession => {
+            if app.mx_session is .None {
+                bt_set_toast(mut app, win_id, "Turn on persist_sessions to use sessions", now_ns)
+            } else {
+                app.session_action = .Some((win_id, action))
+                bt_mx_request_session_list(app)
+            }
+        }
+        .OpenPalette => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                bt_clear_pending_clipboard_if_overlay(mut app, wi)
+                let mx_active: bool = app.mx_session is .Some(_)
+                bt_open_palette_for(mut app.wins[wi], app.keymap, mx_active, app.mx_sessions.view_of(), true)
+                if mx_active && (app.wins[wi].model.overlay is BtOverlay.Palette { .. }) {
+                    bt_mx_request_session_list(app)
+                }
+            }
+        }
+        .OpenFind => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                bt_clear_pending_clipboard_if_overlay(mut app, wi)
+                bt_clear_win_pointer_state(mut app.wins[wi])
+                app.wins[wi].model.overlay = BtOverlay.None
+                app.wins[wi].model.dirty = true
+            }
+            bt_send_focused_input(mut app, win_id, ui.terminal.PaneInput.OpenFind, mux, now_ns)
+        }
+        .Copy => bt_send_focused_input(mut app, win_id, ui.terminal.PaneInput.Copy, mux, now_ns),
+        .Paste => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                if app.wins[wi].sh.clipboard_read() is .Some(clip) && clip.len() > 0u64 {
+                    if bt_overlay_takes_text(app.wins[wi].model.overlay) {
+                        bt_overlay_append(mut app.wins[wi], clip)
+                    } else if app.wins[wi].model.overlay is BtOverlay.None {
+                        bt_send_focused_input(mut app, win_id, ui.terminal.PaneInput.Paste(clip), mux, now_ns)
+                    }
+                }
+            }
+        }
+        .FontIncrease => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                let cur: f32 = bt_effective_font_size(app.cfg, app.wins[wi].font_size_override)
+                bt_zoom_font_size(mut app, win_id, .Some(cur + 1.0), mux, now_ns)
+            }
+        }
+        .FontDecrease => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                let cur: f32 = bt_effective_font_size(app.cfg, app.wins[wi].font_size_override)
+                bt_zoom_font_size(mut app, win_id, .Some(cur - 1.0), mux, now_ns)
+            }
+        }
+        .FontReset => bt_zoom_font_size(mut app, win_id, .None, mux, now_ns),
+        .ReloadConfig => bt_reload_config(mut app, win_id, mux, now_ns, true),
+        .JumpPrevPrompt => bt_send_focused_input(mut app, win_id, ui.terminal.PaneInput.JumpPrompt(-1i64), mux, now_ns),
+        .JumpNextPrompt => bt_send_focused_input(mut app, win_id, ui.terminal.PaneInput.JumpPrompt(1i64), mux, now_ns),
+        .ClearScrollback => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                if session.ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
+                    if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) is .Some(pi) {
+                        app.wins[wi].model.panes[pi].state.clear_scrollback()
+                        app.wins[wi].model.dirty = true
+                    }
+                }
+            }
+        }
+        .ScrollPageUp => bt_scroll_pane(mut app, win_id, .PageUp),
+        .ScrollPageDown => bt_scroll_pane(mut app, win_id, .PageDown),
+        .ScrollToTop => bt_scroll_pane(mut app, win_id, .Top),
+        .ScrollToBottom => bt_scroll_pane(mut app, win_id, .Bottom),
+        .ToggleMaximize => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { desktop.Host.maximize_window(app.wins[wi].model.frame) }
+        }
+        .SendText(idx) => {
+            if idx < app.keymap.send_texts.len() {
+                if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                    if session.ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
+                        if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) is .Some(pi) {
+                            let mux_id: u64 = app.wins[wi].model.panes[pi].mux_id
+                            let payload: std.bytes.Bytes = std.bytes.Bytes.new()
+                            payload.push_str(app.keymap.send_texts[idx])
+                            bt_send_pty_bytes(mut app, mux_id, move payload, mux)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn bt_handle_msg(
+    mut app: BtApp,
+    win_id: u64,
+    msg: BtMsg,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Poll, std.sys.Clock } {
+    match msg {
+        .Noop => {}
+        .SelectTab(idx) => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { bt_leave_settings(mut app.wins[wi]) }
+            bt_exec_action(mut app, win_id, BtAction.SelectTab(idx), mux, now_ns)
+        }
+        .CloseTab(idx) => bt_request_close_tab(mut app, win_id, idx, mux, now_ns),
+        .NewTab => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { bt_leave_settings(mut app.wins[wi]) }
+            bt_exec_action(mut app, win_id, BtAction.NewTab, mux, now_ns)
+        }
+        .OpenPalette => bt_exec_action(mut app, win_id, BtAction.OpenPalette, mux, now_ns),
+        .CloseOverlay => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                bt_clear_pending_clipboard_if_overlay(mut app, wi)
+                app.wins[wi].model.overlay = BtOverlay.None
+                app.wins[wi].model.dirty = true
+            }
+        }
+        .SettingsTab(tab) => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                bt_clear_pending_clipboard_if_overlay(mut app, wi)
+                bt_show_settings(mut app.wins[wi], tab)
+                bt_list_fonts(mut app.wins[wi])
+            }
+        }
+        .RecordKey(action) => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                app.wins[wi].model.recording = .Some(action)
+                app.wins[wi].model.dirty = true
+            }
+        }
+        .CloseSettings => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                bt_close_settings(mut app.wins[wi])
+                bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+            }
+        }
+        .MinimizeWindow => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { desktop.Host.minimize_window(app.wins[wi].model.frame) }
+        }
+        .MaximizeWindow => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { desktop.Host.maximize_window(app.wins[wi].model.frame) }
+        }
+        .CloseWindow => bt_exec_action(mut app, win_id, BtAction.CloseWindow, mux, now_ns),
+        .StepFontSize(dir) => {
+            bt_set_font_size(mut app, win_id, app.cfg.font_size + dir.to_f32(), mux, now_ns)
+        }
+        .StepLineHeight(dir) => {
+            let next: f32 = bt_round_2(ch_clamp_f32(app.cfg.line_height + dir.to_f32() * 0.05, 0.8, 2.5))
+            if next != app.cfg.line_height {
+                let prev: f32 = app.cfg.line_height
+                app.cfg.line_height = next
+                if bt_persist_field(mut app, win_id, "line_height", bt_fmt_f32_toml(next), false, now_ns) {
+                    bt_apply_config_all(mut app, mux, now_ns, true)
+                } else {
+                    app.cfg.line_height = prev
+                }
+            }
+        }
+        .StepCellWidth(dir) => {
+            let next: f32 = bt_round_2(ch_clamp_f32(app.cfg.cell_width + dir.to_f32() * 0.05, 0.7, 1.8))
+            if next != app.cfg.cell_width {
+                let prev: f32 = app.cfg.cell_width
+                app.cfg.cell_width = next
+                if bt_persist_field(mut app, win_id, "cell_width", bt_fmt_f32_toml(next), false, now_ns) {
+                    bt_apply_config_all(mut app, mux, now_ns, true)
+                } else {
+                    app.cfg.cell_width = prev
+                }
+            }
+        }
+        .StepSetting(dial, dir) => {
+            let at = st_dial(app.cfg, dial)
+            let next: f32 = bt_round_2(st_dial_next(at, dir))
+            bt_change_setting(mut app, win_id, at.key, .Float(next.to_f64()), bt_fmt_f32_toml(next), mux, now_ns)
+        }
+        .CycleSetting(pick) => {
+            let at = st_pick(app.cfg, pick)
+            if at.names.is_empty() {
+                bt_change_setting(mut app, win_id, at.key, .Bool(!at.is_on), if at.is_on { "false" } else { "true" }, mux, now_ns)
+            } else {
+                // Without the bar there is no way back but the keyboard, so `tab_bar` skips "never" here.
+                let count: u64 = if pick is BtPick.TabBar { at.names.len() - 1u64 } else { at.names.len() }
+                let name: str = at.names[(at.index + 1u64) % count].clone()
+                if pick is BtPick.TabBar { app.tab_bar_before = .None }
+                bt_change_setting(mut app, win_id, at.key, .Str(name.clone()), name, mux, now_ns)
+            }
+        }
+        .StepPadX(dir) => {
+            let next: f32 = bt_round_2(ch_clamp_f32(app.cfg.padding_x + dir.to_f32() * 2.0, 0.0, 64.0))
+            if next != app.cfg.padding_x {
+                let (prev, prev_right): (f32, Option<f32>) = (app.cfg.padding_x, app.cfg.look.padding_right)
+                app.cfg.padding_x = next
+                app.cfg.look.padding_right = .None
+                if bt_persist_field(mut app, win_id, "padding_x", bt_fmt_f32_toml(next), false, now_ns) {
+                    bt_apply_config_all(mut app, mux, now_ns, true)
+                } else {
+                    app.cfg.padding_x = prev
+                    app.cfg.look.padding_right = prev_right
+                }
+            }
+        }
+        .StepPadY(dir) => {
+            let next: f32 = bt_round_2(ch_clamp_f32(app.cfg.padding_y + dir.to_f32() * 2.0, 0.0, 64.0))
+            if next != app.cfg.padding_y {
+                let (prev, prev_bottom): (f32, Option<f32>) = (app.cfg.padding_y, app.cfg.look.padding_bottom)
+                app.cfg.padding_y = next
+                app.cfg.look.padding_bottom = .None
+                if bt_persist_field(mut app, win_id, "padding_y", bt_fmt_f32_toml(next), false, now_ns) {
+                    bt_apply_config_all(mut app, mux, now_ns, true)
+                } else {
+                    app.cfg.padding_y = prev
+                    app.cfg.look.padding_bottom = prev_bottom
+                }
+            }
+        }
+        .StepOpacity(dir) => {
+            let next: f32 = bt_round_2(ch_clamp_f32(app.cfg.background_opacity + dir.to_f32() * 0.05, 0.1, 1.0))
+            if next != app.cfg.background_opacity {
+                let prev: f32 = app.cfg.background_opacity
+                let toggled: Option<f32> = std.mem.replace(mut app.opacity_before, .None)
+                app.cfg.background_opacity = next
+                if bt_persist_field(mut app, win_id, "background_opacity", bt_fmt_f32_toml(next), false, now_ns) {
+                    bt_apply_config_all(mut app, mux, now_ns, false)
+                } else {
+                    app.cfg.background_opacity = prev
+                    app.opacity_before = toggled
+                }
+            }
+        }
+        .StepUnfocusedOpacity(dir) => {
+            let next: f32 = bt_round_2(ch_clamp_f32(app.cfg.unfocused_split_opacity + dir.to_f32() * 0.05, 0.1, 1.0))
+            if next != app.cfg.unfocused_split_opacity {
+                let prev: f32 = app.cfg.unfocused_split_opacity
+                app.cfg.unfocused_split_opacity = next
+                if bt_persist_field(mut app, win_id, "unfocused_split_opacity", bt_fmt_f32_toml(next), false, now_ns) {
+                    bt_apply_config_all(mut app, mux, now_ns, false)
+                } else {
+                    app.cfg.unfocused_split_opacity = prev
+                }
+            }
+        }
+        .ToggleGlass => {
+            let prev: bool = app.cfg.glass
+            app.cfg.glass = !prev
+            let raw: str = if app.cfg.glass { "true" } else { "false" }
+            if bt_persist_field(mut app, win_id, "glass", raw, false, now_ns) {
+                bt_apply_config_all(mut app, mux, now_ns, false)
+            } else {
+                app.cfg.glass = prev
+            }
+        }
+        .ToggleTitleBar => {
+            let prev: bool = app.cfg.title_bar
+            app.cfg.title_bar = !prev
+            let raw: str = if app.cfg.title_bar { "true" } else { "false" }
+            if bt_persist_field(mut app, win_id, "title_bar", raw, false, now_ns) {
+                bt_apply_config_all(mut app, mux, now_ns, false)
+            } else {
+                app.cfg.title_bar = prev
+            }
+        }
+        .ToggleCursorBlink => {
+            let prev: bool = app.cfg.cursor_blink
+            app.cfg.cursor_blink = !prev
+            let raw: str = if app.cfg.cursor_blink { "true" } else { "false" }
+            if bt_persist_field(mut app, win_id, "cursor_blink", raw, false, now_ns) {
+                bt_apply_config_all(mut app, mux, now_ns, false)
+            } else {
+                app.cfg.cursor_blink = prev
+            }
+        }
+        .StepScrollback(dir) => {
+            let next: u64 = bt_step_scrollback(app.cfg.scrollback_lines, dir)
+            if next != app.cfg.scrollback_lines {
+                let prev: u64 = app.cfg.scrollback_lines
+                app.cfg.scrollback_lines = next
+                if bt_persist_field(mut app, win_id, "scrollback_lines", bt_fmt_u64_toml(next), false, now_ns) {
+                    bt_apply_config_all(mut app, mux, now_ns, false)
+                } else {
+                    app.cfg.scrollback_lines = prev
+                }
+            }
+        }
+        .ToggleShellIntegration => {
+            let prev: bool = app.cfg.shell_integration
+            app.cfg.shell_integration = !prev
+            let raw: str = if app.cfg.shell_integration { "true" } else { "false" }
+            if bt_persist_field(mut app, win_id, "shell_integration", raw, false, now_ns) {
+                bt_apply_config_all(mut app, mux, now_ns, false)
+            } else {
+                app.cfg.shell_integration = prev
+            }
+        }
+        .CycleShell => {
+            let prev: session.Shell = app.cfg.shell.clone()
+            let next: str = bt_next_shell(app.cfg.shell.program)
+            app.cfg.shell = session.Shell.from_program(next.clone())
+            if bt_persist_field(mut app, win_id, "shell", next, true, now_ns) {
+                bt_apply_config_all(mut app, mux, now_ns, false)
+            } else {
+                app.cfg.shell = prev
+            }
+        }
+        .CycleOptionAsAlt => {
+            let prev: vt.OptionAsAlt = app.cfg.option_as_alt
+            let next: vt.OptionAsAlt = match prev {
+                .None => vt.OptionAsAlt.Left,
+                .Left => vt.OptionAsAlt.Right,
+                .Right => vt.OptionAsAlt.Both,
+                .Both => vt.OptionAsAlt.None,
+            }
+            app.cfg.option_as_alt = next
+            if bt_persist_field(mut app, win_id, "option_as_alt", cfg_option_as_alt_str(next), true, now_ns) {
+                bt_apply_config_all(mut app, mux, now_ns, false)
+            } else {
+                app.cfg.option_as_alt = prev
+            }
+        }
+        .ToggleCopyOnSelect => {
+            let prev: bool = app.cfg.copy_on_select
+            app.cfg.copy_on_select = !prev
+            let raw: str = if app.cfg.copy_on_select { "true" } else { "false" }
+            if bt_persist_field(mut app, win_id, "copy_on_select", raw, false, now_ns) {
+                bt_apply_config_all(mut app, mux, now_ns, false)
+            } else {
+                app.cfg.copy_on_select = prev
+            }
+        }
+        .CycleClipboardWrite => {
+            let prev: BtClipboardPolicy = app.cfg.clipboard_write
+            let next: BtClipboardPolicy = match prev {
+                .Allow => BtClipboardPolicy.Deny,
+                .Deny => BtClipboardPolicy.Ask,
+                .Ask => BtClipboardPolicy.Allow,
+            }
+            app.cfg.clipboard_write = next
+            if bt_persist_field(mut app, win_id, "clipboard_write", cfg_clipboard_policy_str(next), true, now_ns) {
+                bt_apply_config_all(mut app, mux, now_ns, false)
+            } else {
+                app.cfg.clipboard_write = prev
+            }
+        }
+        .ToggleConfirmClose => {
+            let prev: bool = app.cfg.confirm_close
+            app.cfg.confirm_close = !prev
+            let raw: str = if app.cfg.confirm_close { "true" } else { "false" }
+            if bt_persist_field(mut app, win_id, "confirm_close", raw, false, now_ns) {
+                bt_apply_config_all(mut app, mux, now_ns, false)
+            } else {
+                app.cfg.confirm_close = prev
+            }
+        }
+        .TogglePersistSessions => {
+            let prev: bool = app.cfg.persist_sessions
+            app.cfg.persist_sessions = !prev
+            let raw: str = if app.cfg.persist_sessions { "true" } else { "false" }
+            if bt_persist_field(mut app, win_id, "persist_sessions", raw, false, now_ns) {
+                bt_apply_config_all(mut app, mux, now_ns, false)
+            } else {
+                app.cfg.persist_sessions = prev
+            }
+        }
+        .ToggleBellVisual => {
+            let prev: bool = app.cfg.bell_visual
+            app.cfg.bell_visual = !prev
+            let raw: str = if app.cfg.bell_visual { "true" } else { "false" }
+            if bt_persist_field(mut app, win_id, "bell_visual", raw, false, now_ns) {
+                bt_apply_config_all(mut app, mux, now_ns, false)
+            } else {
+                app.cfg.bell_visual = prev
+            }
+        }
+        .ToggleNotifications => {
+            let prev: bool = app.cfg.notifications
+            app.cfg.notifications = !prev
+            let raw: str = if app.cfg.notifications { "true" } else { "false" }
+            if bt_persist_field(mut app, win_id, "notifications", raw, false, now_ns) {
+                bt_apply_config_all(mut app, mux, now_ns, false)
+            } else {
+                app.cfg.notifications = prev
+            }
+        }
+        .ToggleBellHaptic => {
+            let prev: bool = app.cfg.bell_haptic
+            app.cfg.bell_haptic = !prev
+            let raw: str = if app.cfg.bell_haptic { "true" } else { "false" }
+            if bt_persist_field(mut app, win_id, "bell_haptic", raw, false, now_ns) {
+                bt_apply_config_all(mut app, mux, now_ns, false)
+            } else {
+                app.cfg.bell_haptic = prev
+            }
+        }
+        .StepFontWeight(dir) => {
+            let next: u32 = if dir < 0i32 { std.num.max(app.cfg.font_weight - 100u32, 100u32) } else { std.num.min(app.cfg.font_weight + 100u32, 900u32) }
+            if next != app.cfg.font_weight {
+                let prev: u32 = app.cfg.font_weight
+                app.cfg.font_weight = next
+                if bt_persist_field(mut app, win_id, "font_weight", cfg_weight_name(next), true, now_ns) {
+                    bt_apply_config_all(mut app, mux, now_ns, true)
+                } else {
+                    app.cfg.font_weight = prev
+                }
+            }
+        }
+        .PickFont(idx) => {
+            let fonts: Vec<str> = match bt_find_win_idx(app.wins.view_of(), win_id) {
+                .Some(wi) => ch_font_choices(app.wins[wi].model),
+                .None => [],
+            }
+            if idx < fonts.len() {
+                let prev: str = app.cfg.font_family.clone()
+                let fam: str = fonts[idx].clone()
+                app.cfg.font_family = fam.clone()
+                if bt_persist_field(mut app, win_id, "font_family", fam, true, now_ns) {
+                    bt_apply_config_all(mut app, mux, now_ns, true)
+                } else {
+                    app.cfg.font_family = prev
+                }
+            }
+        }
+        .PickHotkeyPreset(idx) => {
+            if idx < BT_HOTKEY_PRESETS.len() {
+                let prev: str = app.cfg.quick_terminal_hotkey.clone()
+                let hk: str = BT_HOTKEY_PRESETS[idx].clone()
+                app.cfg.quick_terminal_hotkey = hk.clone()
+                if bt_persist_field(mut app, win_id, "quick_terminal_hotkey", hk, true, now_ns) {
+                    bt_apply_config_all(mut app, mux, now_ns, false)
+                    bt_sync_hotkey(mut app, mux, now_ns)
+                } else {
+                    app.cfg.quick_terminal_hotkey = prev
+                }
+            }
+        }
+        .ImportGhostty => {
+            let imported: Result<BtConfig, str> = cio_import_ghostty(mut app.cfg_store, false)
+            match move imported {
+                .Ok(next_cfg) => {
+                    bt_apply_imported_config(mut app, win_id, move next_cfg, "Imported Ghostty config", mux, now_ns)
+                }
+                .Err(err_msg) => {
+                    if err_msg == CIO_ERR_EXISTS {
+                        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                            bt_clear_pending_clipboard_if_overlay(mut app, wi)
+                            bt_clear_win_pointer_state(mut app.wins[wi])
+                            app.wins[wi].model.overlay = BtOverlay.Confirm {
+                                kind: BtConfirmKind.ImportGhostty,
+                                running_count: 0u64,
+                                title: app.cfg_store.path.clone(),
+                            }
+                            app.wins[wi].model.dirty = true
+                        }
+                    } else {
+                        bt_sync_config_meta(mut app)
+                        bt_set_toast(mut app, win_id, err_msg, now_ns)
+                    }
+                }
+            }
+        }
+        .RevealConfig => {
+            let path: str = app.cfg_store.path.clone()
+            if path.is_empty() {
+                bt_set_toast(mut app, win_id, "No config file configured", now_ns)
+                return
+            }
+            if cio_stat_checked(path) is .Missing {
+                let _ = cio_save_config(mut app.cfg_store, bt_cfg_to_save(app))
+                bt_sync_config_meta(mut app)
+            }
+            let norm: str = session.normalize_reveal_path(path, std.os.target() is .Windows)
+            let err_opt: Option<str> = try {
+                desktop.reveal_file(norm)?
+                .None
+            } catch {
+                desktop.Error.Unsupported => .Some("Reveal in file manager unsupported on this platform"),
+                desktop.Error.InvalidInput { .. } | desktop.Error.InvalidUrl { .. } => .Some("Invalid config file path"),
+                desktop.Error.Failed { message } => .Some(message),
+            }
+            if err_opt is .Some(err_msg) {
+                bt_set_toast(mut app, win_id, err_msg, now_ns)
+            }
+        }
+        .ReloadConfig => bt_reload_config(mut app, win_id, mux, now_ns, true),
+        .PalettePick(row_idx) => {
+            let picked: Option<(BtAction, BtPlace)> = if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                if row_idx < app.wins[wi].model.palette_filtered.len() {
+                    let ei: u64 = app.wins[wi].model.palette_filtered[row_idx]
+                    if ei < app.wins[wi].model.palette_entries.len() {
+                        .Some((
+                            app.wins[wi].model.palette_entries[ei].action,
+                            app.wins[wi].model.palette_entries[ei].place.clone(),
+                        ))
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
+                app.wins[wi2].model.overlay = BtOverlay.None
+                app.wins[wi2].model.dirty = true
+            }
+            if move picked is .Some((action, place)) {
+                match move place {
+                    .Folder(path) => bt_exec_new_tab(mut app, win_id, path, mux, now_ns),
+                    .Tab(raw) => {
+                        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi)
+                            && bt_find_tab_by_raw(app.wins[wi].model.ws.tabs.view_of(), raw) is .Some(ti)
+                            && session.ly_select_tab(mut app.wins[wi].model.ws, ti)
+                        {
+                            bt_mx_send_select_tab(mut app, win_id)
+                            bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                        }
+                    }
+                    .Session(target_sid) => bt_mx_switch_window_to_session(mut app, win_id, target_sid, mux, now_ns),
+                    .Project { name, folder } => bt_mx_switch_window_to_project(mut app, win_id, name, folder, mux, now_ns),
+                    .None => bt_exec_action(mut app, win_id, action, mux, now_ns),
+                }
+            }
+        }
+        .ConfirmAccept => {
+            let kind_opt: Option<BtConfirmKind> = if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                let prev: BtOverlay = std.mem.replace(mut app.wins[wi].model.overlay, BtOverlay.None)
+                app.wins[wi].model.dirty = true
+                match move prev {
+                    .Confirm { kind, .. } => .Some(kind),
+                    _ => .None,
+                }
+            } else {
+                .None
+            }
+            if kind_opt is .Some(kind) {
+                match kind {
+                    .ClosePane(raw) => {
+                        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                            if bt_find_pane_by_raw(app.wins[wi].model.panes.view_of(), raw) is .Some(pid) {
+                                bt_close_pane_force(mut app, win_id, pid, mux, now_ns)
+                            }
+                        }
+                    }
+                    .CloseTab(raw) => {
+                        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                            if bt_find_tab_by_raw(app.wins[wi].model.ws.tabs.view_of(), raw) is .Some(ti) {
+                                bt_close_tab_force(mut app, win_id, ti, mux, now_ns)
+                            }
+                        }
+                    }
+                    .CloseWindow => bt_close_window_force(mut app, win_id, mux),
+                    .CloseSession(sid) => bt_close_session_force(mut app, win_id, sid, mux, now_ns),
+                    .QuitApp => { app.quitting = true }
+                    .ImportGhostty => {
+                        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                            bt_show_settings(mut app.wins[wi], BtSettingsTab.General)
+                            app.wins[wi].model.dirty = true
+                        }
+                        let imported: Result<BtConfig, str> = cio_import_ghostty(mut app.cfg_store, true)
+                        match move imported {
+                            .Ok(next_cfg) => {
+                                bt_apply_imported_config(mut app, win_id, move next_cfg, "Imported Ghostty config (saved .bak)", mux, now_ns)
+                            }
+                            .Err(err_msg) => {
+                                bt_sync_config_meta(mut app)
+                                bt_set_toast(mut app, win_id, err_msg, now_ns)
+                            }
+                        }
+                    }
+                    .ClipboardWrite => {
+                        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                            let clip: str = std.mem.replace(mut app.wins[wi].pending_clipboard, "")
+                            let _ = app.wins[wi].sh.clipboard_write(clip)
+                            bt_set_toast(mut app, win_id, "Copied to clipboard", now_ns)
+                        }
+                    }
+                }
+            }
+        }
+        .ConfirmCancel => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                let prev: BtOverlay = std.mem.replace(mut app.wins[wi].model.overlay, BtOverlay.None)
+                if move prev is .Confirm { kind, .. } {
+                    match kind {
+                        .ImportGhostty => {
+                            bt_show_settings(mut app.wins[wi], BtSettingsTab.General)
+                        }
+                        .ClipboardWrite => {
+                            app.wins[wi].pending_clipboard = ""
+                        }
+                        .ClosePane(_) | .CloseTab(_) | .CloseWindow | .QuitApp | .CloseSession(_) => {}
+                    }
+                }
+                app.wins[wi].model.dirty = true
+            }
+        }
+    }
+}
+
+priv fn bt_drain_win_msgs(
+    mut app: BtApp,
+    win_id: u64,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let msgs: Vec<BtMsg> = match bt_find_win_idx(app.wins.view_of(), win_id) {
+            .Some(wi) => {
+                if app.wins[wi].model.pending_msgs.len() == 0u64 {
+                    break
+                }
+                std.mem.replace(mut app.wins[wi].model.pending_msgs, Vec.new<BtMsg>())
+            }
+            .None => { break }
+        }
+        for msg in move msgs {
+            if app.quitting {
+                return
+            }
+            bt_handle_msg(mut app, win_id, msg, mux, now_ns)
+        }
+    }
+}

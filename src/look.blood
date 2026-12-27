@@ -1,0 +1,419 @@
+/// How a window looks: colors, transparency, background image, cursor, title bar, and applying the config to it.
+namespace bloodterm
+
+priv fn bt_clone_theme(t: ui.terminal.Theme) -> ui.terminal.Theme {
+    ui.terminal.Theme {
+        fg: t.fg,
+        bg: t.bg,
+        cursor: t.cursor,
+        cursor_text: t.cursor_text,
+        selection_bg: t.selection_bg,
+        selection_alpha: t.selection_alpha,
+        match_bg: t.match_bg,
+        active_match_bg: t.active_match_bg,
+        link_color: t.link_color,
+        ansi: t.ansi,
+    }
+}
+
+/// Combines colors loaded from `themes/<name>.toml` with `[colors]` overrides from `config.toml`.
+priv fn bt_effective_colors(cfg: BtConfig, theme_colors: BtColors) -> BtColors {
+    bt_merge_colors(theme_colors, cfg.colors)
+}
+
+/// The Blood theme with the active theme file and `[colors]` overrides. A light background gets the light window style.
+priv fn bt_active_theme(colors: BtColors) -> (ui.terminal.Theme, ui.terminal.ThemeKind, bool) {
+    let theme = bt_with_colors(bt_blood_theme(), colors)
+    let is_dark = bt_srgb_is_dark(theme.bg)
+    (theme, if is_dark { .Dark } else { .Light }, is_dark)
+}
+
+/// Whether the bar is dark. Windows' own buttons need to know, as it can differ from the theme.
+priv fn bt_bar_is_dark(colors: BtColors, is_dark: bool) -> bool {
+    if colors.tab_bar is .Some(c) { bt_srgb_is_dark(c) } else { is_dark }
+}
+
+priv fn bt_ui_theme_for(is_dark: bool) -> ui.tokens.Theme {
+    if is_dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+}
+
+priv fn bt_apply_glass(mut win: BtWin, cfg: BtConfig, is_dark: bool, theme: ui.terminal.Theme) needs { ui.WindowHost } {
+    let want_glass: bool = cfg.glass || (!(cfg.look.background_blur is desktop.WindowBlur.None) && bt_effective_bg_alpha(cfg) < 1.0)
+    if win.glass_synced && win.last_glass == want_glass && win.last_light_chrome == !is_dark {
+        return
+    }
+    win.glass_synced = true
+    win.last_glass = want_glass
+    win.last_light_chrome = !is_dark
+    if !win.sh.has_cap(ui.CAP_GLASS) {
+        return
+    }
+    if want_glass {
+        let appearance: ui.GlassAppearance = if is_dark {
+            ui.GlassAppearance.Dark
+        } else {
+            ui.GlassAppearance.Light
+        }
+        let radius: f32 = if win.model.is_quick { 14.0 } else { 0.0 }
+        let tint_rgb: u32 = (theme.bg.r.to_u32() << 16) | (theme.bg.g.to_u32() << 8) | theme.bg.b.to_u32()
+        let knobs: ui.GlassKnobs = ui.GlassKnobs {
+            glass_opacity: 1.0,
+            frost_opacity: 0.0,
+            tint_alpha: 0.0,
+            corner_radius: radius,
+            tint_rgb,
+            style: ui.GlassStyle.Regular,
+            appearance,
+        }
+        let _ = win.sh.set_glass(knobs)
+    } else {
+        let _ = win.sh.set_glass(ui.GlassKnobs.off())
+    }
+}
+
+/// Starts the cursor with the shape from the config file. Apps can still change it.
+priv fn bt_reset_cursor(mut state: ui.terminal.PaneState, cfg: BtConfig, now_ns: u64) {
+    let steady: u64 = match cfg.cursor_style { .Block => 2u64, .Underline => 4u64, .Bar => 6u64 }
+    let shape: u64 = if cfg.cursor_blink { steady - 1u64 } else { steady }
+    let actions = Vec.new<ui.terminal.PaneAction>()
+    state.feed_deferred("\x1b[${shape} q", now_ns, mut actions)
+}
+
+/// Whether the cursor has the shape a terminal starts with.
+priv fn bt_has_plain_cursor(state: ui.terminal.PaneState) -> bool {
+    let cursor = if state.term.modes().screen is vt.ActiveScreen.Alternate { state.term.alt.cursor } else { state.term.primary.cursor }
+    (cursor.shape is vt.CursorShape.Block) && !cursor.blink
+}
+
+/// Apps such as Neovim ask for the terminal's own cursor when they close. `vt` answers that with a plain
+/// block, so this puts the one from the config file back.
+priv fn bt_keep_cursor(mut state: ui.terminal.PaneState, cfg: BtConfig, output: [u8], now_ns: u64) {
+    let wants_plain: bool = (cfg.cursor_style is vt.CursorShape.Block) && !cfg.cursor_blink
+    if wants_plain || !bt_has_plain_cursor(state) { return }
+    let n: u64 = output.len()
+    for i in 0u64..n {
+        if output[i] != 0x1Bu8 || i + 3u64 >= n || output[i + 1u64] != '[' { continue }
+        let at: u64 = if output[i + 2u64] == '0' { i + 3u64 } else { i + 2u64 }
+        if at + 1u64 < n && output[at] == ' ' && output[at + 1u64] == 'q' {
+            bt_reset_cursor(mut state, cfg, now_ns)
+            return
+        }
+    }
+}
+
+/// Sets the parts of a pane that its theme does not cover.
+priv fn bt_apply_pane_options(mut state: ui.terminal.PaneState, cfg: BtConfig, colors: BtColors, now_ns: u64) {
+    state.min_contrast = cfg.minimum_contrast
+    state.look = bt_pane_look(cfg.look, colors)
+    let actions = Vec.new<ui.terminal.PaneAction>()
+    match bt_selection_text(colors) {
+        .Some(c) => {
+            let osc = std.bytes.Bytes.new()
+            osc.push_str("\x1b]19;")
+            cli_push_srgb(mut osc, c)
+            osc.push_str("\x1b\\")
+            state.feed_deferred(osc.view_of(), now_ns, mut actions)
+        }
+        .None => state.feed_deferred("\x1b]119\x1b\\", now_ns, mut actions),
+    }
+}
+
+/// Resolves `background_image`: expands `~`, or joins a relative path beside `config_path`.
+priv fn bt_resolve_bg_image_path(raw: str, config_path: str, home: str) -> str {
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() { return "" }
+    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+        return session.pj_folder(trimmed, home)
+    }
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    if !std.path.is_abs_in(flavor, trimmed) {
+        if cio_host_parent(config_path) is .Some(dir) {
+            return std.path.normalize_in(flavor, std.path.join_in(flavor, dir, trimmed))
+        }
+    }
+    std.path.normalize_in(flavor, trimmed)
+}
+
+priv fn bt_release_bg_image(mut win: BtWin) needs { ui.WindowHost } {
+    if !win.model.bg_image.is_none() {
+        win.sh.release_image(win.model.bg_image)
+        win.model.bg_image = ui.ImageId.none()
+        win.model.dirty = true
+    }
+    win.model.bg_image_w = 0u32
+    win.model.bg_image_h = 0u32
+    win.model.bg_image_src_w = 0u32
+    win.model.bg_image_src_h = 0u32
+    win.bg_img_path = ""
+    win.bg_img_stamp = cio_empty_stamp()
+    win.bg_img_cap_w = 0u32
+    win.bg_img_cap_h = 0u32
+    win.bg_img_cover = false
+}
+
+/// Decodes and uploads `cfg.look.background_image` when needed, or frees it when unused or broken.
+/// Returns a user-facing error message once per broken path so callers can show a toast.
+priv fn bt_sync_bg_image(
+    mut win: BtWin,
+    cfg: BtConfig,
+    config_path: str,
+    home: str,
+    is_headless: bool,
+) -> Option<str> needs { ui.WindowHost, desktop.Host, std.sys.Fs } {
+    let raw: str = cfg.look.background_image.trim()
+    if raw.is_empty() {
+        bt_release_bg_image(mut win)
+        win.bg_img_failed_key = ""
+        return .None
+    }
+    let path: str = bt_resolve_bg_image_path(raw, config_path, home)
+    let scale: f32 = dm_window_scale(win.sh, is_headless)
+    win.model.bg_image_scale = scale
+    let cover: bool = cfg.look.background_image_fit is BtImageFit.Cover
+    let (cap_w, cap_h): (u32, u32) = if cfg.look.background_image_fit is BtImageFit.None {
+        (4096u32, 4096u32)
+    } else {
+        let px_w: u32 = dm_ceil_u32(std.f32.max(64.0, win.model.win_w * scale))
+        let px_h: u32 = dm_ceil_u32(std.f32.max(64.0, win.model.win_h * scale))
+        // In steps, so dragging the window bigger doesn't load the picture again at every size.
+        let (step_w, step_h): (u32, u32) = ((px_w + 1023u32) / 1024u32 * 1024u32, (px_h + 1023u32) / 1024u32 * 1024u32)
+        (std.num.min<u32>(step_w, 4096u32), std.num.min<u32>(step_h, 4096u32))
+    }
+    let stamp: BtFileStamp = match cio_stat_checked(path) {
+        .Present(st) => st,
+        .Missing => {
+            bt_release_bg_image(mut win)
+            if win.bg_img_failed_key != path {
+                win.bg_img_failed_key = path
+                return .Some("Can't find background_image: ${raw}")
+            }
+            return .None
+        },
+        .Err(msg) => {
+            bt_release_bg_image(mut win)
+            if win.bg_img_failed_key != path {
+                win.bg_img_failed_key = path
+                return .Some("Can't read background_image: ${msg}")
+            }
+            return .None
+        },
+    }
+    if !win.model.bg_image.is_none() && win.bg_img_path == path && win.bg_img_stamp == stamp {
+        let full_res: bool = win.model.bg_image_w >= win.model.bg_image_src_w
+            && win.model.bg_image_h >= win.model.bg_image_src_h
+        let size_ok: bool = full_res || (
+            win.bg_img_cover == cover
+            && cap_w <= win.bg_img_cap_w && cap_h <= win.bg_img_cap_h
+            && cap_w * 2u32 >= win.bg_img_cap_w && cap_h * 2u32 >= win.bg_img_cap_h
+        )
+        if size_ok { return .None }
+    }
+    let decoded: Result<desktop.DecodedImage, desktop.Error> = try {
+        .Ok(desktop.Host.decode_image(path, cap_w, cap_h, cover)?)
+    } catch {
+        e => .Err(e),
+    }
+    match move decoded {
+        .Ok(img) => {
+            let id: ui.ImageId = win.sh.replace_image(win.model.bg_image, img.rgba.view_of(), img.w.to_u64(), img.h.to_u64())
+            if id.is_none() {
+                bt_release_bg_image(mut win)
+                let fail_key: str = "${path}|${stamp.mtime_ns}|${stamp.len}"
+                if win.bg_img_failed_key != fail_key {
+                    win.bg_img_failed_key = fail_key
+                    return .Some("Can't upload background_image: ${raw}")
+                }
+                return .None
+            }
+            win.model.bg_image = id
+            win.model.bg_image_w = img.w
+            win.model.bg_image_h = img.h
+            win.model.bg_image_src_w = img.src_w
+            win.model.bg_image_src_h = img.src_h
+            win.model.bg_image_scale = scale
+            win.bg_img_path = path
+            win.bg_img_stamp = stamp
+            win.bg_img_cap_w = cap_w
+            win.bg_img_cap_h = cap_h
+            win.bg_img_cover = cover
+            win.bg_img_failed_key = ""
+            win.model.dirty = true
+            .None
+        },
+        .Err(err) => {
+            bt_release_bg_image(mut win)
+            let fail_key: str = "${path}|${stamp.mtime_ns}|${stamp.len}"
+            if win.bg_img_failed_key != fail_key {
+                win.bg_img_failed_key = fail_key
+                let reason: str = if err is desktop.Error.Unsupported {
+                    "background_image is not supported on this platform"
+                } else {
+                    "Can't load background_image: ${raw} (use a valid PNG or JPEG)"
+                }
+                return .Some(reason)
+            }
+            .None
+        },
+    }
+}
+
+priv fn bt_apply_pane_config(
+    mut pane: BtPaneEntry,
+    cfg: BtConfig,
+    colors: BtColors,
+    theme: ui.terminal.Theme,
+    theme_kind: ui.terminal.ThemeKind,
+    reg_face: u8,
+    bold_face: u8,
+    italic_face: u8,
+    bold_italic_face: u8,
+    metrics: ui.terminal.CellMetrics,
+    font_size: f32,
+    apply_metrics: bool,
+    reset_cursor: bool,
+    has_bg_image: bool,
+    now_ns: u64,
+) {
+    pane.state.set_custom_theme(move bt_clone_theme(theme), theme_kind)
+    bt_apply_pane_options(mut pane.state, cfg, colors, now_ns)
+    if reset_cursor {
+        bt_reset_cursor(mut pane.state, cfg, now_ns)
+        pane.state.cursor_blink_on = true
+        pane.state.blink_epoch_ns = now_ns
+    }
+    pane.state.bg_alpha = if has_bg_image { 0.0 } else { bt_effective_bg_alpha(cfg) }
+    pane.state.cursor_blink_enabled = cfg.cursor_blink
+    pane.state.copy_on_select = cfg.copy_on_select
+    pane.state.prompt_marks_enabled = cfg.prompt_marks
+    pane.state.color0_bg_default = bt_color0_bg_default(colors)
+    pane.state.set_option_as_alt(cfg.option_as_alt)
+    pane.state.mono_face = reg_face
+    pane.state.bold_face = bold_face
+    pane.state.italic_face = italic_face
+    pane.state.bold_italic_face = bold_italic_face
+    if apply_metrics {
+        pane.state.set_metrics(metrics, font_size)
+    }
+    pane.state.dirty = true
+}
+
+priv fn bt_apply_config_to_win(
+    mut win: BtWin,
+    cfg: BtConfig,
+    colors: BtColors,
+    theme: ui.terminal.Theme,
+    theme_kind: ui.terminal.ThemeKind,
+    is_dark: bool,
+    is_headless: bool,
+    config_path: str,
+    home: str,
+    force_remeasure: bool,
+    now_ns: u64,
+) -> Option<str> needs { ui.WindowHost, desktop.Host, std.sys.Fs } {
+    let font_changed: bool = bt_bind_window_fonts(mut win, cfg, now_ns)
+    let do_measure: bool = force_remeasure || font_changed
+    let font_size: f32 = bt_effective_font_size(cfg, win.font_size_override)
+    let metrics: ui.terminal.CellMetrics = if do_measure {
+        bt_measure_metrics(win.sh, cfg, win.reg_face, is_headless, win.font_size_override)
+    } else if win.model.panes.len() > 0u64 {
+        win.model.panes[0u64].state.metrics
+    } else {
+        bt_measure_metrics(win.sh, cfg, win.reg_face, is_headless, win.font_size_override)
+    }
+    let reset_cursor: bool = win.model.cfg.cursor_style != cfg.cursor_style || win.model.cfg.cursor_blink != cfg.cursor_blink
+    win.model.cfg = cfg_clone(cfg)
+    win.model.colors = colors
+    win.model.theme = bt_clone_theme(theme)
+    win.model.is_dark = is_dark
+    let bar_dark: bool = bt_bar_is_dark(colors, is_dark)
+    if !win.chrome_theme_synced || win.last_chrome_dark != bar_dark {
+        win.chrome_theme_synced = true
+        win.last_chrome_dark = bar_dark
+        let _ = win.sh.set_theme(bt_ui_theme_for(bar_dark))
+    }
+    bt_apply_glass(mut win, cfg, is_dark, theme)
+    let bg_err: Option<str> = bt_sync_bg_image(mut win, cfg, config_path, home, is_headless)
+    let has_bg_image: bool = bt_has_bg_image(win.model)
+    let reg_face: u8 = win.reg_face
+    let bold_face: u8 = win.bold_face
+    let italic_face: u8 = win.italic_face
+    let bold_italic_face: u8 = win.bold_italic_face
+    let i: u64 = 0u64
+    while i < win.model.panes.len() {
+        bt_apply_pane_config(
+            mut win.model.panes[i],
+            cfg,
+            colors,
+            theme,
+            theme_kind,
+            reg_face,
+            bold_face,
+            italic_face,
+            bold_italic_face,
+            metrics,
+            font_size,
+            do_measure,
+            reset_cursor,
+            has_bg_image,
+            now_ns,
+        )
+        i += 1u64
+    }
+    win.model.dirty = true
+    bg_err
+}
+
+/// Hides or shows the Windows title bar to match the setting, and keeps the area that moves the
+/// window lined up with the free space beside the tabs.
+priv fn bt_sync_window_frame(mut win: BtWin) needs { desktop.Host } {
+    if win.model.frame == 0u64 { return }
+    let border_rgb: Option<u32> = match win.model.colors.window_border {
+        .Some(c) => .Some((c.r.to_u32() << 16u32) | (c.g.to_u32() << 8u32) | c.b.to_u32()),
+        .None => .None,
+    }
+    let corners: desktop.WindowCorners = win.model.cfg.look.window_corners
+    let blur: desktop.WindowBlur = if bt_effective_bg_alpha(win.model.cfg) < 1.0 {
+        win.model.cfg.look.background_blur
+    } else {
+        desktop.WindowBlur.None
+    }
+    let next: desktop.WindowFrame = match win.scene.rect_of(bt_drag_area_id()) {
+        .Some(area) => desktop.WindowFrame {
+            title_bar: win.model.cfg.title_bar,
+            see_through: bt_draws_window_buttons(win.model),
+            light: !bt_bar_is_dark(win.model.colors, win.model.is_dark),
+            bar_h: bt_chrome_bar_height(win.model),
+            drag_left: area.x,
+            drag_right: win.model.win_w - area.x - area.w,
+            corners,
+            border_rgb,
+            blur,
+        },
+        // Without a bar there is no place for Windows' buttons, so it must not react to clicks there.
+        .None => desktop.WindowFrame {
+            title_bar: win.model.cfg.title_bar,
+            see_through: bt_hides_bar(win.model),
+            corners,
+            border_rgb,
+            blur,
+        },
+    }
+    if next != win.applied_frame {
+        desktop.Host.set_window_frame(win.model.frame, next)
+        win.applied_frame = next
+    }
+}
+
+priv fn bt_sync_native_title(mut win: BtWin) needs { ui.WindowHost } {
+    let raw: str = if win.model.ws.tabs.len() > 0u64 && win.model.ws.active < win.model.ws.tabs.len() {
+        bt_tab_label(win.model, win.model.ws.tabs[win.model.ws.active], win.model.ws.active)
+    } else {
+        dm_DEFAULT_TITLE.clone()
+    }
+    let clean: str = dm_sanitize_title(raw)
+    if clean != win.model.native_title {
+        if win.sh.set_title(clean) {
+            win.model.native_title = clean.clone()
+        }
+    }
+}

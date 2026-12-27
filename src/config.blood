@@ -3,6 +3,12 @@
 /// Kept free of I/O and `WindowHost` so `config_tests.blood` runs without host service layers.
 namespace bloodterm
 
+priv fn bt_fmt_f32_toml(v: f32) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    cfg_push_f32(mut out, v)
+    out.into_str_lossy()
+}
+
 priv const CFG_MAX_FONT_FEATURES: u64 = 16u64
 priv const CFG_MAX_SCROLLBACK_LINES: u64 = 10_000_000u64
 priv const CFG_GHOSTTY_BYTES_PER_LINE: u64 = 80u64

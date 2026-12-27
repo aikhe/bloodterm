@@ -1,0 +1,254 @@
+/// Draws one frame to an image file for `--screenshot`.
+namespace bloodterm
+
+priv const dm_SHOT_MAX_WAIT_NS: u64 = 500_000_000u64
+priv const dm_SHOT_WIN_MAX_WAIT_NS: u64 = 2_000_000_000u64
+priv const dm_SHOT_HOLD_EXTRA_NS: u64 = ui.terminal.SYNC_HOLD_MAX_NS + 250_000_000u64
+priv const dm_SHOT_SETTLE_NS: u64 = 80_000_000u64
+
+/// Passes on what the program behind a screenshot asked for: replies to it and its size.
+priv fn dm_answer_program(mut actions: Vec<ui.terminal.PaneAction>, move transport_in: DmTransport) -> DmTransport
+    needs { pty.PtySys, std.os.Libc, std.Log, std.sys.Poll, std.sys.Clock }
+{
+    let transport: DmTransport = move transport_in
+    let asked: Vec<ui.terminal.PaneAction> = std.mem.replace(mut actions, Vec.new<ui.terminal.PaneAction>())
+    for act in move asked {
+        match move act {
+            .SendBytes(bytes) => { transport = dm_send_transport(move transport, bytes.view_of()) }
+            .ResizePty { size, pixels } => { transport = dm_resize_transport(move transport, size, pixels) }
+            _ => {}
+        }
+    }
+    transport
+}
+
+priv fn dm_draw_pane(pane: ui.terminal.PaneState, mut v: ui.View<u8>) {
+    ui.terminal.view_pane(pane, mut v)
+}
+
+/// Runs `command`, or the login shell when it is empty, without a window, and saves a picture of
+/// the output once it settles. Returns the exit code of `command`.
+priv fn dm_shoot_command(parsed: DmArgs, command: str, shot_path: str) -> u8
+    needs { ui.WindowHost, desktop.Host, pty.PtySys, ui.terminal.KittyTransferSys, DmHostPostSys, std.tasks.Tasks, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.Log, std.sys.Clock, std.sys.Poll }
+{
+    let defaults: ui.terminal.CellMetrics = ui.terminal.CellMetrics.default_mono()
+    let win_w: f32 = parsed.cols.to_f32() * defaults.cell_w + defaults.pad_x * 2.0
+    let win_h: f32 = parsed.rows.to_f32() * defaults.cell_h + defaults.pad_y * 2.0
+    let sh: ui.Window = ui.Window.open(win_w, win_h, dm_DEFAULT_TITLE, ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x })
+    if !sh.is_open() {
+        dm_write_stderr("bloodterm: failed to open window\n")
+        return 1u8
+    }
+    let metrics: ui.terminal.CellMetrics = dm_measure_metrics(sh, defaults, true)
+    let size: vt.GridSize = metrics.grid_for(win_w, win_h)
+    let pane: ui.terminal.PaneState = ui.terminal.PaneState.new(size.rows, size.cols, .Dark)
+    pane.prompt_marks_enabled = false
+    pane.set_metrics(metrics, dm_FONT_SIZE_PT)
+    pane.bold_face = dm_try_bind_bold(mut sh)
+    pane.italic_face = dm_try_bind_italic(mut sh)
+    pane.bold_italic_face = dm_try_bind_bold_italic(mut sh)
+    pane.color_emoji_icons = sh.has_cap(ui.CAP_ICONS)
+
+    let now0: u64 = std.sys.Clock.now()
+    let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    let cwd: str = match parsed.cwd { .Some(d) => d.clone(), .None => "" }
+    let .Some(transport) = dm_open_transport_in(parsed.mode, size, cwd, session.Shell.empty(), false, false, [], mut pane, now0, mut actions) else {
+        sh.close()
+        return 1u8
+    }
+    transport = dm_answer_program(mut actions, move transport)
+
+    let scene: ui.Scene<u8> = ui.Scene.open<u8>(512u64, win_w, win_h)
+    scene.prefer(.Instant)
+    let rx_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(dm_LOCAL_RX_CAP)
+    let kitty_limits: ui.terminal.KittyTransferLimits = ui.terminal.KittyTransferLimits.local_with_tmpdir(std.sys.Env.var("TMPDIR"))
+    let has_cmd: bool = command.len() > 0u64
+    let cmd_exit_code: Option<u8> = .None
+    let start_ns: u64 = std.sys.Clock.now()
+    let last_rx_ns: u64 = start_ns
+    let stream_closed_ns: u64 = start_ns
+    let saw_output: bool = false
+    let saw_held_publish: bool = false
+    let stream_ended: bool = false
+    while dm_transport_active(transport) {
+        let now_ns: u64 = std.sys.Clock.now()
+        let elapsed: u64 = if now_ns >= start_ns { now_ns - start_ns } else { 0u64 }
+        let hold_active_wait: bool = (pane.sync_hold_since_ns is .Some(_))
+            && (!saw_held_publish || pane.has_pending_media_sync())
+        let base_wait_ns: u64 = if std.os.target() is .Windows {
+            dm_SHOT_WIN_MAX_WAIT_NS
+        } else {
+            dm_SHOT_MAX_WAIT_NS
+        }
+        let wait_cap_ns: u64 = if hold_active_wait {
+            base_wait_ns + dm_SHOT_HOLD_EXTRA_NS
+        } else {
+            base_wait_ns
+        }
+        if elapsed >= wait_cap_ns {
+            break
+        }
+        let prev_hold_since: Option<u64> = pane.sync_hold_since_ns
+        let (next_tr, outcome, poll_stats) = dm_poll_transport(move transport, mut pane, now_ns, kitty_limits, false, false, 0u64, mut rx_buf, mut actions)
+        let got: u64 = poll_stats.got_bytes
+        transport = move next_tr
+        pane.tick(now_ns, mut actions)
+        match pane.sync_hold_since_ns {
+            .Some(cur_since) => {
+                if prev_hold_since is .Some(prev_since) {
+                    if cur_since != prev_since {
+                        saw_held_publish = true
+                    }
+                }
+            },
+            .None => {
+                saw_held_publish = false
+            },
+        }
+        let synced_held: bool = false
+        if (pane.sync_hold_since_ns is .Some(_)) && pane.has_pending_media_sync() {
+            pane.sync_gpu_media(mut sh)
+            synced_held = true
+        }
+        transport = dm_answer_program(mut actions, move transport)
+        if got > 0u64 || synced_held {
+            if !saw_output && (synced_held || dm_pane_has_visible_output(pane)) {
+                saw_output = true
+            }
+            last_rx_ns = now_ns
+        }
+        match move outcome {
+            .Exited { status, .. } => {
+                if has_cmd {
+                    if status is .Some(st) {
+                        cmd_exit_code = .Some(dm_exit_status_to_u8(st))
+                    }
+                }
+                stream_ended = true
+                break
+            }
+            .StreamClosed => {
+                if !stream_ended {
+                    stream_ended = true
+                    stream_closed_ns = now_ns
+                }
+                if !has_cmd || !dm_transport_draining(transport) {
+                    break
+                }
+            }
+            .Running => {}
+        }
+        let awaiting_held: bool = (pane.sync_hold_since_ns is .Some(_))
+            && (!saw_held_publish || pane.has_pending_media_sync())
+        if dm_transport_draining(transport) && stream_ended {
+            // PTY EOF arrived before `try_wait()` observed the zombie; poll briefly so the
+            // command's own exit code is captured before `dm_close_transport` terminates it.
+            if !awaiting_held && now_ns >= stream_closed_ns && (now_ns - stream_closed_ns) >= dm_SHOT_SETTLE_NS {
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        } else if got > 0u64 || synced_held {
+            // Keep draining immediately while bytes are arriving.
+        } else if !awaiting_held && saw_output && now_ns >= last_rx_ns && (now_ns - last_rx_ns) >= dm_SHOT_SETTLE_NS {
+            break
+        } else {
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        }
+    }
+    // If the child exited while still inside a DEC 2026 hold, advance past the 1 s safety
+    // timeout so the final frame is published before draining GPU media and screenshotting.
+    if stream_ended || !dm_transport_active(transport) {
+        if pane.sync_hold_since_ns is .Some(since) {
+            pane.tick(since.saturating_add(ui.terminal.SYNC_HOLD_MAX_NS), mut actions)
+        }
+    }
+    pane.flush_snapshot()
+    let sync_rounds: u64 = 0u64
+    while sync_rounds < 16u64 && pane.has_pending_media_sync() {
+        pane.sync_gpu_media(mut sh)
+        sync_rounds += 1u64
+    }
+    let kind: ui.engine.FrameKind = scene.step_host_with(pane, mut sh, dm_draw_pane)
+    if !(kind is ui.engine.FrameKind.Idle) {
+        let _ = sh.present_offscreen(mut scene, kind, false)
+    }
+    let ok: bool = sh.screenshot(shot_path)
+    pane.release_gpu_media(mut sh)
+    scene.close()
+    sh.close()
+    if has_cmd && (cmd_exit_code is .None) {
+        match move transport {
+            .Local(local) => {
+                if local.try_wait() is .Some(st) {
+                    cmd_exit_code = .Some(dm_exit_status_to_u8(st))
+                }
+                transport = DmTransport.Local(move local)
+            }
+            .LocalDraining(local) => {
+                if local.try_wait() is .Some(st) {
+                    cmd_exit_code = .Some(dm_exit_status_to_u8(st))
+                }
+                transport = DmTransport.LocalDraining(move local)
+            }
+            other => { transport = move other }
+        }
+    }
+    dm_close_transport(move transport)
+    dm_finish_cmd_exit_code(ok, cmd_exit_code)
+}
+
+priv fn bt_run_headless_demo(
+    mut app: BtApp,
+    parsed: DmArgs,
+    shot_path: str,
+    mux: view BtMux,
+    now0: u64,
+) -> u8 needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.Log, std.sys.Poll, std.sys.Clock } {
+    let .Some(win_id) = bt_open_window(mut app, mux, false, app.default_cols, app.default_rows, app.initial_cwd.clone(), "", true, now0) else {
+        dm_write_stderr("bloodterm: failed to open window\n")
+        return 1u8
+    }
+    match parsed.headless_mode {
+        .Terminal => {}
+        .Splits => {
+            bt_exec_new_tab(mut app, win_id, bt_focused_cwd(app, win_id), mux, now0)
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                let _ = session.ly_rename_tab(mut app.wins[wi].model.ws, 1u64, .Some("logs"))
+                let _ = session.ly_select_tab(mut app.wins[wi].model.ws, 0u64)
+            }
+            bt_exec_split(mut app, win_id, session.SplitDir.Horizontal, mux, now0)
+            bt_exec_split(mut app, win_id, session.SplitDir.Vertical, mux, now0)
+            bt_sync_window_layout(mut app, win_id, mux, now0, true)
+        }
+        .Settings => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                bt_show_settings(mut app.wins[wi], BtSettingsTab.General)
+            }
+        }
+        .Palette => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                app.wins[wi].model.palette_filtered = km_filter_palette(app.wins[wi].model.palette_entries.view_of(), "")
+                app.wins[wi].model.overlay = BtOverlay.Palette { query: "", selected: 0u64 }
+                app.wins[wi].model.dirty = true
+            }
+        }
+    }
+    bt_sync_window_layout(mut app, win_id, mux, now0, true)
+    let ok: bool = false
+    if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+        let rounds: u64 = 0u64
+        while rounds < 16u64 {
+            if !bt_sync_win_media_once(mut app.wins[wi]) {
+                break
+            }
+            rounds += 1u64
+        }
+        app.wins[wi].model.dirty = true
+        bt_step_present_window(mut app.wins[wi], now0, true, true)
+        app.wins[wi].model.dirty = true
+        bt_step_present_window(mut app.wins[wi], now0.saturating_add(16_000_000u64), true, true)
+        ok = app.wins[wi].sh.screenshot(shot_path)
+    }
+    bt_close_all(mut app, mux)
+    if ok { 0u8 } else { 1u8 }
+}

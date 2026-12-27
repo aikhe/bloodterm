@@ -1,6 +1,11 @@
 /// Bloodterm's one built-in theme and the `[colors]` that change it (`namespace bloodterm`).
 namespace bloodterm
 
+priv fn bt_srgb_is_dark(c: ui.terminal.Srgb) -> bool {
+    let luma: u32 = c.r.to_u32() * 299u32 + c.g.to_u32() * 587u32 + c.b.to_u32() * 114u32
+    luma < 128_000u32
+}
+
 /// White text on Blood red, as on https://blood-lang.org.
 priv const BT_BLOOD_SELECTION_TEXT: u32 = 0xFFFFFF
 

@@ -1,4 +1,4 @@
-/// Unit tests for pure helpers and state transitions in `main.blood`: exit-status formatting,
+/// Unit tests for pure helpers and state transitions of the app: exit-status formatting,
 /// poll-outcome banners, accessibility overlay announcements, worker action queueing and overflow
 /// draining, PTY poll watch synchronization, elapsed-time saturation, TX buffer consumption, and
 /// burst frame pacing.

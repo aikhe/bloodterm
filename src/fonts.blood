@@ -1,0 +1,519 @@
+/// Fonts and cell size: finding and binding faces, font features, zoom, and the padding around the text.
+namespace bloodterm
+
+priv const dm_FONT_SIZE_PT: f32 = 13.0
+
+priv fn dm_window_scale(sh: ui.Window, is_headless: bool) -> f32 needs { ui.WindowHost } {
+    if is_headless {
+        return 2.0
+    }
+    let backing: f32 = match sh.window_display() {
+        .Some(dm) => if std.f32.is_finite(dm.scale) && dm.scale > 0.0 { dm.scale } else { 1.0 },
+        .None => 1.0,
+    }
+    let ui_s: f32 = sh.ui_scale()
+    let eff_ui: f32 = if std.f32.is_finite(ui_s) && ui_s > 0.0 { ui_s } else { 1.0 }
+    let total: f32 = backing * eff_ui
+    if std.f32.is_finite(total) && total > 0.0 { total } else { 1.0 }
+}
+
+priv fn dm_measure_metrics(sh: ui.Window, defaults: ui.terminal.CellMetrics, is_headless: bool) -> ui.terminal.CellMetrics needs { ui.WindowHost } {
+    let scale_factor: f32 = dm_window_scale(sh, is_headless)
+    let sample_w: f32 = sh.measure_text("MMMMMMMMMM", dm_FONT_SIZE_PT, ui.FACE_MONO, "")
+    let cell_w: f32 = if std.f32.is_finite(sample_w) && sample_w >= 20.0 {
+        sample_w / 10.0
+    } else {
+        defaults.cell_w
+    }
+    match sh.font_metrics(dm_FONT_SIZE_PT, ui.FACE_MONO) {
+        .Some(fm) => {
+            if fm.valid() {
+                let raw_h: f32 = fm.line_h()
+                let cell_h: f32 = if raw_h >= 8.0 { raw_h * 1.12 } else { defaults.cell_h }
+                ui.terminal.CellMetrics {
+                    cell_w,
+                    cell_h,
+                    ascent: fm.ascent,
+                    descent: fm.descent,
+                    pad_x: defaults.pad_x,
+                    pad_y: defaults.pad_y,
+                    scale_factor,
+                }
+            } else {
+                ui.terminal.CellMetrics { cell_w, scale_factor, ..defaults }
+            }
+        }
+        .None => ui.terminal.CellMetrics { cell_w, scale_factor, ..defaults },
+    }
+}
+
+priv fn dm_try_bind_bold(mut sh: ui.Window) -> u8 needs { ui.WindowHost } {
+    if sh.font(ui.FACE_USER, "SF Mono", 3u8) { return ui.FACE_USER }
+    if sh.font(ui.FACE_USER, "Menlo", 3u8) { return ui.FACE_USER }
+    if sh.font(ui.FACE_USER, "DejaVu Sans Mono", 3u8) { return ui.FACE_USER }
+    ui.FACE_MONO
+}
+
+priv fn dm_try_bind_italic(mut sh: ui.Window) -> u8 needs { ui.WindowHost } {
+    let slot: u8 = ui.FACE_USER + 1u8
+    // PostScript names force exact matching in CoreText (kCTFontNameAttribute) and Fontconfig
+    // (FC_POSTSCRIPT_NAME), so missing faces return false instead of binding an upright fallback.
+    if sh.font(slot, "SFMono-RegularItalic", 0u8) { return slot }
+    if sh.font(slot, "Menlo-Italic", 0u8) { return slot }
+    if sh.font(slot, "DejaVuSansMono-Oblique", 0u8) { return slot }
+    if sh.font(slot, "Courier-Oblique", 0u8) { return slot }
+    ui.FACE_MONO
+}
+
+priv fn dm_try_bind_bold_italic(mut sh: ui.Window) -> u8 needs { ui.WindowHost } {
+    let slot: u8 = ui.FACE_USER + 2u8
+    if sh.font(slot, "SFMono-BoldItalic", 0u8) { return slot }
+    if sh.font(slot, "Menlo-BoldItalic", 0u8) { return slot }
+    if sh.font(slot, "DejaVuSansMono-BoldOblique", 0u8) { return slot }
+    if sh.font(slot, "Courier-BoldOblique", 0u8) { return slot }
+    ui.FACE_MONO
+}
+
+priv const bt_FACE_REG_CUSTOM: u8 = ui.FACE_USER + 3u8
+
+priv fn bt_strip_spaces(s: str) -> str {
+    let n: u64 = s.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b != ' ' {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn bt_try_bind_family_style(
+    mut sh: ui.Window,
+    slot: u8,
+    family: str,
+    suffix_a: str,
+    suffix_b: str,
+    fallback: u8,
+) -> u8 needs { ui.WindowHost } {
+    let compact: str = bt_strip_spaces(family)
+    if sh.font(slot, std.text.concat(family, std.text.concat("-", suffix_a)), 0u8) { return slot }
+    if compact != family && sh.font(slot, std.text.concat(compact, std.text.concat("-", suffix_a)), 0u8) { return slot }
+    if sh.font(slot, std.text.concat(family, std.text.concat(" ", suffix_a)), 0u8) { return slot }
+    if sh.font(slot, std.text.concat(family, std.text.concat("-", suffix_b)), 0u8) { return slot }
+    if compact != family && sh.font(slot, std.text.concat(compact, std.text.concat("-", suffix_b)), 0u8) { return slot }
+    fallback
+}
+
+priv fn bt_is_feature_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+/// Validates one OpenType feature token using the exact rules of `ui_metal_set_face_features`:
+/// optional leading `+`/`-`, 4 ASCII bytes (first in `0x21..=0x7E` excluding `+`, `-`, `,`, `=`;
+/// trailing spaces allowed only at the end of the 4-byte tag), and optional `=0..65535` when unsigned.
+priv fn bt_is_valid_ot_feature(tok: str) -> bool {
+    let n: u64 = tok.len()
+    if n == 0u64 || n > 64u64 {
+        return false
+    }
+    let ts: u64 = 0u64
+    let te: u64 = n
+    while ts < te && bt_is_feature_ws(tok.byte(ts)) {
+        ts += 1u64
+    }
+    while te > ts && bt_is_feature_ws(tok.byte(te - 1u64)) {
+        te -= 1u64
+    }
+    if ts == te {
+        return false
+    }
+    let has_sign: bool = false
+    let first: u8 = tok.byte(ts)
+    if first == '+' || first == '-' {
+        has_sign = true
+        ts += 1u64
+    }
+    while te - ts < 4u64 && te < n && tok.byte(te) == ' ' {
+        te += 1u64
+    }
+    if te - ts < 4u64 {
+        return false
+    }
+    let b0: u8 = tok.byte(ts)
+    if b0 < 0x21u8 || b0 > 0x7Eu8 || b0 == '+' || b0 == '-' || b0 == ',' || b0 == '=' {
+        return false
+    }
+    let saw_space: bool = false
+    let k: u64 = 1u64
+    while k < 4u64 {
+        let b: u8 = tok.byte(ts + k)
+        if b < 0x20u8 || b > 0x7Eu8 || b == ',' || b == '=' {
+            return false
+        }
+        if b == ' ' {
+            saw_space = true
+        } else if saw_space {
+            return false
+        }
+        k += 1u64
+    }
+    ts += 4u64
+    if ts < te {
+        if has_sign || tok.byte(ts) != '=' {
+            return false
+        }
+        ts += 1u64
+        let dlen: u64 = te - ts
+        if dlen == 0u64 || dlen > 5u64 {
+            return false
+        }
+        let parsed: u32 = 0u32
+        let dk: u64 = 0u64
+        while dk < dlen {
+            let d: u8 = tok.byte(ts + dk)
+            if d < '0' || d > '9' {
+                return false
+            }
+            parsed = parsed * 10u32 + (d - '0').to_u32()
+            if parsed > 65535u32 {
+                return false
+            }
+            dk += 1u64
+        }
+    }
+    true
+}
+
+priv fn bt_filter_font_features(feats: [str]) -> (str, str, u64) {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    let valid: std.bytes.Bytes = std.bytes.Bytes.new()
+    let valid_count: u64 = 0u64
+    let rejected: u64 = 0u64
+    let i: u64 = 0u64
+    while i < feats.len() {
+        if i > 0u64 {
+            raw.push_byte(0x1Fu8)
+        }
+        let tok: str = feats[i].clone()
+        let n: u64 = tok.len()
+        let rk: u64 = 0u64
+        while rk < n {
+            raw.push_byte(tok.byte(rk))
+            rk += 1u64
+        }
+        let ts: u64 = 0u64
+        let te: u64 = n
+        while ts < te && bt_is_feature_ws(tok.byte(ts)) {
+            ts += 1u64
+        }
+        while te > ts && bt_is_feature_ws(tok.byte(te - 1u64)) {
+            te -= 1u64
+        }
+        if ts < te {
+            if bt_is_valid_ot_feature(tok) {
+                let sign_off: u64 = if tok.byte(ts) == '+' || tok.byte(ts) == '-' { 1u64 } else { 0u64 }
+                while te - (ts + sign_off) < 4u64 && te < n && tok.byte(te) == ' ' {
+                    te += 1u64
+                }
+                let norm_len: u64 = te - ts
+                let sep: u64 = if valid.len() > 0u64 { 1u64 } else { 0u64 }
+                if valid_count < 64u64 && valid.len() + sep + norm_len <= 4096u64 {
+                    if sep == 1u64 {
+                        valid.push_byte(',')
+                    }
+                    let vk: u64 = ts
+                    while vk < te {
+                        valid.push_byte(tok.byte(vk))
+                        vk += 1u64
+                    }
+                    valid_count += 1u64
+                } else {
+                    rejected += 1u64
+                }
+            } else {
+                rejected += 1u64
+            }
+        }
+        i += 1u64
+    }
+    (raw.into_str_lossy(), valid.into_str_lossy(), rejected)
+}
+
+priv fn bt_apply_font_features(mut win: BtWin, csv: str) -> bool needs { ui.WindowHost } {
+    let faces: [u8; 4] = [win.reg_face, win.bold_face, win.italic_face, win.bold_italic_face]
+    let all_ok: bool = true
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let f: u8 = faces[i]
+        let seen: bool = false
+        let j: u64 = 0u64
+        while j < i {
+            if faces[j] == f {
+                seen = true
+                break
+            }
+            j += 1u64
+        }
+        if !seen {
+            if !win.sh.font_features(f, csv) {
+                all_ok = false
+            }
+        }
+        i += 1u64
+    }
+    all_ok
+}
+
+/// Loads one weight and style of an installed font into `slot`. Blood only finds upright fonts in four
+/// weights by name, so any other one is loaded from its file.
+priv fn bt_bind_windows_face(mut sh: ui.Window, slot: u8, family: str, weight: u32, italic: bool) -> bool needs { ui.WindowHost, desktop.Host } {
+    let step: u8 = if weight <= 400u32 { 0u8 } else if weight == 500u32 { 1u8 } else if weight == 600u32 { 2u8 } else { 3u8 }
+    if italic || weight < 400u32 || weight > 700u32 {
+        if desktop.Host.font_file(family, weight, italic) is .Some(file) && sh.font(slot, file, step) { return true }
+        if italic { return false }
+    }
+    sh.font(slot, family, step)
+}
+
+/// Loads one style from its own family `own` when it is set and installed, or from the main one.
+priv fn bt_bind_windows_style(mut sh: ui.Window, slot: u8, own: str, main: str, weight: u32, italic: bool) -> bool needs { ui.WindowHost, desktop.Host } {
+    let family: str = own.trim().clone()
+    if !family.is_empty() && bt_bind_windows_face(mut sh, slot, family, weight, italic) { return true }
+    // A family chosen for italics may only have upright shapes.
+    if italic && !family.is_empty() && bt_bind_windows_face(mut sh, slot, family, weight, false) { return true }
+    bt_bind_windows_face(mut sh, slot, main, weight, italic)
+}
+
+/// The usual name of a font's Nerd Font version, such as `JetBrainsMono Nerd Font` for `JetBrains Mono`.
+priv fn bt_nerd_font_name(family: str) -> str {
+    if family.is_empty() { "" } else { std.text.concat(bt_strip_spaces(family), " Nerd Font") }
+}
+
+/// Loads the four styles of the font in `cfg`, or of a font that comes with Windows when it is missing. Returns the
+/// name of the font in use.
+priv fn bt_bind_windows_fonts(mut win: BtWin, cfg: BtConfig) -> str needs { ui.WindowHost, desktop.Host } {
+    let (want, weight): (str, u32) = (cfg.font_family.trim().clone(), cfg.font_weight)
+    let used = ""
+    for family in [want.clone(), bt_nerd_font_name(want), "Cascadia Mono", "Consolas"] {
+        if !family.is_empty() && bt_bind_windows_face(mut win.sh, bt_FACE_REG_CUSTOM, family, weight, false) {
+            used = family.clone()
+            break
+        }
+    }
+    let bold_weight: u32 = std.num.min(std.num.max(weight + 300u32, 700u32), 900u32)
+    let (bold, italic, bold_italic) = (ui.FACE_USER, ui.FACE_USER + 1u8, ui.FACE_USER + 2u8)
+    win.reg_face = if used.is_empty() { ui.FACE_MONO } else { bt_FACE_REG_CUSTOM }
+    win.bold_face = if bt_bind_windows_style(mut win.sh, bold, cfg.font_family_bold, used, bold_weight, false) { bold } else { win.reg_face }
+    win.italic_face = if bt_bind_windows_style(mut win.sh, italic, cfg.font_family_italic, used, weight, true) { italic } else { win.reg_face }
+    win.bold_italic_face = if bt_bind_windows_style(mut win.sh, bold_italic, cfg.font_family_bold_italic, used, bold_weight, true) { bold_italic } else { win.bold_face }
+    used
+}
+
+/// Loads `ui_font_family` for the tabs, search and settings.
+priv fn bt_bind_ui_font(mut win: BtWin, want: str, now_ns: u64) needs { ui.WindowHost, desktop.Host } {
+    if win.bound_ui_font == want { return }
+    win.bound_ui_font = want.clone()
+    win.model.own_ui_font = false
+    if want.is_empty() { return }
+    let is_windows: bool = std.os.target() is .Windows
+    for i in 0u8..3u8 {
+        let slot: u8 = CH_FACE_OWN + i
+        let found: bool = if is_windows { bt_bind_windows_face(mut win.sh, slot, want, 400u32 + i.to_u32() * 100u32, false) } else { win.sh.font(slot, want, i) }
+        if !found {
+            win.model.toast = "Can't find the font ${want} for ui_font_family"
+            win.toast_until_ns = now_ns.saturating_add(bt_TOAST_NS)
+            return
+        }
+    }
+    win.model.own_ui_font = true
+}
+
+priv fn bt_bind_window_fonts(mut win: BtWin, cfg: BtConfig, now_ns: u64) -> bool needs { ui.WindowHost, desktop.Host } {
+    let want: str = cfg.font_family.trim()
+    let (want_raw, valid_csv, rejected_count) = bt_filter_font_features(cfg.font_features.view_of())
+    let is_macos: bool = win.model.platform is ui.terminal.HostPlatform.MacOs
+    let styles: str = "${cfg.font_family_bold}\n${cfg.font_family_italic}\n${cfg.font_family_bold_italic}"
+    let fam_same: bool = win.fonts_bound && win.bound_font_family == want && win.bound_font_weight == cfg.font_weight && win.bound_font_styles == styles
+    let raw_changed: bool = !win.fonts_bound || win.bound_font_features_raw != want_raw
+    let feat_same: bool = if is_macos && !valid_csv.is_empty() {
+        win.fonts_bound && !raw_changed && win.bound_font_features == valid_csv
+    } else {
+        win.fonts_bound && !raw_changed
+    }
+    bt_bind_ui_font(mut win, cfg.look.ui_font_family.trim(), now_ns)
+    if fam_same && feat_same {
+        return false
+    }
+    let prev_reg: u8 = win.reg_face
+    let was_bound: bool = win.fonts_bound
+    win.fonts_bound = true
+    if !was_bound && std.os.target() is .Windows {
+        let _ = win.sh.font(CH_FACE_WINDOWS_SYMBOLS, "Segoe MDL2 Assets", 0u8)
+    }
+    if !fam_same {
+        win.bound_font_family = want.clone()
+        win.bound_font_weight = cfg.font_weight
+        win.bound_font_styles = styles
+        if std.os.target() is .Windows {
+            let used = bt_bind_windows_fonts(mut win, cfg)
+            if !want.is_empty() && used != want && used != bt_nerd_font_name(want) {
+                win.model.toast = "Can't find the font ${want}, using ${used} instead"
+                win.toast_until_ns = now_ns.saturating_add(bt_TOAST_NS)
+                win.model.dirty = true
+            }
+        } else if want.len() > 0u64 {
+            let reg: u8 = if win.sh.font(bt_FACE_REG_CUSTOM, want, 0u8) { bt_FACE_REG_CUSTOM } else { ui.FACE_MONO }
+            let bold: u8 = if win.sh.font(ui.FACE_USER, want, 3u8) { ui.FACE_USER } else { dm_try_bind_bold(mut win.sh) }
+            let italic: u8 = if reg == ui.FACE_MONO {
+                let tried: u8 = bt_try_bind_family_style(mut win.sh, ui.FACE_USER + 1u8, want, "Italic", "Oblique", ui.FACE_MONO)
+                if tried == ui.FACE_MONO { dm_try_bind_italic(mut win.sh) } else { tried }
+            } else {
+                bt_try_bind_family_style(mut win.sh, ui.FACE_USER + 1u8, want, "Italic", "Oblique", reg)
+            }
+            let bold_italic: u8 = bt_try_bind_family_style(mut win.sh, ui.FACE_USER + 2u8, want, "BoldItalic", "BoldOblique", bold)
+            win.reg_face = reg
+            win.bold_face = bold
+            win.italic_face = italic
+            win.bold_italic_face = bold_italic
+        } else {
+            win.reg_face = ui.FACE_MONO
+            win.bold_face = dm_try_bind_bold(mut win.sh)
+            win.italic_face = dm_try_bind_italic(mut win.sh)
+            win.bold_italic_face = dm_try_bind_bold_italic(mut win.sh)
+        }
+        if was_bound && prev_reg != win.reg_face && prev_reg == ui.FACE_MONO {
+            let _ = win.sh.font_features(ui.FACE_MONO, "")
+        }
+    }
+    if !fam_same || !feat_same {
+        if valid_csv.is_empty() {
+            let cleared: bool = bt_apply_font_features(mut win, "")
+            if cleared || !is_macos || win.bound_font_features.is_empty() {
+                win.bound_font_features = ""
+                win.bound_font_features_raw = want_raw.clone()
+            }
+        } else if is_macos {
+            if bt_apply_font_features(mut win, valid_csv) {
+                win.bound_font_features = valid_csv.clone()
+                win.bound_font_features_raw = want_raw.clone()
+            }
+        } else {
+            let _ = bt_apply_font_features(mut win, valid_csv)
+            win.bound_font_features_raw = want_raw.clone()
+        }
+        if rejected_count > 0u64 && raw_changed {
+            win.model.toast = "Ignored invalid font feature(s)"
+            win.toast_until_ns = now_ns.saturating_add(bt_TOAST_NS)
+            win.model.dirty = true
+        }
+    }
+    true
+}
+
+/// Effective font size in points for a window: its transient zoom override or the configured size.
+priv fn bt_effective_font_size(cfg: BtConfig, override_size: Option<f32>) -> f32 {
+    ch_clamp_f32(override_size ?? cfg.font_size, 6.0, 72.0)
+}
+
+/// Space around the text of a pane, in points.
+@derive(Copy, Eq, Show)
+priv struct BtPadding { left: f32, top: f32, right: f32, bottom: f32 }
+
+priv fn bt_padding(cfg: BtConfig) -> BtPadding {
+    BtPadding {
+        left: ch_clamp_f32(cfg.padding_x, 0.0, 64.0),
+        top: ch_clamp_f32(cfg.padding_y, 0.0, 64.0),
+        right: ch_clamp_f32(cfg.look.padding_right ?? cfg.padding_x, 0.0, 64.0),
+        bottom: ch_clamp_f32(cfg.look.padding_bottom ?? cfg.padding_y, 0.0, 64.0),
+    }
+}
+
+/// Moves the text to the middle of the space that is left over beside whole cells. The number of cells stays the same.
+priv fn bt_balance(metrics: ui.terminal.CellMetrics, pad: BtPadding, w: f32, h: f32) -> ui.terminal.CellMetrics {
+    let x: f32 = bt_half_left(w - pad.left - pad.right, metrics.cell_w, metrics.scale_factor)
+    let y: f32 = bt_half_left(h - pad.top - pad.bottom, metrics.cell_h, metrics.scale_factor)
+    ui.terminal.CellMetrics {
+        pad_x: pad.left + x,
+        pad_y: pad.top + y,
+        pad_end_x: pad.right - pad.left - 2.0 * x,
+        pad_end_y: pad.bottom - pad.top - 2.0 * y,
+        ..metrics
+    }
+}
+
+/// Half of what whole cells leave of `room`, in whole pixels so the text stays sharp.
+priv fn bt_half_left(room: f32, cell: f32, scale: f32) -> f32 {
+    if !std.f32.is_finite(room) || room <= cell || cell <= 0.0 || scale <= 0.0 { return 0.0 }
+    let left: f32 = room - (room / cell).to_u64().to_f32() * cell
+    (left * 0.5 * scale).to_u64().to_f32() / scale
+}
+
+priv fn bt_measure_metrics(
+    sh: ui.Window,
+    cfg: BtConfig,
+    reg_face: u8,
+    is_headless: bool,
+    font_size_override: Option<f32> = .None,
+) -> ui.terminal.CellMetrics needs { ui.WindowHost } {
+    let defaults: ui.terminal.CellMetrics = ui.terminal.CellMetrics.default_mono()
+    let font_size: f32 = bt_effective_font_size(cfg, font_size_override)
+    let lh_mult: f32 = ch_clamp_f32(cfg.line_height, 0.8, 2.5)
+    let cw_mult: f32 = ch_clamp_f32(cfg.cell_width, 0.7, 1.8)
+    let pad: BtPadding = bt_padding(cfg)
+    let (pad_x, pad_y): (f32, f32) = (pad.left, pad.top)
+    let scale_factor: f32 = dm_window_scale(sh, is_headless)
+    let size_ratio: f32 = font_size / dm_FONT_SIZE_PT
+    let sample_w: f32 = sh.measure_text("MMMMMMMMMM", font_size, reg_face, "")
+    let base_w: f32 = if std.f32.is_finite(sample_w) && sample_w >= 20.0 {
+        sample_w / 10.0
+    } else {
+        defaults.cell_w * size_ratio
+    }
+    let cell_w: f32 = std.f32.max(2.0, base_w * cw_mult)
+    match sh.font_metrics(font_size, reg_face) {
+        .Some(fm) => {
+            if fm.valid() {
+                let raw_h: f32 = fm.line_h()
+                let base_h: f32 = if raw_h >= 6.0 { raw_h * 1.12 } else { defaults.cell_h * size_ratio }
+                let cell_h: f32 = std.f32.max(4.0, base_h * lh_mult)
+                ui.terminal.CellMetrics {
+                    cell_w,
+                    cell_h,
+                    ascent: fm.ascent,
+                    descent: fm.descent,
+                    pad_x,
+                    pad_y,
+                    pad_end_x: pad.right - pad.left,
+                    pad_end_y: pad.bottom - pad.top,
+                    scale_factor,
+                }
+            } else {
+                ui.terminal.CellMetrics {
+                    cell_w,
+                    cell_h: std.f32.max(4.0, defaults.cell_h * size_ratio * lh_mult),
+                    ascent: defaults.ascent * size_ratio,
+                    descent: defaults.descent * size_ratio,
+                    pad_x,
+                    pad_y,
+                    pad_end_x: pad.right - pad.left,
+                    pad_end_y: pad.bottom - pad.top,
+                    scale_factor,
+                }
+            }
+        }
+        .None => ui.terminal.CellMetrics {
+            cell_w,
+            cell_h: std.f32.max(4.0, defaults.cell_h * size_ratio * lh_mult),
+            ascent: defaults.ascent * size_ratio,
+            descent: defaults.descent * size_ratio,
+            pad_x,
+            pad_y,
+            pad_end_x: pad.right - pad.left,
+            pad_end_y: pad.bottom - pad.top,
+            scale_factor,
+        },
+    }
+}

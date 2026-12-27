@@ -19,7 +19,7 @@ Package {
     ]
     // No C sources of its own: FFI layers come from `pkg/ui/terminal`, `pkg/ui`, `pkg/desktop`,
     // `pkg/pty`, and `std.os.Libc`. `blood_ui_post_event` is bound via a `shareable` service in
-    // `main.blood` so the background PTY worker can wake `Window.poll` without sharing `WindowHost`.
+    // `transport.blood` so the background PTY worker can wake `Window.poll` without sharing `WindowHost`.
     ffi: Ffi { symbols: ["blood_ui_post_event", "blood_ui_desktop_use_app_icon", "AttachConsole", "_get_osfhandle", "_open", "_dup2"] }
     batches: [
         Batch { name: "console", include: ["src/console.blood"] }
@@ -37,6 +37,20 @@ Package {
         Batch { name: "shortcuts", include: ["src/shortcuts.blood"] }
         Batch { name: "worker", include: ["src/worker.blood"] }
         Batch { name: "session_bridge", include: ["src/session_bridge.blood"] }
+        Batch { name: "app", include: ["src/app.blood"] }
+        Batch { name: "overlays", include: ["src/overlays.blood"] }
+        Batch { name: "fonts", include: ["src/fonts.blood"] }
+        Batch { name: "look", include: ["src/look.blood"] }
+        Batch { name: "shells", include: ["src/shells.blood"] }
+        Batch { name: "session_ops", include: ["src/session_ops.blood"] }
+        Batch { name: "panes", include: ["src/panes.blood"] }
+        Batch { name: "frame", include: ["src/frame.blood"] }
+        Batch { name: "windows", include: ["src/windows.blood"] }
+        Batch { name: "settings_edit", include: ["src/settings_edit.blood"] }
+        Batch { name: "actions", include: ["src/actions.blood"] }
+        Batch { name: "input", include: ["src/input.blood"] }
+        Batch { name: "session_events", include: ["src/session_events.blood"] }
+        Batch { name: "screenshot", include: ["src/screenshot.blood"] }
         Batch { name: "bloodterm", marks: [.Leaf], include: ["src/main.blood"] }
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["src/*_tests.blood"] }
     ]

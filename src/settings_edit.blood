@@ -1,0 +1,305 @@
+/// Changing settings: saving them to the config file, reloading it, and shortcuts and font size.
+namespace bloodterm
+
+priv const bt_SCROLLBACK_PRESETS: [u64; 10] = [
+    0u64,
+    1_000u64,
+    5_000u64,
+    10_000u64,
+    25_000u64,
+    50_000u64,
+    100_000u64,
+    250_000u64,
+    500_000u64,
+    1_000_000u64,
+]
+
+priv fn bt_round_2(v: f32) -> f32 {
+    if !std.f32.is_finite(v) || v <= 0.0 {
+        return 0.0
+    }
+    let scaled: u64 = (v.to_f64() * 100.0 + 0.5).to_u64()
+    (scaled.to_f64() / 100.0).to_f32()
+}
+
+priv fn bt_fmt_u64_toml(v: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20u64)
+    out.push_u64(v)
+    out.into_str_lossy()
+}
+
+priv fn bt_persist_field(
+    mut app: BtApp,
+    win_id: u64,
+    key_path: str,
+    raw_value: str,
+    as_string: bool,
+    now_ns: u64,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.Log } {
+    if app.cfg_store.path.is_empty() {
+        return true
+    }
+    let saved: bool = match cio_save_field(mut app.cfg_store, bt_cfg_to_save(app), key_path, raw_value, as_string) {
+        .Ok(()) => true,
+        .Err(msg) => {
+            std.Log.log(.Warn, "bloodterm", "failed to save config", [.Str("error", msg)])
+            bt_set_toast(mut app, win_id, msg, now_ns)
+            false
+        }
+    }
+    bt_sync_config_meta(mut app)
+    saved
+}
+
+/// Changes one setting by its name in the config file, saves it and applies it everywhere.
+priv fn bt_change_setting(
+    mut app: BtApp,
+    win_id: u64,
+    key: str,
+    val: toml.Value,
+    raw_value: str,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.Log, std.sys.Clock } {
+    let prev: BtConfig = app.cfg.clone()
+    let warnings: Vec<str> = []
+    cfg_apply_toml_entry(mut app.cfg, mut warnings, key, val)
+    if app.cfg == prev { return }
+    if bt_persist_field(mut app, win_id, key, raw_value, val is .Str(_), now_ns) {
+        bt_apply_config_all(mut app, mux, now_ns, true)
+    } else {
+        app.cfg = move prev
+    }
+}
+
+/// The config to write to a new file, without what the toggle shortcuts changed for now.
+priv fn bt_cfg_to_save(app: BtApp) -> BtConfig {
+    let cfg: BtConfig = app.cfg.clone()
+    if app.opacity_before is .Some(before) { cfg.background_opacity = before }
+    if app.tab_bar_before is .Some(before) { cfg.look.tab_bar = before }
+    cfg
+}
+
+/// Saves the only shortcut of `action`, or none, and says which action it was taken from.
+priv fn bt_set_shortcut(mut app: BtApp, win_id: u64, action: BtAction, chord: Option<BtChord>, now_ns: u64) needs { std.sys.Fs, std.Log } {
+    let next = sk_rebind(app.cfg.keys.view_of(), app.platform, action, chord)
+    let ops = sk_edits(app.cfg.keys.view_of(), next.view_of())
+    let prev = std.mem.replace(mut app.cfg.keys, move next)
+    if !app.cfg_store.path.is_empty() && cio_save_edits(mut app.cfg_store, bt_cfg_to_save(app), ops.view_of()) is .Err(msg) {
+        std.Log.log(.Warn, "bloodterm", "failed to save a shortcut", [.Str("error", msg)])
+        app.cfg.keys = move prev
+        bt_set_toast(mut app, win_id, msg, now_ns)
+        return
+    }
+    if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+        app.wins[wi].model.recording = .None
+        for i in 0u64..app.keymap.bindings.len() {
+            let old = app.keymap.bindings[i].action
+            if chord != .Some(app.keymap.bindings[i].chord) || old == action || old == BtAction.Unbound { continue }
+            for r in 0u64..app.wins[wi].model.key_rows.len() {
+                if app.wins[wi].model.key_rows[r].action != old { continue }
+                let title = app.wins[wi].model.key_rows[r].title.clone()
+                bt_set_toast(mut app, win_id, "Taken from ${title}", now_ns)
+                break
+            }
+            break
+        }
+    }
+    app.keymap = km_build(app.platform, app.cfg.keys.view_of())
+    bt_refresh_palette_entries_all(mut app)
+    bt_sync_config_meta(mut app)
+}
+
+priv fn bt_step_scrollback(cur: u64, dir: i32) -> u64 {
+    let n: u64 = bt_SCROLLBACK_PRESETS.len()
+    if dir > 0i32 {
+        let i: u64 = 0u64
+        while i < n {
+            if bt_SCROLLBACK_PRESETS[i] > cur {
+                return bt_SCROLLBACK_PRESETS[i]
+            }
+            i += 1u64
+        }
+        bt_SCROLLBACK_PRESETS[n - 1u64]
+    } else if dir < 0i32 {
+        let i: u64 = n
+        while i > 0u64 {
+            i -= 1u64
+            if bt_SCROLLBACK_PRESETS[i] < cur {
+                return bt_SCROLLBACK_PRESETS[i]
+            }
+        }
+        bt_SCROLLBACK_PRESETS[0u64]
+    } else {
+        cur
+    }
+}
+
+priv fn bt_clear_font_size_overrides(mut wins: Vec<BtWin>) {
+    let i: u64 = 0u64
+    while i < wins.len() {
+        wins[i].font_size_override = .None
+        i += 1u64
+    }
+}
+
+/// Changes only `win_id`'s font size for this run without writing `config.toml`.
+priv fn bt_zoom_font_size(
+    mut app: BtApp,
+    win_id: u64,
+    next_override: Option<f32>,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Fs, std.Log, std.sys.Clock } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let normalized: Option<f32> = match next_override {
+        .Some(raw) => {
+            let clamped: f32 = bt_round_2(ch_clamp_f32(raw, 6.0, 72.0))
+            if clamped == app.cfg.font_size { .None } else { .Some(clamped) }
+        }
+        .None => .None,
+    }
+    if app.wins[wi].font_size_override == normalized {
+        return
+    }
+    app.wins[wi].font_size_override = normalized
+    let colors: BtColors = bt_effective_colors(app.cfg, app.cfg_store.theme_colors)
+    let (theme, theme_kind, is_dark) = bt_active_theme(colors)
+    let _ = bt_apply_config_to_win(
+        mut app.wins[wi],
+        app.cfg,
+        colors,
+        theme,
+        theme_kind,
+        is_dark,
+        app.is_headless,
+        app.cfg_store.path,
+        app.home,
+        true,
+        now_ns,
+    )
+    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+}
+
+priv fn bt_set_font_size(
+    mut app: BtApp,
+    win_id: u64,
+    next_size: f32,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Process, std.Log, std.sys.Clock } {
+    let clamped: f32 = bt_round_2(ch_clamp_f32(next_size, 6.0, 72.0))
+    if clamped == app.cfg.font_size {
+        return
+    }
+    let prev: f32 = app.cfg.font_size
+    app.cfg.font_size = clamped
+    if !bt_persist_field(mut app, win_id, "font_size", bt_fmt_f32_toml(clamped), false, now_ns) {
+        app.cfg.font_size = prev
+        return
+    }
+    bt_clear_font_size_overrides(mut app.wins)
+    bt_apply_config_all(mut app, mux, now_ns, true)
+}
+
+priv fn bt_apply_imported_config(
+    mut app: BtApp,
+    win_id: u64,
+    move next_cfg: BtConfig,
+    toast_msg: str,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Poll, std.sys.Clock } {
+    app.cfg = move next_cfg
+    app.opacity_before = .None
+    app.tab_bar_before = .None
+    bt_clear_font_size_overrides(mut app.wins)
+    bt_sync_window_defaults(mut app)
+    app.keymap = km_build(app.platform, app.cfg.keys.view_of())
+    bt_apply_config_all(mut app, mux, now_ns, true)
+    bt_refresh_palette_entries_all(mut app)
+    bt_sync_hotkey(mut app, mux, now_ns)
+    bt_sync_config_meta(mut app)
+    bt_set_toast(mut app, win_id, toast_msg, now_ns)
+}
+
+priv fn bt_reload_config(
+    mut app: BtApp,
+    win_id: u64,
+    mux: view BtMux,
+    now_ns: u64,
+    show_feedback: bool,
+) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Poll, std.sys.Clock } {
+    if app.cfg_store.path.is_empty() {
+        if show_feedback {
+            bt_set_toast(mut app, win_id, "No config file configured", now_ns)
+        }
+        return
+    }
+    if show_feedback {
+        app.cfg_store.stamp = cio_empty_stamp()
+        app.cfg_store.theme_stamp = cio_empty_stamp()
+        app.cfg_store.missing_once = true
+        app.cfg_store.empty_once = true
+    }
+    let prev_err: str = match app.cfg_store.status {
+        .Error(m) => m.clone(),
+        .Default | .Loaded => "",
+    }
+    let prev_is_default: bool = app.cfg_store.status is BtConfigStatus.Default
+    let reloaded: Option<BtConfig> = cio_poll_reload(mut app.cfg_store)
+    if move reloaded is .Some(next_cfg) {
+        let font_size_changed: bool = next_cfg.font_size != app.cfg.font_size
+        let remeasure: bool = font_size_changed
+            || next_cfg.line_height != app.cfg.line_height
+            || next_cfg.cell_width != app.cfg.cell_width
+            || bt_padding(next_cfg) != bt_padding(app.cfg)
+            || next_cfg.look.padding_balance != app.cfg.look.padding_balance
+            || next_cfg.font_family != app.cfg.font_family
+            || next_cfg.font_family_bold != app.cfg.font_family_bold
+            || next_cfg.font_family_italic != app.cfg.font_family_italic
+            || next_cfg.font_family_bold_italic != app.cfg.font_family_bold_italic
+            || next_cfg.font_weight != app.cfg.font_weight
+        app.cfg = move next_cfg
+        app.opacity_before = .None
+        app.tab_bar_before = .None
+        if font_size_changed {
+            bt_clear_font_size_overrides(mut app.wins)
+        }
+        bt_sync_window_defaults(mut app)
+        app.keymap = km_build(app.platform, app.cfg.keys.view_of())
+        bt_apply_config_all(mut app, mux, now_ns, remeasure)
+        bt_refresh_palette_entries_all(mut app)
+        let warnings = bt_config_warnings(app)
+        if !warnings.is_empty() { bt_set_toast(mut app, win_id, warnings[0], now_ns) }
+        bt_sync_hotkey(mut app, mux, now_ns)
+        bt_sync_config_meta(mut app)
+        if show_feedback {
+            let toast_exp: u64 = now_ns.saturating_add(bt_TOAST_NS)
+            let keep_warn: bool = if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                app.wins[wi].toast_until_ns == toast_exp && app.wins[wi].model.toast.len() > 0u64
+            } else {
+                false
+            }
+            if !keep_warn {
+                bt_set_toast(mut app, win_id, "Reloaded config", now_ns)
+            }
+        }
+    } else {
+        let cur_err: str = match app.cfg_store.status {
+            .Error(m) => m.clone(),
+            .Default | .Loaded => "",
+        }
+        let cur_is_default: bool = app.cfg_store.status is BtConfigStatus.Default
+        if cur_err != prev_err || cur_is_default != prev_is_default || show_feedback {
+            bt_sync_config_meta(mut app)
+            if show_feedback {
+                if cur_err.len() > 0u64 {
+                    bt_set_toast(mut app, win_id, cur_err, now_ns)
+                } else {
+                    bt_set_toast(mut app, win_id, "Config up to date", now_ns)
+                }
+            }
+        }
+    }
+}
