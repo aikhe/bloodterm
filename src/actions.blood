@@ -348,6 +348,13 @@ priv fn bt_exec_action(
                 }
             }
         }
+        .NewSession => {
+            if app.mx_session is .None {
+                bt_set_toast(mut app, win_id, "Turn on persist_sessions to use sessions", now_ns)
+            } else if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) && app.wins[wi].mx.pending_create_req == 0u64 {
+                bt_mx_start_session(mut app, win_id, .None, bt_focused_cwd(app, win_id), true, now_ns)
+            }
+        }
         .NextSession | .PrevSession | .SelectSession(_) | .RenameSession | .CloseSession => {
             if app.mx_session is .None {
                 bt_set_toast(mut app, win_id, "Turn on persist_sessions to use sessions", now_ns)
@@ -874,7 +881,7 @@ priv fn bt_handle_msg(
                     }
                     .Pane { session_id, pane_id } => bt_show_pane(mut app, win_id, session_id, pane_id, mux, now_ns),
                     .Session(target_sid) => bt_mx_switch_window_to_session(mut app, win_id, target_sid, mux, now_ns),
-                    .Project { name, folder } => bt_mx_switch_window_to_project(mut app, win_id, name, folder, mux, now_ns),
+                    .Project { name, folder } => bt_mx_start_session(mut app, win_id, .Some(name), folder, false, now_ns),
                     .None => bt_exec_action(mut app, win_id, action, mux, now_ns),
                 }
             }

@@ -214,6 +214,7 @@ priv fn bt_action_name(action: BtAction) -> Option<str> {
         .ScrollToBottom => BtAction.ScrollToBottom,
         .ToggleMaximize => BtAction.ToggleMaximize,
         .RenameTab => BtAction.RenameTab,
+        .NewSession => BtAction.NewSession,
         .NextSession => BtAction.NextSession,
         .PrevSession => BtAction.PrevSession,
         .SelectSession(idx) => {

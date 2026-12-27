@@ -249,6 +249,7 @@ test "prefix key table covers all tmux bindings including shifted symbols and Ct
     assert lookup_prefix_binding(b, 'x', 0u8, 'x') == .Some(.ClosePane)
     assert lookup_prefix_binding(b, 'd', 0u8, 'd') == .Some(.Detach)
     assert lookup_prefix_binding(b, 's', 0u8, 's') == .Some(.OpenPicker)
+    assert lookup_prefix_binding(b, 'C', terminal.MOD_SHIFT, 'c') == .Some(.NewSession)
     assert lookup_prefix_binding(b, 'b', terminal.MOD_CTRL, 'b') == .Some(.SendPrefix)
     assert lookup_prefix_binding(b, terminal.KEY_LEFT, 0u8, terminal.KEY_LEFT) == .Some(.FocusPane(.Left))
     assert lookup_prefix_binding(b, terminal.KEY_DOWN, terminal.MOD_CTRL, terminal.KEY_DOWN) == .Some(.ResizePane(.Down))

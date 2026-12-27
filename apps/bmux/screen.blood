@@ -358,6 +358,35 @@ priv fn drain_picker_scan_results(
     }
 }
 
+/// Creates a session and shows it. Without a name it gets the folder's.
+priv fn start_session(
+    mut st: ScreenState,
+    client: view session.MxClientHandle,
+    move name: Option<str>,
+    folder: str,
+) needs { pipe.Sys, std.sys.Env, std.sys.Fs } {
+    let shell: session.Shell = resolve_configured_shell(st.config.shell)
+    let creq: u64 = alloc_req(mut st)
+    let attach_direct: bool = st.session_id == 0u64
+    if attach_direct {
+        st.pending_attach_req = creq
+        st.awaiting_attach_state = true
+    } else {
+        st.pending_create_switch = creq
+    }
+    session.mx_push_cmd(client, .CreateSession(session.MxCreateSessionReq {
+        request_id: creq,
+        name,
+        folder: folder.clone(),
+        program: shell.program,
+        args: shell.args,
+        env: capture_spawn_env(),
+        size: session.SpTermSize { rows: st.inner_rows, cols: st.inner_cols },
+        attach: attach_direct,
+        auto_restore: true,
+    }))
+}
+
 priv fn confirm_picker_selection(
     mut st: ScreenState,
     client: view session.MxClientHandle,
@@ -385,26 +414,7 @@ priv fn confirm_picker_selection(
             }
         },
         .Project => {
-            let shell: session.Shell = resolve_configured_shell(st.config.shell)
-            let creq: u64 = alloc_req(mut st)
-            let attach_direct: bool = st.session_id == 0u64
-            if attach_direct {
-                st.pending_attach_req = creq
-                st.awaiting_attach_state = true
-            } else {
-                st.pending_create_switch = creq
-            }
-            session.mx_push_cmd(client, .CreateSession(session.MxCreateSessionReq {
-                request_id: creq,
-                name: .Some(item.name.clone()),
-                folder: item.folder.clone(),
-                program: shell.program,
-                args: shell.args,
-                env: capture_spawn_env(),
-                size: session.SpTermSize { rows: st.inner_rows, cols: st.inner_cols },
-                attach: attach_direct,
-                auto_restore: true,
-            }))
+            start_session(mut st, client, .Some(item.name.clone()), item.folder)
         },
     }
 }
@@ -1165,6 +1175,7 @@ priv fn handle_prefix_action(
                 st.has_unrendered = true
             }
         },
+        .NewSession => start_session(mut st, client, .None, focused_pane_folder(st)),
         .RenameSession => {
             st.prompt = .RenameSession { buf: st.session_name.clone() }
             st.status_dirty = true

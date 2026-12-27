@@ -525,15 +525,15 @@ priv fn bt_close_session_force(
     }
 }
 
-priv fn bt_mx_switch_window_to_project(
+/// Leaves the session a window shows and opens a new one there. Without a name it gets the folder's.
+priv fn bt_mx_start_session(
     mut app: BtApp,
     win_id: u64,
-    name: str,
+    name: Option<str>,
     folder: str,
-    mux: view BtMux,
+    allow_cwd_fallback: bool,
     now_ns: u64,
 ) needs { ui.WindowHost, desktop.Host, pipe.Sys, std.sys.Env, std.sys.Fs } {
-    let _ = mux
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     bt_clear_win_pointer_state(mut app.wins[wi])
     app.wins[wi].model.overlay = BtOverlay.None
@@ -562,11 +562,11 @@ priv fn bt_mx_switch_window_to_project(
     let _ = bt_mx_enqueue_create_session(
         mut app,
         win_id,
-        .Some(name.clone()),
+        name,
         size,
         folder,
         "",
-        false,
+        allow_cwd_fallback,
         !is_quick,
         now_ns,
     )

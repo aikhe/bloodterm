@@ -9,6 +9,7 @@ Press `Ctrl+B`, then:
 | Key | Action |
 | --- | --- |
 | `s` | Pick a session or Git project |
+| `C` | New session |
 | `c`, `n`, `p`, `1` to `9` | New, next, previous, or numbered tab |
 | `"`, `%` | Split down or right |
 | Arrows | Move between panes |
@@ -86,4 +87,4 @@ Without `projects`, bmux uses the ones from Bloodterm's config. Actions for `[ke
 
 - Tabs: `new_tab`, `next_tab`, `prev_tab`, `select_tab_1` to `select_tab_9`, `rename_tab`, `close_tab`
 - Panes: `split_down`, `split_right`, `focus_left`, `focus_right`, `focus_up`, `focus_down`, `resize_left`, `resize_right`, `resize_up`, `resize_down`, `toggle_zoom`, `close_pane`
-- Other: `open_picker`, `copy_mode`, `copy_mode_page_up`, `rename_session`, `detach`, `send_prefix`, `show_help`, `none`
+- Other: `open_picker`, `copy_mode`, `copy_mode_page_up`, `new_session`, `rename_session`, `detach`, `send_prefix`, `show_help`, `none`

@@ -49,6 +49,7 @@ priv enum BtAction {
     ScrollToBottom,
     ToggleMaximize,
     RenameTab,
+    NewSession,
     NextSession,
     PrevSession,
     SelectSession(u64),
@@ -141,7 +142,7 @@ priv fn km_has_ascii_prefix_ci(s: str, prefix: str) -> bool {
 
 /// Single source of truth for canonical Ghostty-compatible action names, shared across
 /// `km_parse_action`, `bt_action_name`, and `bt_fmt_cli_actions`.
-priv const BT_CLI_ACTIONS: [(BtAction, str); 69] = [
+priv const BT_CLI_ACTIONS: [(BtAction, str); 70] = [
     (BtAction.Unbound, "unbind"),
     (BtAction.NewTab, "new_tab"),
     (BtAction.CloseTab, "close_tab"),
@@ -193,6 +194,7 @@ priv const BT_CLI_ACTIONS: [(BtAction, str); 69] = [
     (BtAction.ScrollToBottom, "scroll_to_bottom"),
     (BtAction.ToggleMaximize, "toggle_maximize"),
     (BtAction.RenameTab, "rename_tab"),
+    (BtAction.NewSession, "new_session"),
     (BtAction.NextSession, "next_session"),
     (BtAction.PrevSession, "previous_session"),
     (BtAction.SelectSession(0u64), "goto_session:1"),
@@ -682,6 +684,7 @@ priv fn km_action_allows_repeat(action: BtAction) -> bool {
         | .ScrollToBottom
         | .ToggleMaximize
         | .RenameTab
+        | .NewSession
         | .NextSession
         | .PrevSession
         | .SelectSession(_)
@@ -1018,6 +1021,7 @@ priv fn km_palette_entries_for(
     km_push_palette_cmd(mut out, bindings, platform, "Move tab right", "Tabs", .MoveTabRight)
     km_push_palette_cmd(mut out, bindings, platform, "Rename tab", "Tabs", .RenameTab)
 
+    km_push_palette_cmd(mut out, bindings, platform, "New session", "Sessions", .NewSession)
     km_push_palette_cmd(mut out, bindings, platform, "Next session", "Sessions", .NextSession)
     km_push_palette_cmd(mut out, bindings, platform, "Previous session", "Sessions", .PrevSession)
     km_push_palette_cmd(mut out, bindings, platform, "Rename session", "Sessions", .RenameSession)

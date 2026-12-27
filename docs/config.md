@@ -118,6 +118,7 @@ A list sets each side of a padding: `padding_x = [left, right]`, `padding_y = [t
 | `tab_font_size` | `13` | 8 to 32. |
 | `tab_close_button` | `true` | Shows a close button on the tab under the pointer. |
 | `new_tab_button` | `true` | Shows the button that opens a tab. |
+| `session_name` | `true` | Shows the session's name beside the window buttons. A click opens the search, which lists the others. |
 | `ui_font_family` | `""` | Font of the tabs, search and settings. Empty means the one Windows uses. |
 
 The bar also holds the window buttons and is what you drag the window by. Without it, use `Win` with the arrow keys, or `Alt+Space`. `title_bar = true` brings back the Windows title bar.
@@ -184,6 +185,7 @@ A few have no shortcut until you give them one:
 
 | Action | What it does |
 | --- | --- |
+| `new_session` | Starts a session in the current folder and opens it in this window. |
 | `next_session`, `previous_session` | Moves to another bmux session, in order of their names. |
 | `goto_session:1` to `goto_session:9` | Opens a session by its place in that order. |
 | `rename_session`, `rename_tab` | Asks for a new name. |

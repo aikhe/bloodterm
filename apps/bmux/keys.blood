@@ -31,6 +31,7 @@ pub enum BmuxAction {
     CloseTab,
     RenameTab,
     RenameSession,
+    NewSession,
     EnterCopyMode,
     CopyModePageUp,
     Detach,
@@ -101,6 +102,7 @@ pub fn default_prefix_bindings_for(prefix: KeySpec) -> Vec<KeyBinding> {
         KeyBinding { code: 'd', mods: 0u8, action: .Detach },
         KeyBinding { code: prefix.code, mods: prefix.mods, action: .SendPrefix },
         KeyBinding { code: 's', mods: 0u8, action: .OpenPicker },
+        KeyBinding { code: 'C', mods: 0u8, action: .NewSession },
         KeyBinding { code: '?', mods: 0u8, action: .ShowHelp },
     ]
 }
@@ -163,6 +165,7 @@ pub fn parse_action_name(raw: str) -> Option<KeyActionSpec> {
         "close_tab" => .Some(.Action(.CloseTab)),
         "rename_tab" => .Some(.Action(.RenameTab)),
         "rename_session" => .Some(.Action(.RenameSession)),
+        "new_session" => .Some(.Action(.NewSession)),
         "copy_mode" => .Some(.Action(.EnterCopyMode)),
         "copy_mode_page_up" => .Some(.Action(.CopyModePageUp)),
         "detach" => .Some(.Action(.Detach)),
@@ -452,6 +455,7 @@ priv fn action_desc(action: BmuxAction, prefix: KeySpec) -> str {
         .CloseTab => "close tab",
         .RenameTab => "rename tab",
         .RenameSession => "rename session",
+        .NewSession => "new session",
         .EnterCopyMode => "scroll / copy mode",
         .CopyModePageUp => "scroll up one page",
         .Detach => "detach",

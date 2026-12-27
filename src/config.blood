@@ -159,6 +159,7 @@ priv struct BtLook {
     tab_font_size: f32 = 13.0,
     tab_close_button: bool = true,
     new_tab_button: bool = true,
+    session_name: bool = true,
     ui_font_family: str = "",
     background_image: str = "",
     background_image_opacity: f32 = 1.0,
@@ -674,6 +675,7 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
         "tab_title" => if cfg_parse_toml_str(val, key, mut warnings) is .Some(v) { cfg.look.tab_title = v },
         "tab_font_size" => if cfg_parse_toml_f32(val, key, 8.0, 32.0, mut warnings) is .Some(v) { cfg.look.tab_font_size = v },
         "tab_close_button" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg.look.tab_close_button = v },
+        "session_name" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg.look.session_name = v },
         "new_tab_button" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg.look.new_tab_button = v },
         "ui_font_family" => if cfg_parse_toml_str(val, key, mut warnings) is .Some(v) { cfg.look.ui_font_family = v },
         "background_image" => if cfg_parse_toml_str(val, key, mut warnings) is .Some(v) { cfg.look.background_image = v },
@@ -1441,6 +1443,7 @@ priv fn cfg_push_look(mut out: std.bytes.Bytes, look: BtLook, own: BtLook, all: 
     if all || look.tab_font_size != own.tab_font_size { cfg_push_kv_f32(mut out, "tab_font_size", look.tab_font_size) }
     if all || look.tab_close_button != own.tab_close_button { cfg_push_kv_bool(mut out, "tab_close_button", look.tab_close_button) }
     if all || look.new_tab_button != own.new_tab_button { cfg_push_kv_bool(mut out, "new_tab_button", look.new_tab_button) }
+    if all || look.session_name != own.session_name { cfg_push_kv_bool(mut out, "session_name", look.session_name) }
     if all || look.ui_font_family != own.ui_font_family { cfg_push_kv_str(mut out, "ui_font_family", look.ui_font_family) }
     if all || look.background_image != own.background_image { cfg_push_kv_str(mut out, "background_image", look.background_image) }
     if all || !cfg_f32_eq(look.background_image_opacity, own.background_image_opacity) { cfg_push_kv_f32(mut out, "background_image_opacity", look.background_image_opacity) }

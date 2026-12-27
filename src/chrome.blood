@@ -218,6 +218,8 @@ priv struct BtWinModel {
     dirty: bool,
     pending_msgs: Vec<BtMsg>,
     config_is_default: bool = true,
+    /// The name of the shared session, or empty without one.
+    session_name: str = "",
     /// What programs in the other shared sessions say they are doing.
     away: Vec<session.MxPaneStatus> = [],
     /// Fonts to pick from in Settings. Empty until the Text page opens, and where fonts can't be listed.
@@ -868,7 +870,11 @@ priv fn bt_draw_tab_bar(m: BtWinModel, pal: ChPalette, bar_h: f32, mut v: ui.Vie
     let left_min: f32 = if m.top_inset > 0.0 && !m.is_quick { dm_MAC_TRAFFIC_LIGHT_PAD_PT } else { space.left }
     let centered: bool = m.cfg.look.tab_align is BtTabAlign.Center
     // As much room on the left as the window buttons take, so centered tabs sit in the middle of the window.
-    let left_pad: f32 = if centered { std.f32.max(left_min, right_w) } else { left_min }
+    let name: str = ch_session_label(m)
+    let chars: u64 = 0u64
+    for _ in name.chars() { chars += 1u64 }
+    let session_w: f32 = if name.is_empty() { 0.0 } else { chars.to_f32() * 7.0 * m.cfg.look.tab_font_size / 13.0 + 2.0 * CH_SESSION_PAD_PT }
+    let left_pad: f32 = if centered { std.f32.max(left_min, right_w + session_w) } else { left_min }
     let own_buttons: bool = bt_draws_window_buttons(m)
     let native: bool = owns && !own_buttons
     let bg: Option<ui.Color> = if paint_bar { .Some(ch_bg(pal, bt_effective_bg_alpha(m.cfg))) } else { .None }
@@ -884,9 +890,19 @@ priv fn bt_draw_tab_bar(m: BtWinModel, pal: ChPalette, bar_h: f32, mut v: ui.Vie
                 style: v.style(ui.Style { bg, clip_children: true }),
             }) { mut v =>
                 if m.cfg.look.tab_bar_position is BtBarSide.Top {
-                    bt_draw_bar_items(m, pal, m.win_w - left_pad - right_w - CH_DRAG_MIN_W_PT, mut v)
+                    bt_draw_bar_items(m, pal, m.win_w - left_pad - right_w - session_w - CH_DRAG_MIN_W_PT, mut v)
                 }
                 v.spacer("drag", .Fill, .Fill)
+                if !name.is_empty() {
+                    v.row("session", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: ui.Insets.xy(CH_SESSION_PAD_PT, 0.0) }) { mut v =>
+                        v.on_click(.OpenPalette)
+                        v.describe(0u8, "Session ${name}")
+                        v.text("name", name, v.style(ui.Style {
+                            color: .Some(ch_quiet(pal)), hover_color: .Some(ch_ink(pal)), inherit_hover: true,
+                            font: ui.Font.sized(m.cfg.look.tab_font_size, ch_face(pal, ui.FACE_REGULAR)), text_trim: .Cap,
+                        }))
+                    }
+                }
             }
         }
         if own_buttons {
@@ -904,6 +920,13 @@ priv fn bt_draw_tab_bar(m: BtWinModel, pal: ChPalette, bar_h: f32, mut v: ui.Vie
             v.decorative()
         }
     }
+}
+
+priv const CH_SESSION_PAD_PT: f32 = 11.0
+
+/// The session's name for the bar, or empty when it is off or the window is too narrow for it.
+priv fn ch_session_label(m: BtWinModel) -> str {
+    if !m.cfg.look.session_name || m.win_w < 480.0 { "" } else { ch_truncate_utf8(m.session_name, 24u64) }
 }
 
 /// The colors of the bar with the tabs, from `colors.tab_bar` or the theme.
@@ -1698,7 +1721,7 @@ priv fn bt_settings_layout(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>)
         if !(m.cfg.look.tab_align is BtTabAlign.Fill) { ch_set_dials(m, pal, [.TabWidth], mut v) }
     }
     ch_set_dials(m, pal, [.TabBarHeight, .TabBarPaddingX, .TabBarPaddingY, .TabPadding, .TabGap, .TabRadius, .TabFontSize], mut v)
-    ch_set_picks(m, pal, [.TabCloseButton, .NewTabButton], mut v)
+    ch_set_picks(m, pal, [.TabCloseButton, .NewTabButton, .SessionName], mut v)
 }
 
 priv fn bt_settings_text(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {

@@ -499,6 +499,27 @@ test "chrome tabs on the side and window padding take their space from the split
     assert bt_side_bar_width(m) == 150.0
 }
 
+test "the bar shows the session's name, unless it is off or the window is narrow" {
+    let m = cht_model()
+    m.frame = 1u64
+    m.session_name = "website"
+    let (_, seen) = cht_render_a11y(m)
+    assert seen.contains("Session website")
+    let scene = ui.Scene.open<BtMsg>(1024u64, m.win_w, m.win_h)
+    defer scene.close()
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
+    let .Some(drag) = scene.rect_of(bt_drag_area_id()) else { assert false; return }
+    assert drag.w > m.win_w * 0.5
+    m.win_w = 400.0
+    let (_, narrow) = cht_render_a11y(m)
+    assert !narrow.contains("Session website")
+    m.win_w = 860.0
+    m.cfg.look.session_name = false
+    let (_, off) = cht_render_a11y(m)
+    assert !off.contains("Session website")
+}
+
 test "chrome filled tabs share the whole bar" {
     let m = cht_model()
     m.cfg.look.tab_bar_position = .Bottom
@@ -533,7 +554,7 @@ test "every setting on the Look and Layout pages has a name the config file know
     let dials: [BtDial] = [.WindowPaddingX, .WindowPaddingY, .SplitGap, .SplitWidth, .TabBarHeight, .TabBarWidth, .TabBarPaddingX,
         .TabBarPaddingY, .TabWidth, .TabPadding, .TabGap, .TabRadius, .TabFontSize, .ImageOpacity]
     let picks: [BtPick] = [.Blur, .Corners, .CursorStyle, .Scrollbar, .PromptMarks, .ImageFit, .PaddingBalance, .TabBar,
-        .TabBarPosition, .TabAlign, .TabCloseButton, .NewTabButton]
+        .TabBarPosition, .TabAlign, .TabCloseButton, .NewTabButton, .SessionName]
     let warnings: Vec<str> = []
     for dial in dials {
         let cfg = cfg_default()

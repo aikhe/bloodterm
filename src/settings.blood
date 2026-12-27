@@ -48,6 +48,7 @@ priv enum BtPick {
     TabAlign,
     TabCloseButton,
     NewTabButton,
+    SessionName,
 }
 
 priv struct BtPickAt {
@@ -111,6 +112,7 @@ priv fn st_pick(cfg: BtConfig, pick: BtPick) -> BtPickAt {
         .TabAlign => st_names("tab_align", "Align", CFG_TAB_ALIGNS, look.tab_align),
         .TabCloseButton => BtPickAt { key: "tab_close_button", label: "Close button", is_on: look.tab_close_button },
         .NewTabButton => BtPickAt { key: "new_tab_button", label: "New tab button", is_on: look.new_tab_button },
+        .SessionName => BtPickAt { key: "session_name", label: "Session name", is_on: look.session_name },
     }
 }
 
