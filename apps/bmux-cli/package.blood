@@ -7,8 +7,8 @@ Package {
     deps: [
         Dep { name: "bmux", source: .Path { path: "../bmux" }, caps: [.Clock, .Env, .Fs, .Process, .Stdio], allow_ffi: true }
         Dep { name: "pipe", source: .Path { path: "../../pkg/pipe" }, allow_ffi: true }
-        Dep { name: "pty", source: .Git { url: "https://github.com/aikhe/blood.git", rev: "f0718b676e38974b23a14fb9240b4cb1c7dfa884", path: "pkg/pty" }, allow_ffi: true }
-        Dep { name: "terminal", source: .Git { url: "https://github.com/aikhe/blood.git", rev: "f0718b676e38974b23a14fb9240b4cb1c7dfa884", path: "pkg/terminal" }, caps: [.Env], allow_ffi: true }
+        Dep { name: "pty", source: .Git { url: "https://github.com/aikhe/blood.git", rev: "115356332fd2e059a6f92ec9d712d94e7616451b", path: "pkg/pty" }, allow_ffi: true }
+        Dep { name: "terminal", source: .Git { url: "https://github.com/aikhe/blood.git", rev: "115356332fd2e059a6f92ec9d712d94e7616451b", path: "pkg/terminal" }, caps: [.Env], allow_ffi: true }
     ]
     ffi: Ffi {}
     batches: [Batch { name: "bmux_cli", include: ["apps/bmux-cli/*.blood"] }]
