@@ -1,0 +1,43 @@
+/// Unit tests for `themes.blood`: finding a built-in theme, and theme files that go before it.
+namespace bloodterm
+
+test "built-in themes are found by name and replace every color of Blood" {
+    let blood = bt_blood_theme()
+    for i in 0u64..BT_THEMES.len() {
+        let name: str = BT_THEMES[i].name.clone()
+        assert !bt_is_blood_theme(name) && bt_valid_theme_name(name)
+        for j in 0u64..i { assert !name.eq_ignore_ascii_case(BT_THEMES[j].name) }
+        let .Some(colors) = bt_builtin_theme(" ${std.text.ascii_upper_str(name)} ") else { assert false; return }
+        let theme = bt_with_colors(blood, colors)
+        assert theme.bg == bt_hex(BT_THEMES[i].bg) && theme.fg != theme.bg && theme.cursor != theme.cursor_text
+        assert theme.selection_bg != theme.bg && theme.link_color != blood.link_color
+        assert bt_selection_text(colors) is .None
+    }
+    assert bt_builtin_theme("Blood") is .None && bt_builtin_theme("No Such Theme") is .None
+    let .Some(mocha) = bt_builtin_theme("Catppuccin Mocha") else { assert false; return }
+    assert mocha.background == .Some(bt_hex(0x1E1E2E)) && mocha.palette[1] == .Some(bt_hex(0xF38BA8))
+}
+
+test "a theme file goes before the built-in theme with its name, and is listed once" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let dir: str = ciot_temp_dir("themes")?
+        defer { let _ = ciot_remove_tree(dir) }
+        let path: str = session.join_rel(dir, "config.toml", '/')
+        std.sys.write_text(path, "theme = \"nord\"\n")?
+        let (_, store): (BtConfig, BtConfigStore) = cio_load(path)
+        assert store.theme_warnings.is_empty() && store.theme_colors.background == .Some(bt_hex(0x2E3440))
+
+        std.sys.Fs.make_dir_all(session.join_rel(dir, "themes", '/'))?
+        std.sys.write_text(session.join_rel(dir, "themes/nord.toml", '/'), "background = \"#010203\"\n")?
+        std.sys.write_text(session.join_rel(dir, "themes/moss.toml", '/'), "background = \"#12160f\"\n")?
+        assert cio_poll_reload(mut store) is .Some(_)
+        assert store.theme_colors.background == .Some(bt_hex(0x010203))
+
+        let names = cio_list_themes(path)
+        assert names.len() == BT_THEMES.len() + 2u64
+        assert names[0] == "Blood" && names[names.len() - 1u64] == "moss"
+
+        cio_sync_theme(mut store, "No Such Theme")
+        assert store.theme_warnings.len() == 1u64 && store.theme_colors == BtColors {}
+    }
+}

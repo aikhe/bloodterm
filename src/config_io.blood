@@ -312,9 +312,10 @@ priv fn cio_theme_file_path(config_path: str, name: str) -> Option<str> {
     .Some(std.path.join_in(std.path.host_flavor(), dir, "${name}.toml"))
 }
 
-/// Lists built-in `"Blood"` followed by sorted `.toml` theme names in `themes/` beside `config_path`.
+/// Lists the built-in themes, `"Blood"` first, and then the sorted names of the files in `themes/` beside `config_path`.
 priv fn cio_list_themes(config_path: str) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = ["Blood"]
+    for i in 0u64..BT_THEMES.len() { out.push(BT_THEMES[i].name.clone()) }
     let .Some(dir) = cio_themes_dir(config_path) else { return out }
     let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
     let found: Vec<str> = Vec.new<str>()
@@ -323,7 +324,7 @@ priv fn cio_list_themes(config_path: str) -> Vec<str> needs { std.sys.Fs } {
         let n: u64 = entry.name.len()
         if n <= 5u64 || !entry.name[n - 5u64..n].eq_ignore_ascii_case(".toml") { continue }
         let stem: str = entry.name[0u64..n - 5u64].clone()
-        if bt_is_builtin_theme(stem) || !bt_valid_theme_name(stem) { continue }
+        if bt_is_blood_theme(stem) || (bt_builtin_theme(stem) is .Some(_)) || !bt_valid_theme_name(stem) { continue }
         found.push(move stem)
     }
     found.sort_by(|a: str, b: str| -> Ordering { a.cmp(b) })
@@ -331,24 +332,30 @@ priv fn cio_list_themes(config_path: str) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
-/// Loads `themes/<theme_name>.toml` beside `store.path` into `store.theme_colors`,
-/// falling back to Blood with a warning on missing or invalid theme files.
+/// Uses the built-in theme with this name, or keeps Blood and warns when there is none.
+priv fn cio_use_builtin_theme(mut store: BtConfigStore, theme_name: str) {
+    match bt_builtin_theme(theme_name) {
+        .Some(colors) => store.theme_colors = colors,
+        .None => store.theme_warnings.push("unknown theme ${theme_name}: keeping Blood"),
+    }
+}
+
+/// Loads a theme into `store.theme_colors`. A file at `themes/<theme_name>.toml` beside `store.path`
+/// goes before the built-in theme with the same name. An invalid file keeps Blood and warns.
 priv fn cio_sync_theme(mut store: BtConfigStore, theme_name: str) needs { std.sys.Fs } {
     store.theme_name = theme_name.clone()
     store.theme_path = ""
     store.theme_stamp = cio_empty_stamp()
     store.theme_colors = BtColors {}
     store.theme_warnings.clear()
-    if bt_is_builtin_theme(theme_name) { return }
+    if bt_is_blood_theme(theme_name) { return }
     let .Some(path) = cio_theme_file_path(store.path, theme_name) else {
-        store.theme_warnings.push("unknown theme ${theme_name}: keeping Blood")
+        cio_use_builtin_theme(mut store, theme_name)
         return
     }
     store.theme_path = path.clone()
     match cio_stat_checked(path) {
-        .Missing => {
-            store.theme_warnings.push("unknown theme ${theme_name}: keeping Blood")
-        },
+        .Missing => cio_use_builtin_theme(mut store, theme_name),
         .Err(msg) => {
             store.theme_warnings.push("failed to read theme ${theme_name}: ${msg}")
         },

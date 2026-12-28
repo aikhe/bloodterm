@@ -149,6 +149,7 @@ priv enum BtMsg {
     ToggleAgentNotifications,
     ToggleBellHaptic,
     PickFont(u64),
+    PickTheme(u64),
     PickHotkeyPreset(u64),
     ImportGhostty,
     RevealConfig,
@@ -239,6 +240,8 @@ priv struct BtWinModel {
     away: Vec<session.MxPaneStatus> = [],
     /// Fonts to pick from in Settings. Empty until the Text page opens, and where fonts can't be listed.
     fonts: Vec<str> = [],
+    /// Themes to pick from in Settings. Empty until the Look page opens.
+    themes: Vec<str> = [],
     /// Handle from `desktop.Host.adopt_window`, or 0 when the system title bar can't be hidden.
     frame: u64 = 0u64,
     /// Points of the bar hidden above the screen while maximized.
@@ -1949,9 +1952,9 @@ priv fn ch_font_choices(m: BtWinModel) -> Vec<str> {
     out
 }
 
-priv fn ch_set_fonts(m: BtWinModel, pal: ChPalette, columns: u64, mut v: ui.View<BtMsg>) {
-    let fonts = ch_font_choices(m)
-    let rows = (fonts.len() + columns - 1u64) / columns
+/// A grid of names to pick from. The one that is `picked` stands out, whatever its upper and lower case.
+priv fn ch_set_choices(mut v: ui.View<BtMsg>, pal: ChPalette, names: [str], picked: str, columns: u64, msg: fn(u64) -> BtMsg) {
+    let rows = (names.len() + columns - 1u64) / columns
     v.col("choices", ui.Box {}) { mut v =>
         for row in 0..rows {
             v.row_ix(row, ui.Box { h: .Fixed { pt: pal.ui.row_h - 4.0 } }) { mut v =>
@@ -1959,9 +1962,8 @@ priv fn ch_set_fonts(m: BtWinModel, pal: ChPalette, columns: u64, mut v: ui.View
                     // Fills down each column, so neighbours in the list stay together.
                     let i = col * rows + row
                     v.col_ix(col, ui.Box.fill()) { mut v =>
-                        if i < fonts.len() {
-                            ch_set_choice(mut v, pal, ch_font_label(fonts[i]),
-                                m.cfg.font_family.trim().eq_ignore_ascii_case(fonts[i]), .PickFont(i))
+                        if i < names.len() {
+                            ch_set_choice(mut v, pal, ch_choice_label(names[i]), picked.trim().eq_ignore_ascii_case(names[i]), msg(i))
                         }
                     }
                 }
@@ -1970,7 +1972,7 @@ priv fn ch_set_fonts(m: BtWinModel, pal: ChPalette, columns: u64, mut v: ui.View
     }
 }
 
-priv fn ch_font_label(name: str) -> str {
+priv fn ch_choice_label(name: str) -> str {
     if name.is_empty() { "Default" } else { name.clone() }
 }
 
@@ -2051,6 +2053,11 @@ priv fn bt_settings_look(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
     }
     v.spacer("gap", .Fill, .Fixed { pt: 16.0 })
     ch_set_row(mut v, "colors", pal, "Colors and background image", "Edit config file", .RevealConfig)
+    if !m.themes.is_empty() {
+        v.spacer("theme_gap", .Fill, .Fixed { pt: 16.0 })
+        ch_set_heading(mut v, "theme", pal, "Theme")
+        ch_set_choices(mut v, pal, m.themes.view_of(), m.cfg.theme, 3u64, |i: u64| -> BtMsg { BtMsg.PickTheme(i) })
+    }
 }
 
 priv fn ch_set_dials(m: BtWinModel, pal: ChPalette, dials: [BtDial], mut v: ui.View<BtMsg>) {
@@ -2131,7 +2138,7 @@ priv fn bt_settings_text(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
     ch_set_stepper(mut v, "cell_width", pal, "Letter width", ch_fmt_ratio(m.cfg.cell_width), .StepCellWidth(-1), .StepCellWidth(1))
     v.spacer("gap", .Fill, .Fixed { pt: 16.0 })
     ch_set_heading(mut v, "font", pal, "Font")
-    ch_set_fonts(m, pal, 2u64, mut v)
+    ch_set_choices(mut v, pal, ch_font_choices(m).view_of(), m.cfg.font_family, 2u64, |i: u64| -> BtMsg { BtMsg.PickFont(i) })
 }
 
 /// Lists every action with its shortcuts. Clicking one waits for the new shortcut.

@@ -172,7 +172,7 @@ priv fn bt_exec_action(
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                 } else if app.wins[wi].model.settings is .Some(page) && n > 0u64 && app.wins[wi].model.ws.active + 1u64 == n {
                     bt_show_settings(mut app.wins[wi], page)
-                    bt_list_fonts(mut app.wins[wi])
+                    bt_list_choices(mut app.wins[wi], app.cfg_store.path)
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                 } else if session.ly_cycle_tab(mut app.wins[wi].model.ws, 1i64) {
                     bt_mx_send_select_tab(mut app, win_id)
@@ -191,7 +191,7 @@ priv fn bt_exec_action(
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                 } else if app.wins[wi].model.settings is .Some(page) && n > 0u64 && app.wins[wi].model.ws.active == 0u64 {
                     bt_show_settings(mut app.wins[wi], page)
-                    bt_list_fonts(mut app.wins[wi])
+                    bt_list_choices(mut app.wins[wi], app.cfg_store.path)
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                 } else if session.ly_cycle_tab(mut app.wins[wi].model.ws, -1i64) {
                     bt_mx_send_select_tab(mut app, win_id)
@@ -213,7 +213,7 @@ priv fn bt_exec_action(
                 if target == n {
                     if app.wins[wi].model.settings is .Some(page) {
                         bt_show_settings(mut app.wins[wi], page)
-                        bt_list_fonts(mut app.wins[wi])
+                        bt_list_choices(mut app.wins[wi], app.cfg_store.path)
                         bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                     }
                 } else if target < n {
@@ -348,7 +348,7 @@ priv fn bt_exec_action(
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 bt_clear_pending_clipboard_if_overlay(mut app, wi)
                 bt_open_settings(mut app.wins[wi])
-                bt_list_fonts(mut app.wins[wi])
+                bt_list_choices(mut app.wins[wi], app.cfg_store.path)
                 bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
             }
         }
@@ -518,7 +518,7 @@ priv fn bt_handle_msg(
                 bt_clear_pending_clipboard_if_overlay(mut app, wi)
                 app.wins[wi].model.overlay = BtOverlay.None
                 bt_show_settings(mut app.wins[wi], tab)
-                bt_list_fonts(mut app.wins[wi])
+                bt_list_choices(mut app.wins[wi], app.cfg_store.path)
                 bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
             }
         }
@@ -841,6 +841,23 @@ priv fn bt_handle_msg(
                     bt_apply_config_all(mut app, mux, now_ns, true)
                 } else {
                     app.cfg.font_family = prev
+                }
+            }
+        }
+        .PickTheme(idx) => {
+            let themes: Vec<str> = match bt_find_win_idx(app.wins.view_of(), win_id) {
+                .Some(wi) => app.wins[wi].model.themes.clone(),
+                .None => [],
+            }
+            if idx < themes.len() {
+                let name: str = themes[idx].clone()
+                let prev: str = std.mem.replace(mut app.cfg.theme, name.clone())
+                if bt_persist_field(mut app, win_id, "theme", name, true, now_ns) {
+                    cio_sync_theme(mut app.cfg_store, name)
+                    bt_sync_config_meta(mut app)
+                    bt_apply_config_all(mut app, mux, now_ns, false)
+                } else {
+                    app.cfg.theme = prev
                 }
             }
         }

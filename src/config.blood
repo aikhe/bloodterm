@@ -758,7 +758,7 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
         "theme" => match val {
             .Str(v) => {
                 let trimmed = v.trim()
-                cfg.theme = if bt_is_builtin_theme(trimmed) { "Blood" } else { trimmed.clone() }
+                cfg.theme = if bt_is_blood_theme(trimmed) { "Blood" } else { trimmed.clone() }
             },
             _ => warnings.push("invalid value for theme: expected string"),
         },

@@ -119,8 +119,10 @@ priv fn bt_show_settings(mut win: BtWin, tab: BtSettingsTab) {
     win.model.dirty = true
 }
 
-/// Finds the installed fonts when the Text page is open. The first time can take half a second.
-priv fn bt_list_fonts(mut win: BtWin) needs { desktop.Host } {
+/// Finds the installed fonts when the Text page is open, and the themes when the Look page is.
+/// The first time can take half a second for the fonts.
+priv fn bt_list_choices(mut win: BtWin, config_path: str) needs { desktop.Host, std.sys.Fs } {
+    if bt_settings_page(win.model) is .Some(.Look) { win.model.themes = cio_list_themes(config_path) }
     if bt_settings_page(win.model) is .Some(.Text) {
         win.model.fonts = desktop.Host.font_families()
         win.model.fonts.sort()

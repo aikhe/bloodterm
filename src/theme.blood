@@ -1,4 +1,4 @@
-/// Bloodterm's one built-in theme and the `[colors]` that change it (`namespace bloodterm`).
+/// Blood, Bloodterm's own theme, and the colors that go over it (`namespace bloodterm`).
 namespace bloodterm
 
 priv fn bt_srgb_is_dark(c: ui.terminal.Srgb) -> bool {
@@ -31,8 +31,8 @@ priv fn bt_blood_theme() -> ui.terminal.Theme {
     }
 }
 
-/// Reports whether `name` refers to the built-in Blood theme (including older `"Blood Dark"` configs).
-priv fn bt_is_builtin_theme(name: str) -> bool {
+/// Reports whether `name` is Blood, which older configs call `"Blood Dark"`.
+priv fn bt_is_blood_theme(name: str) -> bool {
     let t = name.trim()
     t.is_empty() || t.eq_ignore_ascii_case("blood") || t.eq_ignore_ascii_case("blood dark")
 }
@@ -118,9 +118,11 @@ priv fn bt_with_colors(theme: ui.terminal.Theme, c: BtColors) -> ui.terminal.The
 }
 
 /// Whether ANSI color 0 used as a background should match the terminal background (including transparency).
-/// Disabled when the user explicitly sets palette color 0 in `[colors]`.
-priv fn bt_color0_bg_default(c: BtColors) -> bool {
-    c.palette[0u64] is .None
+/// `own` is the user's `[colors]`, where setting color 0 disables this, and `c` has the theme's colors too.
+/// A light theme keeps its color 0, as programs put light text on it.
+priv fn bt_color0_bg_default(own: BtColors, c: BtColors) -> bool {
+    if own.palette[0u64] is .Some(_) { return false }
+    (c.palette[0u64] is .None) || (c.background is .None) || (c.background is .Some(bg) && bt_srgb_is_dark(bg))
 }
 
 /// The parts of a pane's look that are not in its theme.

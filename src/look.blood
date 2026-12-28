@@ -16,12 +16,12 @@ priv fn bt_clone_theme(t: ui.terminal.Theme) -> ui.terminal.Theme {
     }
 }
 
-/// Combines colors loaded from `themes/<name>.toml` with `[colors]` overrides from `config.toml`.
+/// Combines the colors of the theme with `[colors]` overrides from `config.toml`.
 priv fn bt_effective_colors(cfg: BtConfig, theme_colors: BtColors) -> BtColors {
     bt_merge_colors(theme_colors, cfg.colors)
 }
 
-/// The Blood theme with the active theme file and `[colors]` overrides. A light background gets the light window style.
+/// The Blood theme with the colors of the chosen theme and `[colors]` over it. A light background gets the light window style.
 priv fn bt_active_theme(colors: BtColors) -> (ui.terminal.Theme, ui.terminal.ThemeKind, bool) {
     let theme = bt_with_colors(bt_blood_theme(), colors)
     let is_dark = bt_srgb_is_dark(theme.bg)
@@ -285,7 +285,7 @@ priv fn bt_apply_pane_config(
     pane.state.cursor_blink_enabled = cfg.cursor_blink
     pane.state.copy_on_select = cfg.copy_on_select
     pane.state.prompt_marks_enabled = cfg.prompt_marks
-    pane.state.color0_bg_default = bt_color0_bg_default(colors)
+    pane.state.color0_bg_default = bt_color0_bg_default(cfg.colors, colors)
     pane.state.set_option_as_alt(cfg.option_as_alt)
     pane.state.mono_face = reg_face
     pane.state.bold_face = bold_face

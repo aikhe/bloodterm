@@ -24,7 +24,7 @@ Plain settings go above tables such as `[colors]`. `bloodterm +show-config` prin
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `theme` | `"Blood"` | Built-in `"Blood"`, or the name of a `themes/<name>.toml` file next to `config.toml`. `bloodterm +list-themes` lists them. |
+| `theme` | `"Blood"` | A [built-in theme](#themes), or the name of a `themes/<name>.toml` file next to `config.toml`. Settings > Look and `bloodterm +list-themes` list them all. |
 | `background_opacity` | `1.0` | 0.1 to 1. Lower values let the desktop show through. |
 | `background_blur` | `"none"` | Blurs what is behind a see-through window: `"blur"`, `"acrylic"` or `"mica"`. Windows 10 has no `"mica"`. |
 | `background_image` | `""` | A PNG or JPEG behind all splits. `~` is your home folder, and other paths start at the config folder. |
@@ -60,7 +60,11 @@ The `[colors]` table overrides the theme. Colors you leave out are made from `ba
 
 ### Themes
 
-A theme is a file with the same names as `[colors]`, without the table. Save it as `%APPDATA%\bloodterm\themes\moss.toml` and set `theme = "moss"`. It reloads when you save it, and colors you leave out stay Blood's.
+Pick one in Settings > Look, or set its name, such as `theme = "Nord"`. Your own `[colors]` still go on top of it. These come with Bloodterm:
+
+Blood, Blood Light, Ayu Dark, Ayu Light, Ayu Mirage, Catppuccin Frappe, Catppuccin Latte, Catppuccin Macchiato, Catppuccin Mocha, Dawnfox, Dayfox, Dracula, Everforest Dark, Everforest Light, Flexoki Dark, Flexoki Light, GitHub Dark, GitHub Light, Gruvbox Dark, Gruvbox Light, Kanagawa Dragon, Kanagawa Lotus, Kanagawa Wave, Monokai Pro, Nightfox, Nord, Nord Light, One Dark, One Light, Oxocarbon Dark, Oxocarbon Light, Poimandres, Rose Pine, Rose Pine Dawn, Rose Pine Moon, Solarized Dark, Solarized Light, Tokyo Night, Tokyo Night Day, Tokyo Night Moon, Tokyo Night Storm, Vesper.
+
+To make your own, write a file with the same names as `[colors]`, without the table. Save it as `%APPDATA%\bloodterm\themes\moss.toml` and set `theme = "moss"`. It reloads when you save it, and colors you leave out stay Blood's. A file with the name of a built-in theme replaces it.
 
 ```toml
 foreground = "#d5dccb"

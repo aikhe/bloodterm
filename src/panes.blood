@@ -332,7 +332,7 @@ priv fn bt_make_pane_state(
     state.cursor_blink_enabled = cfg.cursor_blink
     state.copy_on_select = cfg.copy_on_select
     state.prompt_marks_enabled = cfg.prompt_marks
-    state.color0_bg_default = bt_color0_bg_default(colors)
+    state.color0_bg_default = bt_color0_bg_default(cfg.colors, colors)
     state.set_option_as_alt(cfg.option_as_alt)
     state.mono_face = win.reg_face
     state.bold_face = win.bold_face

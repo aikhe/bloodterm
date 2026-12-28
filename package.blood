@@ -27,6 +27,7 @@ Package {
         Batch { name: "notif", include: ["src/notif.blood"] }
         Batch { name: "agents", include: ["src/agents.blood"] }
         Batch { name: "theme", include: ["src/theme.blood"] }
+        Batch { name: "themes", include: ["src/themes.blood"] }
         Batch { name: "config", include: ["src/config.blood"] }
         Batch { name: "stdio", include: ["src/stdio.blood"] }
         Batch { name: "config_io", include: ["src/config_io.blood"] }
