@@ -357,10 +357,6 @@ if ($MyInvocation.InvocationName -ne '.') {
             Copy-Item -LiteralPath $uSrcFull -Destination $uDstFull -Force
         }
     }
-    $agentHookSrc = Join-Path $PSScriptRoot "agent-hook.mjs"
-    if (Test-Path -LiteralPath $agentHookSrc) {
-        Install-BloodtermFile -Source $agentHookSrc -Destination (Join-Path $InstallDir "agent-hook.mjs") | Out-Null
-    }
 
     # The taskbar remembers a shortcut's picture by the name of its icon file, so a new icon gets a new name.
     $icon = $null

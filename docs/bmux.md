@@ -45,6 +45,7 @@ The mouse wheel scrolls, and dragging over text copies it.
 | `bmux read` | Prints what a pane shows |
 | `bmux list` | Lists sessions, or panes with `--panes` |
 | `bmux rename`, `bmux kill`, `bmux detach` | Renames, closes, or leaves a session |
+| `bmux mcp` | Runs the native stdio MCP server for coding agents |
 
 `-t` picks the target: a pane id, a session name, or `name:2` for its second tab. Without it, commands use the pane they run in. `--json` prints JSON, and `bmux <command> --help` lists every option.
 
@@ -68,6 +69,34 @@ bmux read -t $id --wait-command --timeout 60000
 | 3 | Session or pane not found |
 | 4 | The wait timed out |
 | 5 | Permission mismatch, such as an administrator's session |
+
+### MCP server (`bmux mcp`)
+
+`bmux mcp` runs a native JSON-RPC 2.0 stdio MCP server directly against Bloodterm's local session pipe (no Node.js or shell wrapper). It exposes six tools:
+
+- `bmux_list` — list open sessions or panes
+- `bmux_open` — open a visible split (`h` / `v`), tab, or detached session
+- `bmux_run` — run a command in a warm shell pane and wait (`command` or `idle`) in one call
+- `bmux_send` — send UTF-8 text or named keys (`C-c`, `Enter`, arrows, etc.)
+- `bmux_read` — read screen/scrollback text or wait for `command`, `exit`, or `idle`
+- `bmux_kill` — close a pane or session created by the agent
+
+Register `bmux.exe mcp` in your agent host:
+
+```powershell
+# Claude Code
+claude mcp add -s user bmux -- "$env:LOCALAPPDATA\Programs\bloodterm\bmux.exe" mcp
+```
+
+```toml
+# Codex (~/.codex/config.toml)
+[mcp_servers.bmux]
+command = 'C:\Users\<you>\AppData\Local\Programs\bloodterm\bmux.exe'
+args = ['mcp']
+enabled = true
+```
+
+See [skills/bloodterm-bmux/SKILL.md](../skills/bloodterm-bmux/SKILL.md) for an agent skill teaching when to open visible splits vs. reuse warm panes. Coding agents that emit OSC 7501 (such as Claude Code and Codex) report status directly to Bloodterm without any external hook script.
 
 ## Settings
 

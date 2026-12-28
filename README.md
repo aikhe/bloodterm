@@ -53,7 +53,7 @@ background = "#101010"
 | `Ctrl+Shift+arrows` | Move between splits |
 | `Ctrl+Shift+F` | Search the output |
 
-`bloodterm +list-keybinds` prints the rest. Change them in the settings or the config file.
+`bloodterm +list-keybinds` prints the rest (`+validate-config`, `+list-fonts`, and `+show-config --default` inspect your setup). Change them in the settings or the config file.
 
 ## bmux
 
@@ -61,9 +61,10 @@ background = "#101010"
 bmux              # open the last session, or start one here
 bmux pick         # pick a session or Git project
 bmux split -h     # split the current pane
+bmux mcp          # run the native stdio MCP server for coding agents
 ```
 
-`Ctrl+B` starts every shortcut, and `Ctrl+B ?` lists them. A session started in Bloodterm opens in bmux with the same tabs and splits, and the other way around. [Commands and settings](docs/bmux.md)
+`Ctrl+B` starts every shortcut, and `Ctrl+B ?` lists them. A session started in Bloodterm opens in bmux with the same tabs and splits, and the other way around. Coding agents can also drive live splits and tabs via `bmux mcp` or the [bloodterm-bmux skill](skills/bloodterm-bmux/SKILL.md). [Commands and settings](docs/bmux.md)
 
 ## Feedback & Bug Reports
 

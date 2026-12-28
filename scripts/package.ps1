@@ -28,7 +28,7 @@ Copy-Item -LiteralPath $launcher (Join-Path $folder "bmux.exe")
 Copy-Item -LiteralPath $launcher (Join-Path $folder "bloodterm.com")
 Install-BloodtermConpty -DestDir $folder -CacheDir (Join-Path $root "build") -SiblingDir $buildDir -Required
 Copy-BloodtermLicenses -SourceRoot $root -DestDir $folder
-Copy-Item (Join-Path $PSScriptRoot "install.ps1"), (Join-Path $PSScriptRoot "uninstall.ps1"), (Join-Path $PSScriptRoot "agent-hook.mjs") $folder
+Copy-Item (Join-Path $PSScriptRoot "install.ps1"), (Join-Path $PSScriptRoot "uninstall.ps1") $folder
 
 $zip = "$folder.zip"
 if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
