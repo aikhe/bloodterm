@@ -16,7 +16,7 @@ Package {
         symbols: []
         windows: Link {
             c_sources: ["console_win.c"]
-            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-Wall", "-Wextra"]
+            c_flags: ["-std=c23", "-Os", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-Wall", "-Wextra"]
         }
     }
     batches: [

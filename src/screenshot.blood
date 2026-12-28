@@ -22,7 +22,7 @@ priv fn dm_answer_program(mut actions: Vec<ui.terminal.PaneAction>, move transpo
     transport
 }
 
-priv fn dm_draw_pane(pane: ui.terminal.PaneState, mut v: ui.View<u8>) {
+priv fn dm_draw_pane(pane: ui.terminal.PaneState, mut v: ui.View<BtMsg>) {
     ui.terminal.view_pane(pane, mut v)
 }
 
@@ -58,7 +58,7 @@ priv fn dm_shoot_command(parsed: DmArgs, command: str, shot_path: str) -> u8
     }
     transport = dm_answer_program(mut actions, move transport)
 
-    let scene: ui.Scene<u8> = ui.Scene.open<u8>(512u64, win_w, win_h)
+    let scene: ui.Scene<BtMsg> = ui.Scene.open<BtMsg>(512u64, win_w, win_h)
     scene.prefer(.Instant)
     let rx_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(dm_LOCAL_RX_CAP)
     let kitty_limits: ui.terminal.KittyTransferLimits = ui.terminal.KittyTransferLimits.local_with_tmpdir(std.sys.Env.var("TMPDIR"))

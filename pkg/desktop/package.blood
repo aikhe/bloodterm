@@ -21,7 +21,7 @@ Package {
         }
         windows: Link {
             c_sources: ["win/desktop_win.c", "win/font_win.c", "win/toast_win.c"]
-            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS", "-Wall", "-Wextra"]
+            c_flags: ["-std=c23", "-Os", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS", "-Wall", "-Wextra"]
             libs: ["shell32", "ole32", "oleaut32", "user32", "uuid", "dwmapi", "dwrite", "runtimeobject", "advapi32", "windowscodecs"]
         }
     }

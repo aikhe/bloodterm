@@ -10,7 +10,7 @@ Package {
         symbols: ["blood_launch"]
         windows: Link {
             c_sources: ["launch_win.c"]
-            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DUNICODE", "-D_UNICODE", "-Wall", "-Wextra"]
+            c_flags: ["-std=c23", "-Os", "-DWIN32_LEAN_AND_MEAN", "-DUNICODE", "-D_UNICODE", "-Wall", "-Wextra"]
         }
     }
     batches: [Batch { name: "launcher", include: ["apps/launcher/*.blood"] }]
