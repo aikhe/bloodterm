@@ -73,13 +73,15 @@ test "chrome tab labels sanitize each source and fall back through pane title, f
     m.panes[0].title = "Bloodterm"
     assert bt_tab_label(m, m.ws.tabs[0], 0) == "dir name"
     m.panes[0].cwd = "/home"
-    assert bt_tab_label(m, m.ws.tabs[0], 0) == "home"
+    assert bt_tab_label(m, m.ws.tabs[0], 0) == "~"
     m.home = "C:\\Users\\aikhe"
     m.panes[0].cwd = "C:\\Users\\aikhe"
-    assert bt_tab_label(m, m.ws.tabs[0], 0) == "aikhe"
-    assert bt_tab_text(m, m.ws.tabs[0], 0) == "aikhe"
-    m.panes[0].cwd = "~"
-    assert bt_tab_label(m, m.ws.tabs[0], 0) == "aikhe"
+    assert bt_tab_label(m, m.ws.tabs[0], 0) == "~"
+    assert bt_tab_text(m, m.ws.tabs[0], 0) == "~"
+    m.panes[0].cwd = "c:/users/aikhe/"
+    assert bt_tab_label(m, m.ws.tabs[0], 0) == "~"
+    m.panes[0].cwd = "C:\\Users\\aikhe\\code"
+    assert bt_tab_label(m, m.ws.tabs[0], 0) == "code"
     m.home = "/home"
     m.panes[0].cwd = "/work/\u{202E}\u{001B}"
     assert bt_tab_label(m, m.ws.tabs[0], 0) == dm_DEFAULT_TITLE
@@ -103,6 +105,9 @@ test "chrome tab labels show the folder instead of the path a Windows shell puts
     assert bt_tab_label(m, m.ws.tabs[0], 0) == "etch"
     m.panes[0].title = "MINGW64:/c/Windows"
     assert bt_tab_label(m, m.ws.tabs[0], 0) == "Windows"
+    m.home = "C:\\Users\\aikhe"
+    m.panes[0].title = "MINGW64:/c/Users/aikhe"
+    assert bt_tab_label(m, m.ws.tabs[0], 0) == "~"
 }
 
 test "chrome title bar keeps free space for moving the window however many tabs are open" {
@@ -773,13 +778,13 @@ test "keys settings search matches action names and shortcuts case-insensitively
     assert !empty_a11y.contains("Split right")
 }
 
-test "home folder uses real folder name in search entries" {
+test "home folder shows as ~ in search entries" {
     let m = cht_model()
     m.home = "C:\\Users\\aikhe"
     m.panes.push(cht_pane(m.ws.tabs[0].focused))
     m.panes[0].cwd = "C:\\Users\\aikhe"
     let tab_entry = bt_tab_entry(m, 0u64, 1u64)
-    assert tab_entry.title == "aikhe" && tab_entry.category == "Open"
+    assert tab_entry.title == "~" && tab_entry.category == "Open"
 
     let items: Vec<session.SessionizerItem> = [session.SessionizerItem {
         kind: .Session,
@@ -795,5 +800,5 @@ test "home folder uses real folder name in search entries" {
         last_active_ns: 0u64,
     }]
     let entries = bt_mx_search_entries_from_items(m, 1u64, items.view_of(), km_default(.Other))
-    assert entries.len() > 0u64 && entries[0u64].category.contains("aikhe") && !entries[0u64].category.contains("~")
+    assert entries.len() > 0u64 && entries[0u64].category.contains("~") && !entries[0u64].category.contains("aikhe")
 }

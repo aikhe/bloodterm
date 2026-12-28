@@ -495,13 +495,34 @@ priv fn ch_path_title(title: str) -> Option<str> {
     .Some(bare)
 }
 
-/// Returns the last component of `path`, using the real home folder name instead of `"~"`.
-priv fn bt_folder_name(path: str, home: str) -> str {
-    let trimmed: str = path.trim()
-    if trimmed == "~" && !home.is_empty() {
-        return session.short_cwd(home, "")
+/// Spells a folder one way, so `C:\\Users\\me`, `/c/Users/me/` and `MINGW64:/c/Users/me` compare as the same.
+priv fn bt_folder_key(path: str) -> str {
+    let clean = std.text.replace(path.trim(), "\\", "/")
+    let from: u64 = if clean.starts_with("MINGW") || clean.starts_with("MSYS") {
+        let colon = std.text.find_byte_in(clean, 0u64, clean.len(), ':')
+        if colon < clean.len() { colon + 1u64 } else { 0u64 }
+    } else {
+        0u64
     }
-    session.short_cwd(trimmed, "")
+    let end: u64 = clean.len()
+    while end > from + 1u64 && clean.byte(end - 1u64) == '/' { end -= 1u64 }
+    let key: str = clean[from..end].clone()
+    let is_git_bash_drive: bool = key.len() >= 2u64 && key.byte(0u64) == '/' && std.text.is_ascii_alpha(key.byte(1u64))
+        && (key.len() == 2u64 || key.byte(2u64) == '/')
+    if is_git_bash_drive { "${key[1u64..2u64]}:${key[2u64..key.len()]}" } else { key }
+}
+
+/// Whether `path` is the home folder. Letter case only matters outside Windows drives.
+priv fn bt_is_home(path: str, home: str) -> bool {
+    let a = bt_folder_key(path)
+    let b = bt_folder_key(home)
+    if b.is_empty() { return false }
+    if b.len() >= 2u64 && b.byte(1u64) == ':' { std.text.eq_ignore_ascii_case(a, b) } else { a == b }
+}
+
+/// Returns the last part of `path`, or `~` for the home folder.
+priv fn bt_folder_name(path: str, home: str) -> str {
+    if bt_is_home(path, home) { "~" } else { session.short_cwd(path.trim(), "") }
 }
 
 /// Names one pane by its program title, else its folder, else the short program name from a path title.
@@ -509,19 +530,15 @@ priv fn bt_pane_label(m: BtWinModel, pi: u64) -> str {
     if pi >= m.panes.len() { return "" }
     let title = ch_sanitize_title(m.panes[pi].title)
     let path_name = ch_path_title(title)
-    if !title.is_empty() && title != dm_DEFAULT_TITLE && title != "~" && path_name is .None {
+    if !title.is_empty() && title != dm_DEFAULT_TITLE && path_name is .None {
         return ch_truncate_utf8(title, CH_TAB_LABEL_CHARS)
     }
     // Git Bash only tells its folder in the title, so the title is newer than the folder it started in.
-    if (title.starts_with("MINGW") || title.starts_with("MSYS")) && path_name is .Some(name) {
-        return ch_truncate_utf8(name, CH_TAB_LABEL_CHARS)
+    if (title.starts_with("MINGW") || title.starts_with("MSYS")) && path_name is .Some(_) {
+        return ch_truncate_utf8(bt_folder_name(title, m.home), CH_TAB_LABEL_CHARS)
     }
     let cwd = ch_sanitize_title(bt_folder_name(m.panes[pi].cwd, m.home))
     if !cwd.is_empty() { return ch_truncate_utf8(cwd, CH_TAB_LABEL_CHARS) }
-    if title == "~" {
-        let home_name = ch_sanitize_title(bt_folder_name("~", m.home))
-        if !home_name.is_empty() { return ch_truncate_utf8(home_name, CH_TAB_LABEL_CHARS) }
-    }
     if path_name is .Some(name) { return ch_truncate_utf8(name, CH_TAB_LABEL_CHARS) }
     ""
 }
