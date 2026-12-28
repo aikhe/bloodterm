@@ -1,6 +1,6 @@
 Workspace {
-    members: [".", "pkg/desktop", "pkg/pipe", "pkg/session", "apps/bmux", "apps/launcher"]
-    toolchain: "0.0.23"
+    members: [".", "pkg/desktop", "pkg/pipe", "pkg/session", "apps/bmux", "apps/bmux-cli", "apps/launcher"]
+    toolchain: "0.0.26"
     // `ui.terminal` can connect to a remote terminal over the internet. Bloodterm doesn't use that,
     // so none of it ends up in the program, but Blood still asks for the permissions.
     grants: [

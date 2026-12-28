@@ -11,27 +11,27 @@ priv struct BtEdgeRect {
     fill: ui.Color,
 }
 
-priv fn pe_rgb_to_srgb(c: vt.Rgb) -> ui.terminal.Srgb {
-    ui.terminal.Srgb { r: c.r, g: c.g, b: c.b }
+priv fn pe_rgb_to_srgb(c: vt.Rgb) -> vt.Rgb {
+    vt.Rgb { r: c.r, g: c.g, b: c.b }
 }
 
 /// Resolves `(base_fg, base_bg)` for `state`, applying palette overrides and global reverse video.
-priv fn pe_base_colors(state: ui.terminal.PaneState) -> (ui.terminal.Srgb, ui.terminal.Srgb) {
-    let eff_fg: ui.terminal.Srgb = pe_rgb_to_srgb(state.snap_palette.get(.Foreground))
-    let eff_bg: ui.terminal.Srgb = pe_rgb_to_srgb(state.snap_palette.get(.Background))
+priv fn pe_base_colors(state: ui.terminal.PaneState) -> (vt.Rgb, vt.Rgb) {
+    let eff_fg: vt.Rgb = pe_rgb_to_srgb(state.snap_palette.get(.Foreground))
+    let eff_bg: vt.Rgb = pe_rgb_to_srgb(state.snap_palette.get(.Background))
     if state.snap_reverse_video { (eff_bg, eff_fg) } else { (eff_fg, eff_bg) }
 }
 
-priv fn pe_resolve_color(palette: vt.Palette, color: vt.Color, fallback: ui.terminal.Srgb) -> ui.terminal.Srgb {
+priv fn pe_resolve_color(palette: vt.Palette, color: vt.Color, fallback: vt.Rgb) -> vt.Rgb {
     match color {
         .Default => fallback,
         .Indexed(idx) => pe_rgb_to_srgb(palette.get(.Palette(idx))),
-        .Rgb { r, g, b } => ui.terminal.Srgb { r, g, b },
+        .Rgb { r, g, b } => vt.Rgb { r, g, b },
     }
 }
 
-priv fn pe_selection_paint(state: ui.terminal.PaneState) -> (ui.terminal.Srgb, f32) {
-    let sel_bg: ui.terminal.Srgb = state.selection_bg_override ?? state.snap_theme.selection_bg
+priv fn pe_selection_paint(state: ui.terminal.PaneState) -> (vt.Rgb, f32) {
+    let sel_bg: vt.Rgb = state.selection_bg_override ?? state.snap_theme.selection_bg
     let sel_alpha: f32 = if (state.selection_bg_override is .Some(_)) && (state.selection_fg_override is .Some(_)) {
         1.0
     } else {
@@ -357,11 +357,11 @@ priv fn pe_cell_bg_at(
     col: u64,
     vis_cols: u64,
     palette: vt.Palette,
-    base_fg: ui.terminal.Srgb,
-    base_bg: ui.terminal.Srgb,
+    base_fg: vt.Rgb,
+    base_bg: vt.Rgb,
     skip_c0_bg: bool,
-) -> Option<ui.terminal.Srgb> {
-    let out: Option<ui.terminal.Srgb> = .None
+) -> Option<vt.Rgb> {
+    let out: Option<vt.Rgb> = .None
     if col == 0u64 {
         if row.bg_spans.len() > 0u64 {
             let sp: vt.BgSpan = row.bg_spans[0u64]
@@ -426,7 +426,7 @@ priv fn pe_cell_bg_at(
 }
 
 priv fn pe_apply_selection(
-    cell_bg: Option<ui.terminal.Srgb>,
+    cell_bg: Option<vt.Rgb>,
     selected: bool,
     sel_ui: ui.Color,
 ) -> Option<ui.Color> {
@@ -450,8 +450,8 @@ priv fn pe_emit_horiz_row(
     y: f32,
     h: f32,
     palette: vt.Palette,
-    base_fg: ui.terminal.Srgb,
-    base_bg: ui.terminal.Srgb,
+    base_fg: vt.Rgb,
+    base_bg: vt.Rgb,
     skip_c0_bg: bool,
     sel_span: Option<(u64, u64)>,
     sel_ui: ui.Color,
@@ -474,7 +474,7 @@ priv fn pe_emit_horiz_row(
     for c in 0u64..vis_cols {
         while bi < bn && row.bg_spans[bi].end_col <= c { bi += 1u64 }
         while ri < rn && row.runs[ri].end_col <= c { ri += 1u64 }
-        let cell_bg: Option<ui.terminal.Srgb> = .None
+        let cell_bg: Option<vt.Rgb> = .None
         if bi < bn && row.bg_spans[bi].start_col <= c && row.bg_spans[bi].end_col > c {
             let sp_col: vt.Color = row.bg_spans[bi].color
             if !(skip_c0_bg && (sp_col is vt.Color.Indexed(0u8))) {
@@ -649,7 +649,7 @@ priv fn pe_collect_edge_rects(
                 },
                 .None => false,
             }
-            let bg: Option<ui.terminal.Srgb> = pe_cell_bg_at(row, 0u64, vis_cols, state.snap_palette, base_fg, base_bg, skip_c0_bg)
+            let bg: Option<vt.Rgb> = pe_cell_bg_at(row, 0u64, vis_cols, state.snap_palette, base_fg, base_bg, skip_c0_bg)
             if pe_apply_selection(bg, sel_left, sel_ui) is .Some(fill) {
                 pe_push_vert_seg(mut out, 0.0, pad_y + r.to_f32() * ch, pad_x, ch, fill)
             }
@@ -674,7 +674,7 @@ priv fn pe_collect_edge_rects(
             },
             .None => false,
         }
-        let bg: Option<ui.terminal.Srgb> = pe_cell_bg_at(row, last_col, vis_cols, state.snap_palette, base_fg, base_bg, skip_c0_bg)
+        let bg: Option<vt.Rgb> = pe_cell_bg_at(row, last_col, vis_cols, state.snap_palette, base_fg, base_bg, skip_c0_bg)
         if pe_apply_selection(bg, sel_right, sel_ui) is .Some(fill) {
             pe_push_vert_seg(mut out, right_x, pad_y + r.to_f32() * ch, right_w, ch, fill)
         }

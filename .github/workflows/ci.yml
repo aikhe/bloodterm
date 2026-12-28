@@ -13,9 +13,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  BLOOD_VERSION: "0.0.23"
-  # Commit SHA of anomalyco/blood tag v0.0.23 so installer scripts are pinned.
-  BLOOD_INSTALLER_REF: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+  BLOOD_VERSION: "0.0.26"
+  # Commit SHA of anomalyco/blood tag v0.0.26 so installer scripts are pinned.
+  BLOOD_INSTALLER_REF: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
 
 jobs:
   windows:

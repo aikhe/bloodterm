@@ -86,7 +86,7 @@ priv fn cli_push_escaped_bytes(mut out: std.bytes.Bytes, text: str) {
     }
 }
 
-priv fn cli_push_srgb(mut out: std.bytes.Bytes, c: ui.terminal.Srgb) {
+priv fn cli_push_srgb(mut out: std.bytes.Bytes, c: vt.Rgb) {
     out.push_byte('#')
     cli_push_hex_byte(mut out, c.r)
     cli_push_hex_byte(mut out, c.g)
@@ -147,7 +147,7 @@ priv fn bt_fmt_cli_fonts(fonts: [str], family_filter: Option<str>) -> str {
 /// Lists the colors in use as a `[colors]` table, ready to copy into the config file and change.
 priv fn bt_fmt_cli_colors(own: BtColors) -> str {
     let theme = bt_with_colors(bt_blood_theme(), own)
-    let palette: [Option<ui.terminal.Srgb>; 16] = [.None; 16]
+    let palette: [Option<vt.Rgb>; 16] = [.None; 16]
     for i in 0u64..16u64 { palette[i] = .Some(theme.ansi[i]) }
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(640u64)
     cfg_push_colors_table(mut out, BtColors {

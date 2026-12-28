@@ -351,7 +351,7 @@ priv fn bt_builtin_theme(name: str) -> Option<BtColors> {
     for i in 0u64..BT_THEMES.len() {
         let t = BT_THEMES[i]
         if !name.trim().eq_ignore_ascii_case(t.name) { continue }
-        let palette: [Option<ui.terminal.Srgb>; 16] = [.None; 16]
+        let palette: [Option<vt.Rgb>; 16] = [.None; 16]
         for c in 0u64..16u64 { palette[c] = .Some(bt_hex(t.ansi[c])) }
         return .Some(BtColors {
             foreground: .Some(bt_hex(t.fg)),

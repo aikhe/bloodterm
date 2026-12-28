@@ -1,6 +1,6 @@
 # Development
 
-Install Blood 0.0.23, then fetch the libraries once.
+Install Blood 0.0.26, then fetch the libraries once.
 
 ```powershell
 blood pkg fetch
