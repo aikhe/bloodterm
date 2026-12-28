@@ -99,6 +99,7 @@ priv fn bt_open_palette_for(
         return
     }
     bt_clear_win_pointer_state(mut win)
+    win.model.recording = .None
     win.model.palette_entries = bt_search_entries_for_win(win, mx_active, mx_sessions, km)
     win.model.palette_filtered = km_filter_palette(win.model.palette_entries.view_of(), "")
     win.model.overlay = BtOverlay.Palette { query: "", selected: 0u64 }
@@ -106,24 +107,21 @@ priv fn bt_open_palette_for(
 }
 
 priv fn bt_open_settings(mut win: BtWin) needs { ui.WindowHost } {
-    if bt_shows_settings(win.model) {
-        bt_close_settings(mut win)
-    } else {
-        bt_clear_win_pointer_state(mut win)
-        bt_show_settings(mut win, win.model.settings ?? BtSettingsTab.General)
-    }
+    bt_clear_win_pointer_state(mut win)
+    win.model.overlay = BtOverlay.None
+    bt_show_settings(mut win, win.model.settings ?? BtSettingsTab.General)
 }
 
 priv fn bt_show_settings(mut win: BtWin, tab: BtSettingsTab) {
-    win.model.overlay = BtOverlay.Settings { tab }
     win.model.settings = .Some(tab)
+    win.model.settings_active = true
     win.model.recording = .None
     win.model.dirty = true
 }
 
 /// Finds the installed fonts when the Text page is open. The first time can take half a second.
 priv fn bt_list_fonts(mut win: BtWin) needs { desktop.Host } {
-    if win.model.overlay is BtOverlay.Settings { tab } && tab is .Text {
+    if bt_settings_page(win.model) is .Some(.Text) {
         win.model.fonts = desktop.Host.font_families()
         win.model.fonts.sort()
     }
@@ -131,16 +129,17 @@ priv fn bt_list_fonts(mut win: BtWin) needs { desktop.Host } {
 
 /// Goes back to the terminal but keeps the Settings tab.
 priv fn bt_leave_settings(mut win: BtWin) {
-    if bt_shows_settings(win.model) {
-        win.model.overlay = BtOverlay.None
+    if win.model.settings_active {
+        win.model.settings_active = false
         win.model.recording = .None
         win.model.dirty = true
     }
 }
 
 priv fn bt_close_settings(mut win: BtWin) {
-    bt_leave_settings(mut win)
+    win.model.settings_active = false
     win.model.settings = .None
+    win.model.recording = .None
     win.model.dirty = true
 }
 

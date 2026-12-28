@@ -369,16 +369,25 @@ test "chrome search box lists only what matches and says when nothing does" {
     assert empty.contains("Nothing found")
 }
 
-test "chrome settings are a tab that stays open behind the terminal" {
+test "chrome settings are a tab that stays open behind the terminal and behind overlays" {
     let m = cht_model()
     m.settings = .Some(.Look)
     assert bt_chrome_bar_height(m) == BT_TABBAR_H_PT
     let (_, behind) = cht_render_a11y(m)
     assert behind.contains("Settings")
     assert !behind.contains("Blinking cursor")
-    m.overlay = BtOverlay.Settings { tab: .Look }
+    m.settings_active = true
     let (_, front) = cht_render_a11y(m)
     assert front.contains("Blinking cursor")
+    m.overlay = BtOverlay.Palette { query: "", selected: 0u64 }
+    assert bt_shows_settings(m)
+    let (_, with_palette) = cht_render_a11y(m)
+    assert with_palette.contains("Nothing found")
+    m.overlay = BtOverlay.None
+    let (_, after_palette) = cht_render_a11y(m)
+    assert after_palette.contains("Blinking cursor")
+    assert bt_action_ok_in_settings(.NextTab) && bt_action_ok_in_settings(.NextSession) && bt_action_ok_in_settings(.CloseTab)
+    assert !bt_action_ok_in_settings(.SplitRight) && !bt_action_ok_in_settings(.Paste)
 }
 
 test "chrome draws full-height window buttons whenever it owns the title bar" {
@@ -437,7 +446,7 @@ test "chrome bar buttons expose accessible labels and long paths/errors keep tra
     assert bspoken.contains("Permission denied")
 
     // Sweep all Settings pages at normal and compact widths, plus Confirm overlays.
-    let tabs: [BtSettingsTab; 5] = [.General, .Look, .Layout, .Text, .Keys]
+    let tabs: [BtSettingsTab; 6] = [.General, .Look, .Bar, .Layout, .Text, .Keys]
     let widths: [(f32, f32); 2] = [(860.0, 556.0), (480.0, 420.0)]
     for ti in 0u64..tabs.len() {
         for wi in 0u64..widths.len() {
@@ -446,7 +455,8 @@ test "chrome bar buttons expose accessible labels and long paths/errors keep tra
             ms.win_h = widths[wi].1
             ms.config_path = long_path.clone()
             ms.config_error = long_err.clone()
-            ms.overlay = BtOverlay.Settings { tab: tabs[ti] }
+            ms.settings = .Some(tabs[ti])
+            ms.settings_active = true
             let (_, sp) = cht_render_a11y(ms)
             assert sp.contains("Permission denied")
             if tabs[ti] is .General {

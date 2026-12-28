@@ -134,16 +134,27 @@ priv fn bt_exec_action(
 ) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Poll, std.sys.Clock } {
     match action {
         .Unbound => {}
-        .NewTab => bt_exec_new_tab(mut app, win_id, bt_focused_cwd(app, win_id), mux, now_ns),
+        .NewTab => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { bt_leave_settings(mut app.wins[wi]) }
+            bt_exec_new_tab(mut app, win_id, bt_focused_cwd(app, win_id), mux, now_ns)
+        }
         .CloseTab => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                let active: u64 = app.wins[wi].model.ws.active
-                bt_request_close_tab(mut app, win_id, active, mux, now_ns)
+                if bt_shows_settings(app.wins[wi].model) {
+                    bt_close_settings(mut app.wins[wi])
+                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                } else {
+                    let active: u64 = app.wins[wi].model.ws.active
+                    bt_request_close_tab(mut app, win_id, active, mux, now_ns)
+                }
             }
         }
         .ClosePane => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                if session.ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
+                if bt_shows_settings(app.wins[wi].model) {
+                    bt_close_settings(mut app.wins[wi])
+                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                } else if session.ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
                     bt_request_close_pane(mut app, win_id, pid, mux, now_ns)
                 }
             }
@@ -152,7 +163,18 @@ priv fn bt_exec_action(
         .QuitApp => bt_request_quit(mut app, mux, now_ns),
         .NextTab => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                if session.ly_cycle_tab(mut app.wins[wi].model.ws, 1i64) {
+                let n: u64 = app.wins[wi].model.ws.tabs.len()
+                if bt_shows_settings(app.wins[wi].model) {
+                    bt_leave_settings(mut app.wins[wi])
+                    if n > 0u64 && session.ly_select_tab(mut app.wins[wi].model.ws, 0u64) {
+                        bt_mx_send_select_tab(mut app, win_id)
+                    }
+                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                } else if app.wins[wi].model.settings is .Some(page) && n > 0u64 && app.wins[wi].model.ws.active + 1u64 == n {
+                    bt_show_settings(mut app.wins[wi], page)
+                    bt_list_fonts(mut app.wins[wi])
+                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                } else if session.ly_cycle_tab(mut app.wins[wi].model.ws, 1i64) {
                     bt_mx_send_select_tab(mut app, win_id)
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                 }
@@ -160,7 +182,18 @@ priv fn bt_exec_action(
         }
         .PrevTab => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                if session.ly_cycle_tab(mut app.wins[wi].model.ws, -1i64) {
+                let n: u64 = app.wins[wi].model.ws.tabs.len()
+                if bt_shows_settings(app.wins[wi].model) {
+                    bt_leave_settings(mut app.wins[wi])
+                    if n > 0u64 && session.ly_select_tab(mut app.wins[wi].model.ws, n - 1u64) {
+                        bt_mx_send_select_tab(mut app, win_id)
+                    }
+                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                } else if app.wins[wi].model.settings is .Some(page) && n > 0u64 && app.wins[wi].model.ws.active == 0u64 {
+                    bt_show_settings(mut app.wins[wi], page)
+                    bt_list_fonts(mut app.wins[wi])
+                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                } else if session.ly_cycle_tab(mut app.wins[wi].model.ws, -1i64) {
                     bt_mx_send_select_tab(mut app, win_id)
                     bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
                 }
@@ -169,16 +202,30 @@ priv fn bt_exec_action(
         .SelectTab(idx) => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 let n: u64 = app.wins[wi].model.ws.tabs.len()
-                let target: u64 = if idx < n {
+                let total: u64 = bt_tab_count(app.wins[wi].model)
+                let target: u64 = if idx < total {
                     idx
-                } else if idx == 8u64 && n > 0u64 {
-                    n - 1u64
+                } else if idx == 8u64 && total > 0u64 {
+                    total - 1u64
                 } else {
-                    n
+                    total
                 }
-                if target < n && session.ly_select_tab(mut app.wins[wi].model.ws, target) {
-                    bt_mx_send_select_tab(mut app, win_id)
-                    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                if target == n {
+                    if app.wins[wi].model.settings is .Some(page) {
+                        bt_show_settings(mut app.wins[wi], page)
+                        bt_list_fonts(mut app.wins[wi])
+                        bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                    }
+                } else if target < n {
+                    let was_settings: bool = bt_shows_settings(app.wins[wi].model)
+                    bt_leave_settings(mut app.wins[wi])
+                    let switched: bool = session.ly_select_tab(mut app.wins[wi].model.ws, target)
+                    if switched {
+                        bt_mx_send_select_tab(mut app, win_id)
+                    }
+                    if switched || was_settings {
+                        bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                    }
                 }
             }
         }
@@ -453,19 +500,10 @@ priv fn bt_handle_msg(
 ) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Poll, std.sys.Clock } {
     match msg {
         .Noop => {}
-        .SelectTab(idx) => {
-            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { bt_leave_settings(mut app.wins[wi]) }
-            bt_exec_action(mut app, win_id, BtAction.SelectTab(idx), mux, now_ns)
-        }
+        .SelectTab(idx) => bt_exec_action(mut app, win_id, BtAction.SelectTab(idx), mux, now_ns),
         .CloseTab(idx) => bt_request_close_tab(mut app, win_id, idx, mux, now_ns),
-        .NewTab => {
-            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { bt_leave_settings(mut app.wins[wi]) }
-            bt_exec_action(mut app, win_id, BtAction.NewTab, mux, now_ns)
-        }
-        .NewSession => {
-            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { bt_leave_settings(mut app.wins[wi]) }
-            bt_exec_action(mut app, win_id, BtAction.NewSession, mux, now_ns)
-        }
+        .NewTab => bt_exec_action(mut app, win_id, BtAction.NewTab, mux, now_ns),
+        .NewSession => bt_exec_action(mut app, win_id, BtAction.NewSession, mux, now_ns),
         .OpenPalette => bt_exec_action(mut app, win_id, BtAction.OpenPalette, mux, now_ns),
         .SwitchSession(id) => bt_mx_switch_window_to_session(mut app, win_id, id, mux, now_ns),
         .CloseOverlay => {
@@ -478,8 +516,10 @@ priv fn bt_handle_msg(
         .SettingsTab(tab) => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 bt_clear_pending_clipboard_if_overlay(mut app, wi)
+                app.wins[wi].model.overlay = BtOverlay.None
                 bt_show_settings(mut app.wins[wi], tab)
                 bt_list_fonts(mut app.wins[wi])
+                bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
             }
         }
         .RecordKey(action) => {
@@ -890,20 +930,37 @@ priv fn bt_handle_msg(
             }
             if move picked is .Some((action, place)) {
                 match move place {
-                    .Folder(path) => bt_exec_new_tab(mut app, win_id, path, mux, now_ns),
+                    .Folder(path) => {
+                        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { bt_leave_settings(mut app.wins[wi]) }
+                        bt_exec_new_tab(mut app, win_id, path, mux, now_ns)
+                    }
                     .Tab(raw) => {
                         if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi)
                             && bt_find_tab_by_raw(app.wins[wi].model.ws.tabs.view_of(), raw) is .Some(ti)
-                            && session.ly_select_tab(mut app.wins[wi].model.ws, ti)
                         {
-                            bt_mx_send_select_tab(mut app, win_id)
-                            bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                            let was_settings: bool = bt_shows_settings(app.wins[wi].model)
+                            bt_leave_settings(mut app.wins[wi])
+                            let switched: bool = session.ly_select_tab(mut app.wins[wi].model.ws, ti)
+                            if switched {
+                                bt_mx_send_select_tab(mut app, win_id)
+                            }
+                            if switched || was_settings {
+                                bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+                            }
                         }
                     }
                     .Pane { session_id, pane_id } => bt_show_pane(mut app, win_id, session_id, pane_id, mux, now_ns),
                     .Session(target_sid) => bt_mx_switch_window_to_session(mut app, win_id, target_sid, mux, now_ns),
                     .Project { name, folder } => bt_mx_start_session(mut app, win_id, .Some(name), folder, false, now_ns),
-                    .None => bt_exec_action(mut app, win_id, action, mux, now_ns),
+                    .None => {
+                        let in_settings: bool = match bt_find_win_idx(app.wins.view_of(), win_id) {
+                            .Some(wi) => bt_shows_settings(app.wins[wi].model),
+                            .None => false,
+                        }
+                        if !in_settings || bt_action_ok_in_settings(action) {
+                            bt_exec_action(mut app, win_id, action, mux, now_ns)
+                        }
+                    }
                 }
             }
         }

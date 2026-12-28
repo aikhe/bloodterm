@@ -913,14 +913,23 @@ priv fn bt_apply_mx_events(
                         }
                     }
                 },
-                .SessionDetached { session_id, .. } => {
+                .SessionDetached { session_id, reason } => {
                     if bt_mx_find_win_by_session(app.wins.view_of(), session_id) is .Some(win_id) {
                         if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                             // Clear session_id first so closing the window never kills or detaches
                             // a session now owned by another client.
                             app.wins[wi].mx.session_id = 0u64
+                            app.wins[wi].mx.switching_from_session_id = 0u64
                         }
-                        bt_close_window_force(mut app, win_id, mux)
+                        if reason is .Closed {
+                            if bt_mx_session_after_close(app.mx_sessions.view_of(), session_id) is .Some(next) {
+                                bt_mx_switch_window_to_session(mut app, win_id, next, mux, now_ns)
+                            } else {
+                                bt_close_window_force(mut app, win_id, mux)
+                            }
+                        } else {
+                            bt_close_window_force(mut app, win_id, mux)
+                        }
                     }
                 },
                 .SwitchRequested { from_session_id, target_session_id } => {

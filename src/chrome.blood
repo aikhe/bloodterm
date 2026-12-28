@@ -31,9 +31,9 @@ priv const CH_QUICK_TABBAR_H_PT: f32 = 34.0
 priv const CH_MAX_SPLIT_DEPTH: u64 = 64u64
 priv const CH_SPLIT_KEY_OFFSET: u64 = 1_000_000u64
 priv const CH_PALETTE_MAX_ROWS: u64 = 128u64
-priv const CH_TAB_SLOT_PT: f32 = 24.0
+priv const CH_TAB_SLOT_PT: f32 = 22.0
 priv const CH_TAB_ITEM_GAP_PT: f32 = 4.0
-priv const CH_BAR_ICON_BOX_PT: f32 = 12.0
+priv const CH_BAR_ICON_BOX_PT: f32 = 10.0
 priv const CH_MARK_W_PT: f32 = 11.0
 priv const CH_ICON_BTN_PT: f32 = 26.0
 /// Between the sessions and what is beside them in the bar.
@@ -57,9 +57,10 @@ pub const CH_FACE_WINDOWS_SYMBOLS: u8 = ui.FACE_USER + 4u8
 // Three slots for the regular, medium and semibold weights of `ui_font_family`.
 priv const CH_FACE_OWN: u8 = ui.FACE_USER + 5u8
 
-priv const CH_SETTINGS_TABS: [BtSettingsTab; 5] = [
+priv const CH_SETTINGS_TABS: [BtSettingsTab; 6] = [
     BtSettingsTab.General,
     BtSettingsTab.Look,
+    BtSettingsTab.Bar,
     BtSettingsTab.Layout,
     BtSettingsTab.Text,
     BtSettingsTab.Keys,
@@ -69,6 +70,7 @@ priv const CH_SETTINGS_TABS: [BtSettingsTab; 5] = [
 priv enum BtSettingsTab {
     General,
     Look,
+    Bar,
     Layout,
     Text,
     Keys,
@@ -98,7 +100,6 @@ priv enum BtRenameTarget {
 priv enum BtOverlay {
     None,
     Palette { query: str, selected: u64 },
-    Settings { tab: BtSettingsTab },
     Confirm { kind: BtConfirmKind, running_count: u64, title: str },
     Rename { target: BtRenameTarget, old_name: str, text: str },
 }
@@ -242,8 +243,10 @@ priv struct BtWinModel {
     frame: u64 = 0u64,
     /// Points of the bar hidden above the screen while maximized.
     overhang: f32 = 0.0,
-    /// The page of the open Settings tab. The overlay says whether that tab is in front.
+    /// The page of the open Settings tab.
     settings: Option<BtSettingsTab> = .None,
+    /// Whether the Settings tab is currently selected.
+    settings_active: bool = false,
     config_warning: str = "",
     key_rows: Vec<BtKeyRow> = [],
     /// The action waiting for a new shortcut on the Keys page.
@@ -322,8 +325,12 @@ priv fn bt_draws_window_buttons(m: BtWinModel) -> bool {
     bt_owns_title_bar(m) && !bt_hides_bar(m)
 }
 
+priv fn bt_settings_page(m: BtWinModel) -> Option<BtSettingsTab> {
+    if m.settings_active { m.settings } else { .None }
+}
+
 priv fn bt_shows_settings(m: BtWinModel) -> bool {
-    m.overlay is BtOverlay.Settings { .. }
+    bt_settings_page(m) is .Some(_)
 }
 
 /// Reports whether a program in `pane_id` may notify (suppressed only when its pane is visible and focused).
@@ -705,6 +712,7 @@ priv fn ch_settings_tab_label(tab: BtSettingsTab) -> str {
     match tab {
         .General => "General",
         .Look => "Look",
+        .Bar => "Bar",
         .Layout => "Layout",
         .Text => "Text",
         .Keys => "Keys",
@@ -964,14 +972,14 @@ priv fn ch_selection(selected: bool) -> u8 {
 
 /// Draws a crisp, mathematically centered vector `+` or `×` icon (identical size & weight).
 priv fn ch_bar_vector_icon(mut v: ui.View<BtMsg>, is_plus: bool, ink: ui.Color) {
-    let st = ui.canvas.StrokeStyle { width: 1.5, ink, caps: ui.CAP_ROUND }
+    let st = ui.canvas.StrokeStyle { width: 1.25, ink, caps: ui.CAP_ROUND }
     v.canvas_static("ic", ui.Size { w: CH_BAR_ICON_BOX_PT, h: CH_BAR_ICON_BOX_PT }) { mut c =>
         if is_plus {
-            c.line(ui.canvas.Pt.new(1.5, 6.0), ui.canvas.Pt.new(10.5, 6.0), st)
-            c.line(ui.canvas.Pt.new(6.0, 1.5), ui.canvas.Pt.new(6.0, 10.5), st)
+            c.line(ui.canvas.Pt.new(1.5, 5.0), ui.canvas.Pt.new(8.5, 5.0), st)
+            c.line(ui.canvas.Pt.new(5.0, 1.5), ui.canvas.Pt.new(5.0, 8.5), st)
         } else {
-            c.line(ui.canvas.Pt.new(2.25, 2.25), ui.canvas.Pt.new(9.75, 9.75), st)
-            c.line(ui.canvas.Pt.new(9.75, 2.25), ui.canvas.Pt.new(2.25, 9.75), st)
+            c.line(ui.canvas.Pt.new(2.2, 2.2), ui.canvas.Pt.new(7.8, 7.8), st)
+            c.line(ui.canvas.Pt.new(7.8, 2.2), ui.canvas.Pt.new(2.2, 7.8), st)
         }
     }
     v.decorative()
@@ -1718,7 +1726,7 @@ priv fn ch_draw_toast(mut v: ui.View<BtMsg>, key: str, pal: ChPalette, message: 
 }
 
 priv fn bt_draw_toasts(m: BtWinModel, pal: ChPalette, bar_h: f32, mut v: ui.View<BtMsg>) {
-    let show_error = !m.config_error.is_empty() && !(m.overlay is BtOverlay.Settings { .. })
+    let show_error = !m.config_error.is_empty() && !bt_shows_settings(m)
     if m.toast.is_empty() && !show_error { return }
     let width = ch_clamp_dim(m.win_w, 380.0)
     let finds: bool = for p in m.panes { if p.state.overlay is ui.terminal.Overlay.Find(_) { break true } } else { false }
@@ -2074,31 +2082,37 @@ priv fn ch_place_label(m: BtWinModel, item: BtBarItem) -> str {
     }
 }
 
+priv fn bt_settings_bar(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
+    ch_set_heading(mut v, "bar", pal, "Bar")
+    ch_set_picks(m, pal, [.TabBar, .TabBarPosition], mut v)
+    if (m.cfg.look.tab_bar_position is BtBarSide.Left) || (m.cfg.look.tab_bar_position is BtBarSide.Right) {
+        ch_set_dials(m, pal, [.TabBarWidth], mut v)
+    }
+    ch_set_dials(m, pal, [.TabBarHeight, .TabBarPaddingX, .TabBarPaddingY], mut v)
+    v.spacer("tabs_gap", .Fill, .Fixed { pt: 16.0 })
+    ch_set_heading(mut v, "tabs", pal, "Tabs & Pills")
+    ch_set_row(mut v, "tabs_place", pal, "Place of the tabs", ch_place_label(m, .Tabs), .StepBar(.Tabs))
+    ch_set_dials(m, pal, [.TabRadius, .TabPadding, .TabGap, .TabFontSize], mut v)
+    if !((m.cfg.look.tab_bar_position is BtBarSide.Left) || (m.cfg.look.tab_bar_position is BtBarSide.Right)) {
+        ch_set_picks(m, pal, [.TabFill], mut v)
+        if !m.cfg.look.tab_fill { ch_set_dials(m, pal, [.TabWidth], mut v) }
+    }
+    ch_set_picks(m, pal, [.TabCloseButton], mut v)
+    ch_set_toggle(mut v, "new_tab", pal, "New tab button", cfg_place_of(m.cfg.look.bar, .NewTab) is .Some(_), .StepBar(.NewTab))
+    v.spacer("sessions_gap", .Fill, .Fixed { pt: 16.0 })
+    ch_set_heading(mut v, "sessions", pal, "Sessions")
+    ch_set_row(mut v, "sessions_place", pal, "Place in the bar", ch_place_label(m, .Sessions), .StepBar(.Sessions))
+    ch_set_picks(m, pal, [.SessionList, .SessionNumbers], mut v)
+    ch_set_toggle(mut v, "new_session", pal, "New session button", cfg_place_of(m.cfg.look.bar, .NewSession) is .Some(_), .StepBar(.NewSession))
+    ch_set_dials(m, pal, [.SessionWidth], mut v)
+}
+
 priv fn bt_settings_layout(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
-    ch_set_heading(mut v, "space", pal, "Space")
+    ch_set_heading(mut v, "space", pal, "Splits & Space")
     ch_set_stepper(mut v, "pad_x", pal, "Beside the text", ch_fmt_pt(m.cfg.padding_x), .StepPadX(-1), .StepPadX(1))
     ch_set_stepper(mut v, "pad_y", pal, "Above and below the text", ch_fmt_pt(m.cfg.padding_y), .StepPadY(-1), .StepPadY(1))
     ch_set_picks(m, pal, [.PaddingBalance], mut v)
     ch_set_dials(m, pal, [.WindowPaddingX, .WindowPaddingY, .SplitGap, .SplitWidth], mut v)
-    v.spacer("tabs_gap", .Fill, .Fixed { pt: 16.0 })
-    ch_set_heading(mut v, "tabs", pal, "Tabs")
-    ch_set_picks(m, pal, [.TabBar, .TabBarPosition], mut v)
-    if (m.cfg.look.tab_bar_position is BtBarSide.Left) || (m.cfg.look.tab_bar_position is BtBarSide.Right) {
-        ch_set_dials(m, pal, [.TabBarWidth], mut v)
-    } else {
-        ch_set_picks(m, pal, [.TabFill], mut v)
-        if !m.cfg.look.tab_fill { ch_set_dials(m, pal, [.TabWidth], mut v) }
-    }
-    ch_set_dials(m, pal, [.TabBarHeight, .TabBarPaddingX, .TabBarPaddingY, .TabPadding, .TabGap, .TabRadius, .TabFontSize], mut v)
-    ch_set_picks(m, pal, [.TabCloseButton], mut v)
-    ch_set_toggle(mut v, "new_tab", pal, "New tab button", cfg_place_of(m.cfg.look.bar, .NewTab) is .Some(_), .StepBar(.NewTab))
-    ch_set_row(mut v, "tabs_place", pal, "Place of the tabs", ch_place_label(m, .Tabs), .StepBar(.Tabs))
-    v.spacer("sessions_gap", .Fill, .Fixed { pt: 16.0 })
-    ch_set_heading(mut v, "sessions", pal, "Sessions")
-    ch_set_row(mut v, "sessions_place", pal, "Place in the bar", ch_place_label(m, .Sessions), .StepBar(.Sessions))
-    ch_set_toggle(mut v, "new_session", pal, "New session button", cfg_place_of(m.cfg.look.bar, .NewSession) is .Some(_), .StepBar(.NewSession))
-    ch_set_picks(m, pal, [.SessionList, .SessionNumbers], mut v)
-    ch_set_dials(m, pal, [.SessionWidth], mut v)
     v.spacer("ui_gap", .Fill, .Fixed { pt: 16.0 })
     ch_set_heading(mut v, "ui", pal, "Search, questions and settings")
     ch_set_picks(m, pal, [.UiFontStyle], mut v)
@@ -2180,6 +2194,7 @@ priv fn bt_draw_settings(m: BtWinModel, pal: ChPalette, tab: BtSettingsTab, mut 
                 match tab {
                     .General => bt_settings_general(m, pal, mut v),
                     .Look => bt_settings_look(m, pal, mut v),
+                    .Bar => bt_settings_bar(m, pal, mut v),
                     .Layout => bt_settings_layout(m, pal, mut v),
                     .Text => bt_settings_text(m, pal, mut v),
                     .Keys => bt_settings_keys(m, pal, mut v),
@@ -2434,7 +2449,7 @@ priv fn bt_draw_window(m: BtWinModel, mut v: ui.View<BtMsg>) {
             v.row("bt_body", ui.Box.fill()) { mut v =>
                 if side_w > 0.0 && on_left { bt_draw_side_bar(m, bt_bar_palette(m, pal), side_w, mut v) }
                 v.stack("bt_ws_stack", ui.Box.fill()) { mut v =>
-                    if m.overlay is BtOverlay.Settings { tab } {
+                    if bt_settings_page(m) is .Some(tab) {
                         bt_draw_settings(m, pal, tab, mut v)
                     } else {
                         bt_draw_padded_workspace(m, pal, avail_w, avail_h, mut v)
@@ -2454,7 +2469,7 @@ priv fn bt_draw_window(m: BtWinModel, mut v: ui.View<BtMsg>) {
         }
         bt_draw_toasts(m, pal, bar_h, mut v)
         match m.overlay {
-            .None | .Settings { .. } => {}
+            .None => {}
             .Palette { query, selected } => bt_draw_palette(m, pal, query, selected, mut v),
             .Confirm { kind, running_count, title } => {
                 bt_draw_confirm(m, pal, kind, running_count, title, mut v)

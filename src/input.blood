@@ -189,6 +189,99 @@ priv fn bt_forward_ev_to_pane(
     BtInputEffect {}
 }
 
+/// Reports whether `action` applies while the Settings tab is active (window, tab, session, and app actions).
+priv fn bt_action_ok_in_settings(action: BtAction) -> bool {
+    match action {
+        .OpenSettings
+        | .OpenPalette
+        | .QuitApp
+        | .CloseWindow
+        | .NewWindow
+        | .ToggleQuickTerminal
+        | .ToggleOpacity
+        | .ToggleTabBar
+        | .ToggleAlwaysOnTop
+        | .ToggleMaximize
+        | .NewTab
+        | .CloseTab
+        | .ClosePane
+        | .NextTab
+        | .PrevTab
+        | .SelectTab(_)
+        | .NextAgent
+        | .NewSession
+        | .NextSession
+        | .PrevSession
+        | .SelectSession(_)
+        | .RenameSession
+        | .CloseSession
+        | .FontIncrease
+        | .FontDecrease
+        | .FontReset
+        | .ReloadConfig => true,
+        _ => false,
+    }
+}
+
+priv fn bt_handle_settings_event(
+    mut app: BtApp,
+    win_id: u64,
+    ev: ui.engine.HostEvent,
+    mux: view BtMux,
+    now_ns: u64,
+) -> BtInputEffect needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Poll, std.sys.Clock } {
+    let vis_only: BtInputEffect = BtInputEffect { visual_dirty: true, pty_tx_pane: .None }
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return BtInputEffect {} }
+    if ev.kind == ui.engine.EV_MOVE || ev.kind == ui.engine.EV_DOWN || ev.kind == ui.engine.EV_UP {
+        let px: f32 = ev.a.to_f32() / 16.0
+        let py: f32 = ev.b.to_f32() / 16.0
+        app.wins[wi].has_ptr = true
+        app.wins[wi].pointer_x = px
+        app.wins[wi].pointer_y = py
+        let _ = bt_scene_input(mut app.wins[wi], ev, px, py)
+        app.wins[wi].model.dirty = true
+        bt_drain_win_msgs(mut app, win_id, mux, now_ns)
+        return vis_only
+    }
+    if ev.kind == ui.engine.EV_SCROLL {
+        let px: f32 = app.wins[wi].pointer_x
+        let py: f32 = app.wins[wi].pointer_y
+        let _ = bt_scene_input(mut app.wins[wi], ev, px, py)
+        app.wins[wi].model.dirty = true
+        bt_drain_win_msgs(mut app, win_id, mux, now_ns)
+        return vis_only
+    }
+    if ev.kind == ui.engine.EV_MODS {
+        bt_sync_tracker_mods(mut app.wins[wi].tracker, ev, app.platform)
+        return BtInputEffect {}
+    }
+    if app.wins[wi].model.recording is .Some(action) {
+        match sk_record(ev, app.platform) {
+            .Ignore => {}
+            .Cancel => {
+                app.wins[wi].model.recording = .None
+                app.wins[wi].model.dirty = true
+            }
+            .Clear => bt_set_shortcut(mut app, win_id, action, .None, now_ns),
+            .NeedsModifier => bt_set_toast(mut app, win_id, "Hold Ctrl or Alt with that key", now_ns),
+            .Chord(chord) => bt_set_shortcut(mut app, win_id, action, .Some(chord), now_ns),
+        }
+        return vis_only
+    }
+    if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT {
+        match km_match_event_full(app.keymap, ev, app.platform) {
+            .Matched(action) => {
+                if bt_action_ok_in_settings(action) {
+                    bt_exec_action(mut app, win_id, action, mux, now_ns)
+                    return vis_only
+                }
+            }
+            .Consumed | .Unmatched | .Unbound => {}
+        }
+    }
+    BtInputEffect {}
+}
+
 priv fn bt_handle_overlay_event(
     mut app: BtApp,
     win_id: u64,
@@ -217,19 +310,6 @@ priv fn bt_handle_overlay_event(
         bt_drain_win_msgs(mut app, win_id, mux, now_ns)
         return
     }
-    if app.wins[wi].model.recording is .Some(action) {
-        match sk_record(ev, app.platform) {
-            .Ignore => {}
-            .Cancel => {
-                app.wins[wi].model.recording = .None
-                app.wins[wi].model.dirty = true
-            }
-            .Clear => bt_set_shortcut(mut app, win_id, action, .None, now_ns),
-            .NeedsModifier => bt_set_toast(mut app, win_id, "Hold Ctrl or Alt with that key", now_ns),
-            .Chord(chord) => bt_set_shortcut(mut app, win_id, action, .Some(chord), now_ns),
-        }
-        return
-    }
     if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT {
         match km_match_event_full(app.keymap, ev, app.platform) {
             .Matched(action) => {
@@ -241,19 +321,6 @@ priv fn bt_handle_overlay_event(
                     .Paste => {
                         if bt_overlay_takes_text(app.wins[wi].model.overlay) {
                             bt_exec_action(mut app, win_id, BtAction.Paste, mux, now_ns)
-                            return
-                        }
-                    }
-                    .NewTab | .SelectTab(_) | .NextTab | .PrevTab => {
-                        if bt_shows_settings(app.wins[wi].model) {
-                            bt_leave_settings(mut app.wins[wi])
-                            bt_exec_action(mut app, win_id, action, mux, now_ns)
-                            return
-                        }
-                    }
-                    .CloseTab | .ClosePane => {
-                        if bt_shows_settings(app.wins[wi].model) {
-                            bt_handle_msg(mut app, win_id, BtMsg.CloseSettings, mux, now_ns)
                             return
                         }
                     }
@@ -351,10 +418,6 @@ priv fn bt_handle_overlay_event(
             } else if no_chord && ev.a == ui.engine.HOST_KEY_SPACE {
                 bt_overlay_append(mut app.wins[wi], " ")
             }
-        } else if app.wins[wi].model.overlay is BtOverlay.Settings { .. } {
-            if ev.a == ui.engine.HOST_KEY_ESCAPE {
-                bt_handle_msg(mut app, win_id, BtMsg.CloseSettings, mux, now_ns)
-            }
         } else if app.wins[wi].model.overlay is BtOverlay.Confirm { .. } {
             if ev.a == ui.engine.HOST_KEY_ESCAPE {
                 bt_handle_msg(mut app, win_id, BtMsg.ConfirmCancel, mux, now_ns)
@@ -413,7 +476,7 @@ priv fn bt_handle_click(
     now_ns: u64,
 ) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Poll, std.sys.Clock } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
-    if !(app.wins[wi].model.overlay is BtOverlay.None) { return }
+    if !(app.wins[wi].model.overlay is BtOverlay.None) || bt_shows_settings(app.wins[wi].model) { return }
     let (x, y): (f32, f32) = (click.x, click.y)
     let rects: session.LyLayoutResult = session.ly_compute_rects(app.wins[wi].model.ws, bt_ws_bounds(app.wins[wi].model), bt_split_space(app.cfg))
     let .Some(hit) = bt_hit_pane(rects.panes.view_of(), x, y) else { return }
@@ -638,6 +701,9 @@ priv fn bt_handle_host_event(
         }
         bt_handle_overlay_event(mut app, win_id, ev, ime_text, mux, now_ns)
         return vis_only
+    }
+    if bt_shows_settings(app.wins[wi].model) {
+        return bt_handle_settings_event(mut app, win_id, ev, mux, now_ns)
     }
     if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT {
         match km_match_event_full(app.keymap, ev, app.platform) {
