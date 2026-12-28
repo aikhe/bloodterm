@@ -36,12 +36,40 @@ static HANDLE redirected(DWORD which) {
     return copy;
 }
 
-// Waits until the child shows a window. FALSE when it ended without one. Loads user32 only here,
-// which keeps `bmux` quick to start.
-static BOOL shows_window(void) {
+struct window_probe {
+    DWORD pid;
+    BOOL found;
+    BOOL(WINAPI *is_visible)(HWND);
+    DWORD(WINAPI *get_pid)(HWND, LPDWORD);
+};
+
+static BOOL CALLBACK check_window_pid(HWND hwnd, LPARAM param) {
+    struct window_probe *p = (struct window_probe *)param;
+    DWORD pid = 0;
+    if (p->is_visible(hwnd) && p->get_pid(hwnd, &pid) && pid == p->pid) {
+        p->found = TRUE;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+// Waits until the child shows a visible window. FALSE when it ended without one. Loads user32 only
+// here, which keeps `bmux` quick to start.
+static BOOL shows_window(DWORD pid) {
     HMODULE user32 = LoadLibraryW(L"user32.dll");
-    DWORD(WINAPI * wait)(HANDLE, DWORD) = user32 ? (void *)GetProcAddress(user32, "WaitForInputIdle") : NULL;
-    return wait && wait(child, INFINITE) == 0 && WaitForSingleObject(child, 0) == WAIT_TIMEOUT;
+    if (!user32) return FALSE;
+    DWORD(WINAPI * wait)(HANDLE, DWORD) = (void *)GetProcAddress(user32, "WaitForInputIdle");
+    BOOL(WINAPI * enum_wins)(WNDENUMPROC, LPARAM) = (void *)GetProcAddress(user32, "EnumWindows");
+    BOOL(WINAPI * is_visible)(HWND) = (void *)GetProcAddress(user32, "IsWindowVisible");
+    DWORD(WINAPI * get_pid)(HWND, LPDWORD) = (void *)GetProcAddress(user32, "GetWindowThreadProcessId");
+    if (!wait || !enum_wins || !is_visible || !get_pid) return FALSE;
+    if (wait(child, INFINITE) != 0) return FALSE;
+    for (;;) {
+        struct window_probe probe = {pid, FALSE, is_visible, get_pid};
+        enum_wins(check_window_pid, (LPARAM)&probe);
+        if (probe.found) return TRUE;
+        if (WaitForSingleObject(child, 10) != WAIT_TIMEOUT) return FALSE;
+    }
 }
 
 // Runs the `bloodterm.exe` beside this program in this console, as bmux when this is `bmux.exe`.
@@ -111,7 +139,7 @@ uint8_t blood_launch(void) {
     if (start.StartupInfo.hStdInput) CloseHandle(start.StartupInfo.hStdInput);
     if (start.StartupInfo.hStdOutput) CloseHandle(start.StartupInfo.hStdOutput);
     if (start.StartupInfo.hStdError) CloseHandle(start.StartupInfo.hStdError);
-    if (!bmux && shows_window()) return 0;
+    if (!bmux && shows_window(started.dwProcessId)) return 0;
     DWORD code = 1;
     WaitForSingleObject(child, INFINITE);
     GetExitCodeProcess(child, &code);
