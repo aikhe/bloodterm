@@ -604,4 +604,6 @@ test "session shortcuts go by name, wrap around and skip sessions in use after a
     assert bt_mx_session_target(sessions.view_of()[0u64..1u64], 1u64, .NextSession) is .None
     assert bt_mx_session_after_close(view_all, 1u64) == .Some(3u64)
     assert bt_mx_session_after_close(sessions.view_of()[0u64..2u64], 1u64) is .None
+    // Also falls back to a remaining free session when the closed one was already pruned from the list.
+    assert bt_mx_session_after_close(sessions.view_of()[1u64..3u64], 1u64) == .Some(3u64)
 }

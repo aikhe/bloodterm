@@ -31,10 +31,11 @@ priv const CH_QUICK_TABBAR_H_PT: f32 = 34.0
 priv const CH_MAX_SPLIT_DEPTH: u64 = 64u64
 priv const CH_SPLIT_KEY_OFFSET: u64 = 1_000_000u64
 priv const CH_PALETTE_MAX_ROWS: u64 = 128u64
-priv const CH_TAB_SLOT_PT: f32 = 16.0
-priv const CH_TAB_ITEM_GAP_PT: f32 = 4.0
+priv const CH_TAB_SLOT_PT: f32 = 20.0
+priv const CH_TAB_ITEM_GAP_PT: f32 = 6.0
+priv const CH_BAR_ICON_PT: f32 = 16.0
 priv const CH_MARK_W_PT: f32 = 11.0
-priv const CH_ICON_BTN_PT: f32 = 24.0
+priv const CH_ICON_BTN_PT: f32 = 26.0
 /// Between the sessions and what is beside them in the bar.
 priv const CH_BAR_GAP_PT: f32 = 12.0
 /// The height of a tab on the left or right, unless `tab_bar_height` sets one.
@@ -316,9 +317,9 @@ priv fn bt_owns_title_bar(m: BtWinModel) -> bool {
     m.frame != 0u64 && !m.cfg.title_bar
 }
 
-/// Windows can't draw its buttons over a see-through bar or background image, so there the app draws matching ones.
+/// Draws full-height Windows 11-style caption buttons matching the bar height whenever the app owns the title bar.
 priv fn bt_draws_window_buttons(m: BtWinModel) -> bool {
-    bt_owns_title_bar(m) && !bt_hides_bar(m) && (bt_effective_bg_alpha(m.cfg) < 1.0 || bt_has_bg_image(m))
+    bt_owns_title_bar(m) && !bt_hides_bar(m)
 }
 
 priv fn bt_shows_settings(m: BtWinModel) -> bool {
@@ -402,6 +403,17 @@ priv fn bt_window_padding(cfg: BtConfig) -> ui.Insets {
 priv fn bt_bar_padding(cfg: BtConfig) -> ui.Insets {
     let (x, y): (BtSides, BtSides) = (cfg.look.tab_bar_padding_x, cfg.look.tab_bar_padding_y)
     ui.Insets { left: x.first, top: y.first, right: x.second ?? x.first, bottom: y.second ?? y.first }
+}
+
+/// Width of a `+` button in a horizontal bar: square to the inner pill height so it matches tabs and sessions.
+priv fn bt_bar_plus_size(m: BtWinModel) -> f32 {
+    let space: ui.Insets = bt_bar_padding(m.cfg)
+    let bar_h: f32 = if m.cfg.look.tab_bar_position is BtBarSide.Bottom {
+        bt_bottom_bar_height(m)
+    } else {
+        bt_chrome_bar_height(m) - m.overhang
+    }
+    std.f32.max(bar_h - space.top - space.bottom, CH_ICON_BTN_PT)
 }
 
 /// What the bars and `window_padding` take from each side of the window. The splits get the rest.
@@ -950,23 +962,38 @@ priv fn ch_selection(selected: bool) -> u8 {
     if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
 }
 
-priv fn ch_bar_button(
+/// Draws a centered bar glyph (`+` or `×`) without cap-height trimming so math symbols stay dead-center.
+priv fn ch_bar_glyph(
+    mut v: ui.View<BtMsg>,
+    glyph: str,
+    pt_size: f32,
+    ink: ui.Color,
+    hover: Option<ui.Color> = .None,
+) {
+    v.text("ic", glyph, v.style(ui.Style {
+        font: ui.Font.sized(pt_size, ui.FACE_MEDIUM),
+        color: .Some(ink), hover_color: hover, inherit_hover: true,
+    }))
+    v.decorative()
+}
+
+/// Pill-matched `+` button for `new_tab` and `new_session`, sharing the height and corner radius of tabs and sessions.
+priv fn ch_bar_plus_button(
     mut v: ui.View<BtMsg>,
     key: str,
     pal: ChPalette,
-    icon: str,
     label: str,
     msg: BtMsg,
-    size: f32,
-    symbol_pt: f32,
+    w: ui.Sizing,
+    h: ui.Sizing,
+    radius: f32,
     ink: ui.Color,
-    hover_ink: Option<ui.Color> = .None,
 ) {
-    v.stack(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size } }) { mut v =>
+    v.stack(key, ui.Box { w, h }) { mut v =>
         let action_id = v.scope_id().child("action")
         let action_st = v.style(ui.Style {
             font: ui.Font.sized(0.0, 0u8),
-            corners: .Squircle, radius: size * 0.25,
+            radius,
             bg: .Some(ui.Color.clear()),
             hover_bg: .Some(ch_hover(pal)), pressed_bg: .Some(ch_press(pal)),
             pad: ui.Insets.zero(),
@@ -975,7 +1002,33 @@ priv fn ch_bar_button(
         v.button_box("action", label, .Fill, .Fill, action_st, move msg)
         v.row("overlay", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.decorative()
-            ch_symbol(mut v, icon, size - 6.0, symbol_pt, ink, false, hover_ink)
+            ch_bar_glyph(mut v, "+", CH_BAR_ICON_PT, ink)
+        }
+    }
+}
+
+/// Centered `×` close button inside a tab, matching the `+` icon size and inheriting the tab's corner radius.
+priv fn ch_tab_close_button(
+    mut v: ui.View<BtMsg>,
+    pal: ChPalette,
+    msg: BtMsg,
+    radius: f32,
+) {
+    let close_r: f32 = if radius > 0.0 { std.f32.min(radius, 6.0) } else { 0.0 }
+    v.stack("tab_close", ui.Box { w: .Fixed { pt: CH_TAB_SLOT_PT }, h: .Fixed { pt: CH_TAB_SLOT_PT } }) { mut v =>
+        let action_id = v.scope_id().child("action")
+        let action_st = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0u8),
+            radius: close_r,
+            bg: .Some(ui.Color.clear()),
+            hover_bg: .Some(ch_hover(pal)), pressed_bg: .Some(ch_press(pal)),
+            pad: ui.Insets.zero(),
+            focus_for: action_id,
+        })
+        v.button_box("action", "Close Tab", .Fill, .Fill, action_st, move msg)
+        v.row("overlay", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            ch_bar_glyph(mut v, "×", CH_BAR_ICON_PT, ch_quiet(pal), .Some(ch_ink(pal)))
         }
     }
 }
@@ -1090,7 +1143,7 @@ priv fn bt_draw_side_bar(m: BtWinModel, pal: ChPalette, bar_w: f32, mut v: ui.Vi
         let gap: f32 = m.cfg.look.tab_gap
         let width: f32 = std.f32.max(bar_w - space.left - space.right, 34.0)
         let row_h: f32 = if m.cfg.look.tab_bar_height > 0.0 { m.cfg.look.tab_bar_height } else { CH_SIDE_TAB_H_PT }
-        let room: f32 = std.f32.max(m.win_h - bt_chrome_bar_height(m) - space.top - space.bottom - ch_place_gaps(bar), 0.0)
+        let room: f32 = std.f32.max(m.win_h - bt_chrome_bar_height(m) - space.top - space.bottom - ch_place_gaps(bar, gap), 0.0)
         let has_tabs: bool = cfg_place_of(bar, .Tabs) is .Some(_)
         let button_h: f32 = (if cfg_place_of(bar, .NewTab) is .Some(_) { row_h } else { 0.0 })
             + (if cfg_place_of(bar, .NewSession) is .Some(_) { row_h } else { 0.0 })
@@ -1104,18 +1157,17 @@ priv fn bt_draw_side_bar(m: BtWinModel, pal: ChPalette, bar_w: f32, mut v: ui.Vi
             if place == BtBarPlace.Center { v.spacer("above", .Fill, .Fill) }
             if place == BtBarPlace.Right && !bar.center.is_empty() { v.spacer("below", .Fill, .Fill) }
             for i in 0u64..items.len() {
-                if i > 0u64 && ch_needs_gap(items[i - 1u64], items[i]) { v.spacer(ch_gap_key(items[i]), .Fill, .Fixed { pt: CH_BAR_GAP_PT }) }
+                if i > 0u64 {
+                    let sp: f32 = if ch_needs_gap(items[i - 1u64], items[i]) { CH_BAR_GAP_PT } else { gap }
+                    if sp > 0.0 { v.spacer(ch_gap_key(items[i]), .Fill, .Fixed { pt: sp }) }
+                }
                 match items[i] {
                     .Sessions => ch_draw_sessions(m, pal, list.view_of(), shown, .Some(row_h), mut v),
-                    .NewSession => v.row("new_session_row", ui.Box { h: .Fixed { pt: row_h }, align: .Center, pad: ui.Insets.xy(std.f32.max(m.cfg.look.tab_padding - 8.0, 0.0), 0.0) }) { mut v =>
-                        ch_bar_button(mut v, "new_session", pal, "plus", "New Session", .NewSession, CH_ICON_BTN_PT, 14.0, btn_ink)
-                    },
+                    .NewSession => ch_bar_plus_button(mut v, "new_session", pal, "New Session", .NewSession, .Fill, .Fixed { pt: row_h }, m.cfg.look.tab_radius, btn_ink),
                     .Tabs => v.scroll("tabs", ui.Box { h: .Fixed { pt: tabs_h }, gap }) { mut v =>
                         ch_draw_tab_list(m, pal, ch_tab_styles(m, pal, width, true, mut v), mut v)
                     },
-                    .NewTab => v.row("new", ui.Box { h: .Fixed { pt: row_h }, align: .Center, pad: ui.Insets.xy(std.f32.max(m.cfg.look.tab_padding - 8.0, 0.0), 0.0) }) { mut v =>
-                        ch_bar_button(mut v, "new_tab", pal, "plus", "New Tab", .NewTab, CH_ICON_BTN_PT, 14.0, btn_ink)
-                    },
+                    .NewTab => ch_bar_plus_button(mut v, "new_tab", pal, "New Tab", .NewTab, .Fill, .Fixed { pt: row_h }, m.cfg.look.tab_radius, btn_ink),
                 }
             }
         }
@@ -1170,6 +1222,8 @@ priv struct ChTabStyles {
     chars: u64,
     many: bool,
     closes: bool,
+    radius: f32,
+    idle_bg: ui.StyleId,
     active_bg: Option<ui.StyleId>,
     /// The theme's red, for programs that need the user.
     alert: ui.Color,
@@ -1215,7 +1269,7 @@ priv fn ch_tab_max_w(m: BtWinModel, room: f32) -> f32 {
 priv fn ch_tab_has_slot(st: ChTabStyles, tab: ChTab) -> bool { st.closes || (st.many && tab.unread) }
 
 priv fn ch_tab_end_pad(st: ChTabStyles, tab: ChTab) -> f32 {
-    if ch_tab_has_slot(st, tab) { std.f32.min(st.pad, if tab.is_active && (st.active_bg is .Some(_)) { 6.0 } else { 2.0 }) } else { st.pad }
+    if ch_tab_has_slot(st, tab) { std.f32.min(st.pad, 6.0) } else { st.pad }
 }
 
 /// The name of a tab, cut to what fits beside its progress and mark.
@@ -1293,6 +1347,8 @@ priv fn ch_tab_styles(m: BtWinModel, pal: ChPalette, max_w: f32, beside: bool, m
         chars: (std.f32.max(label_w, char_w) / char_w).to_u64(),
         many,
         closes,
+        radius: look.tab_radius,
+        idle_bg: v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ch_hover(pal)), radius: look.tab_radius }),
         active_bg: if has_active_pill { .Some(v.style(ui.Style { bg: active_fill, border: active_border, border_w: active_border_w, radius: look.tab_radius })) } else { .None },
         alert: ch_alert(m, pal),
     }
@@ -1315,8 +1371,8 @@ priv fn ch_tab(mut v: ui.View<BtMsg>, pal: ChPalette, st: ChTabStyles, i: u64, t
         w: st.w, h: st.h, max_w: st.max_w, gap: CH_TAB_ITEM_GAP_PT, align: .Center,
         pad: ui.Insets { left: st.pad, top: 0.0, right: ch_tab_end_pad(st, tab), bottom: 0.0 },
     }
-    let look: Option<ui.StyleId> = if tab.is_active { st.active_bg } else { .None }
-    v.row_ix(i, if look is .Some(style) { shape.with_style(style) } else { shape }) { mut v =>
+    let look: ui.StyleId = if tab.is_active { st.active_bg ?? st.idle_bg } else { st.idle_bg }
+    v.row_ix(i, shape.with_style(look)) { mut v =>
         v.on_click(select)
         let spoken: str = if tab.progress.is_empty() { tab.label.clone() } else { "${tab.label}, ${tab.progress}" }
         let doing: str = bt_status_text(session.PsStatus { state: tab.status })
@@ -1339,8 +1395,8 @@ priv fn ch_tab(mut v: ui.View<BtMsg>, pal: ChPalette, st: ChTabStyles, i: u64, t
                 }
                 if st.closes {
                     let close_st: ui.StyleId = if tab.unread { st.close_hover } else { st.close }
-                    v.row("close", ui.Box { h: .Fill, style: close_st }) { mut v =>
-                        ch_bar_button(mut v, "tab_close", pal, "xmark", "Close Tab", close, CH_TAB_SLOT_PT, 10.0, ch_quiet(pal), .Some(ch_ink(pal)))
+                    v.row("close", ui.Box { h: .Fill, align: .Center, justify: .Center, style: close_st }) { mut v =>
+                        ch_tab_close_button(mut v, pal, close, st.radius)
                     }
                 }
             }

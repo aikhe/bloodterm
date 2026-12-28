@@ -381,11 +381,11 @@ test "chrome settings are a tab that stays open behind the terminal" {
     assert front.contains("Blinking cursor")
 }
 
-test "chrome draws window buttons only over a see-through title bar" {
+test "chrome draws full-height window buttons whenever it owns the title bar" {
     let m = cht_model()
     m.frame = 1u64
     let (_, solid) = cht_render_a11y(m)
-    assert !solid.contains("Minimize")
+    assert solid.contains("Minimize")
     m.cfg.background_opacity = 0.5
     let (_, clear) = cht_render_a11y(m)
     assert clear.contains("Minimize")

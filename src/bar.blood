@@ -70,14 +70,16 @@ priv fn ch_gap_key(before: BtBarItem) -> str {
     }
 }
 
-priv fn ch_gaps_in(items: [BtBarItem]) -> f32 {
+priv fn ch_gaps_in(items: [BtBarItem], gap: f32) -> f32 {
     let total: f32 = 0.0
-    for i in 1u64..std.num.max(items.len(), 1u64) { if ch_needs_gap(items[i - 1u64], items[i]) { total += CH_BAR_GAP_PT } }
+    for i in 1u64..std.num.max(items.len(), 1u64) {
+        total += if ch_needs_gap(items[i - 1u64], items[i]) { CH_BAR_GAP_PT } else { gap }
+    }
     total
 }
 
-priv fn ch_place_gaps(bar: BtBar) -> f32 {
-    ch_gaps_in(bar.left.view_of()) + ch_gaps_in(bar.center.view_of()) + ch_gaps_in(bar.right.view_of())
+priv fn ch_place_gaps(bar: BtBar, gap: f32) -> f32 {
+    ch_gaps_in(bar.left.view_of(), gap) + ch_gaps_in(bar.center.view_of(), gap) + ch_gaps_in(bar.right.view_of(), gap)
 }
 
 priv fn ch_session_font(m: BtWinModel, pal: ChPalette, strong: bool) -> ui.Font {
@@ -177,13 +179,14 @@ priv fn ch_session_items(
     fill: Option<ui.Color>, border: Option<ui.Color>, idle: ui.StyleId, active: ui.StyleId, mut v: ui.View<BtMsg>,
 ) {
     let border_w: f32 = if border is .Some(_) { 1.0 } else { 0.0 }
+    let idle_box_st: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ch_hover(pal)), radius: m.cfg.look.tab_radius })
     for i in shown.from..shown.to {
         let one: view ChSession = list[i]
         let has_pill: bool = one.is_current && ((fill is .Some(_)) || (border is .Some(_)))
         let box = if has_pill {
             shape.with_style(v.style(ui.Style { bg: fill, border, border_w, radius: m.cfg.look.tab_radius }))
         } else {
-            shape
+            shape.with_style(idle_box_st)
         }
         v.row_ix(i, box) { mut v =>
             v.on_click(if one.is_current { .OpenPalette } else { .SwitchSession(one.id) })
@@ -209,9 +212,10 @@ priv fn ch_session_items(
 priv fn ch_draw_places(m: BtWinModel, pal: ChPalette, bar: BtBar, from: f32, to: f32, free: f32, mut v: ui.View<BtMsg>) {
     let gap: f32 = m.cfg.look.tab_gap
     let has_tabs: bool = cfg_place_of(bar, .Tabs) is .Some(_)
-    let button_w: f32 = (if cfg_place_of(bar, .NewTab) is .Some(_) { CH_ICON_BTN_PT } else { 0.0 })
-        + (if cfg_place_of(bar, .NewSession) is .Some(_) { CH_ICON_BTN_PT } else { 0.0 })
-    let room: f32 = std.f32.max(to - from - free - button_w - ch_place_gaps(bar), 0.0)
+    let plus_w: f32 = bt_bar_plus_size(m)
+    let button_w: f32 = (if cfg_place_of(bar, .NewTab) is .Some(_) { plus_w } else { 0.0 })
+        + (if cfg_place_of(bar, .NewSession) is .Some(_) { plus_w } else { 0.0 })
+    let room: f32 = std.f32.max(to - from - free - button_w - ch_place_gaps(bar, gap), 0.0)
 
     // Tabs come first for half of the room, and the sessions also get what the tabs don't need.
     let tabs: Vec<ChTab> = if has_tabs { ch_tabs(m) } else { [] }
@@ -240,35 +244,38 @@ priv fn ch_draw_places(m: BtWinModel, pal: ChPalette, bar: BtBar, from: f32, to:
                 v.spacer("drag", .Fill, .Fill)
                 continue
             }
-            let left_w: f32 = ch_items_width(bar.left.view_of(), shown.size, tabs_w)
-            let right_w: f32 = ch_items_width(bar.right.view_of(), shown.size, tabs_w)
-            let w: f32 = ch_items_width(items.view_of(), shown.size, tabs_w)
+            let left_w: f32 = ch_items_width(bar.left.view_of(), shown.size, tabs_w, plus_w, gap)
+            let right_w: f32 = ch_items_width(bar.right.view_of(), shown.size, tabs_w, plus_w, gap)
+            let w: f32 = ch_items_width(items.view_of(), shown.size, tabs_w, plus_w, gap)
             let most: f32 = std.f32.max(to - from - left_w - w - right_w, 0.0)
             v.spacer("drag", .Fixed { pt: ch_clamp_f32((m.win_w - w) * 0.5 - from - left_w, std.f32.min(CH_BAR_GAP_PT, most), most) }, .Fill)
         }
         if place == BtBarPlace.Right && !bar.center.is_empty() { v.spacer("rest", .Fill, .Fill) }
         let btn_ink: ui.Color = ch_or(m.colors.bar_button, ch_ink(pal))
         for i in 0u64..items.len() {
-            if i > 0u64 && ch_needs_gap(items[i - 1u64], items[i]) { v.spacer(ch_gap_key(items[i]), .Fixed { pt: CH_BAR_GAP_PT }, .Fill) }
+            if i > 0u64 {
+                let sp: f32 = if ch_needs_gap(items[i - 1u64], items[i]) { CH_BAR_GAP_PT } else { gap }
+                if sp > 0.0 { v.spacer(ch_gap_key(items[i]), .Fixed { pt: sp }, .Fill) }
+            }
             match items[i] {
                 .Sessions => ch_draw_sessions(m, pal, list.view_of(), shown, .None, mut v),
-                .NewSession => ch_bar_button(mut v, "new_session", pal, "plus", "New Session", .NewSession, CH_ICON_BTN_PT, 14.0, btn_ink),
+                .NewSession => ch_bar_plus_button(mut v, "new_session", pal, "New Session", .NewSession, .Fixed { pt: plus_w }, .Fill, m.cfg.look.tab_radius, btn_ink),
                 .Tabs => v.row("bt_tabs", ui.Box { w: .Hug, h: .Fill, max_w: tabs_room, gap, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
                     ch_draw_tab_list(m, pal, st, mut v)
                 },
-                .NewTab => ch_bar_button(mut v, "new_tab", pal, "plus", "New Tab", .NewTab, CH_ICON_BTN_PT, 14.0, btn_ink),
+                .NewTab => ch_bar_plus_button(mut v, "new_tab", pal, "New Tab", .NewTab, .Fixed { pt: plus_w }, .Fill, m.cfg.look.tab_radius, btn_ink),
             }
         }
     }
 }
 
-priv fn ch_items_width(items: [BtBarItem], sessions_w: f32, tabs_w: f32) -> f32 {
-    let total: f32 = ch_gaps_in(items)
+priv fn ch_items_width(items: [BtBarItem], sessions_w: f32, tabs_w: f32, plus_w: f32, gap: f32) -> f32 {
+    let total: f32 = ch_gaps_in(items, gap)
     for item in items {
         total += match item {
             .Sessions => sessions_w,
             .Tabs => tabs_w,
-            .NewTab | .NewSession => CH_ICON_BTN_PT,
+            .NewTab | .NewSession => plus_w,
         }
     }
     total

@@ -505,7 +505,8 @@ priv fn bt_mx_session_target(sessions: [session.MxSessionSummary], current: u64,
     }
 }
 
-/// The session a window shows after closing `closing`: the next one nobody else is using.
+/// The session a window shows after closing `closing`: the previous free one (or next if first),
+/// or the last remaining free session if `closing` was already removed from `sessions`.
 priv fn bt_mx_session_after_close(sessions: [session.MxSessionSummary], closing: u64) -> Option<u64> {
     let free: Vec<session.MxSessionSummary> = Vec.new<session.MxSessionSummary>()
     for s in sessions {
@@ -513,7 +514,20 @@ priv fn bt_mx_session_after_close(sessions: [session.MxSessionSummary], closing:
             free.push(s.clone())
         }
     }
-    bt_mx_session_target(free.view_of(), closing, .NextSession)
+    let ids: Vec<u64> = bt_mx_session_order(free.view_of())
+    let n: u64 = ids.len()
+    let at: u64 = 0u64
+    while at < n && ids[at] != closing {
+        at += 1u64
+    }
+    if at < n {
+        if n < 2u64 { return .None }
+        .Some(ids[if at > 0u64 { at - 1u64 } else { 1u64 }])
+    } else if n > 0u64 {
+        .Some(ids[n - 1u64])
+    } else {
+        .None
+    }
 }
 
 /// Resolves a session switch request across all open `(win_id, session_id)` windows.

@@ -605,8 +605,13 @@ priv fn bt_apply_mx_events(
                 if bt_mx_find_win_by_session(app.wins.view_of(), session_id) is .Some(wid) {
                     if bt_find_win_idx(app.wins.view_of(), wid) is .Some(wi) {
                         app.wins[wi].mx.session_id = 0u64
+                        app.wins[wi].mx.switching_from_session_id = 0u64
                     }
-                    bt_close_window_force(mut app, wid, mux)
+                    if bt_mx_session_after_close(app.mx_sessions.view_of(), session_id) is .Some(next) {
+                        bt_mx_switch_window_to_session(mut app, wid, next, mux, now_ns)
+                    } else {
+                        bt_close_window_force(mut app, wid, mux)
+                    }
                 }
             },
             .HostDied => {
