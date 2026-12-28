@@ -108,6 +108,7 @@ priv enum BtMsg {
     SelectTab(u64),
     CloseTab(u64),
     NewTab,
+    NewSession,
     OpenPalette,
     CloseOverlay,
     CloseSettings,
@@ -958,6 +959,8 @@ priv fn ch_bar_button(
     msg: BtMsg,
     size: f32,
     symbol_pt: f32,
+    ink: ui.Color,
+    hover_ink: Option<ui.Color> = .None,
 ) {
     v.stack(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size } }) { mut v =>
         let action_id = v.scope_id().child("action")
@@ -972,7 +975,7 @@ priv fn ch_bar_button(
         v.button_box("action", label, .Fill, .Fill, action_st, move msg)
         v.row("overlay", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.decorative()
-            ch_symbol(mut v, icon, size - 6.0, symbol_pt, ch_quiet(pal), false)
+            ch_symbol(mut v, icon, size - 6.0, symbol_pt, ink, false, hover_ink)
         }
     }
 }
@@ -997,6 +1000,8 @@ priv fn bt_draw_tab_bar(m: BtWinModel, pal: ChPalette, bar_h: f32, mut v: ui.Vie
     // Windows' buttons and the window's top border show through the tint.
     let tint: Option<ui.Color> = if native { .Some(ch_native_buttons_tint(pal.bg, pal.is_dark)) } else { .None }
     let border_h: f32 = if native { 1.0 } else { 0.0 }
+    let bar_sep: Option<ui.Color> = if m.colors.tab_bar_border is .Some(c) { .Some(ch_solid(c)) } else { .None }
+    let sep_h: f32 = if bar_sep is .Some(_) { 1.0 } else { 0.0 }
     v.row("bt_bar", ui.Box { h: .Fixed { pt: bar_h } }) { mut v =>
         v.col("left", ui.Box { h: .Fill }) { mut v =>
             v.rect("border", ui.Box { h: .Fixed { pt: border_h }, style: v.style(ui.Style { bg: tint }) })
@@ -1013,20 +1018,36 @@ priv fn bt_draw_tab_bar(m: BtWinModel, pal: ChPalette, bar_h: f32, mut v: ui.Vie
                 }
                 ch_draw_places(m, pal, bar, left_pad, m.win_w - right_w, CH_DRAG_MIN_W_PT, mut v)
             }
+            if sep_h > 0.0 {
+                v.rect("bar_border", ui.Box { h: .Fixed { pt: sep_h }, style: v.style(ui.Style { bg: bar_sep }) })
+                v.decorative()
+            }
         }
         if own_buttons {
-            v.row("window_buttons", ui.Box {
-                w: .Fixed { pt: right_w }, h: .Fill, justify: .End, pad: ui.Insets { left: 0.0, top: m.overhang, right: 0.0, bottom: 0.0 },
-                style: v.style(ui.Style { bg }),
-            }) { mut v =>
-                ch_window_button(mut v, "min", pal, "Minimize", "\u{E921}", .MinimizeWindow)
-                ch_window_button(mut v, "max", pal, if m.overhang > 0.0 { "Restore" } else { "Maximize" },
-                    if m.overhang > 0.0 { "\u{E923}" } else { "\u{E922}" }, .MaximizeWindow)
-                ch_window_button(mut v, "close", pal, "Close", "\u{E8BB}", .CloseWindow)
+            v.col("window_buttons_wrap", ui.Box { w: .Fixed { pt: right_w }, h: .Fill }) { mut v =>
+                v.row("window_buttons", ui.Box {
+                    w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { left: 0.0, top: m.overhang, right: 0.0, bottom: 0.0 },
+                    style: v.style(ui.Style { bg }),
+                }) { mut v =>
+                    ch_window_button(mut v, "min", pal, "Minimize", "\u{E921}", .MinimizeWindow)
+                    ch_window_button(mut v, "max", pal, if m.overhang > 0.0 { "Restore" } else { "Maximize" },
+                        if m.overhang > 0.0 { "\u{E923}" } else { "\u{E922}" }, .MaximizeWindow)
+                    ch_window_button(mut v, "close", pal, "Close", "\u{E8BB}", .CloseWindow)
+                }
+                if sep_h > 0.0 {
+                    v.rect("bar_border", ui.Box { h: .Fixed { pt: sep_h }, style: v.style(ui.Style { bg: bar_sep }) })
+                    v.decorative()
+                }
             }
         } else {
-            v.rect("native_buttons", ui.Box { w: .Fixed { pt: right_w }, h: .Fill, style: v.style(ui.Style { bg: if native { tint } else { bg } }) })
-            v.decorative()
+            v.col("native_buttons_wrap", ui.Box { w: .Fixed { pt: right_w }, h: .Fill }) { mut v =>
+                v.rect("native_buttons", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: if native { tint } else { bg } }) })
+                v.decorative()
+                if sep_h > 0.0 {
+                    v.rect("bar_border", ui.Box { h: .Fixed { pt: sep_h }, style: v.style(ui.Style { bg: bar_sep }) })
+                    v.decorative()
+                }
+            }
         }
     }
 }
@@ -1041,8 +1062,15 @@ priv fn bt_draw_bottom_bar(m: BtWinModel, pal: ChPalette, bar_h: f32, mut v: ui.
     let paint_bar: bool = !bt_has_bg_image(m) || (m.colors.tab_bar is .Some(_))
     let bg: Option<ui.Color> = if paint_bar { .Some(ch_bg(pal, bt_effective_bg_alpha(m.cfg))) } else { .None }
     let space: ui.Insets = bt_bar_padding(m.cfg)
+    let row_h: f32 = if m.colors.tab_bar_border is .Some(c) {
+        v.rect("bt_bottom_bar_border", ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(ch_solid(c)) }) })
+        v.decorative()
+        std.f32.max(bar_h - 1.0, 1.0)
+    } else {
+        bar_h
+    }
     v.row("bt_bottom_bar", ui.Box {
-        h: .Fixed { pt: bar_h }, align: .Center, pad: space,
+        h: .Fixed { pt: row_h }, align: .Center, pad: space,
         style: v.style(ui.Style { bg, clip_children: true }),
     }) { mut v =>
         ch_draw_places(m, pal, m.cfg.look.bar, space.left, m.win_w - space.right, 0.0, mut v)
@@ -1054,6 +1082,7 @@ priv fn bt_draw_side_bar(m: BtWinModel, pal: ChPalette, bar_w: f32, mut v: ui.Vi
     let space: ui.Insets = bt_bar_padding(m.cfg)
     let paint_bar: bool = !bt_has_bg_image(m) || (m.colors.tab_bar is .Some(_))
     let bg: Option<ui.Color> = if paint_bar { .Some(ch_bg(pal, bt_effective_bg_alpha(m.cfg))) } else { .None }
+    let btn_ink: ui.Color = ch_or(m.colors.bar_button, ch_ink(pal))
     v.col("bt_side_bar", ui.Box {
         w: .Fixed { pt: bar_w }, h: .Fill, pad: space, style: v.style(ui.Style { bg, clip_children: true }),
     }) { mut v =>
@@ -1063,7 +1092,8 @@ priv fn bt_draw_side_bar(m: BtWinModel, pal: ChPalette, bar_w: f32, mut v: ui.Vi
         let row_h: f32 = if m.cfg.look.tab_bar_height > 0.0 { m.cfg.look.tab_bar_height } else { CH_SIDE_TAB_H_PT }
         let room: f32 = std.f32.max(m.win_h - bt_chrome_bar_height(m) - space.top - space.bottom - ch_place_gaps(bar), 0.0)
         let has_tabs: bool = cfg_place_of(bar, .Tabs) is .Some(_)
-        let button_h: f32 = if cfg_place_of(bar, .NewTab) is .Some(_) { row_h } else { 0.0 }
+        let button_h: f32 = (if cfg_place_of(bar, .NewTab) is .Some(_) { row_h } else { 0.0 })
+            + (if cfg_place_of(bar, .NewSession) is .Some(_) { row_h } else { 0.0 })
         let list: Vec<ChSession> = if cfg_place_of(bar, .Sessions) is .Some(_) { ch_sessions(m, pal, width, mut v) } else { [] }
         let heights: Vec<f32> = []
         for _ in list { heights.push(row_h) }
@@ -1077,11 +1107,14 @@ priv fn bt_draw_side_bar(m: BtWinModel, pal: ChPalette, bar_w: f32, mut v: ui.Vi
                 if i > 0u64 && ch_needs_gap(items[i - 1u64], items[i]) { v.spacer(ch_gap_key(items[i]), .Fill, .Fixed { pt: CH_BAR_GAP_PT }) }
                 match items[i] {
                     .Sessions => ch_draw_sessions(m, pal, list.view_of(), shown, .Some(row_h), mut v),
+                    .NewSession => v.row("new_session_row", ui.Box { h: .Fixed { pt: row_h }, align: .Center, pad: ui.Insets.xy(std.f32.max(m.cfg.look.tab_padding - 8.0, 0.0), 0.0) }) { mut v =>
+                        ch_bar_button(mut v, "new_session", pal, "plus", "New Session", .NewSession, CH_ICON_BTN_PT, 14.0, btn_ink)
+                    },
                     .Tabs => v.scroll("tabs", ui.Box { h: .Fixed { pt: tabs_h }, gap }) { mut v =>
                         ch_draw_tab_list(m, pal, ch_tab_styles(m, pal, width, true, mut v), mut v)
                     },
                     .NewTab => v.row("new", ui.Box { h: .Fixed { pt: row_h }, align: .Center, pad: ui.Insets.xy(std.f32.max(m.cfg.look.tab_padding - 8.0, 0.0), 0.0) }) { mut v =>
-                        ch_bar_button(mut v, "new_tab", pal, "plus", "New Tab", .NewTab, CH_ICON_BTN_PT, 14.0)
+                        ch_bar_button(mut v, "new_tab", pal, "plus", "New Tab", .NewTab, CH_ICON_BTN_PT, 14.0, btn_ink)
                     },
                 }
             }
@@ -1125,6 +1158,7 @@ priv struct ChTabStyles {
     active: ui.StyleId,
     idle: ui.StyleId,
     close: ui.StyleId,
+    close_hover: ui.StyleId,
     dot: ui.StyleId,
     w: ui.Sizing,
     h: ui.Sizing,
@@ -1211,7 +1245,8 @@ priv fn ch_tab_styles(m: BtWinModel, pal: ChPalette, max_w: f32, beside: bool, m
     let count: u64 = bt_tab_count(m)
     // Tabs too narrow for a name and a close button keep only the name.
     let many: bool = count > 1u64 && max_w >= 64.0
-    let closes: bool = many && m.cfg.look.tab_close_button
+    let closes: bool = many && !(m.cfg.look.tab_close_button is BtCloseButton.Never)
+    let close_always: bool = m.cfg.look.tab_close_button is BtCloseButton.Always
     let size: f32 = m.cfg.look.tab_font_size
     let char_w: f32 = 7.0 * size / 13.0
     let label_w: f32 = max_w - 2.0 * look.tab_padding - (if !closes { 0.0 } else if fills { 2.0 * CH_TAB_SLOT_PT } else { CH_TAB_SLOT_PT })
@@ -1231,14 +1266,23 @@ priv fn ch_tab_styles(m: BtWinModel, pal: ChPalette, max_w: f32, beside: bool, m
     } else {
         .None
     }
+    let active_border: Option<ui.Color> = if m.colors.tab_active_border is .Some(c) {
+        .Some(ch_solid(c))
+    } else {
+        .None
+    }
+    let active_border_w: f32 = if active_border is .Some(_) { 1.0 } else { 0.0 }
+    let has_active_pill: bool = (active_fill is .Some(_)) || (active_border is .Some(_))
     let font = ui.Font.sized(size, ch_face(pal, ui.FACE_REGULAR))
+    let close_hover = v.style(ui.Style { opacity: 0.01, hover_opacity: .Some(1.0), inherit_hover: true })
     ChTabStyles {
         font,
         active_font: ui.Font.sized(size, ch_face(pal, ui.FACE_SEMIBOLD)),
         active: ch_text_style(mut v, active_ink, size, ch_face(pal, ui.FACE_SEMIBOLD)),
         idle: v.style(ui.Style { color: .Some(idle_ink), hover_color: .Some(ch_ink(pal)), inherit_hover: true, font, text_trim: .Cap }),
         // Fully clear content is hidden from screen readers too.
-        close: v.style(ui.Style { opacity: 0.01, hover_opacity: .Some(1.0), inherit_hover: true }),
+        close: if close_always { v.style(ui.Style { opacity: 1.0 }) } else { close_hover },
+        close_hover,
         dot: v.style(ui.Style { hover_opacity: .Some(0.0), inherit_hover: true }),
         w: if fills || beside { .Fixed { pt: max_w } } else { .Hug },
         h: if beside { .Fixed { pt: if look.tab_bar_height > 0.0 { look.tab_bar_height } else { CH_SIDE_TAB_H_PT } } } else { .Fill },
@@ -1249,7 +1293,7 @@ priv fn ch_tab_styles(m: BtWinModel, pal: ChPalette, max_w: f32, beside: bool, m
         chars: (std.f32.max(label_w, char_w) / char_w).to_u64(),
         many,
         closes,
-        active_bg: if active_fill is .Some(bg) { .Some(v.style(ui.Style { bg: .Some(bg), radius: look.tab_radius })) } else { .None },
+        active_bg: if has_active_pill { .Some(v.style(ui.Style { bg: active_fill, border: active_border, border_w: active_border_w, radius: look.tab_radius })) } else { .None },
         alert: ch_alert(m, pal),
     }
 }
@@ -1294,8 +1338,9 @@ priv fn ch_tab(mut v: ui.View<BtMsg>, pal: ChPalette, st: ChTabStyles, i: u64, t
                     }
                 }
                 if st.closes {
-                    v.row("close", ui.Box { h: .Fill, style: st.close }) { mut v =>
-                        ch_bar_button(mut v, "tab_close", pal, "xmark", "Close Tab", close, CH_TAB_SLOT_PT, 10.0)
+                    let close_st: ui.StyleId = if tab.unread { st.close_hover } else { st.close }
+                    v.row("close", ui.Box { h: .Fill, style: close_st }) { mut v =>
+                        ch_bar_button(mut v, "tab_close", pal, "xmark", "Close Tab", close, CH_TAB_SLOT_PT, 10.0, ch_quiet(pal), .Some(ch_ink(pal)))
                     }
                 }
             }
@@ -1965,10 +2010,12 @@ priv fn bt_settings_layout(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>)
     v.spacer("sessions_gap", .Fill, .Fixed { pt: 16.0 })
     ch_set_heading(mut v, "sessions", pal, "Sessions")
     ch_set_row(mut v, "sessions_place", pal, "Place in the bar", ch_place_label(m, .Sessions), .StepBar(.Sessions))
+    ch_set_toggle(mut v, "new_session", pal, "New session button", cfg_place_of(m.cfg.look.bar, .NewSession) is .Some(_), .StepBar(.NewSession))
     ch_set_picks(m, pal, [.SessionList, .SessionNumbers], mut v)
     ch_set_dials(m, pal, [.SessionWidth], mut v)
     v.spacer("ui_gap", .Fill, .Fixed { pt: 16.0 })
     ch_set_heading(mut v, "ui", pal, "Search, questions and settings")
+    ch_set_picks(m, pal, [.UiFontStyle], mut v)
     ch_set_dials(m, pal, [.UiFontSize, .UiRowHeight, .UiRadius, .UiDim], mut v)
     ch_set_picks(m, pal, [.UiShadow, .SearchPosition], mut v)
     ch_set_dials(m, pal, [.SearchWidth], mut v)
@@ -1979,6 +2026,7 @@ priv fn bt_settings_text(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
     if m.platform is ui.terminal.HostPlatform.Other {
         ch_set_stepper(mut v, "font_weight", pal, "Weight", CH_WEIGHT_LABELS[(m.cfg.font_weight / 100u32 - 1u32).to_u64()], .StepFontWeight(-1), .StepFontWeight(1))
     }
+    ch_set_picks(m, pal, [.FontStyle], mut v)
     ch_set_stepper(mut v, "line_height", pal, "Line height", ch_fmt_ratio(m.cfg.line_height), .StepLineHeight(-1), .StepLineHeight(1))
     ch_set_stepper(mut v, "cell_width", pal, "Letter width", ch_fmt_ratio(m.cfg.cell_width), .StepCellWidth(-1), .StepCellWidth(1))
     v.spacer("gap", .Fill, .Fixed { pt: 16.0 })

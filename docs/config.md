@@ -11,6 +11,7 @@ Plain settings go above tables such as `[colors]`. `bloodterm +show-config` prin
 | `font_family` | `""` | Any installed fixed-width font. Settings > Text or `bloodterm +list-fonts` lists them (add `--family <name>` to filter). Empty means Cascadia Mono. |
 | `font_family_bold`, `font_family_italic`, `font_family_bold_italic` | `""` | A different font for one style. |
 | `font_weight` | `"regular"` | `"thin"` to `"black"`, or `100` to `900`. |
+| `font_style` | `"regular"` | `"regular"` (or `"normal"`) or `"italic"`. |
 | `font_size` | `13` | 6 to 72. |
 | `line_height` | `1.0` | 0.8 to 2.5 times the font's own height. |
 | `cell_width` | `1.0` | 0.7 to 1.8 times the font's own width. |
@@ -40,8 +41,9 @@ The `[colors]` table overrides the theme. Colors you leave out are made from `ba
 - `link`
 - `search`, `search_active`
 - `bold`: bold text without a color of its own
-- `tab_bar`, `tab_text`, `tab_active`, `tab_active_text`: the bar, the text on its tabs, and the background and text of the open tab
-- `session_text`, `session_active`, `session_active_text`: the text of the sessions in the bar, and with `session_list = "all"` the background and text of the open one
+- `tab_bar`, `tab_bar_border`, `tab_text`, `tab_active`, `tab_active_text`, `tab_active_border`: the bar, an optional 1px edge line, the text on its tabs, and the background, text and border of the open tab
+- `session_text`, `session_active`, `session_active_text`, `session_active_border`: the text of the sessions in the bar, and with `session_list = "all"` the background, text and border of the open one (border falls back to `tab_active_border`)
+- `bar_button`: the color of `+` buttons (`new_tab`, `new_session`) in the bar
 - `split`: the line between splits
 - `split_active`: the lines around the split you are in
 - `unfocused_split`: what the other splits fade toward
@@ -128,7 +130,7 @@ A list sets each side of a padding: `padding_x = [left, right]`, `padding_y = [t
 | `tab_gap` | `0` | Space between tabs, 0 to 64. |
 | `tab_radius` | `0` | Rounds the corners of the open tab, 0 to 32. |
 | `tab_font_size` | `13` | 8 to 32. |
-| `tab_close_button` | `true` | Shows a close button on the tab under the pointer. |
+| `tab_close_button` | `"hover"` | `"hover"`, `"always"`, or `"never"` (`true`/`false` also work). |
 | `bar_left` | `["tabs", "new_tab"]` | What is on the left of the bar, in order. |
 | `bar_center` | `[]` | What is in the middle of the window. |
 | `bar_right` | `["sessions"]` | What is on the right, before the window buttons. |
@@ -136,7 +138,7 @@ A list sets each side of a padding: `padding_x = [left, right]`, `padding_y = [t
 | `session_numbers` | `false` | Shows the number that `goto_session` takes. |
 | `session_width` | `200` | The widest a session gets, 40 to 1000. |
 
-The three places hold `"sessions"`, `"tabs"` and `"new_tab"`, the button that opens a tab. Each shows once, and one that is in no list is hidden. With the bar on the left or right of the window, the places are its top, middle and bottom. Sessions use the padding, gap, corners and text size of the tabs. When they don't all fit, the open one stays, and `+2` leads to the others.
+The three places hold `"sessions"`, `"new_session"`, `"tabs"` and `"new_tab"`. Each shows once, and one that is in no list is hidden. With the bar on the left or right of the window, the places are its top, middle and bottom. Sessions use the padding, gap, corners and text size of the tabs. When they don't all fit, the open one stays, and `+2` leads to the others.
 
 `tab_align`, `new_tab_button` and `session_name` from older configs still work.
 
@@ -148,7 +150,9 @@ These also style the find bar, the messages and the preview of a link. Their col
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `ui_font_family` | `""` | Their font, which the tabs also use. Empty means the one Windows uses. |
+| `ui_font_family` | `""` | Their font, which the tabs also use. Empty matches the main terminal font; `"system"` uses the OS UI font. |
+| `ui_font_weight` | `"match"` | `"match"` (uses `font_weight`), `"thin"` to `"black"`, or `100` to `900`. |
+| `ui_font_style` | `"match"` | `"match"` (uses `font_style`), `"regular"`, or `"italic"`. |
 | `ui_font_size` | `13` | 8 to 24. |
 | `ui_row_height` | `32` | Height of a row in the search, 20 to 64. The other rows and bars follow it. |
 | `ui_radius` | `10` | Rounds the corners, 0 to 32. |

@@ -65,8 +65,11 @@ priv enum BtSearchPos { Top, Center }
 priv const CFG_SEARCH_POSITIONS: [(str, BtSearchPos); 2] = [("top", .Top), ("center", .Center)]
 priv const CFG_TAB_BARS: [(str, BtTabBar); 3] = [("auto", .Auto), ("always", .Always), ("never", .Never)]
 priv const CFG_BAR_SIDES: [(str, BtBarSide); 4] = [("top", .Top), ("bottom", .Bottom), ("left", .Left), ("right", .Right)]
-priv const CFG_BAR_ITEMS: [(str, BtBarItem); 3] = [("sessions", .Sessions), ("tabs", .Tabs), ("new_tab", .NewTab)]
+priv const CFG_BAR_ITEMS: [(str, BtBarItem); 4] = [("sessions", .Sessions), ("new_session", .NewSession), ("tabs", .Tabs), ("new_tab", .NewTab)]
 priv const CFG_SESSION_LISTS: [(str, BtSessionList); 2] = [("current", .Current), ("all", .All)]
+priv const CFG_CLOSE_BUTTONS: [(str, BtCloseButton); 3] = [("hover", .Hover), ("always", .Always), ("never", .Never)]
+priv const CFG_FONT_STYLES: [(str, BtFontStyle); 2] = [("regular", .Regular), ("italic", .Italic)]
+priv const CFG_UI_FONT_STYLES: [(str, BtUiFontStyle); 3] = [("match", .Inherit), ("regular", .Regular), ("italic", .Italic)]
 priv const CFG_SCROLLBARS: [(str, ui.terminal.ScrollbarMode); 3] = [("auto", .Auto), ("always", .Always), ("never", .Never)]
 priv const CFG_IMAGE_FITS: [(str, BtImageFit); 4] = [("cover", .Cover), ("contain", .Contain), ("stretch", .Stretch), ("none", .None)]
 priv const CFG_WINDOW_CORNERS: [(str, desktop.WindowCorners); 3] = [("round", .Round), ("small", .Small), ("square", .Square)]
@@ -98,12 +101,16 @@ priv struct BtColors {
     split: Option<ui.terminal.Srgb> = .None,
     bold: Option<ui.terminal.Srgb> = .None,
     tab_bar: Option<ui.terminal.Srgb> = .None,
+    tab_bar_border: Option<ui.terminal.Srgb> = .None,
     tab_text: Option<ui.terminal.Srgb> = .None,
     tab_active: Option<ui.terminal.Srgb> = .None,
     tab_active_text: Option<ui.terminal.Srgb> = .None,
+    tab_active_border: Option<ui.terminal.Srgb> = .None,
     session_text: Option<ui.terminal.Srgb> = .None,
     session_active: Option<ui.terminal.Srgb> = .None,
     session_active_text: Option<ui.terminal.Srgb> = .None,
+    session_active_border: Option<ui.terminal.Srgb> = .None,
+    bar_button: Option<ui.terminal.Srgb> = .None,
     split_active: Option<ui.terminal.Srgb> = .None,
     gap: Option<ui.terminal.Srgb> = .None,
     unfocused_split: Option<ui.terminal.Srgb> = .None,
@@ -142,7 +149,7 @@ priv struct BtSides {
 
 /// What the bar with the tabs can hold.
 @derive(Copy, Eq, Show)
-priv enum BtBarItem { Sessions, Tabs, NewTab }
+priv enum BtBarItem { Sessions, NewSession, Tabs, NewTab }
 
 @derive(Copy, Eq, Show)
 priv enum BtBarPlace { Left, Center, Right }
@@ -158,6 +165,18 @@ priv struct BtBar {
 /// Which sessions the bar shows.
 @derive(Copy, Eq, Show)
 priv enum BtSessionList { Current, All }
+
+/// When a tab shows its close button.
+@derive(Copy, Eq, Show)
+priv enum BtCloseButton { Hover, Always, Never }
+
+/// Upright or italic text for the main terminal.
+@derive(Copy, Eq, Show)
+priv enum BtFontStyle { Regular, Italic }
+
+/// Upright, italic, or matching the main terminal font style for the window UI.
+@derive(Copy, Eq, Show)
+priv enum BtUiFontStyle { Inherit, Regular, Italic }
 
 /// Settings for style and layout. Settings > Look and Layout change the common ones. The defaults are Bloodterm's own look.
 @derive(Eq, Show)
@@ -192,14 +211,17 @@ priv struct BtLook {
     tab_fill: bool = false,
     tab_title: str = "{title}",
     tab_font_size: f32 = 13.0,
-    tab_close_button: bool = true,
+    tab_close_button: BtCloseButton = .Hover,
     bar: BtBar = BtBar {},
     session_list: BtSessionList = .Current,
     /// The number that `goto_session` takes.
     session_numbers: bool = false,
     /// The widest a session gets.
     session_width: f32 = 200.0,
+    /// Empty inherits the main terminal font; `"system"` uses the OS UI font.
     ui_font_family: str = "",
+    ui_font_weight: Option<u32> = .None,
+    ui_font_style: BtUiFontStyle = .Inherit,
     ui_font_size: f32 = 13.0,
     /// Corners of the search and questions. What is smaller gets rounded less.
     ui_radius: f32 = 10.0,
@@ -232,6 +254,7 @@ priv struct BtConfig {
     font_family_italic: str = "",
     font_family_bold_italic: str = "",
     font_weight: u32 = 400u32,
+    font_style: BtFontStyle = .Regular,
     font_size: f32 = 13.0,
     line_height: f32 = 1.0,
     cell_width: f32 = 1.0,
@@ -587,11 +610,12 @@ priv fn cfg_place_of(bar: BtBar, item: BtBarItem) -> Option<BtBarPlace> {
     if cfg_has_item(bar.right.view_of(), item) { .Some(.Right) } else { .None }
 }
 
-/// Moves the sessions to the outer end of a place, or the tabs with their button to its inner end. `.None` hides them.
+/// Moves the sessions (with their button) to the outer end of a place, or the tabs with their button to its inner end. `.None` hides them.
 priv fn cfg_move_item(mut bar: BtBar, item: BtBarItem, to: Option<BtBarPlace>) {
     if cfg_place_of(bar, item) == to { return }
     let moved: Vec<BtBarItem> = [item]
     if item == BtBarItem.Tabs && cfg_place_of(bar, .NewTab) is .Some(_) { moved.push(.NewTab) }
+    if item == BtBarItem.Sessions && cfg_place_of(bar, .NewSession) is .Some(_) { moved.push(.NewSession) }
     cfg_take_items(mut bar, moved.view_of())
     let .Some(place) = to else { return }
     let there: Vec<BtBarItem> = match place { .Left => bar.left.clone(), .Center => bar.center.clone(), .Right => bar.right.clone() }
@@ -617,6 +641,22 @@ priv fn cfg_show_new_tab(mut bar: BtBar, show: bool) {
         if x == BtBarItem.Tabs { all.push(.NewTab) }
     }
     if !cfg_has_item(all.view_of(), .NewTab) { all.push(.NewTab) }
+    cfg_fill_place(mut bar, place, move all)
+}
+
+/// Shows the button for a new session right after the sessions, or hides it.
+priv fn cfg_show_new_session(mut bar: BtBar, show: bool) {
+    if (cfg_place_of(bar, .NewSession) is .Some(_)) == show { return }
+    cfg_take_items(mut bar, [.NewSession])
+    if !show { return }
+    let place: BtBarPlace = cfg_place_of(bar, .Sessions) ?? .Left
+    let all: Vec<BtBarItem> = []
+    let there: Vec<BtBarItem> = match place { .Left => bar.left.clone(), .Center => bar.center.clone(), .Right => bar.right.clone() }
+    for x in there {
+        all.push(x)
+        if x == BtBarItem.Sessions { all.push(.NewSession) }
+    }
+    if !cfg_has_item(all.view_of(), .NewSession) { all.push(.NewSession) }
     cfg_fill_place(mut bar, place, move all)
 }
 
@@ -654,12 +694,16 @@ priv fn cfg_apply_color(mut colors: BtColors, mut warnings: Vec<str>, name: str,
         "split" => colors.split = cfg_parse_toml_color(val, key, mut warnings),
         "bold" => colors.bold = cfg_parse_toml_color(val, key, mut warnings),
         "tab_bar" => colors.tab_bar = cfg_parse_toml_color(val, key, mut warnings),
+        "tab_bar_border" => colors.tab_bar_border = cfg_parse_toml_color(val, key, mut warnings),
         "tab_text" => colors.tab_text = cfg_parse_toml_color(val, key, mut warnings),
         "tab_active" => colors.tab_active = cfg_parse_toml_color(val, key, mut warnings),
         "tab_active_text" => colors.tab_active_text = cfg_parse_toml_color(val, key, mut warnings),
+        "tab_active_border" => colors.tab_active_border = cfg_parse_toml_color(val, key, mut warnings),
         "session_text" => colors.session_text = cfg_parse_toml_color(val, key, mut warnings),
         "session_active" => colors.session_active = cfg_parse_toml_color(val, key, mut warnings),
         "session_active_text" => colors.session_active_text = cfg_parse_toml_color(val, key, mut warnings),
+        "session_active_border" => colors.session_active_border = cfg_parse_toml_color(val, key, mut warnings),
+        "bar_button" => colors.bar_button = cfg_parse_toml_color(val, key, mut warnings),
         "split_active" => colors.split_active = cfg_parse_toml_color(val, key, mut warnings),
         "unfocused_split" => colors.unfocused_split = cfg_parse_toml_color(val, key, mut warnings),
         "scrollbar" => colors.scrollbar = cfg_parse_toml_color(val, key, mut warnings),
@@ -762,6 +806,19 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
                 .None => warnings.push("invalid value for font_weight: expected a name such as medium, or 100 to 900"),
             }
         },
+        "font_style" => match val {
+            .Str(v) => {
+                let t = v.trim()
+                if t.eq_ignore_ascii_case("regular") || t.eq_ignore_ascii_case("normal") {
+                    cfg.font_style = .Regular
+                } else if t.eq_ignore_ascii_case("italic") {
+                    cfg.font_style = .Italic
+                } else {
+                    warnings.push("invalid value for font_style: expected regular or italic")
+                }
+            },
+            _ => warnings.push("invalid value for font_style: expected regular or italic"),
+        },
         "font_size" => if cfg_parse_toml_f32(val, key, 6.0, 72.0, mut warnings) is .Some(v) {
             cfg.font_size = v
         },
@@ -836,10 +893,40 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
         },
         "tab_title" => if cfg_parse_toml_str(val, key, mut warnings) is .Some(v) { cfg.look.tab_title = v },
         "tab_font_size" => if cfg_parse_toml_f32(val, key, 8.0, 32.0, mut warnings) is .Some(v) { cfg.look.tab_font_size = v },
-        "tab_close_button" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg.look.tab_close_button = v },
+        "tab_close_button" => match val {
+            .Bool(b) => cfg.look.tab_close_button = if b { .Hover } else { .Never },
+            _ => if cfg_parse_toml_name(val, key, CFG_CLOSE_BUTTONS, mut warnings) is .Some(v) { cfg.look.tab_close_button = v },
+        },
         "session_name" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg_move_item(mut cfg.look.bar, .Sessions, if v { .Some(.Right) } else { .None }) },
         "new_tab_button" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg_show_new_tab(mut cfg.look.bar, v) },
         "ui_font_family" => if cfg_parse_toml_str(val, key, mut warnings) is .Some(v) { cfg.look.ui_font_family = v },
+        "ui_font_weight" => match val {
+            .Str(v) if v.trim().is_empty() || v.trim().eq_ignore_ascii_case("match") || v.trim().eq_ignore_ascii_case("terminal") => cfg.look.ui_font_weight = .None,
+            .Str(v) => match cfg_parse_weight(v) {
+                .Some(w) => cfg.look.ui_font_weight = .Some(w),
+                .None => warnings.push("invalid value for ui_font_weight: expected match, a name such as medium, or 100 to 900"),
+            },
+            .Int(n) => match cfg_parse_weight("${n}") {
+                .Some(w) => cfg.look.ui_font_weight = .Some(w),
+                .None => warnings.push("invalid value for ui_font_weight: expected match, a name such as medium, or 100 to 900"),
+            },
+            _ => warnings.push("invalid value for ui_font_weight: expected match, a name such as medium, or 100 to 900"),
+        },
+        "ui_font_style" => match val {
+            .Str(v) => {
+                let t = v.trim()
+                if t.is_empty() || t.eq_ignore_ascii_case("match") || t.eq_ignore_ascii_case("terminal") {
+                    cfg.look.ui_font_style = .Inherit
+                } else if t.eq_ignore_ascii_case("regular") || t.eq_ignore_ascii_case("normal") {
+                    cfg.look.ui_font_style = .Regular
+                } else if t.eq_ignore_ascii_case("italic") {
+                    cfg.look.ui_font_style = .Italic
+                } else {
+                    warnings.push("invalid value for ui_font_style: expected match, regular, or italic")
+                }
+            },
+            _ => warnings.push("invalid value for ui_font_style: expected match, regular, or italic"),
+        },
         "ui_font_size" => if cfg_parse_toml_f32(val, key, 8.0, 24.0, mut warnings) is .Some(v) { cfg.look.ui_font_size = v },
         "ui_radius" => if cfg_parse_toml_f32(val, key, 0.0, 32.0, mut warnings) is .Some(v) { cfg.look.ui_radius = v },
         "ui_border_width" => if cfg_parse_toml_f32(val, key, 0.0, 8.0, mut warnings) is .Some(v) { cfg.look.ui_border_width = v },
@@ -1614,7 +1701,7 @@ priv fn cfg_push_look(mut out: std.bytes.Bytes, look: BtLook, own: BtLook, all: 
     if all || look.tab_fill != own.tab_fill { cfg_push_kv_bool(mut out, "tab_fill", look.tab_fill) }
     if all || look.tab_title != own.tab_title { cfg_push_kv_str(mut out, "tab_title", look.tab_title) }
     if all || look.tab_font_size != own.tab_font_size { cfg_push_kv_f32(mut out, "tab_font_size", look.tab_font_size) }
-    if all || look.tab_close_button != own.tab_close_button { cfg_push_kv_bool(mut out, "tab_close_button", look.tab_close_button) }
+    if all || look.tab_close_button != own.tab_close_button { cfg_push_kv_str(mut out, "tab_close_button", cfg_name_of(CFG_CLOSE_BUTTONS, look.tab_close_button)) }
     if all || look.bar != own.bar {
         out.push_str("bar_left = ${cfg_fmt_bar(look.bar.left.view_of())}\n")
         out.push_str("bar_center = ${cfg_fmt_bar(look.bar.center.view_of())}\n")
@@ -1624,6 +1711,10 @@ priv fn cfg_push_look(mut out: std.bytes.Bytes, look: BtLook, own: BtLook, all: 
     if all || look.session_numbers != own.session_numbers { cfg_push_kv_bool(mut out, "session_numbers", look.session_numbers) }
     if all || look.session_width != own.session_width { cfg_push_kv_f32(mut out, "session_width", look.session_width) }
     if all || look.ui_font_family != own.ui_font_family { cfg_push_kv_str(mut out, "ui_font_family", look.ui_font_family) }
+    if all || look.ui_font_weight != own.ui_font_weight {
+        cfg_push_kv_str(mut out, "ui_font_weight", match look.ui_font_weight { .Some(w) => cfg_weight_name(w), .None => "match" })
+    }
+    if all || look.ui_font_style != own.ui_font_style { cfg_push_kv_str(mut out, "ui_font_style", cfg_name_of(CFG_UI_FONT_STYLES, look.ui_font_style)) }
     if all || look.ui_font_size != own.ui_font_size { cfg_push_kv_f32(mut out, "ui_font_size", look.ui_font_size) }
     if all || look.ui_radius != own.ui_radius { cfg_push_kv_f32(mut out, "ui_radius", look.ui_radius) }
     if all || look.ui_border_width != own.ui_border_width { cfg_push_kv_f32(mut out, "ui_border_width", look.ui_border_width) }
@@ -1663,12 +1754,16 @@ priv fn cfg_push_colors_table(mut out: std.bytes.Bytes, colors: BtColors) {
     cfg_push_color(mut out, "split", colors.split)
     cfg_push_color(mut out, "bold", colors.bold)
     cfg_push_color(mut out, "tab_bar", colors.tab_bar)
+    cfg_push_color(mut out, "tab_bar_border", colors.tab_bar_border)
     cfg_push_color(mut out, "tab_text", colors.tab_text)
     cfg_push_color(mut out, "tab_active", colors.tab_active)
     cfg_push_color(mut out, "tab_active_text", colors.tab_active_text)
+    cfg_push_color(mut out, "tab_active_border", colors.tab_active_border)
     cfg_push_color(mut out, "session_text", colors.session_text)
     cfg_push_color(mut out, "session_active", colors.session_active)
     cfg_push_color(mut out, "session_active_text", colors.session_active_text)
+    cfg_push_color(mut out, "session_active_border", colors.session_active_border)
+    cfg_push_color(mut out, "bar_button", colors.bar_button)
     cfg_push_color(mut out, "split_active", colors.split_active)
     cfg_push_color(mut out, "unfocused_split", colors.unfocused_split)
     cfg_push_color(mut out, "scrollbar", colors.scrollbar)
@@ -1737,6 +1832,7 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         font_family_italic,
         font_family_bold_italic,
         font_weight,
+        font_style,
         font_size,
         line_height,
         cell_width,
@@ -1789,6 +1885,7 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         font_family_italic: d_font_family_italic,
         font_family_bold_italic: d_font_family_bold_italic,
         font_weight: d_font_weight,
+        font_style: d_font_style,
         font_size: d_font_size,
         line_height: d_line_height,
         cell_width: d_cell_width,
@@ -1854,6 +1951,9 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
     }
     if include_defaults || font_weight != d_font_weight {
         cfg_push_kv_str(mut out, "font_weight", cfg_weight_name(font_weight))
+    }
+    if include_defaults || font_style != d_font_style {
+        cfg_push_kv_str(mut out, "font_style", cfg_name_of(CFG_FONT_STYLES, font_style))
     }
     if include_defaults || !cfg_f32_eq(font_size, d_font_size) {
         cfg_push_kv_f32(mut out, "font_size", font_size)

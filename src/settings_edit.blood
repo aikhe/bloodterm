@@ -260,6 +260,7 @@ priv fn bt_reload_config(
             || next_cfg.font_family_italic != app.cfg.font_family_italic
             || next_cfg.font_family_bold_italic != app.cfg.font_family_bold_italic
             || next_cfg.font_weight != app.cfg.font_weight
+            || next_cfg.font_style != app.cfg.font_style
         app.cfg = move next_cfg
         app.opacity_before = .None
         app.tab_bar_before = .None

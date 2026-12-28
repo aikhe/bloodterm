@@ -612,4 +612,43 @@ test "Settings move the sessions and tabs through the places of the bar" {
     assert bar.center == [BtBarItem.Tabs]
     st_step_bar(mut bar, .NewTab)
     assert bar.center == [BtBarItem.Tabs, BtBarItem.NewTab]
+    st_step_bar(mut bar, .NewSession)
+    assert bar.left == [BtBarItem.Sessions, BtBarItem.NewSession]
+    st_step_bar(mut bar, .Sessions)
+    assert bar.center == [BtBarItem.Sessions, BtBarItem.NewSession, BtBarItem.Tabs, BtBarItem.NewTab]
+}
+
+test "pill bar colors, tab_close_button modes, and terminal/UI font styles round-trip" {
+    let src: str = r##"font_style = "italic"
+tab_close_button = "always"
+bar_left = ["sessions", "new_session"]
+bar_right = ["tabs", "new_tab"]
+ui_font_weight = "medium"
+ui_font_style = "regular"
+
+[colors]
+tab_bar_border = "#1f1f1f"
+tab_active_border = "#2d2d2d"
+session_active_border = "#333333"
+bar_button = "#ffffff"
+"##
+    let .Ok(load) = cfg_parse_toml(src) else { assert false; return }
+    assert load.warnings.is_empty()
+    assert load.config.font_style is BtFontStyle.Italic
+    assert load.config.look.tab_close_button is BtCloseButton.Always
+    assert load.config.look.bar == BtBar { left: [.Sessions, .NewSession], center: [], right: [.Tabs, .NewTab] }
+    assert load.config.look.ui_font_weight == .Some(500u32)
+    assert load.config.look.ui_font_style is BtUiFontStyle.Regular
+    assert load.config.colors.tab_bar_border == .Some(bt_hex(0x1F1F1F))
+    assert load.config.colors.tab_active_border == .Some(bt_hex(0x2D2D2D))
+    assert load.config.colors.session_active_border == .Some(bt_hex(0x333333))
+    assert load.config.colors.bar_button == .Some(bt_hex(0xFFFFFF))
+    let .Ok(again) = cfg_parse_toml(cfg_render_toml(load.config)) else { assert false; return }
+    assert again.warnings.is_empty() && again.config == load.config
+
+    // Legacy boolean values for tab_close_button remain valid.
+    let .Ok(legacy_on) = cfg_parse_toml("tab_close_button = true\n") else { assert false; return }
+    assert legacy_on.warnings.is_empty() && (legacy_on.config.look.tab_close_button is BtCloseButton.Hover)
+    let .Ok(legacy_off) = cfg_parse_toml("tab_close_button = false\n") else { assert false; return }
+    assert legacy_off.warnings.is_empty() && (legacy_off.config.look.tab_close_button is BtCloseButton.Never)
 }

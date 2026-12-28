@@ -462,6 +462,10 @@ priv fn bt_handle_msg(
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { bt_leave_settings(mut app.wins[wi]) }
             bt_exec_action(mut app, win_id, BtAction.NewTab, mux, now_ns)
         }
+        .NewSession => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { bt_leave_settings(mut app.wins[wi]) }
+            bt_exec_action(mut app, win_id, BtAction.NewSession, mux, now_ns)
+        }
         .OpenPalette => bt_exec_action(mut app, win_id, BtAction.OpenPalette, mux, now_ns),
         .SwitchSession(id) => bt_mx_switch_window_to_session(mut app, win_id, id, mux, now_ns),
         .CloseOverlay => {

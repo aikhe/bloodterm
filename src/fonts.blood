@@ -296,9 +296,12 @@ priv fn bt_nerd_font_name(family: str) -> str {
 /// name of the font in use.
 priv fn bt_bind_windows_fonts(mut win: BtWin, cfg: BtConfig) -> str needs { ui.WindowHost, desktop.Host } {
     let (want, weight): (str, u32) = (cfg.font_family.trim().clone(), cfg.font_weight)
+    let is_italic: bool = cfg.font_style is BtFontStyle.Italic
     let used = ""
     for family in [want.clone(), bt_nerd_font_name(want), "Cascadia Mono", "Consolas"] {
-        if !family.is_empty() && bt_bind_windows_face(mut win.sh, bt_FACE_REG_CUSTOM, family, weight, false) {
+        if !family.is_empty() && (bt_bind_windows_face(mut win.sh, bt_FACE_REG_CUSTOM, family, weight, is_italic)
+            || (is_italic && bt_bind_windows_face(mut win.sh, bt_FACE_REG_CUSTOM, family, weight, false)))
+        {
             used = family.clone()
             break
         }
@@ -306,27 +309,106 @@ priv fn bt_bind_windows_fonts(mut win: BtWin, cfg: BtConfig) -> str needs { ui.W
     let bold_weight: u32 = std.num.min(std.num.max(weight + 300u32, 700u32), 900u32)
     let (bold, italic, bold_italic) = (ui.FACE_USER, ui.FACE_USER + 1u8, ui.FACE_USER + 2u8)
     win.reg_face = if used.is_empty() { ui.FACE_MONO } else { bt_FACE_REG_CUSTOM }
-    win.bold_face = if bt_bind_windows_style(mut win.sh, bold, cfg.font_family_bold, used, bold_weight, false) { bold } else { win.reg_face }
+    win.bold_face = if bt_bind_windows_style(mut win.sh, bold, cfg.font_family_bold, used, bold_weight, is_italic) { bold } else { win.reg_face }
     win.italic_face = if bt_bind_windows_style(mut win.sh, italic, cfg.font_family_italic, used, weight, true) { italic } else { win.reg_face }
     win.bold_italic_face = if bt_bind_windows_style(mut win.sh, bold_italic, cfg.font_family_bold_italic, used, bold_weight, true) { bold_italic } else { win.bold_face }
     used
 }
 
-/// Loads `ui_font_family` for the tabs, search and settings.
-priv fn bt_bind_ui_font(mut win: BtWin, want: str, now_ns: u64) needs { ui.WindowHost, desktop.Host } {
-    if win.bound_ui_font == want { return }
-    win.bound_ui_font = want.clone()
+/// Loads the UI font for tabs, search and settings. By default (`ui_font_family = ""`), inherits the
+/// main terminal's font family, weight, and style. `"system"` opts into the OS UI font instead.
+priv fn bt_bind_ui_font(mut win: BtWin, cfg: BtConfig, term_family: str, now_ns: u64) needs { ui.WindowHost, desktop.Host } {
+    let want: str = cfg.look.ui_font_family.trim().clone()
+    if want.eq_ignore_ascii_case("system") {
+        if win.bound_ui_font == "system" { return }
+        win.bound_ui_font = "system"
+        win.model.own_ui_font = false
+        win.model.dirty = true
+        return
+    }
+    let explicit: bool = !want.is_empty()
+    let family: str = if explicit { want.clone() } else { term_family.clone() }
+    let base_weight: u32 = cfg.look.ui_font_weight ?? cfg.font_weight
+    let is_italic: bool = match cfg.look.ui_font_style {
+        .Inherit => cfg.font_style is BtFontStyle.Italic,
+        .Regular => false,
+        .Italic => true,
+    }
+    let key: str = "${family}\n${base_weight}\n${if is_italic { "1" } else { "0" }}"
+    if win.bound_ui_font == key { return }
+    win.bound_ui_font = key
     win.model.own_ui_font = false
-    if want.is_empty() { return }
+    win.model.dirty = true
     let is_windows: bool = std.os.target() is .Windows
-    for i in 0u8..3u8 {
-        let slot: u8 = CH_FACE_OWN + i
-        let found: bool = if is_windows { bt_bind_windows_face(mut win.sh, slot, want, 400u32 + i.to_u32() * 100u32, false) } else { win.sh.font(slot, want, i) }
-        if !found {
-            win.model.toast = "Can't find the font ${want} for ui_font_family"
-            win.toast_until_ns = now_ns.saturating_add(bt_TOAST_NS)
+    if is_windows {
+        let candidates: Vec<str> = if explicit {
+            [want.clone(), bt_nerd_font_name(want)]
+        } else {
+            [family.clone(), bt_nerd_font_name(family), "Cascadia Mono", "Consolas"]
+        }
+        let chosen: str = ""
+        for cand in candidates {
+            if !cand.is_empty() && (bt_bind_windows_face(mut win.sh, CH_FACE_OWN, cand, base_weight, is_italic)
+                || (is_italic && bt_bind_windows_face(mut win.sh, CH_FACE_OWN, cand, base_weight, false)))
+            {
+                chosen = cand.clone()
+                break
+            }
+        }
+        if chosen.is_empty() {
+            if explicit {
+                win.model.toast = "Can't find the font ${want} for ui_font_family"
+                win.toast_until_ns = now_ns.saturating_add(bt_TOAST_NS)
+            }
             return
         }
+        for i in 1u8..3u8 {
+            let slot: u8 = CH_FACE_OWN + i
+            let w: u32 = std.num.min(base_weight + i.to_u32() * 100u32, 900u32)
+            let ok: bool = bt_bind_windows_face(mut win.sh, slot, chosen, w, is_italic)
+                || (is_italic && bt_bind_windows_face(mut win.sh, slot, chosen, w, false))
+                || bt_bind_windows_face(mut win.sh, slot, chosen, base_weight, is_italic)
+                || bt_bind_windows_face(mut win.sh, slot, chosen, base_weight, false)
+            if !ok { return }
+        }
+        win.model.own_ui_font = true
+        return
+    }
+    let candidates: Vec<str> = if !family.is_empty() {
+        [family.clone()]
+    } else {
+        ["SF Mono", "Menlo", "DejaVu Sans Mono"]
+    }
+    let chosen: str = ""
+    for cand in candidates {
+        let bound: bool = if is_italic {
+            bt_try_bind_family_style(mut win.sh, CH_FACE_OWN, cand, "Italic", "Oblique", 0u8) == CH_FACE_OWN
+                || win.sh.font(CH_FACE_OWN, cand, 0u8)
+        } else {
+            win.sh.font(CH_FACE_OWN, cand, 0u8)
+        }
+        if bound {
+            chosen = cand.clone()
+            break
+        }
+    }
+    if chosen.is_empty() {
+        if explicit {
+            win.model.toast = "Can't find the font ${want} for ui_font_family"
+            win.toast_until_ns = now_ns.saturating_add(bt_TOAST_NS)
+        }
+        return
+    }
+    for i in 1u8..3u8 {
+        let slot: u8 = CH_FACE_OWN + i
+        let bound: bool = if is_italic {
+            bt_try_bind_family_style(mut win.sh, slot, chosen, "BoldItalic", "BoldOblique", 0u8) == slot
+                || bt_try_bind_family_style(mut win.sh, slot, chosen, "Italic", "Oblique", 0u8) == slot
+                || win.sh.font(slot, chosen, i)
+        } else {
+            win.sh.font(slot, chosen, i)
+        }
+        if !bound { return }
     }
     win.model.own_ui_font = true
 }
@@ -336,15 +418,15 @@ priv fn bt_bind_window_fonts(mut win: BtWin, cfg: BtConfig, now_ns: u64) -> bool
     let (want_raw, valid_csv, rejected_count) = bt_filter_font_features(cfg.font_features.view_of())
     let is_macos: bool = win.model.platform is ui.terminal.HostPlatform.MacOs
     let styles: str = "${cfg.font_family_bold}\n${cfg.font_family_italic}\n${cfg.font_family_bold_italic}"
-    let fam_same: bool = win.fonts_bound && win.bound_font_family == want && win.bound_font_weight == cfg.font_weight && win.bound_font_styles == styles
+    let fam_same: bool = win.fonts_bound && win.bound_font_family == want && win.bound_font_weight == cfg.font_weight && win.bound_font_style == cfg.font_style && win.bound_font_styles == styles
     let raw_changed: bool = !win.fonts_bound || win.bound_font_features_raw != want_raw
     let feat_same: bool = if is_macos && !valid_csv.is_empty() {
         win.fonts_bound && !raw_changed && win.bound_font_features == valid_csv
     } else {
         win.fonts_bound && !raw_changed
     }
-    bt_bind_ui_font(mut win, cfg.look.ui_font_family.trim(), now_ns)
     if fam_same && feat_same {
+        bt_bind_ui_font(mut win, cfg, win.bound_term_family, now_ns)
         return false
     }
     let prev_reg: u8 = win.reg_face
@@ -356,16 +438,26 @@ priv fn bt_bind_window_fonts(mut win: BtWin, cfg: BtConfig, now_ns: u64) -> bool
     if !fam_same {
         win.bound_font_family = want.clone()
         win.bound_font_weight = cfg.font_weight
+        win.bound_font_style = cfg.font_style
         win.bound_font_styles = styles
         if std.os.target() is .Windows {
             let used = bt_bind_windows_fonts(mut win, cfg)
+            win.bound_term_family = used.clone()
             if !want.is_empty() && used != want && used != bt_nerd_font_name(want) {
                 win.model.toast = "Can't find the font ${want}, using ${used} instead"
                 win.toast_until_ns = now_ns.saturating_add(bt_TOAST_NS)
                 win.model.dirty = true
             }
         } else if want.len() > 0u64 {
-            let reg: u8 = if win.sh.font(bt_FACE_REG_CUSTOM, want, 0u8) { bt_FACE_REG_CUSTOM } else { ui.FACE_MONO }
+            win.bound_term_family = want.clone()
+            let reg: u8 = if cfg.font_style is BtFontStyle.Italic {
+                let it: u8 = bt_try_bind_family_style(mut win.sh, bt_FACE_REG_CUSTOM, want, "Italic", "Oblique", ui.FACE_MONO)
+                if it != ui.FACE_MONO { it } else if win.sh.font(bt_FACE_REG_CUSTOM, want, 0u8) { bt_FACE_REG_CUSTOM } else { ui.FACE_MONO }
+            } else if win.sh.font(bt_FACE_REG_CUSTOM, want, 0u8) {
+                bt_FACE_REG_CUSTOM
+            } else {
+                ui.FACE_MONO
+            }
             let bold: u8 = if win.sh.font(ui.FACE_USER, want, 3u8) { ui.FACE_USER } else { dm_try_bind_bold(mut win.sh) }
             let italic: u8 = if reg == ui.FACE_MONO {
                 let tried: u8 = bt_try_bind_family_style(mut win.sh, ui.FACE_USER + 1u8, want, "Italic", "Oblique", ui.FACE_MONO)
@@ -379,7 +471,8 @@ priv fn bt_bind_window_fonts(mut win: BtWin, cfg: BtConfig, now_ns: u64) -> bool
             win.italic_face = italic
             win.bold_italic_face = bold_italic
         } else {
-            win.reg_face = ui.FACE_MONO
+            win.bound_term_family = ""
+            win.reg_face = if cfg.font_style is BtFontStyle.Italic { dm_try_bind_italic(mut win.sh) } else { ui.FACE_MONO }
             win.bold_face = dm_try_bind_bold(mut win.sh)
             win.italic_face = dm_try_bind_italic(mut win.sh)
             win.bold_italic_face = dm_try_bind_bold_italic(mut win.sh)
@@ -388,6 +481,7 @@ priv fn bt_bind_window_fonts(mut win: BtWin, cfg: BtConfig, now_ns: u64) -> bool
             let _ = win.sh.font_features(ui.FACE_MONO, "")
         }
     }
+    bt_bind_ui_font(mut win, cfg, win.bound_term_family, now_ns)
     if !fam_same || !feat_same {
         if valid_csv.is_empty() {
             let cleared: bool = bt_apply_font_features(mut win, "")

@@ -56,11 +56,18 @@ priv fn ch_total_of(count: u64, size: f32, gap: f32) -> f32 {
 
 /// Reports whether two items beside each other need space between them, so sessions don't read as tabs.
 priv fn ch_needs_gap(a: BtBarItem, b: BtBarItem) -> bool {
-    (a == BtBarItem.Sessions) != (b == BtBarItem.Sessions)
+    let a_sess: bool = a == BtBarItem.Sessions || a == BtBarItem.NewSession
+    let b_sess: bool = b == BtBarItem.Sessions || b == BtBarItem.NewSession
+    a_sess != b_sess
 }
 
 priv fn ch_gap_key(before: BtBarItem) -> str {
-    match before { .Sessions => "before_sessions", .Tabs => "before_tabs", .NewTab => "before_new_tab" }
+    match before {
+        .Sessions => "before_sessions",
+        .NewSession => "before_new_session",
+        .Tabs => "before_tabs",
+        .NewTab => "before_new_tab",
+    }
 }
 
 priv fn ch_gaps_in(items: [BtBarItem]) -> f32 {
@@ -141,6 +148,15 @@ priv fn ch_draw_sessions(m: BtWinModel, pal: ChPalette, list: [ChSession], shown
     } else {
         .None
     }
+    let border: Option<ui.Color> = if !lists_all {
+        .None
+    } else if m.colors.session_active_border is .Some(c) {
+        .Some(ch_solid(c))
+    } else if m.colors.tab_active_border is .Some(c) {
+        .Some(ch_solid(c))
+    } else {
+        .None
+    }
     let idle_ink: ui.Color = ch_or(m.colors.session_text, ch_quiet(pal))
     let idle = v.style(ui.Style {
         color: .Some(idle_ink), hover_color: .Some(ch_ink(pal)), inherit_hover: true, font: ch_session_font(m, pal, false), text_trim: .Cap,
@@ -150,19 +166,25 @@ priv fn ch_draw_sessions(m: BtWinModel, pal: ChPalette, list: [ChSession], shown
     let group = ui.Box { w: if row_h is .Some(_) { .Fill } else { .Hug }, h: if row_h is .Some(_) { .Hug } else { .Fill }, gap: look.tab_gap }
     let hidden: u64 = list.len() - (shown.to - shown.from)
     if row_h is .Some(_) {
-        v.col("sessions", group) { mut v => ch_session_items(m, pal, list, shown, hidden, shape, fill, idle, active, mut v) }
+        v.col("sessions", group) { mut v => ch_session_items(m, pal, list, shown, hidden, shape, fill, border, idle, active, mut v) }
     } else {
-        v.row("sessions", group) { mut v => ch_session_items(m, pal, list, shown, hidden, shape, fill, idle, active, mut v) }
+        v.row("sessions", group) { mut v => ch_session_items(m, pal, list, shown, hidden, shape, fill, border, idle, active, mut v) }
     }
 }
 
 priv fn ch_session_items(
     m: BtWinModel, pal: ChPalette, list: [ChSession], shown: ChFit, hidden: u64, shape: ui.Box,
-    fill: Option<ui.Color>, idle: ui.StyleId, active: ui.StyleId, mut v: ui.View<BtMsg>,
+    fill: Option<ui.Color>, border: Option<ui.Color>, idle: ui.StyleId, active: ui.StyleId, mut v: ui.View<BtMsg>,
 ) {
+    let border_w: f32 = if border is .Some(_) { 1.0 } else { 0.0 }
     for i in shown.from..shown.to {
         let one: view ChSession = list[i]
-        let box = if one.is_current && fill is .Some(bg) { shape.with_style(v.style(ui.Style { bg: .Some(bg), radius: m.cfg.look.tab_radius })) } else { shape }
+        let has_pill: bool = one.is_current && ((fill is .Some(_)) || (border is .Some(_)))
+        let box = if has_pill {
+            shape.with_style(v.style(ui.Style { bg: fill, border, border_w, radius: m.cfg.look.tab_radius }))
+        } else {
+            shape
+        }
         v.row_ix(i, box) { mut v =>
             v.on_click(if one.is_current { .OpenPalette } else { .SwitchSession(one.id) })
             let doing: str = bt_status_text(session.PsStatus { state: one.state })
@@ -187,7 +209,8 @@ priv fn ch_session_items(
 priv fn ch_draw_places(m: BtWinModel, pal: ChPalette, bar: BtBar, from: f32, to: f32, free: f32, mut v: ui.View<BtMsg>) {
     let gap: f32 = m.cfg.look.tab_gap
     let has_tabs: bool = cfg_place_of(bar, .Tabs) is .Some(_)
-    let button_w: f32 = if cfg_place_of(bar, .NewTab) is .Some(_) { CH_ICON_BTN_PT } else { 0.0 }
+    let button_w: f32 = (if cfg_place_of(bar, .NewTab) is .Some(_) { CH_ICON_BTN_PT } else { 0.0 })
+        + (if cfg_place_of(bar, .NewSession) is .Some(_) { CH_ICON_BTN_PT } else { 0.0 })
     let room: f32 = std.f32.max(to - from - free - button_w - ch_place_gaps(bar), 0.0)
 
     // Tabs come first for half of the room, and the sessions also get what the tabs don't need.
@@ -224,14 +247,16 @@ priv fn ch_draw_places(m: BtWinModel, pal: ChPalette, bar: BtBar, from: f32, to:
             v.spacer("drag", .Fixed { pt: ch_clamp_f32((m.win_w - w) * 0.5 - from - left_w, std.f32.min(CH_BAR_GAP_PT, most), most) }, .Fill)
         }
         if place == BtBarPlace.Right && !bar.center.is_empty() { v.spacer("rest", .Fill, .Fill) }
+        let btn_ink: ui.Color = ch_or(m.colors.bar_button, ch_ink(pal))
         for i in 0u64..items.len() {
             if i > 0u64 && ch_needs_gap(items[i - 1u64], items[i]) { v.spacer(ch_gap_key(items[i]), .Fixed { pt: CH_BAR_GAP_PT }, .Fill) }
             match items[i] {
                 .Sessions => ch_draw_sessions(m, pal, list.view_of(), shown, .None, mut v),
+                .NewSession => ch_bar_button(mut v, "new_session", pal, "plus", "New Session", .NewSession, CH_ICON_BTN_PT, 14.0, btn_ink),
                 .Tabs => v.row("bt_tabs", ui.Box { w: .Hug, h: .Fill, max_w: tabs_room, gap, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
                     ch_draw_tab_list(m, pal, st, mut v)
                 },
-                .NewTab => ch_bar_button(mut v, "new_tab", pal, "plus", "New Tab", .NewTab, CH_ICON_BTN_PT, 14.0),
+                .NewTab => ch_bar_button(mut v, "new_tab", pal, "plus", "New Tab", .NewTab, CH_ICON_BTN_PT, 14.0, btn_ink),
             }
         }
     }
@@ -239,7 +264,13 @@ priv fn ch_draw_places(m: BtWinModel, pal: ChPalette, bar: BtBar, from: f32, to:
 
 priv fn ch_items_width(items: [BtBarItem], sessions_w: f32, tabs_w: f32) -> f32 {
     let total: f32 = ch_gaps_in(items)
-    for item in items { total += match item { .Sessions => sessions_w, .Tabs => tabs_w, .NewTab => CH_ICON_BTN_PT } }
+    for item in items {
+        total += match item {
+            .Sessions => sessions_w,
+            .Tabs => tabs_w,
+            .NewTab | .NewSession => CH_ICON_BTN_PT,
+        }
+    }
     total
 }
 

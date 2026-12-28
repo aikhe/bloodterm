@@ -55,6 +55,8 @@ priv enum BtPick {
     TabCloseButton,
     SessionList,
     SessionNumbers,
+    FontStyle,
+    UiFontStyle,
     UiShadow,
     SearchPosition,
 }
@@ -124,18 +126,21 @@ priv fn st_pick(cfg: BtConfig, pick: BtPick) -> BtPickAt {
         .TabBar => st_names("tab_bar", "Show", CFG_TAB_BARS, look.tab_bar),
         .TabBarPosition => st_names("tab_bar_position", "Position", CFG_BAR_SIDES, look.tab_bar_position),
         .TabFill => BtPickAt { key: "tab_fill", label: "Tabs share the whole bar", is_on: look.tab_fill },
-        .TabCloseButton => BtPickAt { key: "tab_close_button", label: "Close button", is_on: look.tab_close_button },
+        .TabCloseButton => st_names("tab_close_button", "Close button", CFG_CLOSE_BUTTONS, look.tab_close_button),
         .SessionList => st_names("session_list", "Show sessions", CFG_SESSION_LISTS, look.session_list),
         .SessionNumbers => BtPickAt { key: "session_numbers", label: "Session numbers", is_on: look.session_numbers },
+        .FontStyle => st_names("font_style", "Style", CFG_FONT_STYLES, cfg.font_style),
+        .UiFontStyle => st_names("ui_font_style", "Font style", CFG_UI_FONT_STYLES, look.ui_font_style),
         .UiShadow => BtPickAt { key: "ui_shadow", label: "Shadow", is_on: look.ui_shadow },
         .SearchPosition => st_names("search_position", "Search position", CFG_SEARCH_POSITIONS, look.search_position),
     }
 }
 
-/// Moves an item of the bar one place on. The sessions can also hide, and the button for a new tab
-/// stays with the tabs, so it only shows or hides.
+/// Moves an item of the bar one place on. The sessions can also hide, and the `+` buttons
+/// stay with their group, so they only show or hide.
 priv fn st_step_bar(mut bar: BtBar, item: BtBarItem) {
     if item == BtBarItem.NewTab { cfg_show_new_tab(mut bar, cfg_place_of(bar, .NewTab) is .None) }
+    else if item == BtBarItem.NewSession { cfg_show_new_session(mut bar, cfg_place_of(bar, .NewSession) is .None) }
     else {
         cfg_move_item(mut bar, item, match cfg_place_of(bar, item) {
             .None => .Some(.Left),
