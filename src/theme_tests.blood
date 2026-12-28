@@ -1,14 +1,14 @@
 /// Unit tests for `theme.blood`: the Blood theme, `[colors]` over it, and hex color parsing.
 namespace bloodterm
 
-priv fn btt_rgb(r: u8, g: u8, b: u8) -> ui.terminal.Srgb {
-    ui.terminal.Srgb { r, g, b }
+priv fn btt_rgb(r: u8, g: u8, b: u8) -> vt.Rgb {
+    vt.Rgb { r, g, b }
 }
 
 test "colors from the config replace only their own part of the Blood theme" {
     let blood = bt_blood_theme()
     assert bt_with_colors(blood, BtColors {}) == blood
-    let palette: [Option<ui.terminal.Srgb>; 16] = [.None; 16]
+    let palette: [Option<vt.Rgb>; 16] = [.None; 16]
     palette[4] = .Some(bt_hex(0x0000FF))
     let own = bt_with_colors(blood, BtColors { background: .Some(bt_hex(0xFAFAFA)), palette })
     assert own.bg == bt_hex(0xFAFAFA) && own.cursor_text == bt_hex(0xFAFAFA)
@@ -24,7 +24,7 @@ test "selected text is white on Blood red and follows a selection color of your 
 
 test "color 0 as background follows terminal background unless palette[0] is set" {
     assert bt_color0_bg_default(BtColors {}, BtColors {})
-    let palette: [Option<ui.terminal.Srgb>; 16] = [.None; 16]
+    let palette: [Option<vt.Rgb>; 16] = [.None; 16]
     palette[1] = .Some(bt_hex(0xFF0000))
     assert bt_color0_bg_default(BtColors { palette }, BtColors { palette })
     palette[0] = .Some(bt_hex(0x222222))

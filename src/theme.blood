@@ -1,7 +1,7 @@
 /// Blood, Bloodterm's own theme, and the colors that go over it (`namespace bloodterm`).
 namespace bloodterm
 
-priv fn bt_srgb_is_dark(c: ui.terminal.Srgb) -> bool {
+priv fn bt_srgb_is_dark(c: vt.Rgb) -> bool {
     let luma: u32 = c.r.to_u32() * 299u32 + c.g.to_u32() * 587u32 + c.b.to_u32() * 114u32
     luma < 128_000u32
 }
@@ -28,7 +28,7 @@ priv fn bt_blood_theme() -> ui.terminal.Theme {
         0x1C1C1C, 0xDC1F3A, 0x9CCB7E, 0xD1BC8C, 0x8A9BB4, 0xC08A9B, 0x8FB5AE, 0xC8C5BE,
         0x686868, 0xFF4258, 0xB7DD9C, 0xFFE6A3, 0xA9BAD3, 0xFF9AB5, 0xAED0C9, 0xFFFFFF,
     ]
-    let palette: [ui.terminal.Srgb; 16] = [bt_hex(0); 16]
+    let palette: [vt.Rgb; 16] = [bt_hex(0); 16]
     for i in 0u64..16u64 { palette[i] = bt_hex(ansi[i]) }
     ui.terminal.Theme {
         fg: bt_hex(0xE3E1DD),
@@ -61,13 +61,13 @@ priv fn bt_valid_theme_name(name: str) -> bool {
     true
 }
 
-priv fn bt_or(first: Option<ui.terminal.Srgb>, second: Option<ui.terminal.Srgb>) -> Option<ui.terminal.Srgb> {
+priv fn bt_or(first: Option<vt.Rgb>, second: Option<vt.Rgb>) -> Option<vt.Rgb> {
     if first is .Some(_) { first } else { second }
 }
 
 /// Places `over` colors on top of `base` colors, keeping `base` wherever `over` is `.None`.
 priv fn bt_merge_colors(base: BtColors, over: BtColors) -> BtColors {
-    let palette: [Option<ui.terminal.Srgb>; 16] = base.palette
+    let palette: [Option<vt.Rgb>; 16] = base.palette
     for i in 0u64..16u64 {
         if over.palette[i] is .Some(c) { palette[i] = .Some(c) }
     }
@@ -114,7 +114,7 @@ priv fn bt_merge_colors(base: BtColors, over: BtColors) -> BtColors {
 
 /// Puts the colors from `[colors]` over a theme.
 priv fn bt_with_colors(theme: ui.terminal.Theme, c: BtColors) -> ui.terminal.Theme {
-    let ansi: [ui.terminal.Srgb; 16] = theme.ansi
+    let ansi: [vt.Rgb; 16] = theme.ansi
     for i in 0u64..16u64 { ansi[i] = c.palette[i] ?? ansi[i] }
     ui.terminal.Theme {
         fg: c.foreground ?? theme.fg,
@@ -156,14 +156,14 @@ priv fn bt_pane_look(look: BtLook, c: BtColors) -> ui.terminal.PaneLook {
 
 /// The text color inside a selection. A selection color of your own keeps each letter's color
 /// unless you also set `selection_text`.
-priv fn bt_selection_text(c: BtColors) -> Option<ui.terminal.Srgb> {
+priv fn bt_selection_text(c: BtColors) -> Option<vt.Rgb> {
     if c.selection_text is .Some(own) { return .Some(own) }
     if c.selection is .Some(_) { .None } else { .Some(bt_hex(BT_BLOOD_SELECTION_TEXT)) }
 }
 
 /// Extracts 8-bit RGB channels from a packed `0xRRGGBB` value.
-priv fn bt_hex(v: u32) -> ui.terminal.Srgb {
-    ui.terminal.Srgb {
+priv fn bt_hex(v: u32) -> vt.Rgb {
+    vt.Rgb {
         r: ((v >> 16u32) & 0xFFu32).to_u8(),
         g: ((v >> 8u32) & 0xFFu32).to_u8(),
         b: (v & 0xFFu32).to_u8(),
@@ -172,7 +172,7 @@ priv fn bt_hex(v: u32) -> ui.terminal.Srgb {
 
 /// Parses an `#RRGGBB` or `RRGGBB` colour string after trimming surrounding ASCII whitespace.
 /// Returns `.None` unless exactly 6 ASCII hexadecimal digits remain after the optional `#`.
-priv fn bt_parse_hex_color(raw: str) -> Option<ui.terminal.Srgb> {
+priv fn bt_parse_hex_color(raw: str) -> Option<vt.Rgb> {
     let trimmed: str = raw.trim()
     let n: u64 = trimmed.len()
     let off: u64 = if n > 0u64 && trimmed.byte(0u64) == '#' { 1u64 } else { 0u64 }
@@ -188,7 +188,7 @@ priv fn bt_parse_hex_color(raw: str) -> Option<ui.terminal.Srgb> {
     if (d0 | d1 | d2 | d3 | d4 | d5) >= 16u8 {
         return .None
     }
-    .Some(ui.terminal.Srgb {
+    .Some(vt.Rgb {
         r: (d0 << 4u8) | d1,
         g: (d2 << 4u8) | d3,
         b: (d4 << 4u8) | d5,

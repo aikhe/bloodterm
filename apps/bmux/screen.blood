@@ -2419,8 +2419,8 @@ pub fn run_attach(
                             let ws: terminal.Winsize = host.size()
                             let caps: terminal.Caps = terminal.caps_from_env()
                             // Windows ConPTY always supports 24-bit truecolor even when TERM/COLORTERM/WT_SESSION are unset.
-                            if (std.os.target() is .Windows) && caps.color != terminal.ColorDepth.Mono && !caps.in_screen {
-                                caps.color = terminal.ColorDepth.Truecolor
+                            if (std.os.target() is .Windows) && caps.color != std.sys.ColorDepth.Mono && !caps.in_screen {
+                                caps.color = std.sys.ColorDepth.Truecolor
                             }
                             let screen: terminal.Screen = terminal.Screen.from_caps(caps, ui.tokens.Theme.Dark, ws.ws_col, ws.ws_row)
                             let (ic, ir): (u16, u16) = screen_inner_dims(screen.cols, screen.rows)

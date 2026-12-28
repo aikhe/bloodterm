@@ -305,8 +305,8 @@ priv fn ch_ui(look: BtLook, colors: BtColors) -> ChUi {
 @derive(Copy)
 priv struct ChPalette {
     ui: ChUi = ChUi {},
-    bg: ui.terminal.Srgb,
-    fg: ui.terminal.Srgb,
+    bg: vt.Rgb,
+    fg: vt.Rgb,
     is_dark: bool,
     focused: bool,
     own_font: bool,
@@ -797,13 +797,13 @@ priv fn ch_bg(pal: ChPalette, a: f32) -> ui.Color {
 }
 
 /// Mixes two colors the way they look, not by their light.
-priv fn ch_blend(from: ui.terminal.Srgb, to: ui.terminal.Srgb, t: f32) -> ui.terminal.Srgb {
-    ui.terminal.Srgb { r: ch_blend_part(from.r, to.r, t), g: ch_blend_part(from.g, to.g, t), b: ch_blend_part(from.b, to.b, t) }
+priv fn ch_blend(from: vt.Rgb, to: vt.Rgb, t: f32) -> vt.Rgb {
+    vt.Rgb { r: ch_blend_part(from.r, to.r, t), g: ch_blend_part(from.g, to.g, t), b: ch_blend_part(from.b, to.b, t) }
 }
 
 priv fn ch_blend_part(from: u8, to: u8, t: f32) -> u8 { (from.to_f32() + (to.to_f32() - from.to_f32()) * t + 0.5).to_u8() }
 
-priv fn ch_solid(c: ui.terminal.Srgb) -> ui.Color { ui.terminal.srgb_to_ui(c, 1.0) }
+priv fn ch_solid(c: vt.Rgb) -> ui.Color { ui.terminal.srgb_to_ui(c, 1.0) }
 
 /// Every color of the interface that is not set, from the background and text color.
 priv fn ch_ui_colors(pal: ChPalette) -> BtColors {
@@ -837,7 +837,7 @@ priv fn ch_mix(pal: ChPalette, ink: f32) -> ui.Color {
     ui.Color.over_srgb(ch_bg(pal, 1.0), ch_ink(pal), ink)
 }
 
-priv fn ch_or(own: Option<ui.terminal.Srgb>, usual: ui.Color) -> ui.Color {
+priv fn ch_or(own: Option<vt.Rgb>, usual: ui.Color) -> ui.Color {
     if own is .Some(c) { ch_solid(c) } else { usual }
 }
 
@@ -1520,7 +1520,7 @@ priv fn ch_tab(mut v: ui.View<BtMsg>, pal: ChPalette, st: ChTabStyles, i: u64, t
 
 /// Room for Windows' own buttons. Windows draws them behind the app over black, or white in light mode,
 /// so this lays down just enough color to turn that into the theme's background.
-priv fn ch_native_buttons_tint(bg: ui.terminal.Srgb, is_dark: bool) -> ui.Color {
+priv fn ch_native_buttons_tint(bg: vt.Rgb, is_dark: bool) -> ui.Color {
     let low: u8 = if is_dark { 0u8 } else { std.num.min<u8>(bg.r, std.num.min<u8>(bg.g, bg.b)) }
     let c = ui.Color.srgb(bg.r - low, bg.g - low, bg.b - low, 1.0)
     let strongest: f32 = std.f32.max(c.r, std.f32.max(c.g, c.b))
@@ -1554,7 +1554,7 @@ priv fn bt_draw_divider(m: BtWinModel, pal: ChPalette, w: ui.Sizing, h: ui.Sizin
 }
 
 /// Colors the lines around the split you are in, over the usual ones.
-priv fn bt_draw_active_lines(m: BtWinModel, color: ui.terminal.Srgb, avail_w: f32, avail_h: f32, mut v: ui.View<BtMsg>) {
+priv fn bt_draw_active_lines(m: BtWinModel, color: vt.Rgb, avail_w: f32, avail_h: f32, mut v: ui.View<BtMsg>) {
     let .Some(active) = session.ly_active_pane(m.ws) else { return }
     let bounds = session.LyRect { x: 0.0, y: 0.0, w: avail_w, h: avail_h }
     let all: session.LyLayoutResult = session.ly_compute_rects(m.ws, bounds, bt_split_space(m.cfg))
@@ -2422,7 +2422,7 @@ priv fn bt_draw_settings_scrollbar(m: BtWinModel, mut v: ui.View<BtMsg>) {
         0.28 * vis_alpha
     }
     let track_h: f32 = std.f32.max(m.settings_scroll_view_h - 4.0, 1.0)
-    let color: ui.terminal.Srgb = m.colors.scrollbar ?? m.theme.fg
+    let color: vt.Rgb = m.colors.scrollbar ?? m.theme.fg
     v.col("settings_scrollbar", ui.Box.fill()) { mut v =>
         v.decorative()
         if active {

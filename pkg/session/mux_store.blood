@@ -989,11 +989,18 @@ priv fn mx_feed_output(
         return .Err(.NotFound)
     }
     let prompt_events: Vec<vt.PromptEvent> = Vec.new<vt.PromptEvent>()
-    let feed: SsFeedResult = match ss_feed_output_marks(mut store.panes, pane_id, data, mut prompt_events) {
-        .Ok(r) => r,
-        .Err(.NotFound) => return .Err(.NotFound),
-        .Err(.InvalidSize) => return .Err(.InvalidSize),
-    }
+    let (target_client, replies, title_changed, folder_changed): (Option<u64>, Vec<Vec<u8>>, bool, bool) =
+        match ss_feed_output_marks(mut store.panes, pane_id, data, mut prompt_events) {
+            .Ok(r) => {
+                let out_replies: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(r.replies.len())
+                for rep in r.replies {
+                    out_replies.push(rep.clone())
+                }
+                (r.target_client, move out_replies, r.title_changed, r.folder_changed)
+            },
+            .Err(.NotFound) => return .Err(.NotFound),
+            .Err(.InvalidSize) => return .Err(.InvalidSize),
+        }
     if data.len() > 0u64 {
         store.pane_meta[mi].last_output_ns = now_ns
         store.pane_meta[mi].tidy_at_ns = .Some(now_ns.saturating_add(MX_TIDY_DELAY_NS))
@@ -1023,7 +1030,7 @@ priv fn mx_feed_output(
         pe_i += 1u64
     }
 
-    let (title, folder): (str, str) = if (feed.title_changed || feed.folder_changed)
+    let (title, folder): (str, str) = if (title_changed || folder_changed)
         && ss_session_info(store.panes, pane_id) is .Some(info)
     {
         (info.title, info.folder)
@@ -1031,10 +1038,10 @@ priv fn mx_feed_output(
         ("", "")
     }
     .Ok(MxFeedResult {
-        target_client: feed.target_client,
-        replies: feed.replies,
-        title_changed: feed.title_changed,
-        folder_changed: feed.folder_changed,
+        target_client,
+        replies,
+        title_changed,
+        folder_changed,
         title,
         folder,
         cmd_finished,

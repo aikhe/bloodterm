@@ -156,13 +156,13 @@ test "chrome bar right padding sits between right-hand tabs and window buttons" 
 }
 
 test "chrome native button tint turns Windows' black or white into the theme background" {
-    let dark = ch_native_buttons_tint(ui.terminal.Srgb { r: 46u8, g: 52u8, b: 64u8 }, true)
+    let dark = ch_native_buttons_tint(vt.Rgb { r: 46u8, g: 52u8, b: 64u8 }, true)
     assert ui.linear_to_srgb_u8(dark.r * dark.a) == 46u8
     assert ui.linear_to_srgb_u8(dark.b * dark.a) == 64u8
-    let light = ch_native_buttons_tint(ui.terminal.Srgb { r: 239u8, g: 241u8, b: 245u8 }, false)
+    let light = ch_native_buttons_tint(vt.Rgb { r: 239u8, g: 241u8, b: 245u8 }, false)
     assert ui.linear_to_srgb_u8(light.g * light.a) == 2u8
     assert (light.a * 255.0 + 0.5).to_u8() == 16u8
-    assert ch_native_buttons_tint(ui.terminal.Srgb { r: 0u8, g: 0u8, b: 0u8 }, true) == ui.Color.clear()
+    assert ch_native_buttons_tint(vt.Rgb { r: 0u8, g: 0u8, b: 0u8 }, true) == ui.Color.clear()
 }
 
 test "chrome tab and accessibility names are bounded even when the source is a long directory or custom title" {

@@ -6,7 +6,7 @@ A terminal for Windows with tabs, splits, and shells that keep running after you
 
 ## Install
 
-Needs [Blood](https://github.com/anomalyco/blood) 0.0.23, Clang 16 or newer, and the Visual Studio C++ build tools. Run this in the repo:
+Needs [Blood](https://github.com/anomalyco/blood) 0.0.26, Clang 16 or newer, and the Visual Studio C++ build tools. Run this in the repo:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1

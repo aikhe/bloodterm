@@ -89,43 +89,43 @@ priv const CFG_IMAGE_POSITIONS: [(str, BtImagePos); 9] = [
 /// Colors from `[colors]`. Each one replaces the theme's own color.
 @derive(Copy, Eq, Show)
 priv struct BtColors {
-    foreground: Option<ui.terminal.Srgb> = .None,
-    background: Option<ui.terminal.Srgb> = .None,
-    cursor: Option<ui.terminal.Srgb> = .None,
-    cursor_text: Option<ui.terminal.Srgb> = .None,
-    selection: Option<ui.terminal.Srgb> = .None,
-    selection_text: Option<ui.terminal.Srgb> = .None,
-    link: Option<ui.terminal.Srgb> = .None,
-    search: Option<ui.terminal.Srgb> = .None,
-    search_active: Option<ui.terminal.Srgb> = .None,
-    split: Option<ui.terminal.Srgb> = .None,
-    bold: Option<ui.terminal.Srgb> = .None,
-    tab_bar: Option<ui.terminal.Srgb> = .None,
-    tab_bar_border: Option<ui.terminal.Srgb> = .None,
-    tab_text: Option<ui.terminal.Srgb> = .None,
-    tab_active: Option<ui.terminal.Srgb> = .None,
-    tab_active_text: Option<ui.terminal.Srgb> = .None,
-    tab_active_border: Option<ui.terminal.Srgb> = .None,
-    session_text: Option<ui.terminal.Srgb> = .None,
-    session_active: Option<ui.terminal.Srgb> = .None,
-    session_active_text: Option<ui.terminal.Srgb> = .None,
-    session_active_border: Option<ui.terminal.Srgb> = .None,
-    bar_button: Option<ui.terminal.Srgb> = .None,
-    split_active: Option<ui.terminal.Srgb> = .None,
-    gap: Option<ui.terminal.Srgb> = .None,
-    unfocused_split: Option<ui.terminal.Srgb> = .None,
-    scrollbar: Option<ui.terminal.Srgb> = .None,
-    window_border: Option<ui.terminal.Srgb> = .None,
-    ui_text: Option<ui.terminal.Srgb> = .None,
-    ui_muted: Option<ui.terminal.Srgb> = .None,
-    ui_panel: Option<ui.terminal.Srgb> = .None,
-    ui_border: Option<ui.terminal.Srgb> = .None,
-    ui_selected: Option<ui.terminal.Srgb> = .None,
-    ui_selected_text: Option<ui.terminal.Srgb> = .None,
-    ui_hover: Option<ui.terminal.Srgb> = .None,
-    ui_button: Option<ui.terminal.Srgb> = .None,
-    ui_alert: Option<ui.terminal.Srgb> = .None,
-    palette: [Option<ui.terminal.Srgb>; 16] = [.None; 16],
+    foreground: Option<vt.Rgb> = .None,
+    background: Option<vt.Rgb> = .None,
+    cursor: Option<vt.Rgb> = .None,
+    cursor_text: Option<vt.Rgb> = .None,
+    selection: Option<vt.Rgb> = .None,
+    selection_text: Option<vt.Rgb> = .None,
+    link: Option<vt.Rgb> = .None,
+    search: Option<vt.Rgb> = .None,
+    search_active: Option<vt.Rgb> = .None,
+    split: Option<vt.Rgb> = .None,
+    bold: Option<vt.Rgb> = .None,
+    tab_bar: Option<vt.Rgb> = .None,
+    tab_bar_border: Option<vt.Rgb> = .None,
+    tab_text: Option<vt.Rgb> = .None,
+    tab_active: Option<vt.Rgb> = .None,
+    tab_active_text: Option<vt.Rgb> = .None,
+    tab_active_border: Option<vt.Rgb> = .None,
+    session_text: Option<vt.Rgb> = .None,
+    session_active: Option<vt.Rgb> = .None,
+    session_active_text: Option<vt.Rgb> = .None,
+    session_active_border: Option<vt.Rgb> = .None,
+    bar_button: Option<vt.Rgb> = .None,
+    split_active: Option<vt.Rgb> = .None,
+    gap: Option<vt.Rgb> = .None,
+    unfocused_split: Option<vt.Rgb> = .None,
+    scrollbar: Option<vt.Rgb> = .None,
+    window_border: Option<vt.Rgb> = .None,
+    ui_text: Option<vt.Rgb> = .None,
+    ui_muted: Option<vt.Rgb> = .None,
+    ui_panel: Option<vt.Rgb> = .None,
+    ui_border: Option<vt.Rgb> = .None,
+    ui_selected: Option<vt.Rgb> = .None,
+    ui_selected_text: Option<vt.Rgb> = .None,
+    ui_hover: Option<vt.Rgb> = .None,
+    ui_button: Option<vt.Rgb> = .None,
+    ui_alert: Option<vt.Rgb> = .None,
+    palette: [Option<vt.Rgb>; 16] = [.None; 16],
 }
 
 @derive(Eq, Show)
@@ -672,7 +672,7 @@ priv fn cfg_parse_toml_count(val: toml.Value, key: str, lo: i64, hi: i64, mut wa
     .None
 }
 
-priv fn cfg_parse_toml_color(val: toml.Value, key: str, mut warnings: Vec<str>) -> Option<ui.terminal.Srgb> {
+priv fn cfg_parse_toml_color(val: toml.Value, key: str, mut warnings: Vec<str>) -> Option<vt.Rgb> {
     if val is .Str(raw) && bt_parse_hex_color(raw) is .Some(c) { return .Some(c) }
     warnings.push("invalid value for ${key}: expected a color such as #1e1e2e")
     .None
@@ -1659,7 +1659,7 @@ priv fn cfg_push_font_features(mut out: std.bytes.Bytes, features: [str]) {
     out.push_str("]\n")
 }
 
-priv fn cfg_push_color(mut out: std.bytes.Bytes, name: str, color: Option<ui.terminal.Srgb>) {
+priv fn cfg_push_color(mut out: std.bytes.Bytes, name: str, color: Option<vt.Rgb>) {
     let .Some(c) = color else { return }
     out.push_str("${name} = \"")
     cli_push_srgb(mut out, c)
