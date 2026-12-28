@@ -716,11 +716,11 @@ test "bt_should_notify_pane allows notifications while Settings is open and bt_d
         pending_msgs: Vec.new<BtMsg>(),
     }
     assert !bt_should_notify_pane(m, pid)
-    m.settings = .Some(.General)
-    m.settings_active = true
+    m.settings_page = .Look
+    m.settings_open = true
     assert bt_should_notify_pane(m, pid)
     assert bt_dismiss_for_notif(mut m)
-    assert !bt_shows_settings(m) && (m.settings is .Some(.General))
+    assert !bt_shows_settings(m) && (m.settings_page is .Look)
 
     m.overlay = .Palette { query: "test", selected: 0u64 }
     assert bt_dismiss_for_notif(mut m)

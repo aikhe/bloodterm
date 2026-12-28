@@ -80,7 +80,7 @@ priv fn bt_sync_cursor_and_ime(mut win: BtWin, update_ime: bool) needs { ui.Wind
         } else {
             want_cursor = ui.PointerCursor.ResizeNS
         }
-    } else if win.model.overlay is BtOverlay.None {
+    } else if (win.model.overlay is BtOverlay.None) && !bt_shows_settings(win.model) {
         if !win.pane_drag_active && win.has_ptr && bt_in_bar(win.model, win.pointer_x, win.pointer_y) {
             want_cursor = ui.PointerCursor.Default
         } else {

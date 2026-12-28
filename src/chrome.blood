@@ -246,10 +246,10 @@ priv struct BtWinModel {
     frame: u64 = 0u64,
     /// Points of the bar hidden above the screen while maximized.
     overhang: f32 = 0.0,
-    /// The page of the open Settings tab.
-    settings: Option<BtSettingsTab> = .None,
-    /// Whether the Settings tab is currently selected.
-    settings_active: bool = false,
+    /// Whether Settings covers the terminal.
+    settings_open: bool = false,
+    /// The page Settings shows, or showed last.
+    settings_page: BtSettingsTab = .General,
     config_warning: str = "",
     key_rows: Vec<BtKeyRow> = [],
     /// The action waiting for a new shortcut on the Keys page.
@@ -329,21 +329,17 @@ priv fn bt_draws_window_buttons(m: BtWinModel) -> bool {
 }
 
 priv fn bt_settings_page(m: BtWinModel) -> Option<BtSettingsTab> {
-    if m.settings_active { m.settings } else { .None }
+    if m.settings_open { .Some(m.settings_page) } else { .None }
 }
 
 priv fn bt_shows_settings(m: BtWinModel) -> bool {
-    bt_settings_page(m) is .Some(_)
+    m.settings_open
 }
 
 /// Reports whether a program in `pane_id` may notify (suppressed only when its pane is visible and focused).
 priv fn bt_should_notify_pane(m: BtWinModel, pane_id: session.PaneId) -> bool {
     let in_use: bool = m.is_focused && !bt_shows_settings(m) && session.ly_active_pane(m.ws) == .Some(pane_id)
     !in_use
-}
-
-priv fn bt_tab_count(m: BtWinModel) -> u64 {
-    m.ws.tabs.len() + (if m.settings is .Some(_) { 1u64 } else { 0u64 })
 }
 
 priv fn bt_hides_bar(m: BtWinModel) -> bool { m.cfg.look.tab_bar is BtTabBar.Never }
@@ -356,7 +352,7 @@ priv fn bt_lists_sessions(m: BtWinModel) -> bool {
 /// Whether the bar has something to show, wherever it is.
 priv fn bt_shows_tabs(m: BtWinModel) -> bool {
     match m.cfg.look.tab_bar {
-        .Auto => bt_tab_count(m) > 1u64 || (bt_lists_sessions(m) && m.sessions.len() > 1u64),
+        .Auto => m.ws.tabs.len() > 1u64 || (bt_lists_sessions(m) && m.sessions.len() > 1u64),
         .Always => true,
         .Never => false,
     }
@@ -1162,7 +1158,7 @@ priv fn bt_draw_side_bar(m: BtWinModel, pal: ChPalette, bar_w: f32, mut v: ui.Vi
         let heights: Vec<f32> = []
         for _ in list { heights.push(row_h) }
         let shown = ch_fit(heights.view_of(), gap, ch_current_at(list.view_of()), if has_tabs { room * 0.5 } else { room - button_h }, row_h)
-        let tabs_h: f32 = std.f32.min(ch_total_of(bt_tab_count(m), row_h, gap), std.f32.max(room - button_h - shown.size, 0.0))
+        let tabs_h: f32 = std.f32.min(ch_total_of(m.ws.tabs.len(), row_h, gap), std.f32.max(room - button_h - shown.size, 0.0))
         for place in [BtBarPlace.Left, BtBarPlace.Center, BtBarPlace.Right] {
             let items: Vec<BtBarItem> = match place { .Left => bar.left.clone(), .Center => bar.center.clone(), .Right => bar.right.clone() }
             if place == BtBarPlace.Center { v.spacer("above", .Fill, .Fill) }
@@ -1282,27 +1278,25 @@ priv struct ChTab {
 }
 
 priv fn ch_tabs(m: BtWinModel) -> Vec<ChTab> {
-    let in_settings = bt_shows_settings(m)
     let out: Vec<ChTab> = []
     for i in 0..m.ws.tabs.len() {
-        let is_active = i == m.ws.active && !in_settings
+        let is_active = i == m.ws.active
         let status: session.PsState = match bt_tab_agent(m, m.ws.tabs[i]) {
             .Some(pi) => m.panes[pi].status.state,
             .None => .None,
         }
         out.push(ChTab {
             label: bt_tab_text(m, m.ws.tabs[i], i), is_active, status,
-            unread: m.ws.tabs[i].unread && !is_active && status is .None,
+            unread: m.ws.tabs[i].unread && (!is_active || bt_shows_settings(m)) && status is .None,
             progress: ch_progress_text(bt_tab_progress(m, m.ws.tabs[i])),
         })
     }
-    if m.settings is .Some(_) { out.push(ChTab { label: "Settings", is_active: in_settings }) }
     out
 }
 
 /// The widest a tab gets when all of them share `room`.
 priv fn ch_tab_max_w(m: BtWinModel, room: f32) -> f32 {
-    let count: f32 = std.num.max(bt_tab_count(m), 1u64).to_f32()
+    let count: f32 = std.num.max(m.ws.tabs.len(), 1u64).to_f32()
     let widest: f32 = if m.cfg.look.tab_fill { std.f32.max(room, 34.0) } else { m.cfg.look.tab_width }
     ch_clamp_f32((room - m.cfg.look.tab_gap * (count - 1.0)) / count, 34.0, widest)
 }
@@ -1337,7 +1331,7 @@ priv fn ch_tabs_width(st: ChTabStyles, tabs: [ChTab], gap: f32, mut v: ui.View<B
 priv fn ch_tab_styles(m: BtWinModel, pal: ChPalette, max_w: f32, beside: bool, mut v: ui.View<BtMsg>) -> ChTabStyles {
     let look: view BtLook = m.cfg.look
     let fills: bool = !beside && look.tab_fill
-    let count: u64 = bt_tab_count(m)
+    let count: u64 = m.ws.tabs.len()
     // Tabs too narrow for a name and a close button keep only the name.
     let many: bool = count > 1u64 && max_w >= 64.0
     let closes: bool = many && !(m.cfg.look.tab_close_button is BtCloseButton.Never)
@@ -1398,11 +1392,7 @@ priv fn ch_tab_styles(m: BtWinModel, pal: ChPalette, max_w: f32, beside: bool, m
 priv fn ch_draw_tab_list(m: BtWinModel, pal: ChPalette, st: ChTabStyles, mut v: ui.View<BtMsg>) {
     let tabs: Vec<ChTab> = ch_tabs(m)
     for i in 0u64..tabs.len() {
-        if m.settings is .Some(page) && i == m.ws.tabs.len() {
-            ch_tab(mut v, pal, st, i, tabs[i], .SettingsTab(page), .CloseSettings)
-        } else {
-            ch_tab(mut v, pal, st, i, tabs[i], .SelectTab(i), .CloseTab(i))
-        }
+        ch_tab(mut v, pal, st, i, tabs[i], .SelectTab(i), .CloseTab(i))
     }
 }
 
@@ -2176,7 +2166,7 @@ priv fn ch_settings_problem(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>
     }
 }
 
-/// Settings fill the window like any other tab.
+/// Settings cover the terminal, below the bar. They are not a tab, so the bar stays as it is.
 priv fn bt_draw_settings(m: BtWinModel, pal: ChPalette, tab: BtSettingsTab, mut v: ui.View<BtMsg>) {
     let narrow = m.win_w < 520.0
     let nav_w: f32 = ch_pt(pal, if narrow { 84.0 } else { 120.0 })
@@ -2192,6 +2182,10 @@ priv fn bt_draw_settings(m: BtWinModel, pal: ChPalette, tab: BtSettingsTab, mut 
                 v.row_ix(i, ui.Box { h: .Fixed { pt: pal.ui.row_h + 2.0 } }) { mut v =>
                     ch_set_choice(mut v, pal, ch_settings_tab_label(CH_SETTINGS_TABS[i]), CH_SETTINGS_TABS[i] == tab, .SettingsTab(CH_SETTINGS_TABS[i]))
                 }
+            }
+            v.spacer("gap", .Fill, .Fixed { pt: 12.0 })
+            v.row("back", ui.Box { h: .Fixed { pt: pal.ui.row_h + 2.0 } }) { mut v =>
+                ch_set_choice(mut v, pal, "Back", false, .CloseSettings)
             }
         }
         // Each page keeps its own scroll position.

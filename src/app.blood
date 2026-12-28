@@ -11,11 +11,11 @@ priv fn bt_overlay_takes_text(overlay: BtOverlay) -> bool {
     (overlay is .Palette { .. }) || (overlay is .Rename { .. })
 }
 
-/// Leaves Settings and closes the search or rename box so a split targeted by a notification click is visible.
+/// Closes Settings and closes the search or rename box so a split targeted by a notification click is visible.
 priv fn bt_dismiss_for_notif(mut m: BtWinModel) -> bool {
     let changed: bool = false
     if bt_shows_settings(m) {
-        m.settings_active = false
+        m.settings_open = false
         m.recording = .None
         changed = true
     }

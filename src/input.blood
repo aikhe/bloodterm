@@ -189,7 +189,7 @@ priv fn bt_forward_ev_to_pane(
     BtInputEffect {}
 }
 
-/// Reports whether `action` applies while the Settings tab is active (window, tab, session, and app actions).
+/// Reports whether `action` applies while Settings covers the terminal. Tabs and splits wait until it closes.
 priv fn bt_action_ok_in_settings(action: BtAction) -> bool {
     match action {
         .OpenSettings
@@ -202,12 +202,8 @@ priv fn bt_action_ok_in_settings(action: BtAction) -> bool {
         | .ToggleTabBar
         | .ToggleAlwaysOnTop
         | .ToggleMaximize
-        | .NewTab
         | .CloseTab
         | .ClosePane
-        | .NextTab
-        | .PrevTab
-        | .SelectTab(_)
         | .NextAgent
         | .NewSession
         | .NextSession
@@ -276,8 +272,13 @@ priv fn bt_handle_settings_event(
                     return vis_only
                 }
             }
-            .Consumed | .Unmatched | .Unbound => {}
+            .Consumed => return BtInputEffect {},
+            .Unmatched | .Unbound => {}
         }
+    }
+    if ev.kind == ui.engine.EV_KEY && ev.a == ui.engine.HOST_KEY_ESCAPE {
+        bt_handle_msg(mut app, win_id, .CloseSettings, mux, now_ns)
+        return vis_only
     }
     BtInputEffect {}
 }

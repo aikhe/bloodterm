@@ -369,16 +369,18 @@ test "chrome search box lists only what matches and says when nothing does" {
     assert empty.contains("Nothing found")
 }
 
-test "chrome settings are a tab that stays open behind the terminal and behind overlays" {
+test "chrome settings cover the terminal without a tab and stay open behind overlays" {
     let m = cht_model()
-    m.settings = .Some(.Look)
-    assert bt_chrome_bar_height(m) == BT_TABBAR_H_PT
-    let (_, behind) = cht_render_a11y(m)
-    assert behind.contains("Settings")
-    assert !behind.contains("Blinking cursor")
-    m.settings_active = true
+    m.settings_page = .Look
+    let bar_h = bt_chrome_bar_height(m)
+    let (_, closed) = cht_render_a11y(m)
+    assert !closed.contains("Settings") && !closed.contains("Blinking cursor")
+    m.settings_open = true
+    assert bt_chrome_bar_height(m) == bar_h
+    let tabs = ch_tabs(m)
+    assert tabs.len() == m.ws.tabs.len() && tabs[m.ws.active].is_active
     let (_, front) = cht_render_a11y(m)
-    assert front.contains("Blinking cursor")
+    assert front.contains("Blinking cursor") && front.contains("Back")
     m.overlay = BtOverlay.Palette { query: "", selected: 0u64 }
     assert bt_shows_settings(m)
     let (_, with_palette) = cht_render_a11y(m)
@@ -386,7 +388,7 @@ test "chrome settings are a tab that stays open behind the terminal and behind o
     m.overlay = BtOverlay.None
     let (_, after_palette) = cht_render_a11y(m)
     assert after_palette.contains("Blinking cursor")
-    assert bt_action_ok_in_settings(.NextTab) && bt_action_ok_in_settings(.NextSession) && bt_action_ok_in_settings(.CloseTab)
+    assert !bt_action_ok_in_settings(.NextTab) && !bt_action_ok_in_settings(.NewTab) && bt_action_ok_in_settings(.NextSession) && bt_action_ok_in_settings(.CloseTab)
     assert !bt_action_ok_in_settings(.SplitRight) && !bt_action_ok_in_settings(.Paste)
 }
 
@@ -455,8 +457,8 @@ test "chrome bar buttons expose accessible labels and long paths/errors keep tra
             ms.win_h = widths[wi].1
             ms.config_path = long_path.clone()
             ms.config_error = long_err.clone()
-            ms.settings = .Some(tabs[ti])
-            ms.settings_active = true
+            ms.settings_page = tabs[ti]
+            ms.settings_open = true
             let (_, sp) = cht_render_a11y(ms)
             assert sp.contains("Permission denied")
             if tabs[ti] is .General {

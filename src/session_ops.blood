@@ -398,7 +398,7 @@ priv fn bt_mx_switch_window_to_session(
         .SwitchWindow { win_id: target_wid, detach_session_id, attach_session_id } => {
             let .Some(wi) = bt_find_win_idx(app.wins.view_of(), target_wid) else { return }
             bt_clear_win_pointer_state(mut app.wins[wi])
-            bt_leave_settings(mut app.wins[wi])
+            bt_close_settings(mut app.wins[wi])
             app.wins[wi].model.overlay = BtOverlay.None
             app.wins[wi].mx.switching_from_session_id = detach_session_id
             app.wins[wi].mx.session_id = attach_session_id
@@ -537,7 +537,7 @@ priv fn bt_mx_start_session(
 ) needs { ui.WindowHost, desktop.Host, pipe.Sys, std.sys.Env, std.sys.Fs } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     bt_clear_win_pointer_state(mut app.wins[wi])
-    bt_leave_settings(mut app.wins[wi])
+    bt_close_settings(mut app.wins[wi])
     app.wins[wi].model.overlay = BtOverlay.None
     let old_sid: u64 = app.wins[wi].mx.session_id
     let is_quick: bool = app.wins[wi].model.is_quick

@@ -23,7 +23,7 @@ It builds Bloodterm, then adds it to the Start menu and the `bloodterm` and `bmu
 
 ## Settings
 
-`Ctrl+,` opens the settings. They live in `%APPDATA%\bloodterm\config.toml`, which reloads when you save it.
+`Ctrl+,` opens the settings over the terminal, and `Esc` goes back. They live in `%APPDATA%\bloodterm\config.toml`, which reloads when you save it.
 
 ```toml
 font_family = "JetBrainsMono Nerd Font"

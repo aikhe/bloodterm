@@ -109,12 +109,13 @@ priv fn bt_open_palette_for(
 priv fn bt_open_settings(mut win: BtWin) needs { ui.WindowHost } {
     bt_clear_win_pointer_state(mut win)
     win.model.overlay = BtOverlay.None
-    bt_show_settings(mut win, win.model.settings ?? BtSettingsTab.General)
+    let page: BtSettingsTab = win.model.settings_page
+    bt_show_settings(mut win, page)
 }
 
 priv fn bt_show_settings(mut win: BtWin, tab: BtSettingsTab) {
-    win.model.settings = .Some(tab)
-    win.model.settings_active = true
+    win.model.settings_page = tab
+    win.model.settings_open = true
     win.model.recording = .None
     win.model.dirty = true
 }
@@ -129,20 +130,13 @@ priv fn bt_list_choices(mut win: BtWin, config_path: str) needs { desktop.Host, 
     }
 }
 
-/// Goes back to the terminal but keeps the Settings tab.
-priv fn bt_leave_settings(mut win: BtWin) {
-    if win.model.settings_active {
-        win.model.settings_active = false
+/// Goes back to the terminal. Settings opens on the same page next time.
+priv fn bt_close_settings(mut win: BtWin) {
+    if win.model.settings_open {
+        win.model.settings_open = false
         win.model.recording = .None
         win.model.dirty = true
     }
-}
-
-priv fn bt_close_settings(mut win: BtWin) {
-    win.model.settings_active = false
-    win.model.settings = .None
-    win.model.recording = .None
-    win.model.dirty = true
 }
 
 priv fn bt_pop_utf8_scalar(s: str) -> str {
