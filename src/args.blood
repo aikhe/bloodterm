@@ -18,6 +18,7 @@ priv enum DmHeadlessMode {
     Settings,
     Palette,
     Splits,
+    Edge,
 }
 
 priv struct DmArgs {
@@ -31,6 +32,7 @@ priv struct DmArgs {
     cwd: Option<str> = .None,
     screenshot: Option<str>,
     headless_mode: DmHeadlessMode = .Terminal,
+    headless_arg: str = "",
     session_host: bool = false,
     session_pipe: Option<str> = .None,
     show_help: bool,
@@ -44,15 +46,19 @@ priv fn dm_help_text() -> str {
     "usage: bloodterm [OPTIONS]\n\n  --demo                Show static ANSI/Unicode/vector showcase\n  --cmd <command>       Run a shell command instead of the login shell\n  --dir <path>          Start the shell in the given working directory\n  --config <path>       Load and save TOML configuration at <path> (interactive and --demo;\n                        ignored by non-demo --screenshot)\n  --cols <n>            Target column count (default: window_columns in the config file)\n  --rows <n>            Target row count (default: window_rows in the config file)\n  --screenshot <path>   Render one headless 2x PNG and exit (immediate for --demo; polls up to\n                        500 ms (2 s on Windows) until visible output settles for 80 ms or exits)\n  --headless-mode <m>   Initial view for --demo --screenshot: terminal, settings, palette, or splits\n  +show-config          Print every setting with its current value (--default for built-in defaults)\n  +validate-config      Check the config file and exit non-zero on errors or warnings\n  +list-colors          Print the colors in use (--default for built-in theme)\n  +list-themes          Print available theme names\n  +list-fonts           Print installed fixed-width fonts (--family <name> to filter)\n  +list-keybinds        Print the shortcuts in use (--default for built-in defaults)\n  +list-actions         Print the action names for the [keys] table of the config file\n  -h, --help            Print this help text\n"
 }
 
-priv fn dm_parse_headless_mode(raw: str) -> Option<DmHeadlessMode> {
+priv fn dm_parse_headless_mode(raw: str) -> Option<(DmHeadlessMode, str)> {
     if raw == "terminal" {
-        .Some(.Terminal)
+        .Some((.Terminal, ""))
     } else if raw == "settings" {
-        .Some(.Settings)
+        .Some((.Settings, ""))
+    } else if raw.starts_with("settings:") {
+        .Some((.Settings, raw[9u64..raw.len()].clone()))
     } else if raw == "palette" {
-        .Some(.Palette)
+        .Some((.Palette, ""))
     } else if raw == "splits" {
-        .Some(.Splits)
+        .Some((.Splits, ""))
+    } else if raw == "edge" {
+        .Some((.Edge, ""))
     } else {
         .None
     }
@@ -79,6 +85,7 @@ priv fn dm_parse_args(words: Vec<str>) -> DmArgs {
     let cwd: Option<str> = .None
     let screenshot: Option<str> = .None
     let headless_mode: DmHeadlessMode = .Terminal
+    let headless_arg: str = ""
     let session_host: bool = false
     let session_pipe: Option<str> = .None
     let show_help: bool = false
@@ -169,8 +176,9 @@ priv fn dm_parse_args(words: Vec<str>) -> DmArgs {
         } else if arg == "--headless-mode" {
             if i + 1u64 >= n {
                 error = .Some("missing value for --headless-mode")
-            } else if dm_parse_headless_mode(words[i + 1u64]) is .Some(m) {
+            } else if dm_parse_headless_mode(words[i + 1u64]) is .Some((m, a)) {
                 headless_mode = m
+                headless_arg = a
                 i += 2u64
             } else {
                 error = .Some("invalid value for --headless-mode (expected terminal, settings, palette, or splits)")
@@ -218,6 +226,7 @@ priv fn dm_parse_args(words: Vec<str>) -> DmArgs {
         cwd,
         screenshot,
         headless_mode,
+        headless_arg,
         session_host,
         session_pipe,
         show_help,

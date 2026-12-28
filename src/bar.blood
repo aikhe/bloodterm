@@ -289,7 +289,12 @@ priv fn bt_sync_sessions(mut app: BtApp) {
         for id in order {
             for s in app.mx_sessions { if s.session_id == id { next.push(BtSessionRef { id, name: ch_sanitize_title(s.name) }) } }
         }
-        let id: u64 = app.wins[wi].mx.session_id
+        // Keep the displayed session ID stable until the replacement SessionState arrives.
+        let id: u64 = if app.wins[wi].mx.replacing_session {
+            app.wins[wi].model.session_id
+        } else {
+            app.wins[wi].mx.session_id
+        }
         if next == app.wins[wi].model.sessions && id == app.wins[wi].model.session_id { continue }
         app.wins[wi].model.sessions = move next
         app.wins[wi].model.session_id = id

@@ -164,6 +164,36 @@ priv fn bt_sync_cursor_and_ime(mut win: BtWin, update_ime: bool) needs { ui.Wind
     }
 }
 
+/// Reads the laid viewport/content height and scroll offset of the open Settings page from `scene`.
+priv fn bt_sync_settings_scroll_model(scene: ui.Scene<BtMsg>, mut m: BtWinModel) -> bool {
+    let .Some(tab) = bt_settings_page(m) else { return false }
+    let target: ui.Id = bt_settings_scroll_id(tab)
+    let decl: view ui.engine.Decl = scene.slab.v.decl
+    let rects: view Vec<ui.Rect> = scene.slab.laid.target
+    let found: Option<u64> = for i in 0u64..std.num.min(decl.id.len(), rects.len()) {
+        if decl.id[i] == target { break .Some(i) }
+    } else {
+        .None
+    }
+    let (scroll_y, view_h, content_h): (f32, f32, f32) = match found {
+        .Some(i) => {
+            let vh: f32 = ui.engine.scroll_viewport_h(decl, i, rects[i])
+            let ch: f32 = ui.engine.content_h_laid(decl, i, rects)
+            let max_y: f32 = std.f32.max(ch - vh, 0.0)
+            let sy: f32 = ch_clamp_f32(scene.scroll_of(target), 0.0, max_y)
+            (sy, vh, ch)
+        }
+        .None => (0.0, 0.0, 0.0),
+    }
+    let changed: bool = std.f32.abs(m.settings_scroll_y - scroll_y) > 0.01
+        || std.f32.abs(m.settings_scroll_view_h - view_h) > 0.01
+        || std.f32.abs(m.settings_scroll_content_h - content_h) > 0.01
+    m.settings_scroll_y = scroll_y
+    m.settings_scroll_view_h = view_h
+    m.settings_scroll_content_h = content_h
+    changed
+}
+
 priv fn bt_win_step_host(mut win: BtWin) -> ui.engine.FrameKind needs { ui.WindowHost } {
     win.scene.invalidate()
     win.scene.step_host_with(win.model, mut win.sh, bt_draw_window)
@@ -245,6 +275,13 @@ priv fn bt_step_present_window(
             j += 1u64
         }
         kind = bt_win_step_host(mut win)
+        if bt_sync_settings_scroll_model(win.scene, mut win.model) {
+            let mode: ui.terminal.ScrollbarMode = win.model.cfg.look.scrollbar
+            let show_bar: bool = (mode is .Always) || ((mode is .Auto) && win.model.settings_scroll_alpha > 0.0)
+            if show_bar {
+                kind = bt_win_step_host(mut win)
+            }
+        }
         if !offscreen && win.sh.has_cap(ui.CAP_A11Y) {
             if session.ly_active_pane(win.model.ws) is .Some(pid) {
                 if bt_find_pane_idx(win.model.panes.view_of(), pid) is .Some(pi) {
@@ -312,6 +349,15 @@ priv fn bt_tick_windows(
             app.wins[wi].toast_until_ns = 0u64
             app.wins[wi].model.dirty = true
         }
+        if app.wins[wi].settings_scroll_shown_ns > 0u64
+            && now_ns >= app.wins[wi].settings_scroll_shown_ns.saturating_add(bt_SETTINGS_SCROLLBAR_HOLD_NS)
+        {
+            app.wins[wi].settings_scroll_shown_ns = 0u64
+            if app.wins[wi].model.settings_scroll_alpha > 0.0 {
+                app.wins[wi].model.settings_scroll_alpha = 0.0
+                app.wins[wi].model.dirty = true
+            }
+        }
         for i in 0..app.wins[wi].model.panes.len() {
             if app.wins[wi].model.panes[i].progress is .Some(progress) && now_ns >= progress.until_ns {
                 app.wins[wi].model.panes[i].progress = .None
@@ -372,6 +418,9 @@ priv fn bt_win_wait_ms(w: BtWin, now_ns: u64, cur_wait: u64) -> u64 {
     }
     if w.model.toast.len() > 0u64 && w.toast_until_ns > 0u64 {
         wait = dm_clamp_deadline_ms(wait, now_ns, .Some(w.toast_until_ns))
+    }
+    if w.settings_scroll_shown_ns > 0u64 {
+        wait = dm_clamp_deadline_ms(wait, now_ns, .Some(w.settings_scroll_shown_ns.saturating_add(bt_SETTINGS_SCROLLBAR_HOLD_NS)))
     }
     let active_pid: Option<session.PaneId> = session.ly_active_pane(w.model.ws)
     let active_pane_dirty: bool = false

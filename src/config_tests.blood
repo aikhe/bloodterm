@@ -36,7 +36,7 @@ test "cfg_default sets expected field defaults" {
     assert cfg.bell_visual
     assert cfg.bell_haptic
     assert cfg.cursor_blink
-    assert !cfg.prompt_marks
+    assert cfg.look.tab_close_button is BtCloseButton.Always
     assert cfg.quick_terminal_hotkey == ""
     assert cfg.keys.len() == 0u64
 }
@@ -66,7 +66,6 @@ test "cfg_parse_toml parses valid config including int-for-float, enums, feature
             assert !load.config.persist_sessions
             assert load.config.title_bar
             assert load.config.copy_on_select
-            assert load.config.prompt_marks
             assert load.config.clipboard_write == BtClipboardPolicy.Ask
             assert !load.config.bell_visual
             assert !load.config.bell_haptic
@@ -646,9 +645,14 @@ bar_button = "#ffffff"
     let .Ok(again) = cfg_parse_toml(cfg_render_toml(load.config)) else { assert false; return }
     assert again.warnings.is_empty() && again.config == load.config
 
-    // Legacy boolean values for tab_close_button remain valid.
+    // Legacy values for tab_close_button and removed prompt_marks load without warnings.
+    let .Ok(legacy_hover) = cfg_parse_toml("tab_close_button = \"hover\"\n") else { assert false; return }
+    assert legacy_hover.warnings.is_empty() && (legacy_hover.config.look.tab_close_button is BtCloseButton.Always)
     let .Ok(legacy_on) = cfg_parse_toml("tab_close_button = true\n") else { assert false; return }
-    assert legacy_on.warnings.is_empty() && (legacy_on.config.look.tab_close_button is BtCloseButton.Hover)
+    assert legacy_on.warnings.is_empty() && (legacy_on.config.look.tab_close_button is BtCloseButton.Always)
     let .Ok(legacy_off) = cfg_parse_toml("tab_close_button = false\n") else { assert false; return }
     assert legacy_off.warnings.is_empty() && (legacy_off.config.look.tab_close_button is BtCloseButton.Never)
+    let .Ok(old_marks) = cfg_parse_toml("prompt_marks = true\n") else { assert false; return }
+    assert old_marks.warnings.is_empty()
+    assert !cfg_render_toml(old_marks.config).contains("prompt_marks")
 }

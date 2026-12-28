@@ -219,10 +219,26 @@ priv fn bt_action_ok_in_settings(action: BtAction) -> bool {
     }
 }
 
+/// Extracts a printable UTF-8 character from an `EV_TEXT` event when no command/control modifier is held.
+priv fn bt_text_event_char(ev: ui.engine.HostEvent, platform: ui.terminal.HostPlatform) -> Option<str> {
+    if ev.kind != ui.engine.EV_TEXT { return .None }
+    let mods: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods, platform)
+    if !mods.ctrl && !mods.super_key
+        && ev.b >= 32i32 && ev.b != 127i32
+        && !(ev.b >= 0xD800i32 && ev.b <= 0xDFFFi32)
+        && !(ev.b >= 0xF700i32 && ev.b <= 0xF8FFi32)
+        && ev.b <= 0x10FFFFi32
+    {
+        return .Some(std.text.from_scalar(ev.b.to_u32()))
+    }
+    .None
+}
+
 priv fn bt_handle_settings_event(
     mut app: BtApp,
     win_id: u64,
     ev: ui.engine.HostEvent,
+    ime_text: str,
     mux: view BtMux,
     now_ns: u64,
 ) -> BtInputEffect needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Poll, std.sys.Clock } {
@@ -243,6 +259,12 @@ priv fn bt_handle_settings_event(
         let px: f32 = app.wins[wi].pointer_x
         let py: f32 = app.wins[wi].pointer_y
         let _ = bt_scene_input(mut app.wins[wi], ev, px, py)
+        if (app.wins[wi].model.cfg.look.scrollbar is ui.terminal.ScrollbarMode.Auto)
+            && app.wins[wi].model.settings_scroll_content_h > app.wins[wi].model.settings_scroll_view_h + 0.5
+        {
+            app.wins[wi].settings_scroll_shown_ns = now_ns
+            app.wins[wi].model.settings_scroll_alpha = 1.0
+        }
         app.wins[wi].model.dirty = true
         bt_drain_win_msgs(mut app, win_id, mux, now_ns)
         return vis_only
@@ -264,20 +286,66 @@ priv fn bt_handle_settings_event(
         }
         return vis_only
     }
+    let keys_search: bool = bt_keys_search_active(app.wins[wi].model)
     if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT {
         match km_match_event_full(app.keymap, ev, app.platform) {
             .Matched(action) => {
-                if bt_action_ok_in_settings(action) {
+                if bt_action_ok_in_settings(action) || (keys_search && (action is BtAction.Paste)) {
                     bt_exec_action(mut app, win_id, action, mux, now_ns)
                     return vis_only
+                }
+                if ev.kind == ui.engine.EV_TEXT {
+                    return BtInputEffect {}
                 }
             }
             .Consumed => return BtInputEffect {},
             .Unmatched | .Unbound => {}
         }
     }
-    if ev.kind == ui.engine.EV_KEY && ev.a == ui.engine.HOST_KEY_ESCAPE {
-        bt_handle_msg(mut app, win_id, .CloseSettings, mux, now_ns)
+    if ev.kind == ui.engine.EV_KEY {
+        if ev.a == ui.engine.HOST_KEY_ESCAPE {
+            if keys_search && !app.wins[wi].model.keys_query.is_empty() {
+                app.wins[wi].model.keys_query = ""
+                app.wins[wi].model.dirty = true
+                return vis_only
+            }
+            bt_handle_msg(mut app, win_id, .CloseSettings, mux, now_ns)
+            return vis_only
+        }
+        if keys_search {
+            let mods: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods, app.platform)
+            let no_chord: bool = !mods.ctrl && !mods.alt && !mods.super_key
+            let is_paste: bool = if app.platform is ui.terminal.HostPlatform.MacOs {
+                mods.super_key && !mods.ctrl && !mods.alt && !mods.shift && km_normalize_host_key(ev.a, mods) == .Some(118i32)
+            } else {
+                mods.ctrl && !mods.alt && !mods.super_key && !mods.shift && km_normalize_host_key(ev.a, mods) == .Some(118i32)
+            }
+            if is_paste {
+                bt_exec_action(mut app, win_id, BtAction.Paste, mux, now_ns)
+                return vis_only
+            }
+            if ev.a == ui.engine.HOST_KEY_BACKSPACE {
+                let prev: str = std.mem.replace(mut app.wins[wi].model.keys_query, "")
+                app.wins[wi].model.keys_query = bt_pop_utf8_scalar(prev)
+                app.wins[wi].model.dirty = true
+                return vis_only
+            }
+            if no_chord && ev.a == ui.engine.HOST_KEY_SPACE {
+                bt_keys_search_append(mut app.wins[wi], " ")
+                return vis_only
+            }
+        }
+        return BtInputEffect {}
+    }
+    if keys_search && ev.kind == ui.engine.EV_TEXT {
+        if bt_text_event_char(ev, app.platform) is .Some(ch) {
+            bt_keys_search_append(mut app.wins[wi], ch)
+            return vis_only
+        }
+        return BtInputEffect {}
+    }
+    if keys_search && ev.kind == ui.engine.EV_COMMIT && ime_text.len() > 0u64 {
+        bt_keys_search_append(mut app.wins[wi], ime_text)
         return vis_only
     }
     BtInputEffect {}
@@ -429,14 +497,8 @@ priv fn bt_handle_overlay_event(
         return
     }
     if ev.kind == ui.engine.EV_TEXT && bt_overlay_takes_text(app.wins[wi].model.overlay) {
-        let mods: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods, app.platform)
-        if !mods.ctrl && !mods.super_key
-            && ev.b >= 32i32 && ev.b != 127i32
-            && !(ev.b >= 0xD800i32 && ev.b <= 0xDFFFi32)
-            && !(ev.b >= 0xF700i32 && ev.b <= 0xF8FFi32)
-            && ev.b <= 0x10FFFFi32
-        {
-            bt_overlay_append(mut app.wins[wi], std.text.from_scalar(ev.b.to_u32()))
+        if bt_text_event_char(ev, app.platform) is .Some(ch) {
+            bt_overlay_append(mut app.wins[wi], ch)
         }
         return
     }
@@ -704,7 +766,7 @@ priv fn bt_handle_host_event(
         return vis_only
     }
     if bt_shows_settings(app.wins[wi].model) {
-        return bt_handle_settings_event(mut app, win_id, ev, mux, now_ns)
+        return bt_handle_settings_event(mut app, win_id, ev, ime_text, mux, now_ns)
     }
     if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT {
         match km_match_event_full(app.keymap, ev, app.platform) {

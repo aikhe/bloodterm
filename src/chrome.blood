@@ -44,6 +44,7 @@ priv const CH_SIDE_TAB_H_PT: f32 = 32.0
 // whole pixel at every display scale, so no seam shows beside them.
 priv const CH_TITLE_BAR_H_PT: f32 = 32.0
 priv const CH_NATIVE_BUTTONS_W_PT: f32 = 148.0
+priv const CH_OWN_BUTTONS_W_PT: f32 = CH_WINDOW_BUTTON_W_PT * 3.0
 // Room beside the tabs that always stays free for moving the window.
 priv const CH_DRAG_MIN_W_PT: f32 = 60.0
 priv const CH_TAB_LABEL_CHARS: u64 = 64u64
@@ -127,6 +128,7 @@ priv enum BtMsg {
     SwitchSession(u64),
     StepFontSize(i32),
     StepFontWeight(i32),
+    StepUiFontWeight(i32),
     StepLineHeight(i32),
     StepCellWidth(i32),
     StepPadX(i32),
@@ -149,6 +151,7 @@ priv enum BtMsg {
     ToggleAgentNotifications,
     ToggleBellHaptic,
     PickFont(u64),
+    PickUiFont(u64),
     PickTheme(u64),
     PickHotkeyPreset(u64),
     ImportGhostty,
@@ -250,10 +253,17 @@ priv struct BtWinModel {
     settings_open: bool = false,
     /// The page Settings shows, or showed last.
     settings_page: BtSettingsTab = .General,
+    /// Measured scroll state of the active Settings page, for its scrollbar.
+    settings_scroll_y: f32 = 0.0,
+    settings_scroll_view_h: f32 = 0.0,
+    settings_scroll_content_h: f32 = 0.0,
+    settings_scroll_alpha: f32 = 0.0,
     config_warning: str = "",
     key_rows: Vec<BtKeyRow> = [],
     /// The action waiting for a new shortcut on the Keys page.
     recording: Option<BtAction> = .None,
+    /// Filter query typed on the Keys page.
+    keys_query: str = "",
     /// Whether the font in `ui_font_family` is loaded.
     own_ui_font: bool = false,
     /// Uploaded background image behind all splits, or `ImageId.none()` when unused.
@@ -485,16 +495,33 @@ priv fn ch_path_title(title: str) -> Option<str> {
     .Some(bare)
 }
 
+/// Returns the last component of `path`, using the real home folder name instead of `"~"`.
+priv fn bt_folder_name(path: str, home: str) -> str {
+    let trimmed: str = path.trim()
+    if trimmed == "~" && !home.is_empty() {
+        return session.short_cwd(home, "")
+    }
+    session.short_cwd(trimmed, "")
+}
+
 /// Names one pane by its program title, else its folder, else the short program name from a path title.
 priv fn bt_pane_label(m: BtWinModel, pi: u64) -> str {
     if pi >= m.panes.len() { return "" }
     let title = ch_sanitize_title(m.panes[pi].title)
     let path_name = ch_path_title(title)
-    if !title.is_empty() && title != dm_DEFAULT_TITLE && path_name is .None {
+    if !title.is_empty() && title != dm_DEFAULT_TITLE && title != "~" && path_name is .None {
         return ch_truncate_utf8(title, CH_TAB_LABEL_CHARS)
     }
-    let cwd = ch_sanitize_title(session.short_cwd(m.panes[pi].cwd, m.home))
+    // Git Bash only tells its folder in the title, so the title is newer than the folder it started in.
+    if (title.starts_with("MINGW") || title.starts_with("MSYS")) && path_name is .Some(name) {
+        return ch_truncate_utf8(name, CH_TAB_LABEL_CHARS)
+    }
+    let cwd = ch_sanitize_title(bt_folder_name(m.panes[pi].cwd, m.home))
     if !cwd.is_empty() { return ch_truncate_utf8(cwd, CH_TAB_LABEL_CHARS) }
+    if title == "~" {
+        let home_name = ch_sanitize_title(bt_folder_name("~", m.home))
+        if !home_name.is_empty() { return ch_truncate_utf8(home_name, CH_TAB_LABEL_CHARS) }
+    }
     if path_name is .Some(name) { return ch_truncate_utf8(name, CH_TAB_LABEL_CHARS) }
     ""
 }
@@ -519,7 +546,7 @@ priv fn bt_tab_text(m: BtWinModel, tab: session.LyTab, idx: u64) -> str {
     let template: str = m.cfg.look.tab_title
     if template == "{title}" { return label }
     let folder: str = match bt_find_pane_idx(m.panes.view_of(), tab.focused) {
-        .Some(pi) => ch_sanitize_title(session.short_cwd(m.panes[pi].cwd, m.home)),
+        .Some(pi) => ch_sanitize_title(bt_folder_name(m.panes[pi].cwd, m.home)),
         .None => "",
     }
     let numbered = std.text.replace(template, "{index}", "${idx + 1}")
@@ -1051,11 +1078,12 @@ priv fn bt_draw_tab_bar(m: BtWinModel, pal: ChPalette, bar_h: f32, mut v: ui.Vie
         return
     }
     let owns: bool = bt_owns_title_bar(m)
-    let space: ui.Insets = bt_bar_padding(m.cfg)
-    let right_w: f32 = if owns { CH_NATIVE_BUTTONS_W_PT } else { space.right }
-    let left_pad: f32 = if m.top_inset > 0.0 && !m.is_quick { dm_MAC_TRAFFIC_LIGHT_PAD_PT } else { space.left }
     let own_buttons: bool = bt_draws_window_buttons(m)
     let native: bool = owns && !own_buttons
+    let space: ui.Insets = bt_bar_padding(m.cfg)
+    let right_w: f32 = if own_buttons { CH_OWN_BUTTONS_W_PT } else if native { CH_NATIVE_BUTTONS_W_PT } else { space.right }
+    let main_right_pad: f32 = if own_buttons { space.right } else { 0.0 }
+    let left_pad: f32 = if m.top_inset > 0.0 && !m.is_quick { dm_MAC_TRAFFIC_LIGHT_PAD_PT } else { space.left }
     let bg: Option<ui.Color> = if paint_bar { .Some(ch_bg(pal, bt_effective_bg_alpha(m.cfg))) } else { .None }
     // Windows' buttons and the window's top border show through the tint.
     let tint: Option<ui.Color> = if native { .Some(ch_native_buttons_tint(pal.bg, pal.is_dark)) } else { .None }
@@ -1067,7 +1095,7 @@ priv fn bt_draw_tab_bar(m: BtWinModel, pal: ChPalette, bar_h: f32, mut v: ui.Vie
             v.rect("border", ui.Box { h: .Fixed { pt: border_h }, style: v.style(ui.Style { bg: tint }) })
             v.decorative()
             v.row("main", ui.Box {
-                h: .Fill, align: .Center, pad: ui.Insets { left: left_pad, top: m.overhang + space.top, right: 0.0, bottom: border_h + space.bottom },
+                h: .Fill, align: .Center, pad: ui.Insets { left: left_pad, top: m.overhang + space.top, right: main_right_pad, bottom: border_h + space.bottom },
                 style: v.style(ui.Style { bg, clip_children: true }),
             }) { mut v =>
                 let bar: BtBar = if m.cfg.look.tab_bar_position is BtBarSide.Top {
@@ -1076,7 +1104,7 @@ priv fn bt_draw_tab_bar(m: BtWinModel, pal: ChPalette, bar_h: f32, mut v: ui.Vie
                     // The bar elsewhere has the rest. While it is hidden, the session stays in view up here.
                     BtBar { left: [], right: if !bt_shows_tabs(m) && (cfg_place_of(m.cfg.look.bar, .Sessions) is .Some(_)) { [.Sessions] } else { [] } }
                 }
-                ch_draw_places(m, pal, bar, left_pad, m.win_w - right_w, CH_DRAG_MIN_W_PT, mut v)
+                ch_draw_places(m, pal, bar, left_pad, m.win_w - right_w - main_right_pad, CH_DRAG_MIN_W_PT, mut v)
             }
             if sep_h > 0.0 {
                 v.rect("bar_border", ui.Box { h: .Fixed { pt: sep_h }, style: v.style(ui.Style { bg: bar_sep }) })
@@ -1246,7 +1274,6 @@ priv fn bt_bar_part_id(key: str) -> ui.Id {
 priv struct ChTabStyles {
     active: ui.StyleId,
     idle: ui.StyleId,
-    close: ui.StyleId,
     close_hover: ui.StyleId,
     dot: ui.StyleId,
     w: ui.Sizing,
@@ -1334,8 +1361,7 @@ priv fn ch_tab_styles(m: BtWinModel, pal: ChPalette, max_w: f32, beside: bool, m
     let count: u64 = m.ws.tabs.len()
     // Tabs too narrow for a name and a close button keep only the name.
     let many: bool = count > 1u64 && max_w >= 64.0
-    let closes: bool = many && !(m.cfg.look.tab_close_button is BtCloseButton.Never)
-    let close_always: bool = m.cfg.look.tab_close_button is BtCloseButton.Always
+    let closes: bool = many && (m.cfg.look.tab_close_button is BtCloseButton.Always)
     let size: f32 = m.cfg.look.tab_font_size
     let char_w: f32 = 7.0 * size / 13.0
     let label_w: f32 = max_w - 2.0 * look.tab_padding - (if !closes { 0.0 } else if fills { 2.0 * CH_TAB_SLOT_PT } else { CH_TAB_SLOT_PT })
@@ -1369,8 +1395,6 @@ priv fn ch_tab_styles(m: BtWinModel, pal: ChPalette, max_w: f32, beside: bool, m
         active_font: ui.Font.sized(size, ch_face(pal, ui.FACE_SEMIBOLD)),
         active: ch_text_style(mut v, active_ink, size, ch_face(pal, ui.FACE_SEMIBOLD)),
         idle: v.style(ui.Style { color: .Some(idle_ink), hover_color: .Some(ch_ink(pal)), inherit_hover: true, font, text_trim: .Cap }),
-        // Fully clear content is hidden from screen readers too.
-        close: if close_always { v.style(ui.Style { opacity: 1.0 }) } else { close_hover },
         close_hover,
         dot: v.style(ui.Style { hover_opacity: .Some(0.0), inherit_hover: true }),
         w: if fills || beside { .Fixed { pt: max_w } } else { .Hug },
@@ -1425,8 +1449,11 @@ priv fn ch_tab(mut v: ui.View<BtMsg>, pal: ChPalette, st: ChTabStyles, i: u64, t
                     }
                 }
                 if st.closes {
-                    let close_st: ui.StyleId = if tab.unread { st.close_hover } else { st.close }
-                    v.row("close", ui.Box { h: .Fill, align: .Center, justify: .Center, style: close_st }) { mut v =>
+                    if tab.unread {
+                        v.row("close", ui.Box { h: .Fill, align: .Center, justify: .Center, style: st.close_hover }) { mut v =>
+                            ch_tab_close_button(mut v, pal, close, st.radius)
+                        }
+                    } else {
                         ch_tab_close_button(mut v, pal, close, st.radius)
                     }
                 }
@@ -1564,6 +1591,20 @@ priv fn ch_find_bar(mut v: ui.View<BtMsg>, pal: ChPalette, find: ui.terminal.Fin
     }
 }
 
+/// Draws a pane's base background, extended edge colors, and terminal grid/scrollbar/dim veil.
+priv fn bt_draw_pane(m: BtWinModel, state: ui.terminal.PaneState, w_pt: f32, h_pt: f32, mut v: ui.View<BtMsg>) {
+    v.stack("pane_wrap", ui.Box.fill()) { mut v =>
+        let pane_bg_alpha: f32 = if bt_has_bg_image(m) { 0.0 } else { bt_effective_bg_alpha(m.cfg) }
+        if state.bg_alpha == 0.0 && pane_bg_alpha > 0.0 {
+            let (_, base_bg) = pe_base_colors(state)
+            v.rect("pane_bg", ui.Box.fill().with_style(v.style(ui.Style { bg: .Some(ui.terminal.srgb_to_ui(base_bg, pane_bg_alpha)) })))
+            v.decorative()
+        }
+        bt_draw_pane_edge_ext(state, w_pt, h_pt, mut v)
+        ui.terminal.view_pane(state, mut v)
+    }
+}
+
 priv fn bt_draw_split_node(
     m: BtWinModel,
     pal: ChPalette,
@@ -1590,7 +1631,7 @@ priv fn bt_draw_split_node(
                 if bt_find_pane_idx(m.panes.view_of(), pane) is .Some(pi) {
                     v.stack("popups", ui.Box.fill()) { mut v =>
                         v.col("faded", ui.Box.fill().with_style(v.style(ui.Style { opacity: shown }))) { mut v =>
-                            ui.terminal.view_pane(m.panes[pi].state, mut v)
+                            bt_draw_pane(m, m.panes[pi].state, w_pt, h_pt, mut v)
                         }
                         ch_pane_popups(mut v, pal, m.panes[pi].state, w_pt)
                     }
@@ -1646,10 +1687,10 @@ priv fn bt_draw_workspace(
     if m.ws.tabs[active].zoomed is .Some(zp) {
         if session.ly_find_pane_in_tab(m.ws.tabs[active], zp) is .Some(_) {
             v.stack("bt_zoom_stack", ui.Box.fill()) { mut v =>
-                v.col_ix(session.ly_pane_raw(zp), ui.Box.fill()) { mut v =>
+                v.col_ix(session.ly_pane_raw(zp), ui.Box.fill().with_style(v.style(ui.Style { clip_children: true }))) { mut v =>
                     if bt_find_pane_idx(m.panes.view_of(), zp) is .Some(pi) {
                         v.stack("popups", ui.Box.fill()) { mut v =>
-                            ui.terminal.view_pane(m.panes[pi].state, mut v)
+                            bt_draw_pane(m, m.panes[pi].state, avail_w, avail_h, mut v)
                             ch_pane_popups(mut v, pal, m.panes[pi].state, avail_w)
                         }
                     }
@@ -1906,9 +1947,11 @@ priv fn ch_set_stepper(
         v.text_box("label", label, .Fill, .Hug, ch_text_style(mut v, ch_ink(pal), ch_pt(pal, 13.0), ch_face(pal, ui.FACE_REGULAR)))
         v.button_box("down", "−", .Fixed { pt: 24.0 }, .Fixed { pt: 24.0 }, button, down)
         v.describe(0u8, "Decrease ${label}")
-        v.text_box("value", value, .Fixed { pt: ch_pt(pal, 60.0) }, .Hug, v.style(ui.Style {
-            font: ui.Font.aligned(ch_pt(pal, 13.0), ch_face(pal, ui.FACE_REGULAR), .Center), color: .Some(ch_quiet(pal)), text_trim: .Cap,
-        }))
+        v.row("value_box", ui.Box { w: .Hug, h: .Hug, min_w: ch_pt(pal, 60.0), justify: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+            v.text("value", value, v.style(ui.Style {
+                font: ui.Font.aligned(ch_pt(pal, 13.0), ch_face(pal, ui.FACE_REGULAR), .Center), color: .Some(ch_quiet(pal)), text_trim: .Cap,
+            }))
+        }
         v.button_box("up", "+", .Fixed { pt: 24.0 }, .Fixed { pt: 24.0 }, button, up)
         v.describe(0u8, "Increase ${label}")
     }
@@ -1942,10 +1985,30 @@ priv fn ch_font_choices(m: BtWinModel) -> Vec<str> {
     out
 }
 
+/// The fonts to pick from for the interface. `""` follows the terminal; `"system"` stays visible when set in config.
+priv fn ch_ui_font_choices(m: BtWinModel) -> Vec<str> {
+    let base: Vec<str> = ch_font_choices(m)
+    if !m.cfg.look.ui_font_family.trim().eq_ignore_ascii_case("system") {
+        return base
+    }
+    let out: Vec<str> = ["", "system"]
+    for i in 1u64..base.len() { out.push(base[i].clone()) }
+    out
+}
+
 /// A grid of names to pick from. The one that is `picked` stands out, whatever its upper and lower case.
-priv fn ch_set_choices(mut v: ui.View<BtMsg>, pal: ChPalette, names: [str], picked: str, columns: u64, msg: fn(u64) -> BtMsg) {
+priv fn ch_set_choices(
+    mut v: ui.View<BtMsg>,
+    key: str,
+    pal: ChPalette,
+    names: [str],
+    picked: str,
+    columns: u64,
+    empty_label: str,
+    msg: fn(u64) -> BtMsg,
+) {
     let rows = (names.len() + columns - 1u64) / columns
-    v.col("choices", ui.Box {}) { mut v =>
+    v.col(key, ui.Box {}) { mut v =>
         for row in 0..rows {
             v.row_ix(row, ui.Box { h: .Fixed { pt: pal.ui.row_h - 4.0 } }) { mut v =>
                 for col in 0..columns {
@@ -1953,17 +2016,20 @@ priv fn ch_set_choices(mut v: ui.View<BtMsg>, pal: ChPalette, names: [str], pick
                     let i = col * rows + row
                     v.col_ix(col, ui.Box.fill()) { mut v =>
                         if i < names.len() {
-                            ch_set_choice(mut v, pal, ch_choice_label(names[i]), picked.trim().eq_ignore_ascii_case(names[i]), msg(i))
+                            let label: str = if names[i].is_empty() {
+                                empty_label.clone()
+                            } else if names[i].eq_ignore_ascii_case("system") {
+                                "System"
+                            } else {
+                                names[i].clone()
+                            }
+                            ch_set_choice(mut v, pal, label, picked.trim().eq_ignore_ascii_case(names[i]), msg(i))
                         }
                     }
                 }
             }
         }
     }
-}
-
-priv fn ch_choice_label(name: str) -> str {
-    if name.is_empty() { "Default" } else { name.clone() }
 }
 
 priv fn ch_hotkey_label(raw: str, platform: ui.terminal.HostPlatform) -> str {
@@ -2026,27 +2092,33 @@ priv fn bt_settings_general(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>
 }
 
 priv fn bt_settings_look(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
+    ch_set_heading(mut v, "window", pal, "Window")
     ch_set_stepper(mut v, "opacity", pal, "Background opacity", ch_fmt_pct(m.cfg.background_opacity), .StepOpacity(-1), .StepOpacity(1))
-    ch_set_stepper(mut v, "unfocused", pal, "Other splits opacity", ch_fmt_pct(m.cfg.unfocused_split_opacity),
-        .StepUnfocusedOpacity(-1), .StepUnfocusedOpacity(1))
     if m.platform is ui.terminal.HostPlatform.MacOs { ch_set_toggle(mut v, "glass", pal, "Glass blur", m.cfg.glass, .ToggleGlass) }
     if m.frame != 0u64 {
         ch_set_picks(m, pal, [.Blur, .Corners], mut v)
         ch_set_toggle(mut v, "title_bar", pal, "Windows title bar", m.cfg.title_bar, .ToggleTitleBar)
     }
+    v.spacer("cursor_gap", .Fill, .Fixed { pt: 16.0 })
+    ch_set_heading(mut v, "cursor", pal, "Cursor")
     ch_set_picks(m, pal, [.CursorStyle], mut v)
     ch_set_toggle(mut v, "blink", pal, "Blinking cursor", m.cfg.cursor_blink, .ToggleCursorBlink)
-    ch_set_picks(m, pal, [.Scrollbar, .PromptMarks], mut v)
+    v.spacer("term_gap", .Fill, .Fixed { pt: 16.0 })
+    ch_set_heading(mut v, "terminal", pal, "Terminal")
+    ch_set_picks(m, pal, [.Scrollbar], mut v)
+    ch_set_stepper(mut v, "unfocused", pal, "Other splits opacity", ch_fmt_pct(m.cfg.unfocused_split_opacity),
+        .StepUnfocusedOpacity(-1), .StepUnfocusedOpacity(1))
+    v.spacer("bg_gap", .Fill, .Fixed { pt: 16.0 })
+    ch_set_heading(mut v, "bg_image", pal, "Background image")
     if !m.cfg.look.background_image.is_empty() {
         ch_set_dials(m, pal, [.ImageOpacity], mut v)
         ch_set_picks(m, pal, [.ImageFit], mut v)
     }
-    v.spacer("gap", .Fill, .Fixed { pt: 16.0 })
     ch_set_row(mut v, "colors", pal, "Colors and background image", "Edit config file", .RevealConfig)
     if !m.themes.is_empty() {
         v.spacer("theme_gap", .Fill, .Fixed { pt: 16.0 })
         ch_set_heading(mut v, "theme", pal, "Theme")
-        ch_set_choices(mut v, pal, m.themes.view_of(), m.cfg.theme, 3u64, |i: u64| -> BtMsg { BtMsg.PickTheme(i) })
+        ch_set_choices(mut v, "theme_choices", pal, m.themes.view_of(), m.cfg.theme, 3u64, "Default", |i: u64| -> BtMsg { BtMsg.PickTheme(i) })
     }
 }
 
@@ -2064,7 +2136,9 @@ priv fn ch_set_picks(m: BtWinModel, pal: ChPalette, picks: [BtPick], mut v: ui.V
         if at.names.is_empty() {
             ch_set_toggle(mut v, at.key, pal, at.label, at.is_on, .CycleSetting(pick))
         } else {
-            ch_set_row(mut v, at.key, pal, at.label, st_name_label(at.names[at.index]), .CycleSetting(pick))
+            let raw_name: str = at.names[at.index]
+            let shown: str = if (pick is BtPick.UiFontStyle) && raw_name == "match" { "Same as terminal" } else { st_name_label(raw_name) }
+            ch_set_row(mut v, at.key, pal, at.label, shown, .CycleSetting(pick))
         }
     }
 }
@@ -2105,20 +2179,23 @@ priv fn bt_settings_bar(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
 }
 
 priv fn bt_settings_layout(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
-    ch_set_heading(mut v, "space", pal, "Splits & Space")
+    ch_set_heading(mut v, "space", pal, "Splits & space")
     ch_set_stepper(mut v, "pad_x", pal, "Beside the text", ch_fmt_pt(m.cfg.padding_x), .StepPadX(-1), .StepPadX(1))
     ch_set_stepper(mut v, "pad_y", pal, "Above and below the text", ch_fmt_pt(m.cfg.padding_y), .StepPadY(-1), .StepPadY(1))
     ch_set_picks(m, pal, [.PaddingBalance], mut v)
     ch_set_dials(m, pal, [.WindowPaddingX, .WindowPaddingY, .SplitGap, .SplitWidth], mut v)
-    v.spacer("ui_gap", .Fill, .Fixed { pt: 16.0 })
-    ch_set_heading(mut v, "ui", pal, "Search, questions and settings")
-    ch_set_picks(m, pal, [.UiFontStyle], mut v)
-    ch_set_dials(m, pal, [.UiFontSize, .UiRowHeight, .UiRadius, .UiDim], mut v)
-    ch_set_picks(m, pal, [.UiShadow, .SearchPosition], mut v)
+    v.spacer("search_gap", .Fill, .Fixed { pt: 16.0 })
+    ch_set_heading(mut v, "search", pal, "Search")
+    ch_set_picks(m, pal, [.SearchPosition], mut v)
     ch_set_dials(m, pal, [.SearchWidth], mut v)
+    v.spacer("popups_gap", .Fill, .Fixed { pt: 16.0 })
+    ch_set_heading(mut v, "popups", pal, "Popups")
+    ch_set_dials(m, pal, [.UiRowHeight, .UiRadius, .UiDim], mut v)
+    ch_set_picks(m, pal, [.UiShadow], mut v)
 }
 
 priv fn bt_settings_text(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
+    ch_set_heading(mut v, "term_text", pal, "Terminal")
     ch_set_stepper(mut v, "font_size", pal, "Size", ch_fmt_pt(m.cfg.font_size), .StepFontSize(-1), .StepFontSize(1))
     if m.platform is ui.terminal.HostPlatform.Other {
         ch_set_stepper(mut v, "font_weight", pal, "Weight", CH_WEIGHT_LABELS[(m.cfg.font_weight / 100u32 - 1u32).to_u64()], .StepFontWeight(-1), .StepFontWeight(1))
@@ -2126,18 +2203,51 @@ priv fn bt_settings_text(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
     ch_set_picks(m, pal, [.FontStyle], mut v)
     ch_set_stepper(mut v, "line_height", pal, "Line height", ch_fmt_ratio(m.cfg.line_height), .StepLineHeight(-1), .StepLineHeight(1))
     ch_set_stepper(mut v, "cell_width", pal, "Letter width", ch_fmt_ratio(m.cfg.cell_width), .StepCellWidth(-1), .StepCellWidth(1))
-    v.spacer("gap", .Fill, .Fixed { pt: 16.0 })
-    ch_set_heading(mut v, "font", pal, "Font")
-    ch_set_choices(mut v, pal, ch_font_choices(m).view_of(), m.cfg.font_family, 2u64, |i: u64| -> BtMsg { BtMsg.PickFont(i) })
+    v.spacer("ui_text_gap", .Fill, .Fixed { pt: 16.0 })
+    ch_set_heading(mut v, "ui_text", pal, "Interface")
+    ch_set_dials(m, pal, [.UiFontSize], mut v)
+    if m.platform is ui.terminal.HostPlatform.Other {
+        let ui_weight: str = match m.cfg.look.ui_font_weight {
+            .None => "Same as terminal",
+            .Some(w) => CH_WEIGHT_LABELS[(w / 100u32 - 1u32).to_u64()],
+        }
+        ch_set_stepper(mut v, "ui_font_weight", pal, "Weight", ui_weight, .StepUiFontWeight(-1), .StepUiFontWeight(1))
+    }
+    ch_set_picks(m, pal, [.UiFontStyle], mut v)
+    v.spacer("term_font_gap", .Fill, .Fixed { pt: 16.0 })
+    ch_set_heading(mut v, "term_font", pal, "Terminal font")
+    ch_set_choices(mut v, "term_font_choices", pal, ch_font_choices(m).view_of(), m.cfg.font_family, 2u64, "Default", |i: u64| -> BtMsg { BtMsg.PickFont(i) })
+    v.spacer("ui_font_gap", .Fill, .Fixed { pt: 16.0 })
+    ch_set_heading(mut v, "ui_font", pal, "Interface font")
+    ch_set_choices(mut v, "ui_font_choices", pal, ch_ui_font_choices(m).view_of(), m.cfg.look.ui_font_family, 2u64, "Same as terminal", |i: u64| -> BtMsg { BtMsg.PickUiFont(i) })
 }
 
-/// Lists every action with its shortcuts. Clicking one waits for the new shortcut.
-priv fn bt_settings_keys(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
-    v.col("help", ui.Box { pad: ui.Insets { left: CH_SET_PAD_PT, top: 6.0, right: CH_SET_PAD_PT, bottom: 10.0 } }) { mut v =>
+/// Lists every action with its shortcuts, filtered by `m.keys_query`. Clicking one waits for the new shortcut.
+priv fn bt_settings_keys(m: BtWinModel, pal: ChPalette, list_w: f32, mut v: ui.View<BtMsg>) {
+    v.row("keys_search", ui.Box {
+        h: .Fixed { pt: pal.ui.row_h + 4.0 }, align: .Center, gap: 2.0, pad: ui.Insets.xy(CH_SET_PAD_PT, 0.0),
+        style: v.style(ui.Style { bg: .Some(ch_panel(pal)), radius: pal.ui.radius * 0.6, clip_children: true }),
+    }) { mut v =>
+        let cells: u64 = (std.f32.max(9.0, list_w - 32.0) / ch_pt(pal, 8.0)).to_u64()
+        v.text("query", ui.tokens.fit(m.keys_query, cells, .Left), ch_text_style(mut v, ch_ink(pal), ch_pt(pal, 13.0), ch_face(pal, ui.FACE_REGULAR)))
+        if m.recording is .None {
+            v.rect("caret", ui.Box {
+                w: .Fixed { pt: 1.5 }, h: .Fixed { pt: ch_pt(pal, 15.0) }, style: v.style(ui.Style { bg: .Some(ch_ink(pal)) }),
+            })
+            v.decorative()
+        }
+        if m.keys_query.is_empty() {
+            v.text("placeholder", ui.tokens.fit("Search shortcuts", cells, .Right), ch_text_style(mut v, ch_quiet(pal), ch_pt(pal, 13.0), ch_face(pal, ui.FACE_REGULAR)))
+        }
+    }
+    v.col("help", ui.Box { pad: ui.Insets { left: CH_SET_PAD_PT, top: 8.0, right: CH_SET_PAD_PT, bottom: 10.0 } }) { mut v =>
         v.text_box("text", "Click an action, then press its shortcut. Backspace removes it.", .Fill, .Hug,
             v.style(ui.Style { color: .Some(ch_quiet(pal)), font: ui.Font.sized(ch_pt(pal, 13.0), ch_face(pal, ui.FACE_REGULAR)) }))
     }
+    let shown: u64 = 0u64
     for i in 0..m.key_rows.len() {
+        if !sk_row_matches(m.key_rows[i], m.keys_query) { continue }
+        shown += 1u64
         let action = m.key_rows[i].action
         let value = if m.recording == .Some(action) {
             "Press a shortcut"
@@ -2148,8 +2258,14 @@ priv fn bt_settings_keys(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
         }
         ch_set_row(mut v, "key${i}", pal, m.key_rows[i].title, value, .RecordKey(action))
     }
-    v.spacer("gap", .Fill, .Fixed { pt: 16.0 })
-    ch_set_row(mut v, "own", pal, "Add your own in the config file", "", .RevealConfig)
+    if shown == 0u64 {
+        v.row("empty", ui.Box { h: .Fixed { pt: pal.ui.row_h + 2.0 }, align: .Center, pad: ui.Insets.xy(CH_SET_PAD_PT, 0.0) }) { mut v =>
+            v.text("label", "Nothing found", ch_text_style(mut v, ch_quiet(pal), ch_pt(pal, 13.0), ch_face(pal, ui.FACE_REGULAR)))
+        }
+    } else {
+        v.spacer("gap", .Fill, .Fixed { pt: 16.0 })
+        ch_set_row(mut v, "own", pal, "Add your own in the config file", "", .RevealConfig)
+    }
 }
 
 priv fn ch_settings_problem(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
@@ -2166,42 +2282,104 @@ priv fn ch_settings_problem(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>
     }
 }
 
+/// Returns the UI node ID of the scroll container on Settings page `tab`.
+priv fn bt_settings_scroll_id(tab: BtSettingsTab) -> ui.Id {
+    ui.Id.root()
+        .child("bt_root")
+        .child("bt_main")
+        .child("bt_body")
+        .child("bt_ws_stack")
+        .child("bt_settings")
+        .child("row")
+        .child(ch_settings_tab_label(tab))
+}
+
+/// Computes `(thumb_top, thumb_height)` for a vertical scrollbar track, or `.None` when content fits.
+priv fn bt_scrollbar_thumb(track_top: f32, view_h: f32, content_h: f32, scroll_y: f32) -> Option<(f32, f32)> {
+    if !std.f32.is_finite(view_h) || !std.f32.is_finite(content_h) || !(view_h > 0.0) || !(content_h > view_h + 0.5) {
+        return .None
+    }
+    let track_h: f32 = std.f32.max(view_h - 4.0, 1.0)
+    let raw_thumb: f32 = track_h * (view_h / content_h)
+    let min_h: f32 = std.f32.min(track_h, 24.0)
+    let thumb_h: f32 = ch_clamp_f32(raw_thumb, min_h, track_h)
+    let max_scroll: f32 = content_h - view_h
+    let clamped_y: f32 = ch_clamp_f32(scroll_y, 0.0, max_scroll)
+    let frac: f32 = if max_scroll > 0.0 { clamped_y / max_scroll } else { 0.0 }
+    let travel: f32 = std.f32.max(track_h - thumb_h, 0.0)
+    .Some((track_top + frac * travel, thumb_h))
+}
+
+/// Draws the overlay scrollbar at the right edge of Settings, matching the terminal's scrollbar.
+priv fn bt_draw_settings_scrollbar(m: BtWinModel, mut v: ui.View<BtMsg>) {
+    let vis_alpha: f32 = match m.cfg.look.scrollbar {
+        .Never => return,
+        .Always => 1.0,
+        .Auto => m.settings_scroll_alpha,
+    }
+    if !(vis_alpha > 0.0) { return }
+    let .Some((thumb_top, thumb_h)) = bt_scrollbar_thumb(
+        10.0,
+        m.settings_scroll_view_h,
+        m.settings_scroll_content_h,
+        m.settings_scroll_y,
+    ) else {
+        return
+    }
+    let color: ui.terminal.Srgb = m.colors.scrollbar ?? m.theme.fg
+    v.col("settings_scrollbar", ui.Box.fill()) { mut v =>
+        v.decorative()
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(-3.0, thumb_top, 5.0, thumb_h),
+            fill: ui.terminal.srgb_to_ui(color, 0.28 * vis_alpha),
+            radius: 2.5,
+            pin_x: .End,
+            pin_y: .Start,
+        })
+    }
+}
+
 /// Settings cover the terminal, below the bar. They are not a tab, so the bar stays as it is.
 priv fn bt_draw_settings(m: BtWinModel, pal: ChPalette, tab: BtSettingsTab, mut v: ui.View<BtMsg>) {
     let narrow = m.win_w < 520.0
     let nav_w: f32 = ch_pt(pal, if narrow { 84.0 } else { 120.0 })
     let list_w = ch_clamp_f32(m.win_w - bt_side_bar_width(m) - nav_w - 40.0, 120.0, ch_pt(pal, if tab is .Look { 560.0 } else { 440.0 }))
     let bg = ch_bg(pal, bt_effective_bg_alpha(m.cfg))
-    v.row("bt_settings", ui.Box {
-        h: .Fill, gap: if narrow { 8.0 } else { 28.0 }, pad: ui.Insets { left: 8.0, top: 10.0, right: 8.0, bottom: 0.0 },
+    v.stack("bt_settings", ui.Box {
+        h: .Fill,
         style: v.style(ui.Style { bg: .Some(bg), clip_children: true }),
     }) { mut v =>
         v.describe(0u8, "Settings")
-        v.col("nav", ui.Box { w: .Fixed { pt: nav_w }, h: .Fill }) { mut v =>
-            for i in 0..CH_SETTINGS_TABS.len() {
-                v.row_ix(i, ui.Box { h: .Fixed { pt: pal.ui.row_h + 2.0 } }) { mut v =>
-                    ch_set_choice(mut v, pal, ch_settings_tab_label(CH_SETTINGS_TABS[i]), CH_SETTINGS_TABS[i] == tab, .SettingsTab(CH_SETTINGS_TABS[i]))
+        v.row("row", ui.Box {
+            h: .Fill, gap: if narrow { 8.0 } else { 28.0 }, pad: ui.Insets { left: 8.0, top: 10.0, right: 8.0, bottom: 0.0 },
+        }) { mut v =>
+            v.col("nav", ui.Box { w: .Fixed { pt: nav_w }, h: .Fill }) { mut v =>
+                for i in 0..CH_SETTINGS_TABS.len() {
+                    v.row_ix(i, ui.Box { h: .Fixed { pt: pal.ui.row_h + 2.0 } }) { mut v =>
+                        ch_set_choice(mut v, pal, ch_settings_tab_label(CH_SETTINGS_TABS[i]), CH_SETTINGS_TABS[i] == tab, .SettingsTab(CH_SETTINGS_TABS[i]))
+                    }
+                }
+                v.spacer("gap", .Fill, .Fixed { pt: 12.0 })
+                v.row("back", ui.Box { h: .Fixed { pt: pal.ui.row_h + 2.0 } }) { mut v =>
+                    ch_set_choice(mut v, pal, "Back", false, .CloseSettings)
                 }
             }
-            v.spacer("gap", .Fill, .Fixed { pt: 12.0 })
-            v.row("back", ui.Box { h: .Fixed { pt: pal.ui.row_h + 2.0 } }) { mut v =>
-                ch_set_choice(mut v, pal, "Back", false, .CloseSettings)
-            }
-        }
-        // Each page keeps its own scroll position.
-        v.scroll(ch_settings_tab_label(tab), ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 16.0 } }) { mut v =>
-            v.col("list", ui.Box { w: .Fixed { pt: list_w } }) { mut v =>
-                ch_settings_problem(m, pal, mut v)
-                match tab {
-                    .General => bt_settings_general(m, pal, mut v),
-                    .Look => bt_settings_look(m, pal, mut v),
-                    .Bar => bt_settings_bar(m, pal, mut v),
-                    .Layout => bt_settings_layout(m, pal, mut v),
-                    .Text => bt_settings_text(m, pal, mut v),
-                    .Keys => bt_settings_keys(m, pal, mut v),
+            // Each page keeps its own scroll position.
+            v.scroll(ch_settings_tab_label(tab), ui.Box { h: .Fill, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 16.0 } }) { mut v =>
+                v.col("list", ui.Box { w: .Fixed { pt: list_w } }) { mut v =>
+                    ch_settings_problem(m, pal, mut v)
+                    match tab {
+                        .General => bt_settings_general(m, pal, mut v),
+                        .Look => bt_settings_look(m, pal, mut v),
+                        .Bar => bt_settings_bar(m, pal, mut v),
+                        .Layout => bt_settings_layout(m, pal, mut v),
+                        .Text => bt_settings_text(m, pal, mut v),
+                        .Keys => bt_settings_keys(m, pal, list_w, mut v),
+                    }
                 }
             }
         }
+        bt_draw_settings_scrollbar(m, mut v)
     }
 }
 

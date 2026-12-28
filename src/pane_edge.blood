@@ -1,0 +1,726 @@
+/// Extends outermost terminal cell background colors (and selection highlights) into pane
+/// padding and leftover fractional-cell strips, merging equal adjacent colors into minimal rects.
+namespace bloodterm
+
+@derive(Copy)
+priv struct BtEdgeRect {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    fill: ui.Color,
+}
+
+priv fn pe_rgb_to_srgb(c: vt.Rgb) -> ui.terminal.Srgb {
+    ui.terminal.Srgb { r: c.r, g: c.g, b: c.b }
+}
+
+/// Resolves `(base_fg, base_bg)` for `state`, applying palette overrides and global reverse video.
+priv fn pe_base_colors(state: ui.terminal.PaneState) -> (ui.terminal.Srgb, ui.terminal.Srgb) {
+    let eff_fg: ui.terminal.Srgb = pe_rgb_to_srgb(state.snap_palette.get(.Foreground))
+    let eff_bg: ui.terminal.Srgb = pe_rgb_to_srgb(state.snap_palette.get(.Background))
+    if state.snap_reverse_video { (eff_bg, eff_fg) } else { (eff_fg, eff_bg) }
+}
+
+priv fn pe_resolve_color(palette: vt.Palette, color: vt.Color, fallback: ui.terminal.Srgb) -> ui.terminal.Srgb {
+    match color {
+        .Default => fallback,
+        .Indexed(idx) => pe_rgb_to_srgb(palette.get(.Palette(idx))),
+        .Rgb { r, g, b } => ui.terminal.Srgb { r, g, b },
+    }
+}
+
+priv fn pe_selection_paint(state: ui.terminal.PaneState) -> (ui.terminal.Srgb, f32) {
+    let sel_bg: ui.terminal.Srgb = state.selection_bg_override ?? state.snap_theme.selection_bg
+    let sel_alpha: f32 = if (state.selection_bg_override is .Some(_)) && (state.selection_fg_override is .Some(_)) {
+        1.0
+    } else {
+        ch_clamp_f32(state.snap_theme.selection_alpha, 0.0, 1.0)
+    }
+    (sel_bg, sel_alpha)
+}
+
+/// Alpha-composites straight-alpha `fg` over opaque linear-sRGB `bg`.
+priv fn pe_blend_over_opaque(bg: ui.Color, fg: ui.Color) -> ui.Color {
+    let inv: f32 = 1.0 - fg.a
+    ui.Color {
+        r: bg.r * inv + fg.r * fg.a,
+        g: bg.g * inv + fg.g * fg.a,
+        b: bg.b * inv + fg.b * fg.a,
+        a: 1.0,
+    }
+}
+
+priv fn pe_color_eq(a: ui.Color, b: ui.Color) -> bool {
+    a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a
+}
+
+priv fn pe_opt_color_eq(a: Option<ui.Color>, b: Option<ui.Color>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => pe_color_eq(x, y),
+        _ => false,
+    }
+}
+
+priv fn pe_viewport_abs_row(snap: vt.Snapshot, row: u64) -> u64 {
+    let sb: u64 = snap.scroll.scrollback_len
+    let off: u64 = snap.scroll.viewport_offset
+    let top: u64 = if off >= sb { 0u64 } else { sb - off }
+    top + row
+}
+
+priv fn pe_line_sel_bounds(snap: vt.Snapshot, top_continued: bool, start_abs: u64, end_abs: u64) -> (u64, u64) {
+    let rows: u64 = snap.rows.len()
+    if rows == 0u64 { return (start_abs, end_abs) }
+    let top_abs: u64 = pe_viewport_abs_row(snap, 0u64)
+    let bot_abs: u64 = top_abs + rows
+    let sr: u64 = start_abs
+    let er: u64 = end_abs
+    if sr > top_abs && sr < bot_abs {
+        while sr > top_abs && snap.rows[sr - 1u64 - top_abs].wrapped {
+            sr -= 1u64
+        }
+    }
+    if er >= top_abs && er < bot_abs {
+        while er + 1u64 < bot_abs && snap.rows[er - top_abs].wrapped {
+            er += 1u64
+        }
+    } else if top_continued && er + 1u64 == top_abs {
+        er = top_abs
+        while er + 1u64 < bot_abs && snap.rows[er - top_abs].wrapped {
+            er += 1u64
+        }
+    }
+    (sr, er)
+}
+
+priv fn pe_has_cell_key(keys: [u64], row_idx: u64, col: u64) -> bool {
+    let target: u64 = (row_idx << 32u64) | (col & 0xFFFF_FFFFu64)
+    let lo: u64 = 0u64
+    let hi: u64 = keys.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let v: u64 = keys[mid]
+        if v == target { return true }
+        if v < target { lo = mid + 1u64 } else { hi = mid }
+    }
+    false
+}
+
+priv fn pe_is_ri(cp: u32) -> bool {
+    cp >= 0x1F1E6u32 && cp <= 0x1F1FFu32
+}
+
+priv fn pe_next_pinned_cluster(
+    text: str,
+    at: u64,
+    lim: u64,
+    method: ui.tokens.WidthMethod,
+    row_idx: u64,
+    cur_col: u64,
+    unmerged_ri: [u64],
+) -> u64 {
+    let d: std.text.Decoded = std.text.decode_char_bounded(text, at, lim)
+    let safe_len: u64 = if d.len == 0u64 { 1u64 } else { d.len }
+    let single_end: u64 = if at + safe_len <= lim { at + safe_len } else { lim }
+    let end: u64 = if (pe_is_ri(d.c) && (!(method is ui.tokens.WidthMethod.Unicode) || pe_has_cell_key(unmerged_ri, row_idx, cur_col)))
+        || (method is ui.tokens.WidthMethod.Wcwidth)
+    {
+        single_end
+    } else {
+        let next: u64 = std.text.cluster_bounded(text, at, lim).end
+        if next <= at { single_end } else { next }
+    }
+    while end < lim {
+        let d2: std.text.Decoded = std.text.decode_char_bounded(text, end, lim)
+        if d2.len == 0u64 || pe_is_ri(d2.c) || ui.tokens.scalar_width(d2.c) != 0u64 {
+            break
+        }
+        end += d2.len
+    }
+    end
+}
+
+priv fn pe_cluster_width(
+    text: str,
+    at: u64,
+    next: u64,
+    row_idx: u64,
+    cur_col: u64,
+    method: ui.tokens.WidthMethod,
+    wide_pua: [u64],
+) -> u64 {
+    if wide_pua.len() > 0u64 && pe_has_cell_key(wide_pua, row_idx, cur_col) {
+        return 2u64
+    }
+    let w: u64 = ui.tokens.cluster_width_with(text, at, next, method)
+    if w == 0u64 { 1u64 } else { w }
+}
+
+/// Returns wide-cell kinds (`0` narrow, `1` primary, `2` tail) at `col_a` and `col_b`.
+priv fn pe_row_cell_kinds(
+    row: vt.RowSnapshot,
+    row_idx: u64,
+    cols: u64,
+    method: ui.tokens.WidthMethod,
+    unmerged_ri: [u64],
+    wide_pua: [u64],
+    need_a: bool,
+    col_a: u64,
+    need_b: bool,
+    col_b: u64,
+) -> (u8, u8) {
+    let kind_a: u8 = 0u8
+    let kind_b: u8 = 0u8
+    for run in row.runs {
+        if run.end_col <= run.start_col { continue }
+        let r_end: u64 = if run.end_col > cols { cols } else { run.end_col }
+        let covers_a: bool = need_a && col_a >= run.start_col && col_a < r_end
+        let covers_b: bool = need_b && col_b >= run.start_col && col_b < r_end
+        if !covers_a && !covers_b { continue }
+        if !run.pinned { continue }
+        let n: u64 = run.text.len()
+        let stop_col: u64 = if covers_a && covers_b {
+            std.num.max(col_a, col_b)
+        } else if covers_a {
+            col_a
+        } else {
+            col_b
+        }
+        let at: u64 = 0u64
+        let cur_col: u64 = run.start_col
+        while at < n && cur_col < r_end && cur_col <= stop_col {
+            let next: u64 = pe_next_pinned_cluster(run.text, at, n, method, row_idx, cur_col, unmerged_ri)
+            let span_w: u64 = pe_cluster_width(run.text, at, next, row_idx, cur_col, method, wide_pua)
+            let c_end: u64 = if cur_col + span_w > r_end { r_end } else { cur_col + span_w }
+            let is_wide: bool = c_end >= cur_col + 2u64
+            if covers_a && col_a >= cur_col && col_a < c_end {
+                kind_a = if is_wide { if col_a == cur_col { 1u8 } else { 2u8 } } else { 0u8 }
+            }
+            if covers_b && col_b >= cur_col && col_b < c_end {
+                kind_b = if is_wide { if col_b == cur_col { 1u8 } else { 2u8 } } else { 0u8 }
+            }
+            cur_col = c_end
+            at = next
+        }
+    }
+    (kind_a, kind_b)
+}
+
+priv fn pe_align_wide_row(
+    row: vt.RowSnapshot,
+    row_idx: u64,
+    cols: u64,
+    method: ui.tokens.WidthMethod,
+    unmerged_ri: [u64],
+    wide_pua: [u64],
+    c0_in: u64,
+    c1_in: u64,
+) -> (u64, u64) {
+    let need_a: bool = c0_in > 0u64 && c0_in < cols
+    let need_b: bool = c1_in > 0u64 && c1_in < cols
+    if !need_a && !need_b { return (c0_in, c1_in) }
+    let col_b: u64 = if c1_in > 0u64 { c1_in - 1u64 } else { 0u64 }
+    let (ka, kb) = pe_row_cell_kinds(row, row_idx, cols, method, unmerged_ri, wide_pua, need_a, c0_in, need_b, col_b)
+    let c0: u64 = if need_a && ka == 2u8 { c0_in - 1u64 } else { c0_in }
+    let c1: u64 = if need_b && c1_in > c0 && kb == 1u8 { c1_in + 1u64 } else { c1_in }
+    (c0, c1)
+}
+
+priv fn pe_word_class(cp: u32) -> u8 {
+    if cp == 0u32 || cp == 0x20u32 || cp == 0x09u32 || cp == 0x0Au32 || cp == 0x0Du32 {
+        return 0u8
+    }
+    if (cp >= 0x30u32 && cp <= 0x39u32)
+        || (cp >= 0x41u32 && cp <= 0x5Au32)
+        || (cp >= 0x61u32 && cp <= 0x7Au32)
+        || cp == 0x5Fu32
+        || cp == 0x2Du32
+        || cp == 0x2Eu32
+        || cp == 0x2Fu32
+        || cp >= 0x80u32
+    {
+        return 1u8
+    }
+    2u8
+}
+
+priv fn pe_word_span_on_row(
+    row: vt.RowSnapshot,
+    row_idx: u64,
+    cols: u64,
+    method: ui.tokens.WidthMethod,
+    unmerged_ri: [u64],
+    wide_pua: [u64],
+    col: u64,
+) -> (u64, u64) {
+    if cols == 0u64 { return (0u64, 0u64) }
+    let cls: Vec<u8> = Vec.filled<u8>(cols, 0u8)
+    for run in row.runs {
+        if run.end_col <= run.start_col { continue }
+        let r_end: u64 = if run.end_col > cols { cols } else { run.end_col }
+        let n: u64 = run.text.len()
+        if !run.pinned {
+            let lim: u64 = std.num.min(n, r_end - run.start_col)
+            for k in 0u64..lim {
+                cls[run.start_col + k] = pe_word_class(run.text.byte(k).to_u32())
+            }
+        } else {
+            let at: u64 = 0u64
+            let cur_col: u64 = run.start_col
+            while at < n && cur_col < r_end {
+                let next: u64 = pe_next_pinned_cluster(run.text, at, n, method, row_idx, cur_col, unmerged_ri)
+                let span_w: u64 = pe_cluster_width(run.text, at, next, row_idx, cur_col, method, wide_pua)
+                let c_end: u64 = if cur_col + span_w > r_end { r_end } else { cur_col + span_w }
+                let d: std.text.Decoded = std.text.decode_char_bounded(run.text, at, next)
+                let k: u8 = pe_word_class(d.c)
+                for c in cur_col..c_end { cls[c] = k }
+                cur_col = c_end
+                at = next
+            }
+        }
+    }
+    let clamped: u64 = if col >= cols { cols - 1u64 } else { col }
+    let want: u8 = cls[clamped]
+    let lo: u64 = clamped
+    while lo > 0u64 && cls[lo - 1u64] == want { lo -= 1u64 }
+    let hi: u64 = clamped + 1u64
+    while hi < cols && cls[hi] == want { hi += 1u64 }
+    (lo, hi)
+}
+
+/// Computes the half-open `[c0, c1)` selected column range on `row_idx`, matching `ui.terminal`.
+priv fn pe_selection_span(
+    state: ui.terminal.PaneState,
+    sel: vt.Selection,
+    row_idx: u64,
+    abs_row: u64,
+    cols: u64,
+    line_sr: u64,
+    line_er: u64,
+) -> Option<(u64, u64)> {
+    if cols == 0u64 || row_idx >= state.snap.rows.len() { return .None }
+    let (start, end) = sel.ordered()
+    if sel.kind is vt.SelectionKind.Line {
+        return if abs_row >= line_sr && abs_row <= line_er { .Some((0u64, cols)) } else { .None }
+    }
+    if abs_row < start.abs_row || abs_row > end.abs_row { return .None }
+    let row: view vt.RowSnapshot = state.snap.rows[row_idx]
+    let method: ui.tokens.WidthMethod = state.snap_width_method
+    let unmerged_ri: [u64] = state.snap_unmerged_ri.view_of()
+    let wide_pua: [u64] = state.snap_wide_pua.view_of()
+    match sel.kind {
+        .Line => .Some((0u64, cols)),
+        .Block => {
+            let lo: u64 = std.num.min(sel.anchor.col, sel.focus.col)
+            let hi_inc: u64 = std.num.max(sel.anchor.col, sel.focus.col)
+            let hi_raw: u64 = if hi_inc >= cols { cols } else { hi_inc + 1u64 }
+            let (c0, c1) = pe_align_wide_row(row, row_idx, cols, method, unmerged_ri, wide_pua, lo, hi_raw)
+            if c0 < c1 { .Some((c0, c1)) } else { .None }
+        }
+        .Char => {
+            let c0_raw: u64 = if abs_row == start.abs_row { std.num.min(start.col, cols) } else { 0u64 }
+            let c1_raw: u64 = if abs_row == end.abs_row {
+                if end.col >= cols { cols } else { end.col + 1u64 }
+            } else {
+                cols
+            }
+            let (c0, c1) = pe_align_wide_row(row, row_idx, cols, method, unmerged_ri, wide_pua, c0_raw, c1_raw)
+            if c0 < c1 { .Some((c0, c1)) } else { .None }
+        }
+        .Word => {
+            if abs_row > start.abs_row && abs_row < end.abs_row {
+                return .Some((0u64, cols))
+            }
+            let c0_raw: u64 = if abs_row == start.abs_row {
+                let (lo, _) = pe_word_span_on_row(row, row_idx, cols, method, unmerged_ri, wide_pua, start.col)
+                lo
+            } else {
+                0u64
+            }
+            let c1_raw: u64 = if abs_row == end.abs_row {
+                let (_, hi) = pe_word_span_on_row(row, row_idx, cols, method, unmerged_ri, wide_pua, end.col)
+                std.num.min(hi, cols)
+            } else {
+                cols
+            }
+            let (c0, c1) = pe_align_wide_row(row, row_idx, cols, method, unmerged_ri, wide_pua, c0_raw, c1_raw)
+            if c0 < c1 { .Some((c0, c1)) } else { .None }
+        }
+    }
+}
+
+/// Resolves the painted background of one cell at `col` on `row` (`.None` for default background).
+priv fn pe_cell_bg_at(
+    row: vt.RowSnapshot,
+    col: u64,
+    vis_cols: u64,
+    palette: vt.Palette,
+    base_fg: ui.terminal.Srgb,
+    base_bg: ui.terminal.Srgb,
+    skip_c0_bg: bool,
+) -> Option<ui.terminal.Srgb> {
+    let out: Option<ui.terminal.Srgb> = .None
+    if col == 0u64 {
+        if row.bg_spans.len() > 0u64 {
+            let sp: vt.BgSpan = row.bg_spans[0u64]
+            if sp.start_col == 0u64 && sp.end_col > 0u64 && !(skip_c0_bg && (sp.color is vt.Color.Indexed(0u8))) {
+                out = .Some(pe_resolve_color(palette, sp.color, base_bg))
+            }
+        }
+        if row.runs.len() > 0u64 {
+            let r: view vt.CellRun = row.runs[0u64]
+            if r.start_col == 0u64 && r.end_col > 0u64 && r.style.has_attr(vt.ATTR_REVERSE) && (r.style.fg() is vt.Color.Default) {
+                out = .Some(base_fg)
+            }
+        }
+        return out
+    }
+    if col + 1u64 == vis_cols {
+        let bi: u64 = row.bg_spans.len()
+        while bi > 0u64 {
+            bi -= 1u64
+            let sp: vt.BgSpan = row.bg_spans[bi]
+            if sp.end_col <= col { break }
+            if sp.start_col <= col && sp.end_col > col {
+                if !(skip_c0_bg && (sp.color is vt.Color.Indexed(0u8))) {
+                    out = .Some(pe_resolve_color(palette, sp.color, base_bg))
+                }
+                break
+            }
+        }
+        let ri: u64 = row.runs.len()
+        while ri > 0u64 {
+            ri -= 1u64
+            let r: view vt.CellRun = row.runs[ri]
+            if r.end_col <= col { break }
+            if r.start_col <= col && r.end_col > col {
+                if r.style.has_attr(vt.ATTR_REVERSE) && (r.style.fg() is vt.Color.Default) {
+                    out = .Some(base_fg)
+                }
+                break
+            }
+        }
+        return out
+    }
+    for sp in row.bg_spans {
+        if sp.start_col > col { break }
+        if sp.end_col > col {
+            if !(skip_c0_bg && (sp.color is vt.Color.Indexed(0u8))) {
+                out = .Some(pe_resolve_color(palette, sp.color, base_bg))
+            }
+            break
+        }
+    }
+    for r in row.runs {
+        if r.start_col > col { break }
+        if r.end_col > col {
+            if r.style.has_attr(vt.ATTR_REVERSE) && (r.style.fg() is vt.Color.Default) {
+                out = .Some(base_fg)
+            }
+            break
+        }
+    }
+    out
+}
+
+priv fn pe_apply_selection(
+    cell_bg: Option<ui.terminal.Srgb>,
+    selected: bool,
+    sel_ui: ui.Color,
+) -> Option<ui.Color> {
+    match cell_bg {
+        .Some(c) => {
+            let base: ui.Color = ui.terminal.srgb_to_ui(c, 1.0)
+            if selected && sel_ui.a > 0.0 { .Some(pe_blend_over_opaque(base, sel_ui)) } else { .Some(base) }
+        }
+        .None => if selected && sel_ui.a > 0.0 { .Some(sel_ui) } else { .None },
+    }
+}
+
+/// Scans one horizontal edge row (row 0 or `rows - 1`) with monotonic cursors and merges adjacent equal colors.
+/// Only a row that is colored from side to side extends, so a powerline prompt keeps its shape.
+priv fn pe_emit_horiz_row(
+    row: vt.RowSnapshot,
+    vis_cols: u64,
+    pad_x: f32,
+    step_cw: f32,
+    pane_w: f32,
+    y: f32,
+    h: f32,
+    palette: vt.Palette,
+    base_fg: ui.terminal.Srgb,
+    base_bg: ui.terminal.Srgb,
+    skip_c0_bg: bool,
+    sel_span: Option<(u64, u64)>,
+    sel_ui: ui.Color,
+    mut out: Vec<BtEdgeRect>,
+) {
+    if vis_cols == 0u64 || !(h > 0.0) || !(pane_w > 0.0) { return }
+    if row.bg_spans.is_empty() && row.runs.is_empty() && (sel_span is .None) { return }
+    let first_out: u64 = out.len()
+    let bi: u64 = 0u64
+    let bn: u64 = row.bg_spans.len()
+    let ri: u64 = 0u64
+    let rn: u64 = row.runs.len()
+    let (sc0, sc1): (u64, u64) = match sel_span {
+        .Some((a, b)) => (a, b),
+        .None => (0u64, 0u64),
+    }
+    let run_color: Option<ui.Color> = .None
+    let run_x0: f32 = 0.0
+    let run_x1: f32 = 0.0
+    for c in 0u64..vis_cols {
+        while bi < bn && row.bg_spans[bi].end_col <= c { bi += 1u64 }
+        while ri < rn && row.runs[ri].end_col <= c { ri += 1u64 }
+        let cell_bg: Option<ui.terminal.Srgb> = .None
+        if bi < bn && row.bg_spans[bi].start_col <= c && row.bg_spans[bi].end_col > c {
+            let sp_col: vt.Color = row.bg_spans[bi].color
+            if !(skip_c0_bg && (sp_col is vt.Color.Indexed(0u8))) {
+                cell_bg = .Some(pe_resolve_color(palette, sp_col, base_bg))
+            }
+        }
+        if ri < rn && row.runs[ri].start_col <= c && row.runs[ri].end_col > c {
+            if row.runs[ri].style.has_attr(vt.ATTR_REVERSE) && (row.runs[ri].style.fg() is vt.Color.Default) {
+                cell_bg = .Some(base_fg)
+            }
+        }
+        let selected: bool = c >= sc0 && c < sc1
+        let paint: Option<ui.Color> = pe_apply_selection(cell_bg, selected, sel_ui)
+        if paint is .None {
+            out.truncate(first_out)
+            return
+        }
+        let x0: f32 = if c == 0u64 { 0.0 } else { pad_x + c.to_f32() * step_cw }
+        let x1: f32 = if c + 1u64 == vis_cols { pane_w } else { pad_x + (c + 1u64).to_f32() * step_cw }
+        if x1 <= x0 { continue }
+        if pe_opt_color_eq(paint, run_color) {
+            if run_color is .Some(_) { run_x1 = x1 }
+        } else {
+            if run_color is .Some(fill) && run_x1 > run_x0 {
+                out.push(BtEdgeRect { x: run_x0, y, w: run_x1 - run_x0, h, fill })
+            }
+            run_color = paint
+            run_x0 = x0
+            run_x1 = x1
+        }
+    }
+    if run_color is .Some(fill) && run_x1 > run_x0 {
+        out.push(BtEdgeRect { x: run_x0, y, w: run_x1 - run_x0, h, fill })
+    }
+}
+
+/// Appends or vertically merges a left/right edge strip segment into `out`.
+priv fn pe_push_vert_seg(
+    mut out: Vec<BtEdgeRect>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    fill: ui.Color,
+) {
+    if !(w > 0.0) || !(h > 0.0) { return }
+    let n: u64 = out.len()
+    if n > 0u64 {
+        let last: BtEdgeRect = out[n - 1u64]
+        if last.x == x && last.w == w && pe_color_eq(last.fill, fill)
+            && std.f32.abs((last.y + last.h) - y) < 0.01
+        {
+            out[n - 1u64].h = (y + h) - last.y
+            return
+        }
+    }
+    out.push(BtEdgeRect { x, y, w, h, fill })
+}
+
+/// Quick O(rows) check to skip all allocation when a pane has no colored or selected edge cells.
+priv fn pe_has_any_edge(state: ui.terminal.PaneState) -> bool {
+    let rows: u64 = state.snap.rows.len()
+    let cols: u64 = state.snap.size.cols
+    if rows == 0u64 || cols == 0u64 { return false }
+    if state.selection is .Some(_) { return true }
+    let top: view vt.RowSnapshot = state.snap.rows[0u64]
+    if !top.bg_spans.is_empty() { return true }
+    for r in top.runs {
+        if r.style.has_attr(vt.ATTR_REVERSE) && (r.style.fg() is vt.Color.Default) { return true }
+    }
+    if rows > 1u64 {
+        let bot: view vt.RowSnapshot = state.snap.rows[rows - 1u64]
+        if !bot.bg_spans.is_empty() { return true }
+        for r in bot.runs {
+            if r.style.has_attr(vt.ATTR_REVERSE) && (r.style.fg() is vt.Color.Default) { return true }
+        }
+    }
+    for row_idx in 1u64..rows.saturating_sub(1u64) {
+        let row: view vt.RowSnapshot = state.snap.rows[row_idx]
+        let vis_cols: u64 = vt.line_size_effective_cols(cols, row.line_size)
+        if vis_cols == 0u64 { continue }
+        if row.bg_spans.len() > 0u64 {
+            if row.bg_spans[0u64].start_col == 0u64 || row.bg_spans[row.bg_spans.len() - 1u64].end_col >= vis_cols {
+                return true
+            }
+        }
+        if row.runs.len() > 0u64 {
+            let first: view vt.CellRun = row.runs[0u64]
+            if first.start_col == 0u64 && first.style.has_attr(vt.ATTR_REVERSE) && (first.style.fg() is vt.Color.Default) {
+                return true
+            }
+            let last: view vt.CellRun = row.runs[row.runs.len() - 1u64]
+            if last.end_col >= vis_cols && last.style.has_attr(vt.ATTR_REVERSE) && (last.style.fg() is vt.Color.Default) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Computes merged non-overlapping edge extension rects around the terminal grid of `state`.
+priv fn pe_collect_edge_rects(
+    state: ui.terminal.PaneState,
+    pane_w: f32,
+    pane_h: f32,
+    mut out: Vec<BtEdgeRect>,
+) {
+    let rows: u64 = state.snap.rows.len()
+    let cols: u64 = state.snap.size.cols
+    if rows == 0u64 || cols == 0u64 || !(pane_w > 0.0) || !(pane_h > 0.0) { return }
+    let cw: f32 = if std.f32.is_finite(state.metrics.cell_w) && state.metrics.cell_w > 0.0 { state.metrics.cell_w } else { return }
+    let ch: f32 = if std.f32.is_finite(state.metrics.cell_h) && state.metrics.cell_h > 0.0 { state.metrics.cell_h } else { return }
+    let pad_x: f32 = if std.f32.is_finite(state.metrics.pad_x) && state.metrics.pad_x > 0.0 { state.metrics.pad_x } else { 0.0 }
+    let pad_y: f32 = if std.f32.is_finite(state.metrics.pad_y) && state.metrics.pad_y > 0.0 { state.metrics.pad_y } else { 0.0 }
+    let grid_bottom: f32 = pad_y + rows.to_f32() * ch
+    let bot_h: f32 = std.f32.max(pane_h - grid_bottom, 0.0)
+
+    let (base_fg, base_bg) = pe_base_colors(state)
+    let has_c0_override: bool = state.snap_palette.overrides.len() > 0u64 && (state.snap_palette.overrides[0u64] is .Some(_))
+    let skip_c0_bg: bool = state.color0_bg_default && !has_c0_override
+    let (sel_bg, sel_alpha) = pe_selection_paint(state)
+    let sel_ui: ui.Color = ui.terminal.srgb_to_ui(sel_bg, sel_alpha)
+    let (line_sr, line_er): (u64, u64) = match state.sel_line_range {
+        .Some(rng) => rng,
+        .None => match state.selection {
+            .Some(sel) if sel.kind is vt.SelectionKind.Line => {
+                let (sa, ea) = sel.ordered()
+                pe_line_sel_bounds(state.snap, state.snap_top_continued, sa.abs_row, ea.abs_row)
+            }
+            _ => (0u64, 0u64),
+        },
+    }
+    let top_abs: u64 = pe_viewport_abs_row(state.snap, 0u64)
+
+    // Top strip (includes top-left and top-right corners).
+    if pad_y > 0.0 {
+        let r0: view vt.RowSnapshot = state.snap.rows[0u64]
+        let is_dw: bool = !(r0.line_size is vt.LineSize.Single)
+        let step_cw: f32 = if is_dw { cw * 2.0 } else { cw }
+        let vis_cols: u64 = vt.line_size_effective_cols(cols, r0.line_size)
+        let sel0: Option<(u64, u64)> = match state.selection {
+            .Some(sel) => pe_selection_span(state, sel, 0u64, top_abs, cols, line_sr, line_er),
+            .None => .None,
+        }
+        pe_emit_horiz_row(r0, vis_cols, pad_x, step_cw, pane_w, 0.0, pad_y, state.snap_palette, base_fg, base_bg, skip_c0_bg, sel0, sel_ui, mut out)
+    }
+
+    // Bottom strip (includes bottom-left and bottom-right corners).
+    if bot_h > 0.0 {
+        let last_idx: u64 = rows - 1u64
+        let rl: view vt.RowSnapshot = state.snap.rows[last_idx]
+        let is_dw: bool = !(rl.line_size is vt.LineSize.Single)
+        let step_cw: f32 = if is_dw { cw * 2.0 } else { cw }
+        let vis_cols: u64 = vt.line_size_effective_cols(cols, rl.line_size)
+        let sel_last: Option<(u64, u64)> = match state.selection {
+            .Some(sel) => pe_selection_span(state, sel, last_idx, top_abs + last_idx, cols, line_sr, line_er),
+            .None => .None,
+        }
+        pe_emit_horiz_row(rl, vis_cols, pad_x, step_cw, pane_w, grid_bottom, bot_h, state.snap_palette, base_fg, base_bg, skip_c0_bg, sel_last, sel_ui, mut out)
+    }
+
+    // Left strip across [pad_y, grid_bottom].
+    if pad_x > 0.0 {
+        for r in 0u64..rows {
+            let row: view vt.RowSnapshot = state.snap.rows[r]
+            let vis_cols: u64 = vt.line_size_effective_cols(cols, row.line_size)
+            if vis_cols == 0u64 { continue }
+            let sel_left: bool = match state.selection {
+                .Some(sel) => match pe_selection_span(state, sel, r, top_abs + r, cols, line_sr, line_er) {
+                    .Some((c0, c1)) => c0 == 0u64 && c1 > 0u64,
+                    .None => false,
+                },
+                .None => false,
+            }
+            let bg: Option<ui.terminal.Srgb> = pe_cell_bg_at(row, 0u64, vis_cols, state.snap_palette, base_fg, base_bg, skip_c0_bg)
+            if pe_apply_selection(bg, sel_left, sel_ui) is .Some(fill) {
+                pe_push_vert_seg(mut out, 0.0, pad_y + r.to_f32() * ch, pad_x, ch, fill)
+            }
+        }
+    }
+
+    // Right strip across [pad_y, grid_bottom] (covers both padding_x and fractional-cell remainder).
+    for r in 0u64..rows {
+        let row: view vt.RowSnapshot = state.snap.rows[r]
+        let is_dw: bool = !(row.line_size is vt.LineSize.Single)
+        let step_cw: f32 = if is_dw { cw * 2.0 } else { cw }
+        let vis_cols: u64 = vt.line_size_effective_cols(cols, row.line_size)
+        if vis_cols == 0u64 { continue }
+        let right_x: f32 = pad_x + vis_cols.to_f32() * step_cw
+        let right_w: f32 = pane_w - right_x
+        if !(right_w > 0.0) { continue }
+        let last_col: u64 = vis_cols - 1u64
+        let sel_right: bool = match state.selection {
+            .Some(sel) => match pe_selection_span(state, sel, r, top_abs + r, cols, line_sr, line_er) {
+                .Some((c0, c1)) => last_col >= c0 && last_col < c1,
+                .None => false,
+            },
+            .None => false,
+        }
+        let bg: Option<ui.terminal.Srgb> = pe_cell_bg_at(row, last_col, vis_cols, state.snap_palette, base_fg, base_bg, skip_c0_bg)
+        if pe_apply_selection(bg, sel_right, sel_ui) is .Some(fill) {
+            pe_push_vert_seg(mut out, right_x, pad_y + r.to_f32() * ch, right_w, ch, fill)
+        }
+    }
+}
+
+/// Paints extended edge background colors behind `ui.terminal.view_pane` so they stay beneath
+/// the terminal's grid, scrollbar, and unfocused dim veil and never intercept pointer input.
+priv fn bt_draw_pane_edge_ext<Msg>(state: ui.terminal.PaneState, pane_w: f32, pane_h: f32, mut v: ui.View<Msg>) {
+    if !pe_has_any_edge(state) { return }
+    let rects: Vec<BtEdgeRect> = Vec.with_capacity<BtEdgeRect>(8u64)
+    pe_collect_edge_rects(state, pane_w, pane_h, mut rects)
+    if rects.is_empty() { return }
+    let pad_x: f32 = if std.f32.is_finite(state.metrics.pad_x) && state.metrics.pad_x > 0.0 { state.metrics.pad_x } else { 0.0 }
+    let pad_y: f32 = if std.f32.is_finite(state.metrics.pad_y) && state.metrics.pad_y > 0.0 { state.metrics.pad_y } else { 0.0 }
+    let rows: u64 = state.snap.rows.len()
+    let ch: f32 = if std.f32.is_finite(state.metrics.cell_h) && state.metrics.cell_h > 0.0 { state.metrics.cell_h } else { 0.0 }
+    let cw: f32 = if std.f32.is_finite(state.metrics.cell_w) && state.metrics.cell_w > 0.0 { state.metrics.cell_w } else { 0.0 }
+    let grid_bottom: f32 = pad_y + rows.to_f32() * ch
+    let bleed_x: f32 = std.f32.min(0.5, cw * 0.5)
+    let bleed_y: f32 = std.f32.min(0.5, ch * 0.5)
+    v.col("term_edge_ext", ui.Box.fill()) { mut v =>
+        v.decorative()
+        for r in rects {
+            let rx: f32 = r.x
+            let ry: f32 = r.y
+            let rw: f32 = r.w
+            let rh: f32 = r.h
+            // Extend opaque strips 0.5 pt behind the matching opaque edge cell to prevent DPI seams.
+            if r.fill.a >= 0.999 {
+                if pad_y > 0.0 && ry == 0.0 && rh == pad_y {
+                    rh += bleed_y
+                } else if ry >= grid_bottom - 0.01 && grid_bottom > pad_y {
+                    ry -= bleed_y
+                    rh += bleed_y
+                } else if pad_x > 0.0 && rx == 0.0 && rw == pad_x {
+                    rw += bleed_x
+                } else if rx > pad_x {
+                    rx -= bleed_x
+                    rw += bleed_x
+                }
+            }
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(rx, ry, rw, rh),
+                fill: r.fill,
+            })
+        }
+    }
+}

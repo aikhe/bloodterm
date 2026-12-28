@@ -73,7 +73,14 @@ test "chrome tab labels sanitize each source and fall back through pane title, f
     m.panes[0].title = "Bloodterm"
     assert bt_tab_label(m, m.ws.tabs[0], 0) == "dir name"
     m.panes[0].cwd = "/home"
-    assert bt_tab_label(m, m.ws.tabs[0], 0) == "~"
+    assert bt_tab_label(m, m.ws.tabs[0], 0) == "home"
+    m.home = "C:\\Users\\aikhe"
+    m.panes[0].cwd = "C:\\Users\\aikhe"
+    assert bt_tab_label(m, m.ws.tabs[0], 0) == "aikhe"
+    assert bt_tab_text(m, m.ws.tabs[0], 0) == "aikhe"
+    m.panes[0].cwd = "~"
+    assert bt_tab_label(m, m.ws.tabs[0], 0) == "aikhe"
+    m.home = "/home"
     m.panes[0].cwd = "/work/\u{202E}\u{001B}"
     assert bt_tab_label(m, m.ws.tabs[0], 0) == dm_DEFAULT_TITLE
     assert session.ly_new_tab(mut m.ws) is .Some(_)
@@ -94,6 +101,8 @@ test "chrome tab labels show the folder instead of the path a Windows shell puts
     assert bt_tab_label(m, m.ws.tabs[0], 0) == "cmd"
     m.panes[0].cwd = "C:\\work\\etch"
     assert bt_tab_label(m, m.ws.tabs[0], 0) == "etch"
+    m.panes[0].title = "MINGW64:/c/Windows"
+    assert bt_tab_label(m, m.ws.tabs[0], 0) == "Windows"
 }
 
 test "chrome title bar keeps free space for moving the window however many tabs are open" {
@@ -105,8 +114,38 @@ test "chrome title bar keeps free space for moving the window however many tabs 
     let shell = ui.Window.headless(.Dark)
     let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
     let .Some(free) = scene.rect_of(bt_drag_area_id()) else { assert false; return }
-    assert free.x + free.w == m.win_w - CH_NATIVE_BUTTONS_W_PT
+    assert free.x + free.w == m.win_w - CH_OWN_BUTTONS_W_PT - m.cfg.look.tab_bar_padding_x.first
     assert free.w >= CH_DRAG_MIN_W_PT
+}
+
+test "chrome bar right padding sits between right-hand tabs and window buttons" {
+    let m = cht_model()
+    m.frame = 1u64
+    m.cfg.look.bar = BtBar { left: [], center: [], right: [.Tabs] }
+    m.cfg.look.tab_bar_padding_x = BtSides { first: 0.0 }
+    let _ = session.ly_new_tab(mut m.ws)
+    let scene0 = ui.Scene.open<BtMsg>(1024u64, m.win_w, m.win_h)
+    defer scene0.close()
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene0.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
+    let .Some(tabs0) = scene0.rect_of(bt_bar_part_id("bt_tabs")) else { assert false; return }
+    let win_btns = ui.Id.root().child("bt_root").child("bt_main").child("bt_bar").child("window_buttons_wrap").child("window_buttons")
+    let .Some(min0) = scene0.rect_of(win_btns.child("min")) else { assert false; return }
+    let .Some(close0) = scene0.rect_of(win_btns.child("close")) else { assert false; return }
+    // At padding 0, the last tab touches the minimize button and the buttons stay flush right.
+    assert tabs0.x + tabs0.w == min0.x
+    assert min0.x == m.win_w - CH_OWN_BUTTONS_W_PT
+    assert close0.x + close0.w == m.win_w
+
+    // Right-hand bar padding pushes tabs away from minimize without shifting the window buttons.
+    m.cfg.look.tab_bar_padding_x = BtSides { first: 4.0, second: .Some(12.0) }
+    let scene1 = ui.Scene.open<BtMsg>(1024u64, m.win_w, m.win_h)
+    defer scene1.close()
+    let _ = scene1.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
+    let .Some(tabs1) = scene1.rect_of(bt_bar_part_id("bt_tabs")) else { assert false; return }
+    let .Some(min1) = scene1.rect_of(win_btns.child("min")) else { assert false; return }
+    assert tabs1.x + tabs1.w == min1.x - 12.0
+    assert min1.x == m.win_w - CH_OWN_BUTTONS_W_PT
 }
 
 test "chrome native button tint turns Windows' black or white into the theme background" {
@@ -587,7 +626,7 @@ test "the bar lists every session on the left, with the tabs in the middle of th
     let shell = ui.Window.headless(.Dark)
     let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
     let (.Some(before), .Some(tabs), .Some(after)) = (scene.rect_of(bt_drag_area_id()), scene.rect_of(bt_bar_part_id("bt_tabs")), scene.rect_of(bt_drag_rest_id())) else { assert false; return }
-    assert before.w > 0.0 && before.x + before.w <= tabs.x && after.x >= tabs.x + tabs.w && after.x + after.w == m.win_w - CH_NATIVE_BUTTONS_W_PT
+    assert before.w > 0.0 && before.x + before.w <= tabs.x && after.x >= tabs.x + tabs.w && after.x + after.w == m.win_w - CH_OWN_BUTTONS_W_PT - m.cfg.look.tab_bar_padding_x.first
 
     // Several sessions are worth a bar of their own, also with one tab.
     m.cfg.look.tab_bar_position = .Left
@@ -638,8 +677,8 @@ test "every setting on the Look and Layout pages has a name the config file know
     let dials: [BtDial] = [.WindowPaddingX, .WindowPaddingY, .SplitGap, .SplitWidth, .TabBarHeight, .TabBarWidth, .TabBarPaddingX,
         .TabBarPaddingY, .TabWidth, .TabPadding, .TabGap, .TabRadius, .TabFontSize, .SessionWidth, .ImageOpacity,
         .UiFontSize, .UiRowHeight, .UiRadius, .UiDim, .SearchWidth]
-    let picks: [BtPick] = [.Blur, .Corners, .CursorStyle, .Scrollbar, .PromptMarks, .ImageFit, .PaddingBalance, .TabBar,
-        .TabBarPosition, .TabFill, .TabCloseButton, .SessionList, .SessionNumbers, .UiShadow, .SearchPosition]
+    let picks: [BtPick] = [.Blur, .Corners, .CursorStyle, .Scrollbar, .ImageFit, .PaddingBalance, .TabBar,
+        .TabBarPosition, .TabFill, .TabCloseButton, .SessionList, .SessionNumbers, .FontStyle, .UiFontStyle, .UiShadow, .SearchPosition]
     let warnings: Vec<str> = []
     for dial in dials {
         let cfg = cfg_default()
@@ -706,4 +745,55 @@ test "background image sizing, tiling, and fill alpha match fit modes" {
     m.cfg.look.background_image_fit = .Cover
     m.cfg.look.background_image_opacity = 1.0
     assert bt_bg_fill_alpha(m) == 0.0
+}
+
+test "keys settings search matches action names and shortcuts case-insensitively" {
+    let split_row = BtKeyRow { title: "Split right", action: .SplitRight, keys: "Ctrl+Shift+D" }
+    let new_win = BtKeyRow { title: "New window", action: .NewWindow, keys: "Ctrl+Shift+N" }
+    let unbound = BtKeyRow { title: "Rename tab", action: .RenameTab, keys: "" }
+    assert sk_row_matches(split_row, "")
+    assert sk_row_matches(split_row, "split")
+    assert sk_row_matches(split_row, "SPLIT")
+    assert sk_row_matches(split_row, "ctrl+shift")
+    assert sk_row_matches(split_row, "ctrl d")
+    assert sk_row_matches(split_row, "ctrl split")
+    assert !sk_row_matches(split_row, "ctrl n")
+    assert sk_row_matches(new_win, "ctrl n")
+    assert !sk_row_matches(unbound, "ctrl")
+    assert sk_row_matches(unbound, "rename")
+
+    // Empty match shows "Nothing found" on the Keys page.
+    let m = cht_model()
+    m.settings_open = true
+    m.settings_page = .Keys
+    m.key_rows = [split_row, new_win]
+    m.keys_query = "zzzz-no-match"
+    let (_, empty_a11y) = cht_render_a11y(m)
+    assert empty_a11y.contains("Nothing found")
+    assert !empty_a11y.contains("Split right")
+}
+
+test "home folder uses real folder name in search entries" {
+    let m = cht_model()
+    m.home = "C:\\Users\\aikhe"
+    m.panes.push(cht_pane(m.ws.tabs[0].focused))
+    m.panes[0].cwd = "C:\\Users\\aikhe"
+    let tab_entry = bt_tab_entry(m, 0u64, 1u64)
+    assert tab_entry.title == "aikhe" && tab_entry.category == "Open"
+
+    let items: Vec<session.SessionizerItem> = [session.SessionizerItem {
+        kind: .Session,
+        session_id: 2u64,
+        name: "work",
+        folder: "C:\\Users\\aikhe",
+        branch: "",
+        tab_count: 1u32,
+        pane_count: 1u32,
+        attached: false,
+        attached_kind: .None,
+        in_window: false,
+        last_active_ns: 0u64,
+    }]
+    let entries = bt_mx_search_entries_from_items(m, 1u64, items.view_of(), km_default(.Other))
+    assert entries.len() > 0u64 && entries[0u64].category.contains("aikhe") && !entries[0u64].category.contains("~")
 }

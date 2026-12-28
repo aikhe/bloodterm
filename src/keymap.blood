@@ -1098,7 +1098,8 @@ priv fn km_contains_ascii_ci(haystack: str, needle: str, n_start: u64, n_end: u6
     false
 }
 
-priv fn km_entry_matches_query(entry: BtPaletteEntry, query: str) -> bool {
+/// Reports whether every whitespace-separated word in `query` appears (ASCII case-insensitive) in `a` or `b`.
+priv fn km_tokens_match(a: str, b: str, query: str) -> bool {
     let qn: u64 = query.len()
     let pos: u64 = 0u64
     while pos < qn {
@@ -1112,13 +1113,15 @@ priv fn km_entry_matches_query(entry: BtPaletteEntry, query: str) -> bool {
         while pos < qn && !std.text.is_ascii_space(query.byte(pos)) {
             pos += 1u64
         }
-        let in_title: bool = km_contains_ascii_ci(entry.title, query, tok_start, pos)
-        let in_cat: bool = km_contains_ascii_ci(entry.category, query, tok_start, pos)
-        if !in_title && !in_cat {
+        if !km_contains_ascii_ci(a, query, tok_start, pos) && !km_contains_ascii_ci(b, query, tok_start, pos) {
             return false
         }
     }
     true
+}
+
+priv fn km_entry_matches_query(entry: BtPaletteEntry, query: str) -> bool {
+    km_tokens_match(entry.title, entry.category, query)
 }
 
 /// Filters `entries` with an ASCII case-insensitive multi-token substring match across each

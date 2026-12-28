@@ -114,6 +114,11 @@ priv fn bt_open_settings(mut win: BtWin) needs { ui.WindowHost } {
 }
 
 priv fn bt_show_settings(mut win: BtWin, tab: BtSettingsTab) {
+    if win.model.settings_page != tab {
+        win.settings_scroll_shown_ns = 0u64
+        win.model.settings_scroll_alpha = 0.0
+        win.model.keys_query = ""
+    }
     win.model.settings_page = tab
     win.model.settings_open = true
     win.model.recording = .None
@@ -135,6 +140,9 @@ priv fn bt_close_settings(mut win: BtWin) {
     if win.model.settings_open {
         win.model.settings_open = false
         win.model.recording = .None
+        win.model.keys_query = ""
+        win.settings_scroll_shown_ns = 0u64
+        win.model.settings_scroll_alpha = 0.0
         win.model.dirty = true
     }
 }
@@ -205,25 +213,31 @@ priv fn bt_clipboard_preview(text: str) -> str {
     }
 }
 
+/// Appends sanitized single-line text `extra` to `cur`, bounded to `max_bytes`.
+priv fn bt_append_single_line(move cur: str, extra: str, max_bytes: u64) -> str {
+    let clean: str = bt_sanitize_single_line(extra, max_bytes.saturating_sub(cur.len()))
+    if clean.len() > 0u64 { std.text.concat(cur, clean) } else { cur }
+}
+
+/// Appends typed or pasted text to the Keys settings search box.
+priv fn bt_keys_search_append(mut win: BtWin, extra: str) {
+    let prev: str = std.mem.replace(mut win.model.keys_query, "")
+    win.model.keys_query = bt_append_single_line(move prev, extra, bt_PALETTE_MAX_QUERY_BYTES)
+    win.model.dirty = true
+}
+
 /// Types `extra` into the open search or rename box.
 priv fn bt_overlay_append(mut win: BtWin, extra: str) {
     let prev: BtOverlay = std.mem.replace(mut win.model.overlay, BtOverlay.None)
     match move prev {
         .Palette { query, .. } => {
-            let rem: u64 = if query.len() < bt_PALETTE_MAX_QUERY_BYTES {
-                bt_PALETTE_MAX_QUERY_BYTES - query.len()
-            } else {
-                0u64
-            }
-            let clean: str = bt_sanitize_single_line(extra, rem)
-            let next_q: str = if clean.len() > 0u64 { std.text.concat(query, clean) } else { move query }
+            let next_q: str = bt_append_single_line(move query, extra, bt_PALETTE_MAX_QUERY_BYTES)
             win.model.palette_filtered = km_filter_palette(win.model.palette_entries.view_of(), next_q)
             win.model.overlay = BtOverlay.Palette { query: move next_q, selected: 0u64 }
             win.model.dirty = true
         }
         .Rename { target, old_name, text } => {
-            let clean: str = bt_sanitize_single_line(extra, bt_NAME_MAX_BYTES.saturating_sub(text.len()))
-            win.model.overlay = BtOverlay.Rename { target, old_name: move old_name, text: std.text.concat(text, clean) }
+            win.model.overlay = BtOverlay.Rename { target, old_name: move old_name, text: bt_append_single_line(move text, extra, bt_NAME_MAX_BYTES) }
             win.model.dirty = true
         }
         other => {

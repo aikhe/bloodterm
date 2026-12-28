@@ -203,7 +203,6 @@ priv fn cfg_clone(cfg: BtConfig) -> BtConfig {
         bell_haptic: cfg.bell_haptic,
         cursor_blink: cfg.cursor_blink,
         cursor_style: cfg.cursor_style,
-        prompt_marks: cfg.prompt_marks,
         quick_terminal_hotkey: cfg.quick_terminal_hotkey.clone(),
         look: BtLook {
             tab_title: cfg.look.tab_title.clone(),

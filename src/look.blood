@@ -281,10 +281,10 @@ priv fn bt_apply_pane_config(
         pane.state.cursor_blink_on = true
         pane.state.blink_epoch_ns = now_ns
     }
-    pane.state.bg_alpha = if has_bg_image { 0.0 } else { bt_effective_bg_alpha(cfg) }
+    pane.state.bg_alpha = 0.0
     pane.state.cursor_blink_enabled = cfg.cursor_blink
     pane.state.copy_on_select = cfg.copy_on_select
-    pane.state.prompt_marks_enabled = cfg.prompt_marks
+    pane.state.prompt_marks_enabled = false
     pane.state.color0_bg_default = bt_color0_bg_default(cfg.colors, colors)
     pane.state.set_option_as_alt(cfg.option_as_alt)
     pane.state.mono_face = reg_face

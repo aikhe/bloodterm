@@ -67,7 +67,7 @@ priv const CFG_TAB_BARS: [(str, BtTabBar); 3] = [("auto", .Auto), ("always", .Al
 priv const CFG_BAR_SIDES: [(str, BtBarSide); 4] = [("top", .Top), ("bottom", .Bottom), ("left", .Left), ("right", .Right)]
 priv const CFG_BAR_ITEMS: [(str, BtBarItem); 4] = [("sessions", .Sessions), ("new_session", .NewSession), ("tabs", .Tabs), ("new_tab", .NewTab)]
 priv const CFG_SESSION_LISTS: [(str, BtSessionList); 2] = [("current", .Current), ("all", .All)]
-priv const CFG_CLOSE_BUTTONS: [(str, BtCloseButton); 3] = [("hover", .Hover), ("always", .Always), ("never", .Never)]
+priv const CFG_CLOSE_BUTTONS: [(str, BtCloseButton); 2] = [("always", .Always), ("never", .Never)]
 priv const CFG_FONT_STYLES: [(str, BtFontStyle); 2] = [("regular", .Regular), ("italic", .Italic)]
 priv const CFG_UI_FONT_STYLES: [(str, BtUiFontStyle); 3] = [("match", .Inherit), ("regular", .Regular), ("italic", .Italic)]
 priv const CFG_SCROLLBARS: [(str, ui.terminal.ScrollbarMode); 3] = [("auto", .Auto), ("always", .Always), ("never", .Never)]
@@ -168,7 +168,7 @@ priv enum BtSessionList { Current, All }
 
 /// When a tab shows its close button.
 @derive(Copy, Eq, Show)
-priv enum BtCloseButton { Hover, Always, Never }
+priv enum BtCloseButton { Always, Never }
 
 /// Upright or italic text for the main terminal.
 @derive(Copy, Eq, Show)
@@ -211,7 +211,7 @@ priv struct BtLook {
     tab_fill: bool = false,
     tab_title: str = "{title}",
     tab_font_size: f32 = 13.0,
-    tab_close_button: BtCloseButton = .Hover,
+    tab_close_button: BtCloseButton = .Always,
     bar: BtBar = BtBar {},
     session_list: BtSessionList = .Current,
     /// The number that `goto_session` takes.
@@ -292,7 +292,6 @@ priv struct BtConfig {
     bell_haptic: bool = true,
     cursor_blink: bool = true,
     cursor_style: vt.CursorShape = .Block,
-    prompt_marks: bool = false,
     quick_terminal_hotkey: str = "",
     look: BtLook = BtLook {},
     colors: BtColors = BtColors {},
@@ -894,7 +893,8 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
         "tab_title" => if cfg_parse_toml_str(val, key, mut warnings) is .Some(v) { cfg.look.tab_title = v },
         "tab_font_size" => if cfg_parse_toml_f32(val, key, 8.0, 32.0, mut warnings) is .Some(v) { cfg.look.tab_font_size = v },
         "tab_close_button" => match val {
-            .Bool(b) => cfg.look.tab_close_button = if b { .Hover } else { .Never },
+            .Bool(b) => cfg.look.tab_close_button = if b { .Always } else { .Never },
+            .Str(raw) if raw.trim().eq_ignore_ascii_case("hover") => cfg.look.tab_close_button = .Always,
             _ => if cfg_parse_toml_name(val, key, CFG_CLOSE_BUTTONS, mut warnings) is .Some(v) { cfg.look.tab_close_button = v },
         },
         "session_name" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) { cfg_move_item(mut cfg.look.bar, .Sessions, if v { .Some(.Right) } else { .None }) },
@@ -1074,9 +1074,7 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
         "cursor_blink" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
             cfg.cursor_blink = v
         },
-        "prompt_marks" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
-            cfg.prompt_marks = v
-        },
+        "prompt_marks" => {},
         "quick_terminal_hotkey" => match val {
             .Str(v) => cfg.quick_terminal_hotkey = v.clone(),
             _ => warnings.push("invalid value for quick_terminal_hotkey: expected string"),
@@ -1870,7 +1868,6 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         bell_haptic,
         cursor_blink,
         cursor_style,
-        prompt_marks,
         quick_terminal_hotkey,
         look,
         colors,
@@ -1923,7 +1920,6 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         bell_haptic: d_bell_haptic,
         cursor_blink: d_cursor_blink,
         cursor_style: d_cursor_style,
-        prompt_marks: d_prompt_marks,
         quick_terminal_hotkey: d_quick_terminal_hotkey,
         look: d_look,
         colors: d_colors,
@@ -2083,9 +2079,6 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
     }
     if include_defaults || cursor_style != d_cursor_style {
         cfg_push_kv_str(mut out, "cursor_style", cfg_name_of(CFG_CURSORS, cursor_style))
-    }
-    if include_defaults || prompt_marks != d_prompt_marks {
-        cfg_push_kv_bool(mut out, "prompt_marks", prompt_marks)
     }
     if include_defaults || quick_terminal_hotkey != d_quick_terminal_hotkey {
         cfg_push_kv_str(mut out, "quick_terminal_hotkey", quick_terminal_hotkey)

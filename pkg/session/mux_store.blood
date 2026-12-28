@@ -1928,6 +1928,8 @@ priv fn ss_feed_output_marks(
     let .Some(idx) = ss_find_index(store, session_id) else {
         return .Err(.NotFound)
     }
+    let old_title: str = store.sessions[idx].term.sink.title_str.clone()
+    let old_cwd: str = store.sessions[idx].term.sink.cwd_str.clone()
     store.sessions[idx].term.feed(data)
     let events: Vec<vt.Event> = Vec.new<vt.Event>()
     store.sessions[idx].term.drain_events(mut events)
@@ -1986,6 +1988,17 @@ priv fn ss_feed_output_marks(
             },
             .Bell | .IconTitle(_) | .PaletteChanged { .. } | .TmuxControl(_) => {},
         }
+    }
+    // A long burst of output can drop title and folder events, so take what this output changed from the terminal.
+    let live_title: str = store.sessions[idx].term.sink.title_str
+    if live_title != old_title && store.sessions[idx].title != live_title {
+        store.sessions[idx].title = live_title.clone()
+        title_changed = true
+    }
+    let live_cwd: str = store.sessions[idx].term.sink.cwd_str
+    if live_cwd != old_cwd && !live_cwd.is_empty() && store.sessions[idx].folder != live_cwd {
+        store.sessions[idx].folder = live_cwd.clone()
+        folder_changed = true
     }
     .Ok(SsFeedResult {
         target_client,

@@ -125,7 +125,6 @@ test "cfg_clone deep-copies all fields independently" {
         bell_visual: false,
         bell_haptic: false,
         cursor_blink: false,
-        prompt_marks: true,
         quick_terminal_hotkey: "ctrl+grave",
         keys: [BtKeybind { chord: "f1", action: "toggle_fullscreen" }],
     }

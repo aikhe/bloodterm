@@ -9,6 +9,11 @@ priv struct BtKeyRow {
     keys: str,
 }
 
+/// Reports whether every typed word in `query` matches `row`'s action name or assigned shortcut(s).
+priv fn sk_row_matches(row: BtKeyRow, query: str) -> bool {
+    km_tokens_match(row.title, row.keys, query)
+}
+
 priv fn sk_keys(km: BtKeymap, action: BtAction, platform: ui.terminal.HostPlatform) -> str {
     let out = std.text.with_capacity(24u64)
     for i in 0u64..km.bindings.len() {

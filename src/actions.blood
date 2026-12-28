@@ -401,7 +401,9 @@ priv fn bt_exec_action(
                 if app.wins[wi].sh.clipboard_read() is .Some(clip) && clip.len() > 0u64 {
                     if bt_overlay_takes_text(app.wins[wi].model.overlay) {
                         bt_overlay_append(mut app.wins[wi], clip)
-                    } else if app.wins[wi].model.overlay is BtOverlay.None {
+                    } else if (app.wins[wi].model.overlay is BtOverlay.None) && bt_keys_search_active(app.wins[wi].model) {
+                        bt_keys_search_append(mut app.wins[wi], clip)
+                    } else if (app.wins[wi].model.overlay is BtOverlay.None) && !bt_shows_settings(app.wins[wi].model) {
                         bt_send_focused_input(mut app, win_id, ui.terminal.PaneInput.Paste(clip), mux, now_ns)
                     }
                 }
@@ -794,6 +796,13 @@ priv fn bt_handle_msg(
                 }
             }
         }
+        .StepUiFontWeight(dir) => {
+            let next: Option<u32> = st_ui_font_weight_next(app.cfg.look.ui_font_weight, dir)
+            if next != app.cfg.look.ui_font_weight {
+                let raw: str = match next { .None => "match", .Some(w) => cfg_weight_name(w) }
+                bt_change_setting(mut app, win_id, "ui_font_weight", .Str(raw.clone()), raw, mux, now_ns)
+            }
+        }
         .PickFont(idx) => {
             let fonts: Vec<str> = match bt_find_win_idx(app.wins.view_of(), win_id) {
                 .Some(wi) => ch_font_choices(app.wins[wi].model),
@@ -808,6 +817,16 @@ priv fn bt_handle_msg(
                 } else {
                     app.cfg.font_family = prev
                 }
+            }
+        }
+        .PickUiFont(idx) => {
+            let fonts: Vec<str> = match bt_find_win_idx(app.wins.view_of(), win_id) {
+                .Some(wi) => ch_ui_font_choices(app.wins[wi].model),
+                .None => [],
+            }
+            if idx < fonts.len() {
+                let fam: str = fonts[idx].clone()
+                bt_change_setting(mut app, win_id, "ui_font_family", .Str(fam.clone()), fam, mux, now_ns)
             }
         }
         .PickTheme(idx) => {

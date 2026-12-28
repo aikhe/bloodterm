@@ -112,7 +112,6 @@ palette = [
 | `window_padding_x`, `window_padding_y` | `0` | Space around all splits together, 0 to 64. |
 | `padding_balance` | `false` | Shares the space that is left over around the text evenly between the sides. |
 | `scrollbar` | `"auto"` | `"auto"` shows it while you scroll, `"always"` whenever there is history, `"never"` not at all. |
-| `prompt_marks` | `false` | Shows a dot beside each prompt: green when the command worked, red when it failed. Needs `padding_x` of 7 or more. |
 
 A list sets each side of a padding: `padding_x = [left, right]`, `padding_y = [top, bottom]`.
 
@@ -134,7 +133,7 @@ A list sets each side of a padding: `padding_x = [left, right]`, `padding_y = [t
 | `tab_gap` | `0` | Space between tabs, 0 to 64. |
 | `tab_radius` | `0` | Rounds the corners of the open tab, 0 to 32. |
 | `tab_font_size` | `13` | 8 to 32. |
-| `tab_close_button` | `"hover"` | `"hover"`, `"always"`, or `"never"` (`true`/`false` also work). |
+| `tab_close_button` | `"always"` | `"always"` or `"never"` (`true`/`false` also work). |
 | `bar_left` | `["tabs", "new_tab"]` | What is on the left of the bar, in order. |
 | `bar_center` | `[]` | What is in the middle of the window. |
 | `bar_right` | `["sessions"]` | What is on the right, before the window buttons. |

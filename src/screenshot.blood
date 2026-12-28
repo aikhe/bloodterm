@@ -222,7 +222,37 @@ priv fn bt_run_headless_demo(
         }
         .Settings => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                bt_show_settings(mut app.wins[wi], BtSettingsTab.General)
+                let raw_arg: str = parsed.headless_arg
+                let sep: Option<u64> = try { .Some(raw_arg.find(":")?) } catch { NotFound { .. } => .None }
+                let (page_name, query): (str, str) = match sep {
+                    .Some(pos) => (raw_arg[0u64..pos].clone(), raw_arg[pos + 1u64..raw_arg.len()].clone()),
+                    .None => (raw_arg.clone(), ""),
+                }
+                let tab: BtSettingsTab = match page_name {
+                    "look" => .Look,
+                    "bar" => .Bar,
+                    "layout" => .Layout,
+                    "text" => .Text,
+                    "keys" => .Keys,
+                    _ => .General,
+                }
+                bt_show_settings(mut app.wins[wi], tab)
+                bt_list_choices(mut app.wins[wi], app.cfg_store.path)
+                if tab is .Keys && !query.is_empty() {
+                    app.wins[wi].model.keys_query = query
+                }
+            }
+        }
+        .Edge => {
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                if app.wins[wi].model.panes.len() > 0u64 {
+                    let acts: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+                    let demo_tui: str = "\x1b[48;2;30;36;54m\x1b[2J\x1b[H\x1b[38;2;220;228;245m\x1b[1m NORMAL \x1b[0m\x1b[48;2;30;36;54m\x1b[38;2;180;190;220m  src/pane_edge.blood\r\n\r\n  1  Full-window TUI background fills padding and leftover edge strips.\r\n  2  No seam at top, bottom, left, right, or corners.\x1b[999;1H\x1b[48;2;62;78;120m\x1b[K\x1b[38;2;240;244;255m  statusline  [utf-8]  100%  "
+                    let bs: [u8] = demo_tui
+                    app.wins[wi].model.panes[0u64].state.feed_deferred(bs, now0, mut acts)
+                    app.wins[wi].model.panes[0u64].state.flush_snapshot()
+                    app.wins[wi].model.dirty = true
+                }
             }
         }
         .Palette => {
@@ -243,11 +273,17 @@ priv fn bt_run_headless_demo(
             }
             rounds += 1u64
         }
+        // Simulate an adopted Windows frame during headless capture so own window buttons and Windows Look rows render.
+        let prev_frame: u64 = app.wins[wi].model.frame
+        if (std.os.target() is .Windows) && prev_frame == 0u64 {
+            app.wins[wi].model.frame = 1u64
+        }
         app.wins[wi].model.dirty = true
         bt_step_present_window(mut app.wins[wi], now0, true, true)
         app.wins[wi].model.dirty = true
         bt_step_present_window(mut app.wins[wi], now0.saturating_add(16_000_000u64), true, true)
         ok = app.wins[wi].sh.screenshot(shot_path)
+        app.wins[wi].model.frame = prev_frame
     }
     bt_close_all(mut app, mux)
     if ok { 0u8 } else { 1u8 }

@@ -11,12 +11,19 @@ priv fn bt_overlay_takes_text(overlay: BtOverlay) -> bool {
     (overlay is .Palette { .. }) || (overlay is .Rename { .. })
 }
 
+/// Reports whether typing in Settings goes to the Keys search box.
+priv fn bt_keys_search_active(m: BtWinModel) -> bool {
+    (bt_settings_page(m) is .Some(.Keys)) && (m.recording is .None)
+}
+
 /// Closes Settings and closes the search or rename box so a split targeted by a notification click is visible.
 priv fn bt_dismiss_for_notif(mut m: BtWinModel) -> bool {
     let changed: bool = false
     if bt_shows_settings(m) {
         m.settings_open = false
         m.recording = .None
+        m.keys_query = ""
+        m.settings_scroll_alpha = 0.0
         changed = true
     }
     if bt_overlay_takes_text(m.overlay) {
@@ -32,6 +39,7 @@ priv fn bt_dismiss_for_notif(mut m: BtWinModel) -> bool {
 priv const bt_CONFIG_POLL_NS: u64 = 500_000_000u64
 priv const bt_TOAST_NS: u64 = 2_800_000_000u64
 priv const bt_ECHO_WAIT_NS: u64 = 6_000_000u64
+priv const bt_SETTINGS_SCROLLBAR_HOLD_NS: u64 = 900_000_000u64
 
 @derive(Copy, Eq)
 priv struct BtEchoWait {
@@ -241,6 +249,7 @@ priv struct BtWin {
     pointer_y: f32 = 0.0,
     bell_until_ns: u64 = 0u64,
     toast_until_ns: u64 = 0u64,
+    settings_scroll_shown_ns: u64 = 0u64,
     taskbar_progress: desktop.WindowProgress = .Hidden,
     prev_app_pid: i32 = 0i32,
     /// The text an open question would copy or paste.

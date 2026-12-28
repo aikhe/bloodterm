@@ -328,10 +328,10 @@ priv fn bt_make_pane_state(
     state.set_custom_theme(move theme, theme_kind)
     bt_apply_pane_options(mut state, cfg, colors, 0u64)
     bt_reset_cursor(mut state, cfg, 0u64)
-    state.bg_alpha = if bt_has_bg_image(win.model) { 0.0 } else { bt_effective_bg_alpha(cfg) }
+    state.bg_alpha = 0.0
     state.cursor_blink_enabled = cfg.cursor_blink
     state.copy_on_select = cfg.copy_on_select
-    state.prompt_marks_enabled = cfg.prompt_marks
+    state.prompt_marks_enabled = false
     state.color0_bg_default = bt_color0_bg_default(cfg.colors, colors)
     state.set_option_as_alt(cfg.option_as_alt)
     state.mono_face = win.reg_face

@@ -1,0 +1,100 @@
+/// Unit tests for pane edge background color extension and rect merging (`pane_edge.blood`).
+namespace bloodterm
+
+priv fn pet_make_pane(rows: u64, cols: u64) -> ui.terminal.PaneState {
+    let st: ui.terminal.PaneState = ui.terminal.PaneState.new(rows, cols, .Dark)
+    st.prompt_marks_enabled = false
+    st.bg_alpha = 0.0
+    st.set_metrics(ui.terminal.CellMetrics {
+        cell_w: 8.0,
+        cell_h: 16.0,
+        ascent: 12.0,
+        descent: 4.0,
+        pad_x: 10.0,
+        pad_y: 8.0,
+        scale_factor: 1.0,
+    }, 13.0)
+    st
+}
+
+priv fn pet_feed(mut st: ui.terminal.PaneState, data: str) {
+    let acts: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    let bs: [u8] = data
+    st.feed_deferred(bs, 0u64, mut acts)
+    st.flush_snapshot()
+}
+
+test "pe_collect_edge_rects skips default bg and merges full colored TUI into four strips" {
+    let st: ui.terminal.PaneState = pet_make_pane(4u64, 10u64)
+    let pane_w: f32 = 105.0
+    let pane_h: f32 = 85.0
+
+    // Default background extends nothing.
+    pet_feed(mut st, "hello")
+    let empty_rects: Vec<BtEdgeRect> = Vec.new<BtEdgeRect>()
+    assert !pe_has_any_edge(st)
+    pe_collect_edge_rects(st, pane_w, pane_h, mut empty_rects)
+    assert empty_rects.is_empty()
+
+    // Full-screen solid background merges into exactly 4 non-overlapping edge strips.
+    let fill_cmd: str = "\x1b[48;2;30;40;50m\x1b[2J"
+    pet_feed(mut st, fill_cmd)
+    let full_rects: Vec<BtEdgeRect> = Vec.new<BtEdgeRect>()
+    pe_collect_edge_rects(st, pane_w, pane_h, mut full_rects)
+    assert full_rects.len() == 4u64
+    let want: ui.Color = ui.Color.srgb(30u8, 40u8, 50u8, 1.0)
+    // Top: [0, 0, 105, 8]
+    assert full_rects[0u64].x == 0.0 && full_rects[0u64].y == 0.0 && full_rects[0u64].w == pane_w && full_rects[0u64].h == 8.0
+    assert pe_color_eq(full_rects[0u64].fill, want)
+    // Bottom (includes leftover cell strip): [0, 72, 105, 13]
+    assert full_rects[1u64].x == 0.0 && full_rects[1u64].y == 72.0 && full_rects[1u64].w == pane_w && full_rects[1u64].h == 13.0
+    assert pe_color_eq(full_rects[1u64].fill, want)
+    // Left: [0, 8, 10, 64]
+    assert full_rects[2u64].x == 0.0 && full_rects[2u64].y == 8.0 && full_rects[2u64].w == 10.0 && full_rects[2u64].h == 64.0
+    assert pe_color_eq(full_rects[2u64].fill, want)
+    // Right (includes leftover cell strip): [90, 8, 15, 64]
+    assert full_rects[3u64].x == 90.0 && full_rects[3u64].y == 8.0 && full_rects[3u64].w == 15.0 && full_rects[3u64].h == 64.0
+    assert pe_color_eq(full_rects[3u64].fill, want)
+}
+
+test "pe_collect_edge_rects handles reverse video, color0_bg_default, and selection on edges" {
+    let st: ui.terminal.PaneState = pet_make_pane(2u64, 6u64)
+    let pane_w: f32 = 70.0
+    let pane_h: f32 = 50.0
+
+    // ANSI color 0 background extends when color0_bg_default is false, and extends nothing when true.
+    pet_feed(mut st, "\x1b[40m      ")
+    let c0_on: Vec<BtEdgeRect> = Vec.new<BtEdgeRect>()
+    pe_collect_edge_rects(st, pane_w, pane_h, mut c0_on)
+    assert !c0_on.is_empty()
+    st.color0_bg_default = true
+    let c0_off: Vec<BtEdgeRect> = Vec.new<BtEdgeRect>()
+    pe_collect_edge_rects(st, pane_w, pane_h, mut c0_off)
+    assert c0_off.is_empty()
+    st.color0_bg_default = false
+
+    // A row that is only partly colored, like a powerline prompt, extends to the side but not up.
+    let rev: ui.terminal.PaneState = pet_make_pane(2u64, 6u64)
+    pet_feed(mut rev, "\x1b[7mA\x1b[0m")
+    let rev_rects: Vec<BtEdgeRect> = Vec.new<BtEdgeRect>()
+    pe_collect_edge_rects(rev, pane_w, pane_h, mut rev_rects)
+    let (base_fg, _) = pe_base_colors(rev)
+    assert rev_rects.len() == 1u64
+    assert rev_rects[0u64].x == 0.0 && rev_rects[0u64].y == 8.0 && rev_rects[0u64].w == 10.0 && rev_rects[0u64].h == 16.0
+    assert pe_color_eq(rev_rects[0u64].fill, ui.terminal.srgb_to_ui(base_fg, 1.0))
+
+    // Line selection on row 0 extends selection paint into top, left, and right strips.
+    let sel_st: ui.terminal.PaneState = pet_make_pane(2u64, 6u64)
+    pet_feed(mut sel_st, "abcdef")
+    sel_st.selection = .Some(vt.Selection {
+        anchor: vt.AbsPoint { abs_row: 0u64, col: 0u64 },
+        focus: vt.AbsPoint { abs_row: 0u64, col: 5u64 },
+        kind: .Line,
+    })
+    let sel_rects: Vec<BtEdgeRect> = Vec.new<BtEdgeRect>()
+    pe_collect_edge_rects(sel_st, pane_w, pane_h, mut sel_rects)
+    assert sel_rects.len() == 3u64
+    assert sel_rects[0u64].y == 0.0 && sel_rects[0u64].w == pane_w
+    assert sel_rects[1u64].x == 0.0 && sel_rects[1u64].y == 8.0 && sel_rects[1u64].h == 16.0
+    assert sel_rects[2u64].x == 58.0 && sel_rects[2u64].y == 8.0 && sel_rects[2u64].w == 12.0 && sel_rects[2u64].h == 16.0
+}

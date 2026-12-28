@@ -46,7 +46,6 @@ priv enum BtPick {
     Corners,
     CursorStyle,
     Scrollbar,
-    PromptMarks,
     ImageFit,
     PaddingBalance,
     TabBar,
@@ -88,7 +87,7 @@ priv fn st_dial(cfg: BtConfig, dial: BtDial) -> BtDialAt {
         .TabFontSize => BtDialAt { key: "tab_font_size", label: "Text size", value: look.tab_font_size, step: 1.0, lo: 8.0, hi: 32.0 },
         .SessionWidth => BtDialAt { key: "session_width", label: "Widest session", value: look.session_width, step: 20.0, lo: 40.0, hi: 1000.0 },
         .ImageOpacity => BtDialAt { key: "background_image_opacity", label: "Background image opacity", value: look.background_image_opacity, step: 0.05, lo: 0.0, hi: 1.0, percent: true },
-        .UiFontSize => BtDialAt { key: "ui_font_size", label: "Text size", value: look.ui_font_size, step: 1.0, lo: 8.0, hi: 24.0 },
+        .UiFontSize => BtDialAt { key: "ui_font_size", label: "Size", value: look.ui_font_size, step: 1.0, lo: 8.0, hi: 24.0 },
         .UiRowHeight => BtDialAt { key: "ui_row_height", label: "Row height", value: look.ui_row_height, step: 2.0, lo: 20.0, hi: 64.0 },
         .UiRadius => BtDialAt { key: "ui_radius", label: "Round corners", value: look.ui_radius, step: 1.0, lo: 0.0, hi: 32.0 },
         .UiDim => BtDialAt { key: "ui_dim", label: "Darken the window behind", value: look.ui_dim, step: 0.05, lo: 0.0, hi: 0.9, percent: true },
@@ -118,10 +117,9 @@ priv fn st_pick(cfg: BtConfig, pick: BtPick) -> BtPickAt {
     match pick {
         .Blur => st_names("background_blur", "Blur behind the window", CFG_BG_BLURS, look.background_blur),
         .Corners => st_names("window_corners", "Window corners (Windows 11)", CFG_WINDOW_CORNERS, look.window_corners),
-        .CursorStyle => st_names("cursor_style", "Cursor", CFG_CURSORS, cfg.cursor_style),
+        .CursorStyle => st_names("cursor_style", "Cursor style", CFG_CURSORS, cfg.cursor_style),
         .Scrollbar => st_names("scrollbar", "Scrollbar", CFG_SCROLLBARS, look.scrollbar),
-        .PromptMarks => BtPickAt { key: "prompt_marks", label: "Dot beside each prompt", is_on: cfg.prompt_marks },
-        .ImageFit => st_names("background_image_fit", "Background image", CFG_IMAGE_FITS, look.background_image_fit),
+        .ImageFit => st_names("background_image_fit", "Background image fit", CFG_IMAGE_FITS, look.background_image_fit),
         .PaddingBalance => BtPickAt { key: "padding_balance", label: "Center the text", is_on: look.padding_balance },
         .TabBar => st_names("tab_bar", "Show", CFG_TAB_BARS, look.tab_bar),
         .TabBarPosition => st_names("tab_bar_position", "Position", CFG_BAR_SIDES, look.tab_bar_position),
@@ -130,7 +128,7 @@ priv fn st_pick(cfg: BtConfig, pick: BtPick) -> BtPickAt {
         .SessionList => st_names("session_list", "Show sessions", CFG_SESSION_LISTS, look.session_list),
         .SessionNumbers => BtPickAt { key: "session_numbers", label: "Session numbers", is_on: look.session_numbers },
         .FontStyle => st_names("font_style", "Style", CFG_FONT_STYLES, cfg.font_style),
-        .UiFontStyle => st_names("ui_font_style", "Font style", CFG_UI_FONT_STYLES, look.ui_font_style),
+        .UiFontStyle => st_names("ui_font_style", "Style", CFG_UI_FONT_STYLES, look.ui_font_style),
         .UiShadow => BtPickAt { key: "ui_shadow", label: "Shadow", is_on: look.ui_shadow },
         .SearchPosition => st_names("search_position", "Search position", CFG_SEARCH_POSITIONS, look.search_position),
     }
@@ -149,6 +147,16 @@ priv fn st_step_bar(mut bar: BtBar, item: BtBarItem) {
             .Some(.Right) => if item == BtBarItem.Tabs { .Some(.Left) } else { .None },
         })
     }
+}
+
+/// Steps `ui_font_weight` through `None` ("match") and `100..=900`.
+priv fn st_ui_font_weight_next(cur: Option<u32>, dir: i32) -> Option<u32> {
+    let idx: i32 = match cur {
+        .None => 0i32,
+        .Some(w) => std.num.clamp((w / 100u32).to_i32(), 1i32, 9i32),
+    }
+    let next: i32 = std.num.clamp(idx + dir, 0i32, 9i32)
+    if next == 0i32 { .None } else { .Some((next * 100i32).to_u32()) }
 }
 
 /// `"copy_or_paste"` as `"Copy or paste"`.

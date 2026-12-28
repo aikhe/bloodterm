@@ -197,6 +197,17 @@ priv fn bt_apply_mux_events(
     }
 }
 
+priv fn bt_mx_pane_cwd(raw_cwd: str, fallback_folder: str, local_host: str) -> str {
+    let raw: str = if !raw_cwd.is_empty() { raw_cwd } else { fallback_folder }
+    if raw.starts_with("file://") {
+        let is_win: bool = std.os.target() is .Windows
+        if session.decode_osc7_cwd(raw, is_win, local_host) is .Some(dir) {
+            return if is_win { dir.replace("/", "\\") } else { dir }
+        }
+    }
+    raw.clone()
+}
+
 priv fn bt_mx_make_pane_entry(
     win: BtWin,
     cfg: BtConfig,
@@ -204,6 +215,8 @@ priv fn bt_mx_make_pane_entry(
     is_headless: bool,
     mut next_mux_id: u64,
     info: session.MxPaneInfo,
+    fallback_folder: str,
+    local_host: str,
     expect_snapshot: bool,
 ) -> BtPaneEntry needs { ui.WindowHost } {
     let init_sz: vt.GridSize = vt.GridSize.new(info.size.rows.to_u64(), info.size.cols.to_u64())
@@ -213,7 +226,7 @@ priv fn bt_mx_make_pane_entry(
     } else {
         dm_DEFAULT_TITLE.clone()
     }
-    let eff_cwd: str = info.cwd.clone()
+    let eff_cwd: str = bt_mx_pane_cwd(info.cwd, fallback_folder, local_host)
     state.restore_metadata(eff_title, eff_cwd)
     state.set_password_input(info.password_hidden)
     let mux_id: u64 = next_mux_id
@@ -337,14 +350,22 @@ priv fn bt_mx_apply_state_to_win(
                 app.wins[wi].model.panes[pi].needs_resize_after_snapshot = true
                 app.wins[wi].model.panes[pi].was_exited_before_attach = upd.state is .Exited(_)
             }
-            if !upd.title.is_empty() {
-                let clean: str = dm_sanitize_title(upd.title)
-                if clean != app.wins[wi].model.panes[pi].title {
-                    app.wins[wi].model.panes[pi].title = clean
-                }
+            let next_title: str = if !upd.title.is_empty() {
+                dm_sanitize_title(upd.title)
+            } else {
+                dm_DEFAULT_TITLE.clone()
             }
-            if !upd.cwd.is_empty() && upd.cwd != app.wins[wi].model.panes[pi].cwd {
-                app.wins[wi].model.panes[pi].cwd = upd.cwd.clone()
+            if next_title != app.wins[wi].model.panes[pi].title {
+                app.wins[wi].model.panes[pi].title = next_title.clone()
+            }
+            let next_cwd: str = bt_mx_pane_cwd(upd.cwd, state.folder, app.local_host)
+            if !next_cwd.is_empty() && next_cwd != app.wins[wi].model.panes[pi].cwd {
+                app.wins[wi].model.panes[pi].cwd = next_cwd
+            }
+            if is_reattach_reset {
+                let cur_title: str = app.wins[wi].model.panes[pi].title.clone()
+                let cur_cwd: str = app.wins[wi].model.panes[pi].cwd.clone()
+                app.wins[wi].model.panes[pi].state.restore_metadata(cur_title, cur_cwd)
             }
             app.wins[wi].model.panes[pi].state.set_password_input(upd.password_hidden)
         }
@@ -360,6 +381,8 @@ priv fn bt_mx_apply_state_to_win(
             app.is_headless,
             mut app.next_mux_id,
             add,
+            state.folder,
+            app.local_host,
             expect_snap,
         )
         app.wins[wi].model.panes.push(move entry)
@@ -812,17 +835,23 @@ priv fn bt_apply_mx_events(
                     if target_wid_opt is .Some(win_id) {
                         let is_replace: bool = false
                         let is_reattach: bool = false
+                        let ignore_stale: bool = false
                         if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                            if state.request_id != 0u64 && app.wins[wi].mx.pending_attach_req == state.request_id {
-                                app.wins[wi].mx.pending_attach_req = 0u64
-                                app.wins[wi].mx.switching_from_session_id = 0u64
-                                is_replace = true
+                            if app.wins[wi].mx.pending_attach_req != 0u64 {
+                                if state.request_id == app.wins[wi].mx.pending_attach_req {
+                                    app.wins[wi].mx.pending_attach_req = 0u64
+                                    app.wins[wi].mx.switching_from_session_id = 0u64
+                                    is_replace = true
+                                } else {
+                                    ignore_stale = true
+                                }
                             } else if app.wins[wi].mx.replacing_session {
                                 is_replace = true
                             } else if app.wins[wi].mx.expecting_reattach_snapshots {
                                 is_reattach = true
                             }
                         }
+                        if ignore_stale { continue }
                         let behind: bool = false
                         if !is_replace && !is_reattach && (bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi)) {
                             let shown: Vec<u64> = Vec.with_capacity<u64>(app.wins[wi].model.panes.len())
@@ -845,15 +874,18 @@ priv fn bt_apply_mx_events(
                         if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                             if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), ly_pid) is .Some(pi) {
                                 let changed: bool = false
-                                if !title.is_empty() {
-                                    let clean: str = dm_sanitize_title(title)
-                                    if clean != app.wins[wi].model.panes[pi].title {
-                                        app.wins[wi].model.panes[pi].title = clean
-                                        changed = true
-                                    }
+                                let next_title: str = if !title.is_empty() {
+                                    dm_sanitize_title(title)
+                                } else {
+                                    dm_DEFAULT_TITLE.clone()
                                 }
-                                if !folder.is_empty() && folder != app.wins[wi].model.panes[pi].cwd {
-                                    app.wins[wi].model.panes[pi].cwd = folder.clone()
+                                if next_title != app.wins[wi].model.panes[pi].title {
+                                    app.wins[wi].model.panes[pi].title = next_title
+                                    changed = true
+                                }
+                                let next_folder: str = bt_mx_pane_cwd(folder, "", app.local_host)
+                                if !next_folder.is_empty() && next_folder != app.wins[wi].model.panes[pi].cwd {
+                                    app.wins[wi].model.panes[pi].cwd = next_folder
                                     changed = true
                                 }
                                 if changed {

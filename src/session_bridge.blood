@@ -577,7 +577,7 @@ priv fn bt_tab_entry(m: BtWinModel, i: u64, session_id: u64) -> BtPaletteEntry {
         .Some(pi) => m.panes[pi].cwd.clone(),
         .None => "",
     }
-    let folder: str = session.short_cwd(cwd, m.home)
+    let folder: str = bt_folder_name(cwd, m.home)
     BtPaletteEntry {
         category: if m.ws.tabs[i].unread { "New output" } else if folder == title { "Open" } else { folder },
         title, shortcut: "", action: .Unbound, place: .Tab(session.ly_tab_raw(m.ws.tabs[i].id)),
@@ -617,7 +617,7 @@ priv fn bt_mx_search_entries_from_items(
         match item.kind {
             .Session => {
                 if item.session_id != 0u64 && item.session_id != current_session_id {
-                    let short_dir: str = session.short_cwd(item.folder, m.home)
+                    let short_dir: str = bt_folder_name(item.folder, m.home)
                     let counts: str = if item.tab_count == 1u32 && item.pane_count == 1u32 {
                         "1 pane"
                     } else if item.tab_count == 1u32 {
@@ -654,7 +654,7 @@ priv fn bt_mx_search_entries_from_items(
                 }
             },
             .Project => {
-                let short_dir: str = session.short_cwd(item.folder, m.home)
+                let short_dir: str = bt_folder_name(item.folder, m.home)
                 let cat: str = if !item.branch.is_empty() {
                     item.branch.clone()
                 } else {
