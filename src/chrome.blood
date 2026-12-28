@@ -31,9 +31,9 @@ priv const CH_QUICK_TABBAR_H_PT: f32 = 34.0
 priv const CH_MAX_SPLIT_DEPTH: u64 = 64u64
 priv const CH_SPLIT_KEY_OFFSET: u64 = 1_000_000u64
 priv const CH_PALETTE_MAX_ROWS: u64 = 128u64
-priv const CH_TAB_SLOT_PT: f32 = 20.0
-priv const CH_TAB_ITEM_GAP_PT: f32 = 6.0
-priv const CH_BAR_ICON_PT: f32 = 16.0
+priv const CH_TAB_SLOT_PT: f32 = 24.0
+priv const CH_TAB_ITEM_GAP_PT: f32 = 4.0
+priv const CH_BAR_ICON_BOX_PT: f32 = 12.0
 priv const CH_MARK_W_PT: f32 = 11.0
 priv const CH_ICON_BTN_PT: f32 = 26.0
 /// Between the sessions and what is beside them in the bar.
@@ -962,18 +962,18 @@ priv fn ch_selection(selected: bool) -> u8 {
     if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
 }
 
-/// Draws a centered bar glyph (`+` or `×`) without cap-height trimming so math symbols stay dead-center.
-priv fn ch_bar_glyph(
-    mut v: ui.View<BtMsg>,
-    glyph: str,
-    pt_size: f32,
-    ink: ui.Color,
-    hover: Option<ui.Color> = .None,
-) {
-    v.text("ic", glyph, v.style(ui.Style {
-        font: ui.Font.sized(pt_size, ui.FACE_MEDIUM),
-        color: .Some(ink), hover_color: hover, inherit_hover: true,
-    }))
+/// Draws a crisp, mathematically centered vector `+` or `×` icon (identical size & weight).
+priv fn ch_bar_vector_icon(mut v: ui.View<BtMsg>, is_plus: bool, ink: ui.Color) {
+    let st = ui.canvas.StrokeStyle { width: 1.5, ink, caps: ui.CAP_ROUND }
+    v.canvas_static("ic", ui.Size { w: CH_BAR_ICON_BOX_PT, h: CH_BAR_ICON_BOX_PT }) { mut c =>
+        if is_plus {
+            c.line(ui.canvas.Pt.new(1.5, 6.0), ui.canvas.Pt.new(10.5, 6.0), st)
+            c.line(ui.canvas.Pt.new(6.0, 1.5), ui.canvas.Pt.new(6.0, 10.5), st)
+        } else {
+            c.line(ui.canvas.Pt.new(2.25, 2.25), ui.canvas.Pt.new(9.75, 9.75), st)
+            c.line(ui.canvas.Pt.new(9.75, 2.25), ui.canvas.Pt.new(2.25, 9.75), st)
+        }
+    }
     v.decorative()
 }
 
@@ -1002,24 +1002,24 @@ priv fn ch_bar_plus_button(
         v.button_box("action", label, .Fill, .Fill, action_st, move msg)
         v.row("overlay", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.decorative()
-            ch_bar_glyph(mut v, "+", CH_BAR_ICON_PT, ink)
+            ch_bar_vector_icon(mut v, true, ink)
         }
     }
 }
 
-/// Centered `×` close button inside a tab, matching the `+` icon size and inheriting the tab's corner radius.
+/// Centered `×` close button inside a tab with a generous clickable hitbox, matching `+` icon size and tab corner radius.
 priv fn ch_tab_close_button(
     mut v: ui.View<BtMsg>,
     pal: ChPalette,
     msg: BtMsg,
     radius: f32,
 ) {
-    let close_r: f32 = if radius > 0.0 { std.f32.min(radius, 6.0) } else { 0.0 }
     v.stack("tab_close", ui.Box { w: .Fixed { pt: CH_TAB_SLOT_PT }, h: .Fixed { pt: CH_TAB_SLOT_PT } }) { mut v =>
         let action_id = v.scope_id().child("action")
+        let hovered: bool = v.is_hovered(action_id)
         let action_st = v.style(ui.Style {
             font: ui.Font.sized(0.0, 0u8),
-            radius: close_r,
+            radius,
             bg: .Some(ui.Color.clear()),
             hover_bg: .Some(ch_hover(pal)), pressed_bg: .Some(ch_press(pal)),
             pad: ui.Insets.zero(),
@@ -1028,7 +1028,7 @@ priv fn ch_tab_close_button(
         v.button_box("action", "Close Tab", .Fill, .Fill, action_st, move msg)
         v.row("overlay", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.decorative()
-            ch_bar_glyph(mut v, "×", CH_BAR_ICON_PT, ch_quiet(pal), .Some(ch_ink(pal)))
+            ch_bar_vector_icon(mut v, false, if hovered { ch_ink(pal) } else { ch_quiet(pal) })
         }
     }
 }
@@ -1174,9 +1174,20 @@ priv fn bt_draw_side_bar(m: BtWinModel, pal: ChPalette, bar_w: f32, mut v: ui.Vi
     }
 }
 
-/// Matches the size, symbols and hover colors of the buttons Windows draws.
+/// Matches the size, symbols and hover colors of Windows 11 caption buttons, drawn with centered
+/// vector strokes so they align vertically with the tab bar.
 priv fn ch_window_button(mut v: ui.View<BtMsg>, key: str, pal: ChPalette, label: str, symbol: str, msg: BtMsg) {
     let closes = msg == BtMsg.CloseWindow
+    let btn_id = v.scope_id().child(key)
+    let hovered: bool = v.is_hovered(btn_id)
+    let ink: ui.Color = if hovered && closes {
+        ui.Color.from_rgb(0xFFFFFF, 1.0)
+    } else if hovered || pal.focused {
+        ch_ink(pal)
+    } else {
+        ch_quiet(pal)
+    }
+    let st = ui.canvas.StrokeStyle { width: 1.0, ink }
     v.row(key, ui.Box {
         w: .Fixed { pt: CH_WINDOW_BUTTON_W_PT }, h: .Fill, align: .Center, justify: .Center,
         style: v.style(ui.Style {
@@ -1187,11 +1198,30 @@ priv fn ch_window_button(mut v: ui.View<BtMsg>, key: str, pal: ChPalette, label:
     }) { mut v =>
         v.on_click(msg)
         v.describe(0u8, label)
-        v.text_box("symbol", symbol, .Fixed { pt: 16.0 }, .Fixed { pt: 16.0 }, v.style(ui.Style {
-            font: ui.Font.aligned(10.0, CH_FACE_WINDOWS_SYMBOLS, .Center), text_trim: .Cap,
-            color: .Some(if pal.focused { ch_ink(pal) } else { ch_quiet(pal) }),
-            hover_color: .Some(if closes { ui.Color.from_rgb(0xFFFFFF, 1.0) } else { ch_ink(pal) }), inherit_hover: true,
-        }))
+        v.canvas_static("symbol", ui.Size { w: 10.0, h: 10.0 }) { mut c =>
+            if msg == BtMsg.MinimizeWindow {
+                c.line(ui.canvas.Pt.new(0.5, 5.0), ui.canvas.Pt.new(9.5, 5.0), st)
+            } else if closes {
+                c.line(ui.canvas.Pt.new(0.5, 0.5), ui.canvas.Pt.new(9.5, 9.5), st)
+                c.line(ui.canvas.Pt.new(9.5, 0.5), ui.canvas.Pt.new(0.5, 9.5), st)
+            } else if symbol == "\u{E923}" {
+                // Restore (two overlapping 7x7 boxes centered in 10x10).
+                c.line(ui.canvas.Pt.new(2.5, 0.5), ui.canvas.Pt.new(9.5, 0.5), st)
+                c.line(ui.canvas.Pt.new(9.5, 0.5), ui.canvas.Pt.new(9.5, 7.5), st)
+                c.line(ui.canvas.Pt.new(9.5, 7.5), ui.canvas.Pt.new(7.5, 7.5), st)
+                c.line(ui.canvas.Pt.new(2.5, 0.5), ui.canvas.Pt.new(2.5, 2.5), st)
+                c.line(ui.canvas.Pt.new(0.5, 2.5), ui.canvas.Pt.new(7.5, 2.5), st)
+                c.line(ui.canvas.Pt.new(7.5, 2.5), ui.canvas.Pt.new(7.5, 9.5), st)
+                c.line(ui.canvas.Pt.new(7.5, 9.5), ui.canvas.Pt.new(0.5, 9.5), st)
+                c.line(ui.canvas.Pt.new(0.5, 9.5), ui.canvas.Pt.new(0.5, 2.5), st)
+            } else {
+                // Maximize (9x9 box centered in 10x10).
+                c.line(ui.canvas.Pt.new(0.5, 0.5), ui.canvas.Pt.new(9.5, 0.5), st)
+                c.line(ui.canvas.Pt.new(9.5, 0.5), ui.canvas.Pt.new(9.5, 9.5), st)
+                c.line(ui.canvas.Pt.new(9.5, 9.5), ui.canvas.Pt.new(0.5, 9.5), st)
+                c.line(ui.canvas.Pt.new(0.5, 9.5), ui.canvas.Pt.new(0.5, 0.5), st)
+            }
+        }
         v.decorative()
     }
 }
@@ -1269,7 +1299,7 @@ priv fn ch_tab_max_w(m: BtWinModel, room: f32) -> f32 {
 priv fn ch_tab_has_slot(st: ChTabStyles, tab: ChTab) -> bool { st.closes || (st.many && tab.unread) }
 
 priv fn ch_tab_end_pad(st: ChTabStyles, tab: ChTab) -> f32 {
-    if ch_tab_has_slot(st, tab) { std.f32.min(st.pad, 6.0) } else { st.pad }
+    if ch_tab_has_slot(st, tab) { std.f32.min(st.pad, 4.0) } else { st.pad }
 }
 
 /// The name of a tab, cut to what fits beside its progress and mark.
