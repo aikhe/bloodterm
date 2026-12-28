@@ -34,6 +34,7 @@ pub enum CmdHelpTopic {
     Kill,
     Detach,
     Pick,
+    Mcp,
 }
 
 @derive(Eq, Show)
@@ -161,6 +162,12 @@ pub struct PickCmd {
 }
 
 @derive(Eq, Show)
+pub struct McpCmd {
+    pub pipe_name: Option<str> = .None,
+    pub config_path: Option<str> = .None,
+}
+
+@derive(Eq, Show)
 pub enum BmuxCommand {
     Help(CmdHelpTopic),
     Attach(AttachCmd),
@@ -174,6 +181,7 @@ pub enum BmuxCommand {
     Kill(KillCmd),
     Detach(DetachCmd),
     Pick(PickCmd),
+    Mcp(McpCmd),
 }
 
 /// Why a command stopped: its exit code and the message for the user.
@@ -206,7 +214,7 @@ pub struct PaneRow {
 /// Returns short main help or per-command help text.
 pub fn cmd_help_text(topic: CmdHelpTopic) -> str {
     match topic {
-        .Main => "usage: bmux [--pipe <name>] [--config <file>] [attach [name]]\n       bmux [--pipe <name>] [--config <file>] <command> [options]\n       bmux [--pipe <name>] [--config <file>] --cmd <program> [args...]\n       bmux [-h|--help]\n\ncommands:\n  attach   attach to a session on screen (or switch inside bmux/Bloodterm)\n  pick     open the session and project picker (or trigger it inside bmux/Bloodterm)\n  new      create a new session (attached by default, -d for detached)\n  new-tab  open a new tab in an existing session\n  split    split a pane (top/bottom by default, -h for side-by-side)\n  send     send text, keys, or stdin to a pane\n  read     read pane text or wait for exit, command, or idle\n  list     list sessions or panes\n  rename   rename a session or tab\n  kill     close a pane, session, or all sessions\n  detach   detach the active client from a session\n\nrun 'bmux <command> --help' for command options.\n",
+        .Main => "usage: bmux [--pipe <name>] [--config <file>] [attach [name]]\n       bmux [--pipe <name>] [--config <file>] <command> [options]\n       bmux [--pipe <name>] [--config <file>] --cmd <program> [args...]\n       bmux [-h|--help]\n\ncommands:\n  attach   attach to a session on screen (or switch inside bmux/Bloodterm)\n  pick     open the session and project picker (or trigger it inside bmux/Bloodterm)\n  new      create a new session (attached by default, -d for detached)\n  new-tab  open a new tab in an existing session\n  split    split a pane (top/bottom by default, -h for side-by-side)\n  send     send text, keys, or stdin to a pane\n  read     read pane text or wait for exit, command, or idle\n  list     list sessions or panes\n  rename   rename a session or tab\n  kill     close a pane, session, or all sessions\n  detach   detach the active client from a session\n  mcp      run the stdio MCP server for coding agents\n\nrun 'bmux <command> --help' for command options.\n",
         .Attach => "usage: bmux [attach] [name] [--pipe <name>] [--config <file>]\n\nAttach to a session on screen (starts the host if needed).\n  name             session to attach (takes over if open elsewhere)\n  --pipe <name>    connect to a specific host pipe\n  --config <file>  use an alternate config file (or set $$BMUX_CONFIG)\n\nWithout a name, opens the most recently active unattached session or creates one.\n",
         .Pick => "usage: bmux pick [--pipe <name>] [--config <file>]\n\nOpen the interactive session and project picker (or trigger the outer picker inside bmux/Bloodterm).\n  --pipe <name>    connect to a specific host pipe\n  --config <file>  use an alternate config file (or set $$BMUX_CONFIG)\n",
         .New => "usage: bmux new [name] [-d] [-c <dir>] [--cols N] [--rows N] [--json] [--pipe <name>] [--config <file>] [-- cmd...]\n\nCreate a new session in the background host (starts the host if needed).\n  -d               create detached instead of attaching on screen\n  -c <dir>         starting directory (resolved from current directory)\n  --cols N         terminal width for -d (1..4096, default 100)\n  --rows N         terminal height for -d (1..4096, default 30)\n  --json           print JSON {\"session_id\",\"name\",\"tab_id\",\"pane_id\"} (requires -d)\n  --pipe <name>    connect to a specific host pipe\n  --config <file>  use an alternate config file (or set $$BMUX_CONFIG)\n  -- cmd...        run a program instead of the default shell\n",
@@ -218,6 +226,7 @@ pub fn cmd_help_text(topic: CmdHelpTopic) -> str {
         .Rename => "usage: bmux rename [-t <target>] [--tab] [--json] [--pipe <name>] [--config <file>] <name>\n\nRename a session (default) or a tab (with --tab).\n  -t <target>      session (default $$BMUX_SESSION) or pane/tab with --tab (default $$BMUX_PANE)\n  --tab            rename a tab instead of a session (empty name resets to automatic title)\n  --json           print JSON {\"session_id\",\"name\"} or {\"session_id\",\"tab_id\",\"title\"}\n  --pipe <name>    connect to a specific host pipe\n  --config <file>  use an alternate config file (or set $$BMUX_CONFIG)\n",
         .Kill => "usage: bmux kill [-t <target> | --session <name> | --all] [--json] [--pipe <name>] [--config <file>]\n\nClose a pane, a session, or all sessions.\n  -t <target>      close a pane (default $$BMUX_PANE)\n  --session <name> kill a whole session (by name or id)\n  --all            kill all sessions\n  --json           print JSON {\"killed\":[...]}\n  --pipe <name>    connect to a specific host pipe\n  --config <file>  use an alternate config file (or set $$BMUX_CONFIG)\n",
         .Detach => "usage: bmux detach [-t <session>] [--json] [--pipe <name>] [--config <file>]\n\nDetach any client attached to a session while keeping its shells running.\n  -t <session>     target session by name or id (default $$BMUX_SESSION)\n  --json           print JSON {\"session_id\"}\n  --pipe <name>    connect to a specific host pipe\n  --config <file>  use an alternate config file (or set $$BMUX_CONFIG)\n",
+        .Mcp => "usage: bmux mcp [--pipe <name>] [--config <file>]\n\nRun a stdio MCP (JSON-RPC 2.0) server exposing Bloodterm/bmux tools directly over the local session pipe.\n  --pipe <name>    connect to a specific host pipe\n  --config <file>  use an alternate config file (or set $$BMUX_CONFIG)\n",
     }
 }
 
@@ -927,8 +936,31 @@ priv fn parse_detach_cmd(raw: [str], initial_pipe: Option<str>, initial_cfg: Opt
     .Ok(.Detach(cmd))
 }
 
+priv fn parse_mcp_cmd(raw: [str], initial_pipe: Option<str>, initial_cfg: Option<str>) -> Result<BmuxCommand, str> {
+    let cmd: McpCmd = McpCmd { pipe_name: clone_opt_str(initial_pipe), config_path: clone_opt_str(initial_cfg) }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let arg: str = raw[i]
+        let (flag, inline_val) = split_long_opt(arg)
+        if flag == "--help" || flag == "-h" {
+            reject_inline_value(flag, inline_val)?
+            return .Ok(.Help(.Mcp))
+        } else if flag == "--pipe" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            cmd.pipe_name = .Some(parse_pipe_value(v)?)
+        } else if flag == "--config" {
+            let v: str = take_opt_value(raw, mut i, flag, inline_val)?
+            cmd.config_path = .Some(parse_config_value(v)?)
+        } else {
+            return .Err("unknown argument for 'mcp': $arg")
+        }
+        i += 1u64
+    }
+    .Ok(.Mcp(cmd))
+}
+
 /// Parses a `bmux` subcommand (`attach`, `pick`, `new`, `split`, `send`, `read`, `list`, `kill`,
-/// `detach`), with optional leading `--pipe <name>` and `--config <file>`. Returns `.Ok(.None)` for
+/// `detach`, `mcp`), with optional leading `--pipe <name>` and `--config <file>`. Returns `.Ok(.None)` for
 /// plain `bmux`, `--cmd`, `--`, `--session-host`, and `-h`/`--help` so `parse_cli` handles them.
 pub fn parse_subcommand(raw: [str]) -> Result<Option<BmuxCommand>, str> {
     if raw.len() == 0u64 {
@@ -979,6 +1011,8 @@ pub fn parse_subcommand(raw: [str]) -> Result<Option<BmuxCommand>, str> {
         return .Ok(.Some(parse_kill_cmd(rest, leading_pipe, leading_cfg)?))
     } else if head == "detach" {
         return .Ok(.Some(parse_detach_cmd(rest, leading_pipe, leading_cfg)?))
+    } else if head == "mcp" {
+        return .Ok(.Some(parse_mcp_cmd(rest, leading_pipe, leading_cfg)?))
     } else if head == "--cmd" || head == "--" {
         return .Ok(.None)
     } else if has_leading {
@@ -1861,6 +1895,26 @@ priv fn run_split(cmd: SplitCmd) -> Result<str, CmdFail> needs { pipe.Sys, std.s
     .Ok(format_split_output(session_id, tab_id, pane_id, cmd.json))
 }
 
+/// Sends raw bytes to `pane_id` over an open RPC client, chunking to wire limits.
+priv fn send_bytes_on_client(
+    mut client: session.MxRpcClient,
+    pane_id: u64,
+    payload: [u8],
+) -> Result<(), CmdFail> needs { pipe.Sys, std.sys.Clock } {
+    let off: u64 = 0u64
+    loop {
+        let rem: u64 = payload.len() - off
+        let take: u64 = if rem > CMD_MAX_SEND_CHUNK { CMD_MAX_SEND_CHUNK } else { rem }
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(take)
+        chunk.push_bytes(payload[off..off + take])
+        let rid: u64 = client.alloc_req_id()
+        let _ = ask(mut client, rid, .SendInput { request_id: rid, pane_id, data: chunk.into_vec() })?
+        off += take
+        if off >= payload.len() { break }
+    }
+    .Ok(())
+}
+
 priv fn run_send(cmd: SendCmd) -> Result<str, CmdFail> needs { pipe.Sys, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } {
     let target: str = select_target(cmd.target, host_env_var("BMUX_PANE", cmd.pipe_name), "$$BMUX_PANE")?
     let needs_stdin: bool = send_needs_stdin(cmd.items.view_of(), cmd.enter, std.sys.Stdio.is_tty(0i32))
@@ -1873,17 +1927,7 @@ priv fn run_send(cmd: SendCmd) -> Result<str, CmdFail> needs { pipe.Sys, std.sys
     let client: session.MxRpcClient = open_client(cmd.pipe_name, false)?
     defer session.MxRpcClient.close(move client)
     let pane_id: u64 = target_pane_id(mut client, target)?
-    let off: u64 = 0u64
-    loop {
-        let rem: u64 = payload.len() - off
-        let take: u64 = if rem > CMD_MAX_SEND_CHUNK { CMD_MAX_SEND_CHUNK } else { rem }
-        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(take)
-        chunk.push_bytes(payload[off..off + take])
-        let rid: u64 = client.alloc_req_id()
-        let _ = ask(mut client, rid, .SendInput { request_id: rid, pane_id, data: chunk.into_vec() })?
-        off += take
-        if off >= payload.len() { break }
-    }
+    send_bytes_on_client(mut client, pane_id, payload.view_of())?
     .Ok(format_send_output(pane_id, payload.len(), cmd.json))
 }
 
@@ -2043,6 +2087,7 @@ pub fn run_bmux_command(
         .Rename(c) => run_rename(c),
         .Kill(c) => run_kill(c),
         .Detach(c) => run_detach(c),
+        .Mcp(c) => { return run_mcp_server(c) },
     }
     match done {
         .Ok(text) => {

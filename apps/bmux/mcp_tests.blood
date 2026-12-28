@@ -1,0 +1,76 @@
+/// Pure protocol and framing tests for `bmux mcp`.
+namespace bmux
+
+test "parse_subcommand parses bmux mcp with --pipe, --config, and --help" {
+    let .Ok(.Some(.Mcp(m0))) = parse_subcommand(["mcp"]) else { assert false; return }
+    assert m0.pipe_name is .None && m0.config_path is .None
+    let .Ok(.Some(.Mcp(m1))) = parse_subcommand(["--pipe", "\\\\.\\pipe\\p1", "mcp", "--config", "c.toml"]) else { assert false; return }
+    assert m1.pipe_name == .Some("\\\\.\\pipe\\p1") && m1.config_path == .Some("c.toml")
+    assert parse_subcommand(["mcp", "--help"]) == .Ok(.Some(.Help(.Mcp)))
+    assert parse_subcommand(["mcp", "extra"]) is .Err(_)
+    assert cmd_help_text(.Main).contains("mcp")
+    assert cmd_help_text(.Mcp).contains("MCP")
+}
+
+test "mcp_try_pop_frame handles newline-delimited JSON and Content-Length framing" {
+    let r: McpReader = mcp_reader_new()
+    r.buf.push_str("\n  {\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n")
+    let .Some(f1) = mcp_try_pop_frame(mut r) else { assert false; return }
+    assert !r.use_content_length
+    assert (try { std.text.from_utf8(f1)? } catch { _ => "" }) == "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+    let .Some(f2) = mcp_try_pop_frame(mut r) else { assert false; return }
+    assert (try { std.text.from_utf8(f2)? } catch { _ => "" }) == "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}"
+    assert mcp_try_pop_frame(mut r) is .None
+
+    let r2: McpReader = mcp_reader_new()
+    let body: str = "{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"method\":\"ping\"}"
+    r2.buf.push_str("Content-Length: ${body.len()}\r\n\r\n$body")
+    let .Some(f3) = mcp_try_pop_frame(mut r2) else { assert false; return }
+    assert r2.use_content_length
+    assert (try { std.text.from_utf8(f3)? } catch { _ => "" }) == body
+    let framed: Vec<u8> = mcp_frame_response("{}", true)
+    assert (try { std.text.from_utf8(framed)? } catch { _ => "" }) == "Content-Length: 2\r\n\r\n{}"
+}
+
+test "mcp_handle_request serves initialize, ping, tools/list, notifications, and validation errors" {
+    provide { std.sys.Host, pipe.Sys } {
+        let cfg: McpCmd = McpCmd {}
+        // Notification returns None.
+        let notif: str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+        assert mcp_handle_request(cfg, std.bytes.of_str(notif).view_of()) is .None
+
+        // initialize echoes protocolVersion and returns capabilities.
+        let init_req: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}"
+        let .Some(init_res) = mcp_handle_request(cfg, std.bytes.of_str(init_req).view_of()) else { assert false; return }
+        assert init_res.contains("\"protocolVersion\":\"2025-03-26\"")
+        assert init_res.contains("\"name\":\"bmux\"")
+
+        // ping returns empty result.
+        let ping_req: str = "{\"jsonrpc\":\"2.0\",\"id\":\"p1\",\"method\":\"ping\"}"
+        let .Some(ping_res) = mcp_handle_request(cfg, std.bytes.of_str(ping_req).view_of()) else { assert false; return }
+        assert ping_res == "{\"jsonrpc\":\"2.0\",\"id\":\"p1\",\"result\":{}}"
+
+        // tools/list returns valid JSON containing all 6 tools.
+        let list_req: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}"
+        let .Some(list_res) = mcp_handle_request(cfg, std.bytes.of_str(list_req).view_of()) else { assert false; return }
+        let parsed: Result<std.json.Value, std.json.Bad> = try { .Ok(std.json.Value.parse(list_res)?) } catch { e => .Err(e) }
+        assert parsed is .Ok(_)
+        assert list_res.contains("\"bmux_list\"") && list_res.contains("\"bmux_open\"")
+        assert list_res.contains("\"bmux_send\"") && list_res.contains("\"bmux_read\"")
+        assert list_res.contains("\"bmux_run\"") && list_res.contains("\"bmux_kill\"")
+
+        // Unknown tool and bad params return structured MCP tool errors without hitting any host.
+        let bad_tool: str = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"nope\",\"arguments\":{}}}"
+        let .Some(bad_res) = mcp_handle_request(cfg, std.bytes.of_str(bad_tool).view_of()) else { assert false; return }
+        assert bad_res.contains("\"isError\":true") && bad_res.contains("Unknown tool: nope")
+
+        let bad_kill: str = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"bmux_kill\",\"arguments\":{}}}"
+        let .Some(bk_res) = mcp_handle_request(cfg, std.bytes.of_str(bad_kill).view_of()) else { assert false; return }
+        assert bk_res.contains("\"isError\":true")
+
+        // Unknown method returns JSON-RPC -32601.
+        let bad_m: str = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"resources/list\"}"
+        let .Some(bm_res) = mcp_handle_request(cfg, std.bytes.of_str(bad_m).view_of()) else { assert false; return }
+        assert bm_res.contains("-32601")
+    }
+}

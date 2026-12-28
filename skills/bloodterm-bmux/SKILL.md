@@ -7,7 +7,7 @@ description: Use bmux to run dev servers, watchers, builds, tests, and interacti
 
 `bmux` shares its live session host with Bloodterm. Any split or tab you open with `bmux` appears immediately inside the user's Bloodterm window—so the user can watch logs, scroll, or take over typing, and you can read output and send commands programmatically.
 
-> **Prefer MCP tools when available:** If the `bmux` MCP server tools (`bmux_list`, `bmux_open`, `bmux_run`, `bmux_send`, `bmux_read`, `bmux_kill`) are available, use them directly—they invoke `bmux.exe` with zero shell wrapper overhead and no quoting issues. Fall back to the CLI commands below when MCP isn't attached.
+> **Prefer MCP tools when available:** If the native `bmux mcp` server tools (`bmux_list`, `bmux_open`, `bmux_run`, `bmux_send`, `bmux_read`, `bmux_kill`) are available, use them directly—they speak straight to Bloodterm's session pipe with zero shell wrapper overhead and no quoting issues. Fall back to the CLI commands below when MCP isn't attached.
 
 ## When to use `bmux`
 

@@ -1,0 +1,644 @@
+/// Native stdio MCP (JSON-RPC 2.0) server for `bmux mcp`.
+/// Speaks directly to Bloodterm's local session pipe without spawning shells or helper runtimes.
+namespace bmux
+
+priv const MCP_MAX_FRAME_BYTES: u64 = 8_388_608u64
+priv const MCP_DEFAULT_PROTO: str = "2025-03-26"
+priv const MCP_SERVER_NAME: str = "bmux"
+priv const MCP_SERVER_VERSION: str = "1.0.0"
+
+priv const MCP_INSTRUCTIONS: str = "Control live panes, splits, tabs, and sessions in Bloodterm via bmux. Use bmux_list to inspect open sessions/panes, bmux_open to create a visible split/tab for dev servers, watchers, or builds, bmux_run to run a command in a warm pane and wait for completion in one call, bmux_send/bmux_read for interactive control, and bmux_kill only for panes/sessions you created. Never hijack a pane the user is actively using."
+
+/// Tool catalog returned by `tools/list`.
+priv const MCP_TOOLS_JSON: str = "{\"tools\":[{\"name\":\"bmux_list\",\"description\":\"List live Bloodterm sessions or panes.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"panes\":{\"type\":\"boolean\",\"description\":\"Return panes instead of sessions (default false).\"},\"session\":{\"type\":\"string\",\"description\":\"Filter panes by session name or id (implies panes=true).\"}},\"additionalProperties\":false}},{\"name\":\"bmux_open\",\"description\":\"Open a visible split, tab, or detached session in Bloodterm.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"split\",\"tab\",\"session\"],\"description\":\"What to open (default 'split').\"},\"target\":{\"type\":\"string\",\"description\":\"Target pane (for split) or session name/id (for tab). Defaults to $$BMUX_PANE / $$BMUX_SESSION.\"},\"direction\":{\"type\":\"string\",\"enum\":[\"h\",\"v\"],\"description\":\"Split direction: 'h' side-by-side (default), 'v' top/bottom.\"},\"percent\":{\"type\":\"integer\",\"minimum\":10,\"maximum\":90,\"description\":\"New split size in percent (10..90).\"},\"name\":{\"type\":\"string\",\"description\":\"Tab title (for tab) or session name (for session).\"},\"cwd\":{\"type\":\"string\",\"description\":\"Starting working directory.\"},\"command\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Optional program and arguments to run instead of the default shell (e.g. ['npm', 'run', 'dev']).\"}},\"additionalProperties\":false}},{\"name\":\"bmux_send\",\"description\":\"Send UTF-8 text or a named control key to a Bloodterm pane.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\",\"description\":\"Target pane id or session:tab (default $$BMUX_PANE).\"},\"text\":{\"type\":\"string\",\"description\":\"Text/command to type into the pane.\"},\"enter\":{\"type\":\"boolean\",\"description\":\"Append Enter (CR) after text (default true when text is provided).\"},\"key\":{\"type\":\"string\",\"description\":\"Named key (e.g. 'C-c', 'Enter', 'Esc', 'Tab', 'Up', 'Down'). Mutually exclusive with text.\"}},\"additionalProperties\":false}},{\"name\":\"bmux_read\",\"description\":\"Read screen or scrollback text from a Bloodterm pane, optionally waiting for command completion, exit, or idle output.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\",\"description\":\"Target pane id (default $$BMUX_PANE).\"},\"lines\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Return last N lines across scrollback and screen.\"},\"scrollback\":{\"type\":\"boolean\",\"description\":\"Return full retained scrollback and screen.\"},\"wait\":{\"type\":\"string\",\"enum\":[\"none\",\"command\",\"exit\",\"idle\"],\"description\":\"Wait condition before reading (default 'none').\"},\"idle_ms\":{\"type\":\"integer\",\"minimum\":50,\"description\":\"Quiet window in ms when wait='idle' (default 800).\"},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":100,\"description\":\"Timeout in ms for wait conditions (default 30000).\"}},\"additionalProperties\":false}},{\"name\":\"bmux_run\",\"description\":\"Send a command to an existing warm shell pane and wait for it to finish (or go idle), returning its output in one call.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Command line to execute in the target pane.\"},\"target\":{\"type\":\"string\",\"description\":\"Target pane id (default $$BMUX_PANE).\"},\"wait\":{\"type\":\"string\",\"enum\":[\"command\",\"idle\"],\"description\":\"Wait mode: 'command' (OSC 133 prompt return, default) or 'idle'.\"},\"idle_ms\":{\"type\":\"integer\",\"minimum\":50,\"description\":\"Quiet window in ms when wait='idle' (default 800).\"},\"timeout_ms\":{\"type\":\"integer\",\"minimum\":100,\"description\":\"Timeout in ms (default 60000).\"},\"lines\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Last N lines to return (default 80).\"}},\"required\":[\"command\"],\"additionalProperties\":false}},{\"name\":\"bmux_kill\",\"description\":\"Close a Bloodterm pane or session that you created.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\",\"description\":\"Pane id to close.\"},\"session\":{\"type\":\"string\",\"description\":\"Session name or id to kill.\"}},\"additionalProperties\":false}}]}"
+
+/// Streaming stdio frame reader supporting newline-delimited JSON and `Content-Length` headers.
+pub struct McpReader {
+    buf: std.bytes.Bytes,
+    pos: u64,
+    pub use_content_length: bool,
+}
+
+pub fn mcp_reader_new() -> McpReader {
+    McpReader {
+        buf: std.bytes.Bytes.with_capacity(4096u64),
+        pos: 0u64,
+        use_content_length: false,
+    }
+}
+
+priv fn mcp_compact(mut r: McpReader) {
+    if r.pos == r.buf.len() {
+        r.buf.clear()
+        r.pos = 0u64
+    } else if r.pos >= 65_536u64 {
+        r.buf.consume(r.pos)
+        r.pos = 0u64
+    }
+}
+
+priv fn mcp_starts_with_ci(bytes: [u8], prefix: str) -> bool {
+    if bytes.len() < prefix.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < prefix.len() {
+        if std.text.ascii_lower(bytes[i]) != std.text.ascii_lower(prefix.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn mcp_find_header_end(bytes: [u8]) -> Option<u64> {
+    if bytes.len() < 4u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i + 3u64 < bytes.len() {
+        if bytes[i] == '\r' && bytes[i + 1u64] == '\n' && bytes[i + 2u64] == '\r' && bytes[i + 3u64] == '\n' {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn mcp_parse_content_length(header: str) -> Option<u64> {
+    for line in header.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.len() >= 15u64 && mcp_starts_with_ci(std.bytes.of_str(trimmed).view_of(), "content-length:") {
+            let val: str = trimmed[15u64..trimmed.len()].trim()
+            return parse_u64_strict(val)
+        }
+    }
+    .None
+}
+
+/// Pops the next complete JSON payload already buffered in `r`, or `.None` if more bytes are needed.
+pub fn mcp_try_pop_frame(mut r: McpReader) -> Option<Vec<u8>> {
+    loop {
+        mcp_compact(mut r)
+        let rem: [u8] = r.buf.view_of()[r.pos..r.buf.len()]
+        if rem.len() == 0u64 {
+            return .None
+        }
+        if rem.len() >= 15u64 && mcp_starts_with_ci(rem, "content-length:") {
+            let .Some(sep) = mcp_find_header_end(rem) else { return .None }
+            let hdr: str = try { std.text.from_utf8_slice(rem[0u64..sep])? } catch { _ => "" }
+            let .Some(clen) = mcp_parse_content_length(hdr) else {
+                r.pos += sep + 4u64
+                continue
+            }
+            if clen > MCP_MAX_FRAME_BYTES {
+                r.pos = r.buf.len()
+                return .None
+            }
+            let total: u64 = sep + 4u64 + clen
+            if rem.len() < total {
+                return .None
+            }
+            r.use_content_length = true
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(clen)
+            out.push_bytes(rem[sep + 4u64..total])
+            r.pos += total
+            return .Some(out.into_vec())
+        }
+        // Standard MCP newline-delimited JSON.
+        let nl: u64 = 0u64
+        let found: bool = false
+        while nl < rem.len() {
+            if rem[nl] == '\n' {
+                found = true
+                break
+            }
+            nl += 1u64
+        }
+        if !found {
+            return .None
+        }
+        let end: u64 = if nl > 0u64 && rem[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        let start: u64 = 0u64
+        while start < end && (rem[start] == ' ' || rem[start] == '\t') {
+            start += 1u64
+        }
+        let stop: u64 = end
+        while stop > start && (rem[stop - 1u64] == ' ' || rem[stop - 1u64] == '\t') {
+            stop -= 1u64
+        }
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(stop - start)
+        if stop > start {
+            out.push_bytes(rem[start..stop])
+        }
+        r.pos += nl + 1u64
+        if out.len() == 0u64 {
+            continue
+        }
+        return .Some(out.into_vec())
+    }
+}
+
+/// Reads the next complete frame from stdin, returning `.None` on EOF.
+priv fn mcp_read_next_frame(mut r: McpReader) -> Option<Vec<u8>> needs { std.sys.Stdio } {
+    loop {
+        if mcp_try_pop_frame(mut r) is .Some(frame) {
+            return .Some(move frame)
+        }
+        if r.buf.len() - r.pos > MCP_MAX_FRAME_BYTES {
+            return .None
+        }
+        let got: u64 = try {
+            std.sys.Stdio.read_in(mut r.buf)?
+        } catch {
+            _ => 0u64,
+        }
+        if got == 0u64 {
+            // Handle a trailing JSON line without a final newline at EOF.
+            let rem: [u8] = r.buf.view_of()[r.pos..r.buf.len()]
+            if rem.len() > 0u64 && !mcp_starts_with_ci(rem, "content-length:") {
+                let s: str = try { std.text.from_utf8_slice(rem)? } catch { _ => "" }
+                let trimmed: str = s.trim()
+                r.pos = r.buf.len()
+                if !trimmed.is_empty() {
+                    return .Some(std.bytes.of_str(trimmed))
+                }
+            }
+            return .None
+        }
+    }
+}
+
+/// Formats a JSON-RPC response frame matching the client's transport framing.
+pub fn mcp_frame_response(json_body: str, use_content_length: bool) -> Vec<u8> {
+    if use_content_length {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(json_body.len() + 32u64)
+        out.push_str("Content-Length: ")
+        out.push_u64(json_body.len())
+        out.push_str("\r\n\r\n")
+        out.push_str(json_body)
+        return out.into_vec()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(json_body.len() + 1u64)
+    out.push_str(json_body)
+    out.push_byte('\n')
+    out.into_vec()
+}
+
+priv fn mcp_result_envelope(id_json: str, result_json: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(id_json.len() + result_json.len() + 36u64)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_json)
+    out.push_str(",\"result\":")
+    out.push_str(result_json)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn mcp_error_envelope(id_json: str, code: i64, message: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(id_json.len() + message.len() + 64u64)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_json)
+    out.push_str(",\"error\":{\"code\":")
+    out.push_i64(code)
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, message)
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+priv fn mcp_tool_result(text: str, is_error: bool) -> str {
+    let trimmed: str = text.trim()
+    let body: str = if trimmed.is_empty() && !is_error { "{}" } else { trimmed }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + 64u64)
+    out.push_byte('{')
+    if is_error {
+        out.push_str("\"isError\":true,")
+    }
+    out.push_str("\"content\":[{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut out, body)
+    out.push_str("}]}")
+    out.into_str_lossy()
+}
+
+priv fn mcp_cmd_result(res: Result<str, CmdFail>) -> str {
+    match res {
+        .Ok(text) => mcp_tool_result(text, false),
+        .Err(f) => mcp_tool_result("${f.message} (exit ${f.code})", true),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON argument helpers
+// ---------------------------------------------------------------------------
+
+priv fn mcp_arg_str(args: Option<view std.json.Value>, key: str) -> Option<str> {
+    let .Some(obj) = args else { return .None }
+    let .Some(v) = obj.get_view(key) else { return .None }
+    if v.is_null() {
+        return .None
+    }
+    if v.as_str() is .Some(s) {
+        let trimmed: str = s.trim()
+        return if trimmed.is_empty() { .None } else { .Some(trimmed) }
+    }
+    if v.as_u64() is .Some(n) {
+        return .Some("${n}")
+    }
+    .None
+}
+
+priv fn mcp_arg_raw_str(args: Option<view std.json.Value>, key: str) -> Option<str> {
+    let .Some(obj) = args else { return .None }
+    let .Some(v) = obj.get_view(key) else { return .None }
+    v.as_str()
+}
+
+priv fn mcp_arg_bool(args: Option<view std.json.Value>, key: str, fallback: bool) -> bool {
+    let .Some(obj) = args else { return fallback }
+    let .Some(v) = obj.get_view(key) else { return fallback }
+    v.as_bool() ?? fallback
+}
+
+priv fn mcp_arg_u64(args: Option<view std.json.Value>, key: str) -> Option<u64> {
+    let .Some(obj) = args else { return .None }
+    let .Some(v) = obj.get_view(key) else { return .None }
+    v.as_u64()
+}
+
+priv fn mcp_arg_str_list(args: Option<view std.json.Value>, key: str) -> Result<Vec<str>, str> {
+    let out: Vec<str> = Vec.new<str>()
+    let .Some(obj) = args else { return .Ok(move out) }
+    let .Some(v) = obj.get_view(key) else { return .Ok(move out) }
+    if v.is_null() {
+        return .Ok(move out)
+    }
+    if !v.is_array() {
+        return .Err("'$key' must be an array of strings")
+    }
+    let i: u64 = 0u64
+    let n: u64 = v.len()
+    while i < n {
+        if v.at_view(i) is .Some(elem) {
+            if elem.as_str() is .Some(s) {
+                out.push(s)
+            } else {
+                return .Err("'$key[$i]' must be a string")
+            }
+        }
+        i += 1u64
+    }
+    .Ok(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Direct tool execution over Bloodterm's local session pipe
+// ---------------------------------------------------------------------------
+
+priv fn mcp_tool_list(cfg: McpCmd, args: Option<view std.json.Value>) -> str
+    needs { pipe.Sys, std.sys.Clock, std.sys.Env, std.sys.Process }
+{
+    let sess: Option<str> = mcp_arg_str(args, "session")
+    let panes: bool = mcp_arg_bool(args, "panes", false) || (sess is .Some(_))
+    mcp_cmd_result(run_list(ListCmd {
+        panes,
+        session: sess,
+        json: true,
+        pipe_name: clone_opt_str(cfg.pipe_name),
+        config_path: clone_opt_str(cfg.config_path),
+    }))
+}
+
+priv fn mcp_tool_open(cfg: McpCmd, args: Option<view std.json.Value>) -> str
+    needs { pipe.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    let kind: str = mcp_arg_str(args, "kind") ?? "split"
+    let cmd_words: Vec<str> = match mcp_arg_str_list(args, "command") {
+        .Ok(w) => move w,
+        .Err(msg) => { return mcp_tool_result(msg, true) },
+    }
+    let program: str = if cmd_words.len() > 0u64 { cmd_words[0u64].clone() } else { "" }
+    let prog_args: Vec<str> = Vec.new<str>()
+    for j in 1u64..cmd_words.len() {
+        prog_args.push(cmd_words[j].clone())
+    }
+    let target: Option<str> = mcp_arg_str(args, "target")
+    let name: Option<str> = mcp_arg_str(args, "name")
+    let cwd: Option<str> = mcp_arg_raw_str(args, "cwd")
+
+    if kind == "tab" {
+        return mcp_cmd_result(run_new_tab(NewTabCmd {
+            target,
+            title: name,
+            dir_folder: cwd,
+            json: true,
+            pipe_name: clone_opt_str(cfg.pipe_name),
+            config_path: clone_opt_str(cfg.config_path),
+            program,
+            args: prog_args,
+        }))
+    }
+    if kind == "session" {
+        return mcp_cmd_result(run_new(NewCmd {
+            name,
+            detached: true,
+            dir: cwd,
+            json: true,
+            pipe_name: clone_opt_str(cfg.pipe_name),
+            config_path: clone_opt_str(cfg.config_path),
+            program,
+            args: prog_args,
+        }))
+    }
+    if kind != "split" {
+        return mcp_tool_result("invalid 'kind': expected 'split', 'tab', or 'session'", true)
+    }
+    let dir_str: str = mcp_arg_str(args, "direction") ?? "h"
+    let dir: session.SplitDir = if dir_str == "v" {
+        .Vertical
+    } else if dir_str == "h" {
+        .Horizontal
+    } else {
+        return mcp_tool_result("invalid 'direction': expected 'h' or 'v'", true)
+    }
+    let percent: u64 = mcp_arg_u64(args, "percent") ?? 50u64
+    if percent < 10u64 || percent > 90u64 {
+        return mcp_tool_result("'percent' must be between 10 and 90", true)
+    }
+    mcp_cmd_result(run_split(SplitCmd {
+        target,
+        dir,
+        dir_folder: cwd,
+        percent,
+        json: true,
+        pipe_name: clone_opt_str(cfg.pipe_name),
+        config_path: clone_opt_str(cfg.config_path),
+        program,
+        args: prog_args,
+    }))
+}
+
+priv fn mcp_tool_send(cfg: McpCmd, args: Option<view std.json.Value>) -> str
+    needs { pipe.Sys, std.sys.Clock, std.sys.Env, std.sys.Process }
+{
+    let target_res: Result<str, CmdFail> = select_target(
+        mcp_arg_str(args, "target"),
+        host_env_var("BMUX_PANE", cfg.pipe_name),
+        "$$BMUX_PANE",
+    )
+    let target: str = match target_res {
+        .Ok(t) => t,
+        .Err(f) => { return mcp_cmd_result(.Err(f)) },
+    }
+    let payload: Vec<u8> = if mcp_arg_str(args, "key") is .Some(key_name) {
+        match parse_key_name(key_name) {
+            .Some(bytes) => move bytes,
+            .None => { return mcp_tool_result("unknown key '$key_name'", true) },
+        }
+    } else if mcp_arg_raw_str(args, "text") is .Some(text) {
+        let enter: bool = mcp_arg_bool(args, "enter", true)
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+        buf.push_str(text)
+        if enter {
+            buf.push_byte('\r')
+        }
+        buf.into_vec()
+    } else {
+        return mcp_tool_result("Provide either 'text' or 'key'.", true)
+    }
+    let res: Result<str, CmdFail> = mcp_send_direct(cfg.pipe_name, target, payload.view_of())
+    mcp_cmd_result(res)
+}
+
+priv fn mcp_send_direct(
+    pipe_name: Option<str>,
+    target: str,
+    payload: [u8],
+) -> Result<str, CmdFail> needs { pipe.Sys, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let client: session.MxRpcClient = open_client(pipe_name, false)?
+    defer session.MxRpcClient.close(move client)
+    let pane_id: u64 = target_pane_id(mut client, target)?
+    send_bytes_on_client(mut client, pane_id, payload)?
+    .Ok(format_send_output(pane_id, payload.len(), true))
+}
+
+priv fn mcp_tool_read(cfg: McpCmd, args: Option<view std.json.Value>) -> str
+    needs { pipe.Sys, std.sys.Clock, std.sys.Env, std.sys.Process }
+{
+    let scrollback: bool = mcp_arg_bool(args, "scrollback", false)
+    let lines: u32 = if scrollback {
+        0u32
+    } else {
+        match mcp_arg_u64(args, "lines") {
+            .Some(n) => if n == 0u64 || n > 1_000_000u64 {
+                return mcp_tool_result("'lines' must be >= 1", true)
+            } else {
+                n.to_u32()
+            },
+            .None => 0u32,
+        }
+    }
+    let wait_str: str = mcp_arg_str(args, "wait") ?? "none"
+    let wait_mode: session.MxWaitMode = match wait_str {
+        "none" => .None,
+        "command" => .Command,
+        "exit" => .Exit,
+        "idle" => {
+            let ms: u64 = mcp_arg_u64(args, "idle_ms") ?? 800u64
+            if ms < 50u64 || ms > 3_600_000u64 {
+                return mcp_tool_result("'idle_ms' must be >= 50", true)
+            }
+            .Idle { ms: ms.to_u32() }
+        },
+        _ => { return mcp_tool_result("invalid 'wait': expected 'none', 'command', 'exit', or 'idle'", true) },
+    }
+    let timeout_ms: u32 = if wait_mode is .None {
+        0u32
+    } else {
+        let t: u64 = mcp_arg_u64(args, "timeout_ms") ?? 30_000u64
+        if t < 100u64 || t > 3_600_000u64 {
+            return mcp_tool_result("'timeout_ms' must be >= 100", true)
+        }
+        t.to_u32()
+    }
+    mcp_cmd_result(run_read(ReadCmd {
+        target: mcp_arg_str(args, "target"),
+        lines,
+        scrollback,
+        raw_vt: false,
+        wait_mode,
+        timeout_ms,
+        json: true,
+        pipe_name: clone_opt_str(cfg.pipe_name),
+        config_path: clone_opt_str(cfg.config_path),
+    }))
+}
+
+priv fn mcp_run_direct(
+    pipe_name: Option<str>,
+    target: str,
+    command: str,
+    wait_mode: session.MxWaitMode,
+    timeout_ms: u32,
+    lines: u32,
+) -> Result<str, CmdFail> needs { pipe.Sys, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let client: session.MxRpcClient = open_client(pipe_name, false)?
+    defer session.MxRpcClient.close(move client)
+    let pane_id: u64 = target_pane_id(mut client, target)?
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(command.len() + 1u64)
+    payload.push_str(command)
+    payload.push_byte('\r')
+    send_bytes_on_client(mut client, pane_id, payload.view_of())?
+
+    let give_up_ns: u64 = timeout_ms.to_u64() * 1_000_000u64 + CMD_READ_GRACE_NS
+    let rid: u64 = client.alloc_req_id()
+    let reply: session.MxPaneTextReply = try {
+        client.read_pane(session.MxReadPaneReq {
+            request_id: rid,
+            pane_id,
+            lines,
+            scrollback: false,
+            raw_vt: false,
+            wait_mode,
+            timeout_ms,
+        }, give_up_ns)?
+    } catch {
+        err => { return .Err(rpc_fail(err, false)) },
+    }
+    .Ok(format_read_output(reply, false, true))
+}
+
+priv fn mcp_tool_run(cfg: McpCmd, args: Option<view std.json.Value>) -> str
+    needs { pipe.Sys, std.sys.Clock, std.sys.Env, std.sys.Process }
+{
+    let .Some(command) = mcp_arg_raw_str(args, "command") else {
+        return mcp_tool_result("'command' is required.", true)
+    }
+    if command.is_empty() {
+        return mcp_tool_result("'command' is required.", true)
+    }
+    let target: str = match select_target(mcp_arg_str(args, "target"), host_env_var("BMUX_PANE", cfg.pipe_name), "$$BMUX_PANE") {
+        .Ok(t) => t,
+        .Err(f) => { return mcp_cmd_result(.Err(f)) },
+    }
+    let wait_str: str = mcp_arg_str(args, "wait") ?? "command"
+    let wait_mode: session.MxWaitMode = match wait_str {
+        "command" => .Command,
+        "idle" => {
+            let ms: u64 = mcp_arg_u64(args, "idle_ms") ?? 800u64
+            if ms < 50u64 || ms > 3_600_000u64 {
+                return mcp_tool_result("'idle_ms' must be >= 50", true)
+            }
+            .Idle { ms: ms.to_u32() }
+        },
+        _ => { return mcp_tool_result("invalid 'wait': expected 'command' or 'idle'", true) },
+    }
+    let timeout_u64: u64 = mcp_arg_u64(args, "timeout_ms") ?? 60_000u64
+    if timeout_u64 < 100u64 || timeout_u64 > 3_600_000u64 {
+        return mcp_tool_result("'timeout_ms' must be >= 100", true)
+    }
+    let lines_u64: u64 = mcp_arg_u64(args, "lines") ?? 80u64
+    if lines_u64 == 0u64 || lines_u64 > 1_000_000u64 {
+        return mcp_tool_result("'lines' must be >= 1", true)
+    }
+    mcp_cmd_result(mcp_run_direct(cfg.pipe_name, target, command, wait_mode, timeout_u64.to_u32(), lines_u64.to_u32()))
+}
+
+priv fn mcp_tool_kill(cfg: McpCmd, args: Option<view std.json.Value>) -> str
+    needs { pipe.Sys, std.sys.Clock, std.sys.Env, std.sys.Process }
+{
+    let mode: KillMode = if mcp_arg_str(args, "session") is .Some(sess) {
+        .Session(sess)
+    } else if mcp_arg_str(args, "target") is .Some(pane) {
+        .Pane(.Some(pane))
+    } else {
+        return mcp_tool_result("Provide 'target' (pane id) or 'session'.", true)
+    }
+    mcp_cmd_result(run_kill(KillCmd {
+        mode,
+        json: true,
+        pipe_name: clone_opt_str(cfg.pipe_name),
+        config_path: clone_opt_str(cfg.config_path),
+    }))
+}
+
+/// Handles one parsed JSON-RPC 2.0 request frame, returning `.None` for notifications.
+pub fn mcp_handle_request(cfg: McpCmd, raw: [u8]) -> Option<str>
+    needs { pipe.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    let msg: std.json.Value = try {
+        std.json.Value.parse_bytes(raw)?
+    } catch {
+        _ => { return .None },
+    }
+    let .Some(id_val) = msg.get_view("id") else { return .None }
+    if id_val.is_null() {
+        return .None
+    }
+    let id_json: str = id_val.encode()
+    let method: str = match msg.get_view("method") {
+        .Some(mv) => mv.as_str() ?? "",
+        .None => "",
+    }
+    let params: Option<view std.json.Value> = msg.get_view("params")
+    if method == "initialize" {
+        let proto: str = mcp_arg_str(params, "protocolVersion") ?? MCP_DEFAULT_PROTO
+        let res: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+        res.push_str("{\"protocolVersion\":")
+        std.json.push_str(mut res, proto)
+        res.push_str(",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":")
+        std.json.push_str(mut res, MCP_SERVER_NAME)
+        res.push_str(",\"version\":")
+        std.json.push_str(mut res, MCP_SERVER_VERSION)
+        res.push_str("},\"instructions\":")
+        std.json.push_str(mut res, MCP_INSTRUCTIONS)
+        res.push_byte('}')
+        return .Some(mcp_result_envelope(id_json, res.into_str_lossy()))
+    }
+    if method == "ping" {
+        return .Some(mcp_result_envelope(id_json, "{}"))
+    }
+    if method == "tools/list" {
+        return .Some(mcp_result_envelope(id_json, MCP_TOOLS_JSON))
+    }
+    if method == "tools/call" {
+        let tool_name: str = mcp_arg_str(params, "name") ?? ""
+        let tool_args: Option<view std.json.Value> = match params {
+            .Some(p) => p.get_view("arguments"),
+            .None => .None,
+        }
+        let result_json: str = match tool_name {
+            "bmux_list" => mcp_tool_list(cfg, tool_args),
+            "bmux_open" => mcp_tool_open(cfg, tool_args),
+            "bmux_send" => mcp_tool_send(cfg, tool_args),
+            "bmux_read" => mcp_tool_read(cfg, tool_args),
+            "bmux_run" => mcp_tool_run(cfg, tool_args),
+            "bmux_kill" => mcp_tool_kill(cfg, tool_args),
+            _ => mcp_tool_result("Unknown tool: $tool_name", true),
+        }
+        return .Some(mcp_result_envelope(id_json, result_json))
+    }
+    .Some(mcp_error_envelope(id_json, -32601i64, "Method not found: $method"))
+}
+
+/// Runs the blocking stdio MCP loop until stdin closes or stdout breaks.
+pub fn run_mcp_server(cfg: McpCmd) -> u8
+    needs { pipe.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+{
+    let reader: McpReader = mcp_reader_new()
+    loop {
+        let .Some(frame) = mcp_read_next_frame(mut reader) else { break }
+        if mcp_handle_request(cfg, frame.view_of()) is .Some(reply) {
+            let wire: Vec<u8> = mcp_frame_response(reply, reader.use_content_length)
+            let ok: bool = try {
+                std.sys.Stdio.write_out_or_broken_pipe(wire.view_of())?
+            } catch {
+                _ => false,
+            }
+            if !ok {
+                break
+            }
+        }
+    }
+    EXIT_OK
+}
