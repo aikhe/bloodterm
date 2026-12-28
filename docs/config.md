@@ -2,13 +2,13 @@
 
 Settings live in `%APPDATA%\bloodterm\config.toml`, which reloads when you save it. `Ctrl+,` changes the common ones without the file. A misspelled name or bad value shows a message and keeps the default.
 
-Plain settings go above tables such as `[colors]`. `bloodterm +show-config` prints every setting with its current value.
+Plain settings go above tables such as `[colors]`. `bloodterm +show-config` prints every setting with its current value (add `--default` for built-in defaults), and `bloodterm +validate-config` checks the config file and exits non-zero on errors or warnings.
 
 ## Text
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `font_family` | `""` | Any installed fixed-width font. Settings > Text lists them. Empty means Cascadia Mono. |
+| `font_family` | `""` | Any installed fixed-width font. Settings > Text or `bloodterm +list-fonts` lists them (add `--family <name>` to filter). Empty means Cascadia Mono. |
 | `font_family_bold`, `font_family_italic`, `font_family_bold_italic` | `""` | A different font for one style. |
 | `font_weight` | `"regular"` | `"thin"` to `"black"`, or `100` to `900`. |
 | `font_size` | `13` | 6 to 72. |
@@ -215,7 +215,7 @@ Settings > Keys changes shortcuts. The `[keys]` table does the same, and can add
 "ctrl+shift+q" = "unbind"            # switches a default shortcut off
 ```
 
-`bloodterm +list-keybinds` prints the shortcuts in use, ready to copy into the table. `bloodterm +list-actions` prints every action name.
+`bloodterm +list-keybinds` prints the shortcuts in use, ready to copy into the table (add `--default` for built-in shortcuts). `bloodterm +list-actions` prints every action name.
 
 A few have no shortcut until you give them one:
 

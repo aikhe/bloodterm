@@ -35,11 +35,13 @@ priv struct DmArgs {
     session_pipe: Option<str> = .None,
     show_help: bool,
     info: Option<BtCliCmd> = .None,
+    cli_default: bool = false,
+    font_family: Option<str> = .None,
     error: Option<str>,
 }
 
 priv fn dm_help_text() -> str {
-    "usage: bloodterm [OPTIONS]\n\n  --demo                Show static ANSI/Unicode/vector showcase\n  --cmd <command>       Run a shell command instead of the login shell\n  --dir <path>          Start the shell in the given working directory\n  --config <path>       Load and save TOML configuration at <path> (interactive and --demo;\n                        ignored by non-demo --screenshot)\n  --cols <n>            Target column count (default: window_columns in the config file)\n  --rows <n>            Target row count (default: window_rows in the config file)\n  --screenshot <path>   Render one headless 2x PNG and exit (immediate for --demo; polls up to\n                        500 ms (2 s on Windows) until visible output settles for 80 ms or exits)\n  --headless-mode <m>   Initial view for --demo --screenshot: terminal, settings, palette, or splits\n  +show-config          Print every setting with its current value\n  +list-colors          Print the colors in use\n  +list-keybinds        Print the shortcuts in use\n  +list-actions         Print the action names for the [keys] table of the config file\n  -h, --help            Print this help text\n"
+    "usage: bloodterm [OPTIONS]\n\n  --demo                Show static ANSI/Unicode/vector showcase\n  --cmd <command>       Run a shell command instead of the login shell\n  --dir <path>          Start the shell in the given working directory\n  --config <path>       Load and save TOML configuration at <path> (interactive and --demo;\n                        ignored by non-demo --screenshot)\n  --cols <n>            Target column count (default: window_columns in the config file)\n  --rows <n>            Target row count (default: window_rows in the config file)\n  --screenshot <path>   Render one headless 2x PNG and exit (immediate for --demo; polls up to\n                        500 ms (2 s on Windows) until visible output settles for 80 ms or exits)\n  --headless-mode <m>   Initial view for --demo --screenshot: terminal, settings, palette, or splits\n  +show-config          Print every setting with its current value (--default for built-in defaults)\n  +validate-config      Check the config file and exit non-zero on errors or warnings\n  +list-colors          Print the colors in use (--default for built-in theme)\n  +list-themes          Print available theme names\n  +list-fonts           Print installed fixed-width fonts (--family <name> to filter)\n  +list-keybinds        Print the shortcuts in use (--default for built-in defaults)\n  +list-actions         Print the action names for the [keys] table of the config file\n  -h, --help            Print this help text\n"
 }
 
 priv fn dm_parse_headless_mode(raw: str) -> Option<DmHeadlessMode> {
@@ -81,6 +83,8 @@ priv fn dm_parse_args(words: Vec<str>) -> DmArgs {
     let session_pipe: Option<str> = .None
     let show_help: bool = false
     let info: Option<BtCliCmd> = .None
+    let cli_default: bool = false
+    let font_family: Option<str> = .None
     let cols_given = false
     let rows_given = false
     let error: Option<str> = .None
@@ -95,6 +99,19 @@ priv fn dm_parse_args(words: Vec<str>) -> DmArgs {
             i += 1u64
         } else if bt_parse_cli_cmd(arg) is .Some(cmd) {
             info = .Some(cmd)
+            i += 1u64
+        } else if arg == "--default" {
+            cli_default = true
+            i += 1u64
+        } else if arg == "--family" {
+            if i + 1u64 >= n {
+                error = .Some("missing value for --family")
+            } else {
+                font_family = .Some(words[i + 1u64].clone())
+                i += 2u64
+            }
+        } else if arg.starts_with("--family=") {
+            font_family = .Some(arg[9u64..arg.len()].clone())
             i += 1u64
         } else if arg == "--demo" {
             is_demo = true
@@ -178,11 +195,20 @@ priv fn dm_parse_args(words: Vec<str>) -> DmArgs {
     }
 
     let mode: DmMode = if is_demo { DmMode.Demo } else { DmMode.Local { command } }
+    if error is .None {
+        if cli_default && !(info is .Some(.ShowConfig) || info is .Some(.ListKeybinds) || info is .Some(.ListColors)) {
+            error = .Some("--default requires +show-config, +list-keybinds, or +list-colors")
+        } else if (font_family is .Some(_)) && !(info is .Some(.ListFonts)) {
+            error = .Some("--family requires +list-fonts")
+        }
+    }
     // Parse errors take precedence over `-h`/`--help` regardless of flag order so
     // `--help --bogus` and `--bogus --help` both exit 2 and `show_help`/`error` stay exclusive.
     if error is .Some(_) {
         show_help = false
         info = .None
+        cli_default = false
+        font_family = .None
     }
     DmArgs {
         mode,
@@ -196,6 +222,8 @@ priv fn dm_parse_args(words: Vec<str>) -> DmArgs {
         session_pipe,
         show_help,
         info,
+        cli_default,
+        font_family,
         cols_given,
         rows_given,
         error,

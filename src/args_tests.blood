@@ -382,6 +382,24 @@ test "dm_parse_args handles config, dir, headless-mode, and -psn_" {
     assert dm_parse_args(["--dir"]).error is .Some(_)
     assert dm_parse_args(["--headless-mode"]).error is .Some(_)
     assert dm_parse_args(["--headless-mode", "nope"]).error is .Some(_)
+
+    let show_def: DmArgs = dm_parse_args(["+show-config", "--default"])
+    assert show_def.info == .Some(.ShowConfig) && show_def.cli_default && (show_def.error is .None)
+    let keys_def: DmArgs = dm_parse_args(["+list-keybinds", "--default"])
+    assert keys_def.info == .Some(.ListKeybinds) && keys_def.cli_default && (keys_def.error is .None)
+    let cols_def: DmArgs = dm_parse_args(["+list-colors", "--default"])
+    assert cols_def.info == .Some(.ListColors) && cols_def.cli_default && (cols_def.error is .None)
+    let fonts_sep: DmArgs = dm_parse_args(["+list-fonts", "--family", "JetBrains"])
+    assert fonts_sep.info == .Some(.ListFonts) && fonts_sep.font_family == .Some("JetBrains") && (fonts_sep.error is .None)
+    let fonts_eq: DmArgs = dm_parse_args(["+list-fonts", "--family=Mono"])
+    assert fonts_eq.info == .Some(.ListFonts) && fonts_eq.font_family == .Some("Mono") && (fonts_eq.error is .None)
+    let val_cfg: DmArgs = dm_parse_args(["+validate-config", "--config", "/tmp/c.toml"])
+    assert val_cfg.info == .Some(.ValidateConfig) && val_cfg.config_path == .Some("/tmp/c.toml") && (val_cfg.error is .None)
+
+    assert dm_parse_args(["--default"]).error is .Some(_)
+    assert dm_parse_args(["+list-fonts", "--default"]).error is .Some(_)
+    assert dm_parse_args(["--family", "Mono"]).error is .Some(_)
+    assert dm_parse_args(["+list-fonts", "--family"]).error is .Some(_)
 }
 
 test "plain notifications get a title and lead back to their split" {

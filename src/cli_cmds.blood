@@ -10,7 +10,9 @@ priv enum BtCliCmd {
     ListActions,
     ListColors,
     ListThemes,
+    ListFonts,
     ShowConfig,
+    ValidateConfig,
 }
 
 /// Parses an exact, case-sensitive Ghostty-style `+` CLI info subcommand.
@@ -20,7 +22,9 @@ priv fn bt_parse_cli_cmd(arg: str) -> Option<BtCliCmd> {
         "+list-actions" => .Some(BtCliCmd.ListActions),
         "+list-colors" => .Some(BtCliCmd.ListColors),
         "+list-themes" => .Some(BtCliCmd.ListThemes),
+        "+list-fonts" => .Some(BtCliCmd.ListFonts),
         "+show-config" => .Some(BtCliCmd.ShowConfig),
+        "+validate-config" => .Some(BtCliCmd.ValidateConfig),
         _ => .None,
     }
 }
@@ -94,6 +98,47 @@ priv fn bt_fmt_cli_themes(names: [str]) -> str {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(names.len() * 16u64)
     for i in 0u64..names.len() {
         out.push_str(names[i])
+        out.push_byte('\n')
+    }
+    out.into_str_lossy()
+}
+
+priv fn cli_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn cli_contains_ascii_ci(haystack: str, needle: str) -> bool {
+    let n: u64 = needle.len()
+    if n == 0u64 { return true }
+    let h: u64 = haystack.len()
+    if n > h { return false }
+    let limit: u64 = h - n + 1u64
+    let i: u64 = 0u64
+    while i < limit {
+        let j: u64 = 0u64
+        while j < n && cli_ascii_lower(haystack.byte(i + j)) == cli_ascii_lower(needle.byte(j)) {
+            j += 1u64
+        }
+        if j == n { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Lists sorted fixed-width font families, optionally filtered by a case-insensitive substring.
+priv fn bt_fmt_cli_fonts(fonts: [str], family_filter: Option<str>) -> str {
+    let sorted: Vec<str> = Vec.with_capacity<str>(fonts.len())
+    for i in 0u64..fonts.len() {
+        let keep: bool = match family_filter {
+            .Some(q) => cli_contains_ascii_ci(fonts[i], q),
+            .None => true,
+        }
+        if keep { sorted.push(fonts[i].clone()) }
+    }
+    sorted.sort()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sorted.len() * 20u64)
+    for i in 0u64..sorted.len() {
+        out.push_str(sorted[i])
         out.push_byte('\n')
     }
     out.into_str_lossy()

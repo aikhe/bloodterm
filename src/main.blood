@@ -275,15 +275,48 @@ priv fn bt_eval_show_config(cfg: BtConfig, store: BtConfigStore, platform: ui.te
     (.Some(bt_fmt_cli_show_config(cfg, true, cfg_default())), errs, 0u8)
 }
 
+/// Produces `(stderr_lines, exit_code)` for `+validate-config`, exiting 1 on any error or warning.
+priv fn bt_eval_validate_config(cfg: BtConfig, store: BtConfigStore, platform: ui.terminal.HostPlatform) -> (Vec<str>, u8) {
+    let (_, errs, rc) = bt_eval_show_config(cfg, store, platform)
+    let code: u8 = if rc != 0u8 || !errs.is_empty() { 1u8 } else { 0u8 }
+    (errs, code)
+}
+
 /// Runs a `+` CLI informational subcommand and returns its process exit code.
-priv fn bt_run_info_cmd(cmd: BtCliCmd, config_path: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv fn bt_run_info_cmd(
+    cmd: BtCliCmd,
+    config_path: Option<str>,
+    cli_default: bool,
+    font_family: Option<str>,
+) -> u8 needs { desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let platform: ui.terminal.HostPlatform = ui.terminal.HostPlatform.current()
     match cmd {
         .ListActions => return if dm_write_stdout(bt_fmt_cli_actions()) { 0u8 } else { 1u8 },
-        .ListKeybinds | .ListColors | .ListThemes | .ShowConfig => {}
+        .ListFonts => {
+            let fonts: Vec<str> = desktop.Host.font_families()
+            return if dm_write_stdout(bt_fmt_cli_fonts(fonts.view_of(), font_family)) { 0u8 } else { 1u8 }
+        },
+        .ShowConfig if cli_default => {
+            return if dm_write_stdout(bt_fmt_cli_show_config(cfg_default(), true, cfg_default())) { 0u8 } else { 1u8 }
+        },
+        .ListKeybinds if cli_default => {
+            return if dm_write_stdout(bt_fmt_cli_keybinds(km_default(platform))) { 0u8 } else { 1u8 }
+        },
+        .ListColors if cli_default => {
+            return if dm_write_stdout(bt_fmt_cli_colors(BtColors {})) { 0u8 } else { 1u8 }
+        },
+        .ListKeybinds | .ListColors | .ListThemes | .ShowConfig | .ValidateConfig => {},
     }
     let (cfg, store) = bt_load_config(config_path)
+    if cmd is .ValidateConfig {
+        let (errs, rc) = bt_eval_validate_config(cfg, store, platform)
+        for i in 0u64..errs.len() {
+            dm_write_stderr(errs[i])
+        }
+        return rc
+    }
     if cmd is .ShowConfig {
-        let (out_opt, errs, rc) = bt_eval_show_config(cfg, store, ui.terminal.HostPlatform.current())
+        let (out_opt, errs, rc) = bt_eval_show_config(cfg, store, platform)
         for i in 0u64..errs.len() {
             dm_write_stderr(errs[i])
         }
@@ -293,7 +326,7 @@ priv fn bt_run_info_cmd(cmd: BtCliCmd, config_path: Option<str>) -> u8 needs { s
         return rc
     }
     let text: str = if cmd is .ListKeybinds {
-        bt_fmt_cli_keybinds(km_build(ui.terminal.HostPlatform.current(), cfg.keys.view_of()))
+        bt_fmt_cli_keybinds(km_build(platform, cfg.keys.view_of()))
     } else if cmd is .ListThemes {
         bt_fmt_cli_themes(cio_list_themes(store.path).view_of())
     } else {
@@ -483,7 +516,7 @@ priv fn dm_run(parsed: DmArgs) -> u8
         return if dm_write_stdout(dm_help_text()) { 0u8 } else { 1u8 }
     }
     if parsed.info is .Some(cmd) {
-        return bt_run_info_cmd(cmd, parsed.config_path)
+        return bt_run_info_cmd(cmd, parsed.config_path, parsed.cli_default, parsed.font_family)
     }
     if parsed.screenshot is .Some(shot_path) && parsed.mode is DmMode.Local { command } {
         return dm_shoot_command(parsed, command, shot_path)

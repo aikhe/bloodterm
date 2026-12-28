@@ -75,7 +75,10 @@ test "bt_parse_cli_cmd accepts exact plus subcommands and rejects invalid spelli
     assert bt_parse_cli_cmd("+list-keybinds") == .Some(BtCliCmd.ListKeybinds)
     assert bt_parse_cli_cmd("+list-actions") == .Some(BtCliCmd.ListActions)
     assert bt_parse_cli_cmd("+list-colors") == .Some(BtCliCmd.ListColors)
+    assert bt_parse_cli_cmd("+list-themes") == .Some(BtCliCmd.ListThemes)
+    assert bt_parse_cli_cmd("+list-fonts") == .Some(BtCliCmd.ListFonts)
     assert bt_parse_cli_cmd("+show-config") == .Some(BtCliCmd.ShowConfig)
+    assert bt_parse_cli_cmd("+validate-config") == .Some(BtCliCmd.ValidateConfig)
 
     assert bt_parse_cli_cmd("") is .None
     assert bt_parse_cli_cmd("+") is .None
@@ -452,4 +455,12 @@ test "bt_fmt_cli_keybinds escapes C1, line separators, and bidi controls as \\u{
     let out: str = bt_fmt_cli_keybinds(km)
     assert out == "\"ctrl+a\" = ${toml.format_toml_string("text:${want}")}\n"
     assert cfg_unescape_keybind_text(want) == raw
+}
+
+test "bt_fmt_cli_fonts sorts font families and filters case-insensitively" {
+    let fonts: [str; 3] = ["JetBrains Mono", "Cascadia Mono", "Consolas"]
+    assert bt_fmt_cli_fonts(fonts, .None) == "Cascadia Mono\nConsolas\nJetBrains Mono\n"
+    assert bt_fmt_cli_fonts(fonts, .Some("mono")) == "Cascadia Mono\nJetBrains Mono\n"
+    assert bt_fmt_cli_fonts(fonts, .Some("JETBRAINS")) == "JetBrains Mono\n"
+    assert bt_fmt_cli_fonts(fonts, .Some("missing")) == ""
 }

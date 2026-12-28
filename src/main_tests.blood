@@ -753,6 +753,22 @@ test "bt_eval_show_config exits 1 with stderr on broken config and prints warnin
     let (out_ok, errs_ok, rc_ok) = bt_eval_show_config(warn_cfg, warn_store, .Other)
     assert out_ok is .Some(_) && rc_ok == 0u8 && errs_ok.len() == 2u64
     assert errs_ok[0u64].contains("not_an_action") && errs_ok[1u64].contains("unknown setting: bogus")
+
+    let clean_store: BtConfigStore = BtConfigStore {
+        path: "clean.toml",
+        stamp: cio_empty_stamp(),
+        raw: "",
+        status: .Loaded,
+        warnings: [],
+        ghostty_path: .None,
+        save_seq: 0u64,
+    }
+    let (val_clean, rc_clean) = bt_eval_validate_config(cfg_default(), clean_store, .Other)
+    assert val_clean.is_empty() && rc_clean == 0u8
+    let (val_warn, rc_warn) = bt_eval_validate_config(warn_cfg, warn_store, .Other)
+    assert val_warn.len() == 2u64 && rc_warn == 1u8
+    let (val_bad, rc_bad) = bt_eval_validate_config(cfg_default(), broken_store, .Other)
+    assert val_bad.len() == 1u64 && rc_bad == 1u8
 }
 
 test "bt_pane_is_busy uses OSC 133 marks and alt-screen and bt_pane_label drops raw exe paths" {
