@@ -292,13 +292,17 @@ priv fn bt_nerd_font_name(family: str) -> str {
     if family.is_empty() { "" } else { std.text.concat(bt_strip_spaces(family), " Nerd Font") }
 }
 
-/// Loads the four styles of the font in `cfg`, or of a font that comes with Windows when it is missing. Returns the
-/// name of the font in use.
+/// Default Windows font fallback order when no font family is configured.
+priv const BT_WIN_DEFAULT_FONT: str = "JetBrains Mono"
+
+/// Loads the four styles of the font in `cfg`, or JetBrains Mono / its Nerd Font / Cascadia Mono / Consolas
+/// when none is configured or the chosen font is missing. Returns the name of the font in use.
 priv fn bt_bind_windows_fonts(mut win: BtWin, cfg: BtConfig) -> str needs { ui.WindowHost, desktop.Host } {
     let (want, weight): (str, u32) = (cfg.font_family.trim().clone(), cfg.font_weight)
     let is_italic: bool = cfg.font_style is BtFontStyle.Italic
+    let preferred: str = if want.is_empty() { BT_WIN_DEFAULT_FONT.clone() } else { want.clone() }
     let used = ""
-    for family in [want.clone(), bt_nerd_font_name(want), "Cascadia Mono", "Consolas"] {
+    for family in [preferred.clone(), bt_nerd_font_name(preferred), "Cascadia Mono", "Consolas"] {
         if !family.is_empty() && (bt_bind_windows_face(mut win.sh, bt_FACE_REG_CUSTOM, family, weight, is_italic)
             || (is_italic && bt_bind_windows_face(mut win.sh, bt_FACE_REG_CUSTOM, family, weight, false)))
         {
@@ -344,7 +348,14 @@ priv fn bt_bind_ui_font(mut win: BtWin, cfg: BtConfig, term_family: str, now_ns:
         let candidates: Vec<str> = if explicit {
             [want.clone(), bt_nerd_font_name(want)]
         } else {
-            [family.clone(), bt_nerd_font_name(family), "Cascadia Mono", "Consolas"]
+            [
+                family.clone(),
+                bt_nerd_font_name(family),
+                BT_WIN_DEFAULT_FONT.clone(),
+                bt_nerd_font_name(BT_WIN_DEFAULT_FONT),
+                "Cascadia Mono",
+                "Consolas",
+            ]
         }
         let chosen: str = ""
         for cand in candidates {

@@ -113,19 +113,21 @@ test "chrome tab labels show the folder instead of the path a Windows shell puts
 test "chrome title bar keeps free space for moving the window however many tabs are open" {
     let m = cht_model()
     m.frame = 1u64
+    m.cfg.title_bar = false
     for _ in 0..30 { let _ = session.ly_new_tab(mut m.ws) }
     let scene = ui.Scene.open<BtMsg>(1024u64, m.win_w, m.win_h)
     defer scene.close()
     let shell = ui.Window.headless(.Dark)
     let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
     let .Some(free) = scene.rect_of(bt_drag_area_id()) else { assert false; return }
-    assert free.x + free.w == m.win_w - CH_OWN_BUTTONS_W_PT - m.cfg.look.tab_bar_padding_x.first
+    assert free.x + free.w == m.win_w - CH_OWN_BUTTONS_W_PT - bt_bar_plus_size(m) - m.cfg.look.tab_bar_padding_x.first
     assert free.w >= CH_DRAG_MIN_W_PT
 }
 
 test "chrome bar right padding sits between right-hand tabs and window buttons" {
     let m = cht_model()
     m.frame = 1u64
+    m.cfg.title_bar = false
     m.cfg.look.bar = BtBar { left: [], center: [], right: [.Tabs] }
     m.cfg.look.tab_bar_padding_x = BtSides { first: 0.0 }
     let _ = session.ly_new_tab(mut m.ws)
@@ -236,6 +238,9 @@ test "chrome setting readouts round, clamp and group values" {
 
 test "chrome height respects the inset, tab count and quick terminal" {
     let m = cht_model()
+    m.cfg.title_bar = false
+    m.cfg.look.tab_bar = .Auto
+    m.cfg.look.tab_bar_height = 0.0
     assert bt_chrome_bar_height(m) == 0.0
     m.top_inset = 32.0
     assert bt_chrome_bar_height(m) == 38.0
@@ -249,6 +254,9 @@ test "chrome height respects the inset, tab count and quick terminal" {
 
     let alone = cht_model()
     alone.frame = 1u64
+    alone.cfg.title_bar = false
+    alone.cfg.look.tab_bar = .Auto
+    alone.cfg.look.tab_bar_height = 0.0
     assert bt_chrome_bar_height(alone) == 32.0
     alone.overhang = 8.0
     assert bt_chrome_bar_height(alone) == 40.0
@@ -423,8 +431,17 @@ test "chrome settings cover the terminal without a tab and stay open behind over
     assert bt_chrome_bar_height(m) == bar_h
     let tabs = ch_tabs(m)
     assert tabs.len() == m.ws.tabs.len() && tabs[m.ws.active].is_active
-    let (_, front) = cht_render_a11y(m)
-    assert front.contains("Blinking cursor") && front.contains("Back")
+    let (front_nodes, front) = cht_render_a11y(m)
+    assert front.contains("Blinking cursor")
+    let has_back_btn: bool = false
+    for nd in front_nodes {
+        let lo: u64 = nd.label_at.to_u64()
+        let ln: u64 = nd.label_len.to_u64()
+        if ln == 4u64 && lo + ln <= front.len() && front[lo..lo + ln] == "Back" {
+            has_back_btn = true
+        }
+    }
+    assert !has_back_btn
     m.overlay = BtOverlay.Palette { query: "", selected: 0u64 }
     assert bt_shows_settings(m)
     let (_, with_palette) = cht_render_a11y(m)
@@ -439,6 +456,7 @@ test "chrome settings cover the terminal without a tab and stay open behind over
 test "chrome draws full-height window buttons whenever it owns the title bar" {
     let m = cht_model()
     m.frame = 1u64
+    m.cfg.title_bar = false
     let (_, solid) = cht_render_a11y(m)
     assert solid.contains("Minimize")
     m.cfg.background_opacity = 0.5
@@ -547,6 +565,8 @@ test "programs can pick the pointer, and unknown names keep the current one" {
 test "chrome tab bar settings move, hide and resize the bar" {
     let m = cht_model()
     m.frame = 1u64
+    m.cfg.title_bar = false
+    m.cfg.look.tab_bar = .Auto
     m.cfg.look.tab_bar_position = .Bottom
     assert bt_chrome_bar_height(m) == 32.0 && bt_bottom_bar_height(m) == 0.0
     m.cfg.look.tab_bar = .Always
@@ -572,6 +592,8 @@ test "chrome tab bar settings move, hide and resize the bar" {
 test "chrome tabs on the side and window padding take their space from the splits" {
     let m = cht_model()
     m.frame = 1u64
+    m.cfg.title_bar = false
+    m.cfg.look.tab_bar = .Auto
     m.cfg.look.tab_bar_position = .Left
     assert bt_side_bar_width(m) == 0.0 && bt_ws_bounds(m).w == m.win_w
     m.cfg.look.tab_bar = .Always
@@ -593,6 +615,7 @@ test "chrome tabs on the side and window padding take their space from the split
 test "the bar shows the session's name, unless it is off or the window is narrow" {
     let m = cht_model()
     m.frame = 1u64
+    m.cfg.title_bar = false
     m.session_name = "website"
     let (_, seen) = cht_render_a11y(m)
     assert seen.contains("Session website")
@@ -614,6 +637,8 @@ test "the bar shows the session's name, unless it is off or the window is narrow
 test "the bar lists every session on the left, with the tabs in the middle of the window" {
     let m = cht_model()
     m.frame = 1u64
+    m.cfg.title_bar = false
+    m.cfg.look.session_list = .Current
     m.session_name = "etch"
     m.session_id = 2u64
     m.sessions = [BtSessionRef { id: 1u64, name: "bloodterm" }, BtSessionRef { id: 2u64, name: "etch" }, BtSessionRef { id: 3u64, name: "web" }]
@@ -654,6 +679,7 @@ test "chrome filled tabs share the whole bar" {
     m.cfg.look.tab_fill = true
     m.cfg.look.tab_gap = 10.0
     cfg_show_new_tab(mut m.cfg.look.bar, false)
+    cfg_show_new_session(mut m.cfg.look.bar, false)
     m.cfg.look.tab_bar_padding_x = BtSides { first: 0.0 }
     let _ = session.ly_new_tab(mut m.ws)
     let scene = ui.Scene.open<BtMsg>(1024u64, m.win_w, m.win_h)
@@ -667,8 +693,10 @@ test "chrome filled tabs share the whole bar" {
 
 test "settings steps stay in range and names wrap around" {
     let cfg = cfg_default()
-    assert st_dial_next(st_dial(cfg, .TabGap), -1) == 0.0 && st_dial_next(st_dial(cfg, .TabWidth), 1) == 240.0
+    assert st_dial_next(st_dial(cfg, .TabGap), -1) == 0.0 && st_dial_next(st_dial(cfg, .TabWidth), 1) == 220.0
+    assert st_dial_next(st_dial(cfg, .TabBarHeight), 1) == 34.0 && st_dial_next(st_dial(cfg, .TabBarHeight), -1) == 30.0
     // 0 is the usual height, and nothing between it and 24 is offered.
+    cfg.look.tab_bar_height = 0.0
     assert st_dial_next(st_dial(cfg, .TabBarHeight), 1) == 34.0 && st_dial_next(st_dial(cfg, .TabBarHeight), -1) == 0.0
     cfg.look.tab_bar_height = 24.0
     assert st_dial_next(st_dial(cfg, .TabBarHeight), -1) == 0.0
@@ -801,4 +829,40 @@ test "home folder shows as ~ in search entries" {
     }]
     let entries = bt_mx_search_entries_from_items(m, 1u64, items.view_of(), km_default(.Other))
     assert entries.len() > 0u64 && entries[0u64].category.contains("~") && !entries[0u64].category.contains("aikhe")
+}
+
+test "settings scrollbar geometry maps pointer y to clamped scroll offset and round-trips with thumb" {
+    // Content fits or invalid inputs return .None.
+    assert bt_scrollbar_scroll_for_y(10.0, 200.0, 200.0, 50.0) is .None
+    assert bt_scrollbar_scroll_for_y(10.0, 200.0, 150.0, 50.0) is .None
+    assert bt_scrollbar_scroll_for_y(10.0, 0.0, 500.0, 50.0) is .None
+    assert bt_scrollbar_scroll_for_y(10.0, 200.0, 600.0, std.f32.NAN) is .None
+
+    let (top, view_h, content_h): (f32, f32, f32) = (10.0, 204.0, 604.0)
+    let max_scroll: f32 = content_h - view_h
+    let .Some((t0, th)) = bt_scrollbar_thumb(top, view_h, content_h, 0.0) else { assert false; return }
+    let .Some((t_mid, _)) = bt_scrollbar_thumb(top, view_h, content_h, max_scroll * 0.5) else { assert false; return }
+    let .Some((t_end, _)) = bt_scrollbar_thumb(top, view_h, content_h, max_scroll) else { assert false; return }
+    assert t0 == top && th > 0.0 && t_mid > t0 && t_end > t_mid
+
+    let .Some(s0) = bt_scrollbar_scroll_for_y(top, view_h, content_h, t0) else { assert false; return }
+    let .Some(s_mid) = bt_scrollbar_scroll_for_y(top, view_h, content_h, t_mid) else { assert false; return }
+    let .Some(s_end) = bt_scrollbar_scroll_for_y(top, view_h, content_h, t_end) else { assert false; return }
+    assert std.f32.abs(s0) < 0.01
+    assert std.f32.abs(s_mid - max_scroll * 0.5) < 0.05
+    assert std.f32.abs(s_end - max_scroll) < 0.05
+
+    // Clamps cleanly when dragged past the top or bottom of the track.
+    assert bt_scrollbar_scroll_for_y(top, view_h, content_h, -100.0) == .Some(0.0)
+    assert bt_scrollbar_scroll_for_y(top, view_h, content_h, 9999.0) == .Some(max_scroll)
+}
+
+test "ch_contrast catches red alert on Blood red active tab and keeps high contrast for white text" {
+    let red_tab: ui.Color = ch_solid(bt_hex(0xDC1F3A))
+    let red_alert: ui.Color = ch_solid(bt_hex(0xFF4258))
+    let white_ink: ui.Color = ch_solid(bt_hex(0xF2F2F2))
+    let dark_bar: ui.Color = ch_solid(bt_hex(0x0A0A0A))
+    assert ch_contrast(red_alert, red_tab) < 3.0
+    assert ch_contrast(white_ink, red_tab) >= 4.0
+    assert ch_contrast(red_alert, dark_bar) >= 5.0
 }

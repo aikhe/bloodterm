@@ -496,12 +496,6 @@ priv fn bt_handle_msg(
                 app.wins[wi].model.dirty = true
             }
         }
-        .CloseSettings => {
-            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
-                bt_close_settings(mut app.wins[wi])
-                bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
-            }
-        }
         .MinimizeWindow => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { desktop.Host.minimize_window(app.wins[wi].model.frame) }
         }
@@ -900,6 +894,29 @@ priv fn bt_handle_msg(
                 .None
             } catch {
                 desktop.Error.Unsupported => .Some("Reveal in file manager unsupported on this platform"),
+                desktop.Error.InvalidInput { .. } | desktop.Error.InvalidUrl { .. } => .Some("Invalid config file path"),
+                desktop.Error.Failed { message } => .Some(message),
+            }
+            if err_opt is .Some(err_msg) {
+                bt_set_toast(mut app, win_id, err_msg, now_ns)
+            }
+        }
+        .OpenConfig => {
+            let path: str = app.cfg_store.path.clone()
+            if path.is_empty() {
+                bt_set_toast(mut app, win_id, "No config file configured", now_ns)
+                return
+            }
+            if cio_stat_checked(path) is .Missing {
+                let _ = cio_save_config(mut app.cfg_store, bt_cfg_to_save(app))
+                bt_sync_config_meta(mut app)
+            }
+            let norm: str = session.normalize_reveal_path(path, std.os.target() is .Windows)
+            let err_opt: Option<str> = try {
+                desktop.open_file(norm)?
+                .None
+            } catch {
+                desktop.Error.Unsupported => .Some("Open config file unsupported on this platform"),
                 desktop.Error.InvalidInput { .. } | desktop.Error.InvalidUrl { .. } => .Some("Invalid config file path"),
                 desktop.Error.Failed { message } => .Some(message),
             }

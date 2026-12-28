@@ -13,16 +13,18 @@ test "font_weight takes a name, a WezTerm name or a number" {
 
 test "cfg_default sets expected field defaults" {
     let cfg: BtConfig = cfg_default()
+    assert cfg.theme == "Blood"
+    assert cfg.title_bar
     assert cfg.font_family == ""
-    assert cfg.font_size == 13.0
+    assert cfg.font_size == 12.0
     assert cfg.line_height == 1.0
     assert cfg.cell_width == 1.0
     assert cfg.font_features.len() == 0u64
-    assert cfg.padding_x == 10.0
-    assert cfg.padding_y == 8.0
+    assert cfg.padding_x == 4.0
+    assert cfg.padding_y == 4.0
     assert cfg.background_opacity == 1.0
     assert !cfg.glass
-    assert cfg.unfocused_split_opacity == 0.6
+    assert cfg.unfocused_split_opacity == 1.0
     assert cfg.option_as_alt == vt.OptionAsAlt.None
     assert cfg.scrollback_lines == 10000u64
     assert cfg.shell == session.Shell.empty()
@@ -30,13 +32,27 @@ test "cfg_default sets expected field defaults" {
     assert cfg.shell_integration
     assert cfg.confirm_close
     assert cfg.persist_sessions
-    assert !cfg.title_bar
     assert !cfg.copy_on_select
     assert cfg.clipboard_write == BtClipboardPolicy.Allow
     assert cfg.bell_visual
     assert cfg.bell_haptic
     assert cfg.cursor_blink
+    assert cfg.look.tab_bar is BtTabBar.Always
+    assert cfg.look.tab_width == 200.0
+    assert cfg.look.tab_bar_height == 32.0
+    assert cfg.look.tab_bar_padding_x == BtSides { first: 0.0 }
+    assert cfg.look.tab_padding == 10.0
+    assert cfg.look.tab_font_size == 12.0
     assert cfg.look.tab_close_button is BtCloseButton.Always
+    assert cfg.look.bar == BtBar { left: [.Tabs, .NewTab], center: [], right: [.Sessions, .NewSession] }
+    assert cfg.look.session_list is BtSessionList.All
+    assert cfg.look.ui_font_size == 12.0
+    assert cfg.look.ui_row_height == 24.0
+    assert cfg.look.ui_radius == 4.0
+    assert !cfg.look.ui_shadow
+    assert cfg.look.search_width == 400.0
+    assert cfg.look.ui_dim == 0.2
+    assert cfg.colors == BtColors {}
     assert cfg.quick_terminal_hotkey == ""
     assert cfg.keys.len() == 0u64
 }
@@ -144,7 +160,7 @@ test "cfg_parse_toml clamps out-of-range numbers and warns on non-finite or over
         .Ok(load) => {
             assert load.warnings.len() == 4u64
             assert load.config.scrollback_lines == 10_000_000u64
-            assert load.config.font_size == 13.0
+            assert load.config.font_size == 12.0
             assert load.config.line_height == 1.0
             assert load.config.font_features.len() == 16u64
             assert load.config.font_features[0u64] == "f01"
@@ -181,8 +197,8 @@ test "cfg_import_ghostty imports core snippet and round-trips through cfg_render
     assert imported.config.line_height == 1.0
     assert imported.config.cell_width == 1.0
     assert imported.config.font_features.len() == 0u64
-    assert imported.config.padding_x == 10.0
-    assert imported.config.padding_y == 8.0
+    assert imported.config.padding_x == 4.0
+    assert imported.config.padding_y == 4.0
     assert imported.config.background_opacity == 1.0
     assert !imported.config.glass
     assert imported.config.unfocused_split_opacity == 1.0
@@ -587,7 +603,7 @@ test "the places of the bar load in any order, and settings from before them sti
     let .Ok(load) = cfg_parse_toml("bar_left = [\"sessions\"]\nbar_center = [\"tabs\", \"new_tab\"]\nnew_tab_button = false\nsession_list = \"all\"\nsession_numbers = true\nsession_width = 120\n\n[colors]\nsession_active = \"#202020\"\n") else { assert false; return }
     let look = load.config.look
     assert load.warnings.is_empty()
-    assert look.bar == BtBar { left: [.Sessions], center: [.Tabs, .NewTab], right: [] }
+    assert look.bar == BtBar { left: [.Sessions], center: [.Tabs, .NewTab], right: [.NewSession] }
     assert (look.session_list is BtSessionList.All) && look.session_numbers && look.session_width == 120.0
     let .Ok(again) = cfg_parse_toml(cfg_render_toml(load.config)) else { assert false; return }
     assert again.warnings.is_empty() && again.config == load.config && cfg_clone(load.config) == load.config
@@ -615,6 +631,44 @@ test "Settings move the sessions and tabs through the places of the bar" {
     assert bar.left == [BtBarItem.Sessions, BtBarItem.NewSession]
     st_step_bar(mut bar, .Sessions)
     assert bar.center == [BtBarItem.Sessions, BtBarItem.NewSession, BtBarItem.Tabs, BtBarItem.NewTab]
+}
+
+test "existing config files preserve explicit values that match prior defaults and round-trip through diff rendering" {
+    let src: str = r##"title_bar = false
+font_size = 13
+padding_x = 10
+padding_y = 8
+unfocused_split_opacity = 0.6
+tab_bar = "auto"
+tab_width = 220
+tab_bar_height = 0
+tab_bar_padding_x = 7
+tab_padding = 11
+tab_font_size = 13
+bar_right = ["sessions"]
+session_list = "current"
+ui_font_size = 13
+ui_row_height = 32
+ui_radius = 10
+ui_shadow = true
+search_width = 460
+ui_dim = 0.45
+"##
+    let .Ok(load) = cfg_parse_toml(src) else { assert false; return }
+    assert load.warnings.is_empty()
+    let cfg = load.config
+    assert !cfg.title_bar && cfg.font_size == 13.0 && cfg.padding_x == 10.0 && cfg.padding_y == 8.0
+    assert cfg.unfocused_split_opacity == 0.6 && (cfg.look.tab_bar is BtTabBar.Auto)
+    assert cfg.look.tab_width == 220.0 && cfg.look.tab_bar_height == 0.0
+    assert cfg.look.tab_bar_padding_x == BtSides { first: 7.0 } && cfg.look.tab_padding == 11.0
+    assert cfg.look.tab_font_size == 13.0 && cfg.look.bar.right == [.Sessions]
+    assert (cfg.look.session_list is BtSessionList.Current) && cfg.look.ui_font_size == 13.0
+    assert cfg.look.ui_row_height == 32.0 && cfg.look.ui_radius == 10.0 && cfg.look.ui_shadow
+    assert cfg.look.search_width == 460.0 && cfg.look.ui_dim == 0.45
+
+    let diff: str = cfg_render_toml_filtered(cfg, false, cfg_default())
+    let .Ok(again) = cfg_parse_toml(diff) else { assert false; return }
+    assert again.warnings.is_empty() && again.config == cfg
 }
 
 test "pill bar colors, tab_close_button modes, and terminal/UI font styles round-trip" {

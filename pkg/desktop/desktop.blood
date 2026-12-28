@@ -88,6 +88,8 @@ pub struct WindowFrame {
     corners: WindowCorners = .Round,
     /// Packed `0xRRGGBB` border color on Windows 11 (`DWMWA_BORDER_COLOR`), or `.None` for the default.
     border_rgb: Option<u32> = .None,
+    /// Packed `0xRRGGBB` title-bar color on Windows 11 (`DWMWA_CAPTION_COLOR`), or `.None` for the default.
+    caption_rgb: Option<u32> = .None,
     blur: WindowBlur = .None,
 }
 
@@ -117,6 +119,8 @@ pub service Host {
     fn open_url(url: str) fails { Error }
     /// Reveals an existing absolute file or directory path in the system file manager without executing it.
     fn reveal_file(path: str) fails { Error }
+    /// Opens an existing absolute file path in its default application (falling back to Notepad on Windows).
+    fn open_file(path: str) fails { Error }
     /// Posts a local desktop notification.
     fn notify(note: Notification) fails { Error }
     /// Dismisses a pending or delivered local desktop notification by identifier.
@@ -167,6 +171,11 @@ pub fn open_url(url: str) needs { Host } fails { Error } {
 /// Reveals an absolute file or directory path in the system file manager through the active `Host`.
 pub fn reveal_file(path: str) needs { Host } fails { Error } {
     Host.reveal_file(path)?
+}
+
+/// Opens an absolute file path in its default application through the active `Host`.
+pub fn open_file(path: str) needs { Host } fails { Error } {
+    Host.open_file(path)?
 }
 
 /// Posts a local desktop notification through the active `Host`.

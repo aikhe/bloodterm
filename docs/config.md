@@ -8,11 +8,11 @@ Plain settings go above tables such as `[colors]`. `bloodterm +show-config` prin
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `font_family` | `""` | Any installed fixed-width font. Settings > Text or `bloodterm +list-fonts` lists them (add `--family <name>` to filter). Empty means Cascadia Mono. |
+| `font_family` | `""` | Any installed fixed-width font. Settings > Text or `bloodterm +list-fonts` lists them (add `--family <name>` to filter). Empty tries JetBrains Mono, its Nerd Font version, Cascadia Mono, then Consolas. |
 | `font_family_bold`, `font_family_italic`, `font_family_bold_italic` | `""` | A different font for one style. |
 | `font_weight` | `"regular"` | `"thin"` to `"black"`, or `100` to `900`. |
 | `font_style` | `"regular"` | `"regular"` (or `"normal"`) or `"italic"`. |
-| `font_size` | `13` | 6 to 72. |
+| `font_size` | `12` | 6 to 72. |
 | `line_height` | `1.0` | 0.8 to 2.5 times the font's own height. |
 | `cell_width` | `1.0` | 0.7 to 1.8 times the font's own width. |
 | `font_features` | `[]` | OpenType features, such as `["-calt"]` to turn ligatures off. |
@@ -41,7 +41,7 @@ The `[colors]` table overrides the theme. Colors you leave out are made from `ba
 - `link`
 - `search`, `search_active`
 - `bold`: bold text without a color of its own
-- `tab_bar`, `tab_bar_border`, `tab_text`, `tab_active`, `tab_active_text`, `tab_active_border`: the bar, an optional 1px edge line, the text on its tabs, and the background, text and border of the open tab
+- `tab_bar`, `tab_bar_border`, `tab_text`, `tab_active`, `tab_active_text`, `tab_active_border`: the bar (also behind the window buttons, and the Windows 11 title bar when `title_bar = true`; Windows 10 ignores title bar color), an optional 1px edge line, the text on its tabs, and the background, text and border of the open tab
 - `session_text`, `session_active`, `session_active_text`, `session_active_border`: the text of the sessions in the bar, and with `session_list = "all"` the background, text and border of the open one (border falls back to `tab_active_border`)
 - `bar_button`: the color of `+` buttons (`new_tab`, `new_session`) in the bar
 - `split`: the line between splits
@@ -64,7 +64,7 @@ Pick one in Settings > Look, or set its name, such as `theme = "Nord"`. Your own
 
 Blood, Blood Light, Ayu Dark, Ayu Light, Ayu Mirage, Catppuccin Frappe, Catppuccin Latte, Catppuccin Macchiato, Catppuccin Mocha, Dawnfox, Dayfox, Dracula, Everforest Dark, Everforest Light, Flexoki Dark, Flexoki Light, GitHub Dark, GitHub Light, Gruvbox Dark, Gruvbox Light, Kanagawa Dragon, Kanagawa Lotus, Kanagawa Wave, Monokai Pro, Nightfox, Nord, Nord Light, One Dark, One Light, Oxocarbon Dark, Oxocarbon Light, Poimandres, Rose Pine, Rose Pine Dawn, Rose Pine Moon, Solarized Dark, Solarized Light, Tokyo Night, Tokyo Night Day, Tokyo Night Moon, Tokyo Night Storm, Vesper.
 
-To make your own, write a file with the same names as `[colors]`, without the table. Save it as `%APPDATA%\bloodterm\themes\moss.toml` and set `theme = "moss"`. It reloads when you save it, and colors you leave out stay Blood's. A file with the name of a built-in theme replaces it.
+To make your own, write a file with the same names as `[colors]`, without the table. Save it as `%APPDATA%\bloodterm\themes\moss.toml` and set `theme = "moss"`. It reloads when you save it. Terminal colors you leave out stay Blood's, while bar and UI colors you leave out follow `background` (not Blood's red open tab and session). A file with the name of a built-in theme replaces it.
 
 ```toml
 foreground = "#d5dccb"
@@ -102,13 +102,13 @@ palette = [
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `title_bar` | `false` | Shows the Windows title bar above the tabs. |
+| `title_bar` | `true` | Shows the Windows title bar above the tabs. Follows `tab_bar` (or `background`) on Windows 11; Windows 10 keeps its system title bar color. |
 | `window_columns`, `window_rows` | `100`, `30` | Size of a new window. |
 | `window_maximized` | `false` | Opens windows maximized. |
 | `window_fullscreen` | `false` | Opens windows in fullscreen. |
 | `window_position` | `[]` | `[x, y]` in screen pixels for the first window. |
 | `window_corners` | `"round"` | `"round"`, `"small"` or `"square"`. Windows 11 only. |
-| `padding_x`, `padding_y` | `10`, `8` | Space around the text in each split, 0 to 64. At 0 the text touches the edge. |
+| `padding_x`, `padding_y` | `4`, `4` | Space around the text in each split, 0 to 64. At 0 the text touches the edge. |
 | `window_padding_x`, `window_padding_y` | `0` | Space around all splits together, 0 to 64. |
 | `padding_balance` | `false` | Shares the space that is left over around the text evenly between the sides. |
 | `scrollbar` | `"auto"` | `"auto"` shows it while you scroll, `"always"` whenever there is history, `"never"` not at all. |
@@ -121,23 +121,23 @@ A list sets each side of a padding: `padding_x = [left, right]`, `padding_y = [t
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `tab_bar` | `"auto"` | `"always"` also shows a single tab. `"never"` hides the bar. |
+| `tab_bar` | `"always"` | `"always"` also shows a single tab. `"auto"` hides a single tab. `"never"` hides the bar. |
 | `tab_bar_position` | `"top"` | `"top"`, `"bottom"`, `"left"` or `"right"`. On the left and right, tabs are below each other. |
-| `tab_bar_height` | `0` | Height of the bar, up to 100. `0` picks the usual height. With the window buttons in it, it is at least 32. On the left and right, this is the height of each tab. |
+| `tab_bar_height` | `32` | Height of the bar, up to 100. `0` picks the usual height. With the window buttons in it, it is at least 32. On the left and right, this is the height of each tab. |
 | `tab_bar_width` | `200` | Width of the bar on the left or right, 60 to 600. |
-| `tab_bar_padding_x`, `tab_bar_padding_y` | `7`, `0` | Space around the tabs in the bar, 0 to 64. A list sets each side. |
+| `tab_bar_padding_x`, `tab_bar_padding_y` | `0`, `0` | Space around the tabs in the bar, 0 to 64. A list sets each side. |
 | `tab_title` | `"{title}"` | Text on a tab, from `{index}`, `{title}` and `{folder}`, such as `"{index}: {folder}"`. |
-| `tab_width` | `220` | The widest a tab gets, 60 to 1000. |
+| `tab_width` | `200` | The widest a tab gets, 60 to 1000. |
 | `tab_fill` | `false` | The tabs share the whole bar. |
-| `tab_padding` | `11` | Space beside the name inside a tab, 0 to 64. |
+| `tab_padding` | `10` | Space beside the name inside a tab, 0 to 64. |
 | `tab_gap` | `0` | Space between tabs, 0 to 64. |
 | `tab_radius` | `0` | Rounds the corners of the open tab, 0 to 32. |
-| `tab_font_size` | `13` | 8 to 32. |
+| `tab_font_size` | `12` | 8 to 32. |
 | `tab_close_button` | `"always"` | `"always"` or `"never"` (`true`/`false` also work). |
 | `bar_left` | `["tabs", "new_tab"]` | What is on the left of the bar, in order. |
 | `bar_center` | `[]` | What is in the middle of the window. |
-| `bar_right` | `["sessions"]` | What is on the right, before the window buttons. |
-| `session_list` | `"current"` | `"all"` lists every session, and a click switches to it. A click on the open one opens the search. |
+| `bar_right` | `["sessions", "new_session"]` | What is on the right, before the window buttons. |
+| `session_list` | `"all"` | `"all"` lists every session, and a click switches to it. `"current"` shows only the open one. A click on the open one opens the search. |
 | `session_numbers` | `false` | Shows the number that `goto_session` takes. |
 | `session_width` | `200` | The widest a session gets, 40 to 1000. |
 
@@ -156,13 +156,13 @@ These also style the find bar, the messages and the preview of a link. Their col
 | `ui_font_family` | `""` | Their font, which the tabs also use. Empty matches the main terminal font; `"system"` uses the OS UI font. |
 | `ui_font_weight` | `"match"` | `"match"` (uses `font_weight`), `"thin"` to `"black"`, or `100` to `900`. |
 | `ui_font_style` | `"match"` | `"match"` (uses `font_style`), `"regular"`, or `"italic"`. |
-| `ui_font_size` | `13` | 8 to 24. |
-| `ui_row_height` | `32` | Height of a row in the search, 20 to 64. The other rows and bars follow it. |
-| `ui_radius` | `10` | Rounds the corners, 0 to 32. |
+| `ui_font_size` | `12` | 8 to 24. |
+| `ui_row_height` | `24` | Height of a row in the search, 20 to 64. The other rows and bars follow it. |
+| `ui_radius` | `4` | Rounds the corners, 0 to 32. |
 | `ui_border_width` | `1` | 0 to 8. The border shows once `ui_border` has a color. |
-| `ui_shadow` | `true` | Shows a shadow around the search and questions. |
-| `ui_dim` | `0.45` | 0 to 0.9. How much they darken the window behind them. |
-| `search_width` | `460` | 200 to 1600. |
+| `ui_shadow` | `false` | Shows a shadow around the search and questions. |
+| `ui_dim` | `0.2` | 0 to 0.9. How much they darken the window behind them. |
+| `search_width` | `400` | 200 to 1600. |
 | `search_rows` | `10` | How many results show at once, 3 to 40. |
 | `search_position` | `"top"` | `"top"` or `"center"`. |
 
@@ -172,7 +172,7 @@ These also style the find bar, the messages and the preview of a link. Their col
 | --- | --- | --- |
 | `split_width` | `1` | Width of the line between splits, 0 to 16. |
 | `split_gap` | `0` | Empty space around that line, 0 to 64. |
-| `unfocused_split_opacity` | `0.6` | 0.1 to 1. Fades the splits you are not in. |
+| `unfocused_split_opacity` | `1.0` | 0.1 to 1. Fades the splits you are not in. |
 
 ## Mouse
 
@@ -224,16 +224,16 @@ Settings > Keys changes shortcuts. The `[keys]` table does the same, and can add
 
 `bloodterm +list-keybinds` prints the shortcuts in use, ready to copy into the table (add `--default` for built-in shortcuts). `bloodterm +list-actions` prints every action name.
 
-A few have no shortcut until you give them one:
+Session and window shortcuts in the defaults:
 
-| Action | What it does |
+| Keys | Action |
 | --- | --- |
-| `new_session` | Starts a session in the current folder and opens it in this window. |
-| `next_session`, `previous_session` | Moves to another bmux session, in order of their names. |
-| `goto_session:1` to `goto_session:9` | Opens a session by its place in that order. |
-| `rename_session`, `rename_tab` | Asks for a new name. |
-| `close_session` | Closes the session and everything in it. |
-| `toggle_tab_bar`, `toggle_background_opacity` | Switches until the config changes or Bloodterm closes. |
+| `Ctrl+Alt+Shift+N`, `Ctrl+Alt+X` | `new_session`, `close_session` |
+| `Ctrl+Alt+N`, `Ctrl+Alt+P`, `Ctrl+1` to `Ctrl+9` | `next_session`, `previous_session`, `goto_session:1` to `goto_session:9` |
+| `Ctrl+Alt+R`, `Ctrl+Alt+Shift+R` | `rename_session`, `rename_tab` |
+| `Ctrl+Alt+O` | `toggle_background_opacity` (until the config changes or Bloodterm closes) |
+
+A few actions have no default shortcut until you give them one, such as `toggle_tab_bar`, `toggle_always_on_top`, `equalize_splits`, `move_tab:-1`/`move_tab:1`, and `quit`.
 
 ## Layouts
 

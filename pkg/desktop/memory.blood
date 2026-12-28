@@ -11,6 +11,7 @@ priv struct MemoryDesktopState {
     priv badge_history: Vec<Option<str>>,
     priv opened_urls: Vec<str>,
     priv revealed_files: Vec<str>,
+    priv opened_files: Vec<str>,
     priv notifications: Vec<Notification>,
     priv dismissed_notifications: Vec<str>,
     priv notification_clicks: Vec<str>,
@@ -23,6 +24,7 @@ priv fn empty_memory_state() -> MemoryDesktopState {
         badge_history: [],
         opened_urls: [],
         revealed_files: [],
+        opened_files: [],
         notifications: [],
         dismissed_notifications: [],
         notification_clicks: [],
@@ -43,6 +45,8 @@ pub service MemoryDesktopCtrl {
     fn opened_urls() -> Vec<str>
     /// Returns every valid path passed to `reveal_file` in this scope.
     fn revealed_files() -> Vec<str>
+    /// Returns every valid path passed to `open_file` in this scope.
+    fn opened_files() -> Vec<str>
     /// Returns every valid notification currently recorded in this scope.
     fn notifications() -> Vec<Notification>
     /// Returns every valid identifier passed to `dismiss_notification` in this scope.
@@ -92,6 +96,12 @@ pub layer Host.Memory: Host, MemoryDesktopCtrl {
     fn revealed_files() -> Vec<str> {
         std.sync.Shared.with_mutex<MemoryDesktopState, Vec<str>>(state, |mut st: MemoryDesktopState| -> Vec<str> {
             st.revealed_files.clone()
+        })
+    }
+
+    fn opened_files() -> Vec<str> {
+        std.sync.Shared.with_mutex<MemoryDesktopState, Vec<str>>(state, |mut st: MemoryDesktopState| -> Vec<str> {
+            st.opened_files.clone()
         })
     }
 
@@ -153,6 +163,19 @@ pub layer Host.Memory: Host, MemoryDesktopCtrl {
                 return
             }
             st.revealed_files.push(path.clone())
+        })
+        if injected is .Some(err) { fail err }
+    }
+
+    fn open_file(path: str) fails { Error } {
+        validate_reveal_path(path)?
+        let injected: Option<Error> = .None
+        std.sync.Shared.with_mutex<MemoryDesktopState, ()>(state, |mut st: MemoryDesktopState| {
+            if st.next_error is .Some(_) {
+                injected = std.mem.take(mut st.next_error)
+                return
+            }
+            st.opened_files.push(path.clone())
         })
         if injected is .Some(err) { fail err }
     }

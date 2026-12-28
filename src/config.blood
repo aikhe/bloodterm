@@ -159,7 +159,7 @@ priv enum BtBarPlace { Left, Center, Right }
 priv struct BtBar {
     left: Vec<BtBarItem> = [.Tabs, .NewTab],
     center: Vec<BtBarItem> = [],
-    right: Vec<BtBarItem> = [.Sessions],
+    right: Vec<BtBarItem> = [.Sessions, .NewSession],
 }
 
 /// Which sessions the bar shows.
@@ -195,25 +195,25 @@ priv struct BtLook {
     /// Space around all splits.
     window_padding_x: BtSides = BtSides { first: 0.0 },
     window_padding_y: BtSides = BtSides { first: 0.0 },
-    tab_bar: BtTabBar = .Auto,
+    tab_bar: BtTabBar = .Always,
     tab_bar_position: BtBarSide = .Top,
     /// 0 picks the usual height.
-    tab_bar_height: f32 = 0.0,
+    tab_bar_height: f32 = 32.0,
     /// Only for tabs on the left or right.
     tab_bar_width: f32 = 200.0,
-    tab_bar_padding_x: BtSides = BtSides { first: 7.0 },
+    tab_bar_padding_x: BtSides = BtSides { first: 0.0 },
     tab_bar_padding_y: BtSides = BtSides { first: 0.0 },
-    tab_padding: f32 = 11.0,
+    tab_padding: f32 = 10.0,
     tab_gap: f32 = 0.0,
     tab_radius: f32 = 0.0,
-    tab_width: f32 = 220.0,
+    tab_width: f32 = 200.0,
     /// Whether the tabs share the whole bar.
     tab_fill: bool = false,
     tab_title: str = "{title}",
-    tab_font_size: f32 = 13.0,
+    tab_font_size: f32 = 12.0,
     tab_close_button: BtCloseButton = .Always,
     bar: BtBar = BtBar {},
-    session_list: BtSessionList = .Current,
+    session_list: BtSessionList = .All,
     /// The number that `goto_session` takes.
     session_numbers: bool = false,
     /// The widest a session gets.
@@ -222,16 +222,16 @@ priv struct BtLook {
     ui_font_family: str = "",
     ui_font_weight: Option<u32> = .None,
     ui_font_style: BtUiFontStyle = .Inherit,
-    ui_font_size: f32 = 13.0,
+    ui_font_size: f32 = 12.0,
     /// Corners of the search and questions. What is smaller gets rounded less.
-    ui_radius: f32 = 10.0,
+    ui_radius: f32 = 4.0,
     /// Only shows with `colors.ui_border`.
     ui_border_width: f32 = 1.0,
-    ui_shadow: bool = true,
+    ui_shadow: bool = false,
     /// How much a box darkens the window behind it.
-    ui_dim: f32 = 0.45,
-    ui_row_height: f32 = 32.0,
-    search_width: f32 = 460.0,
+    ui_dim: f32 = 0.2,
+    ui_row_height: f32 = 24.0,
+    search_width: f32 = 400.0,
     search_rows: u64 = 10u64,
     search_position: BtSearchPos = .Top,
     background_image: str = "",
@@ -248,22 +248,22 @@ priv struct BtLook {
 @derive(Eq, Show)
 priv struct BtConfig {
     theme: str = "Blood",
-    title_bar: bool = false,
+    title_bar: bool = true,
     font_family: str = "",
     font_family_bold: str = "",
     font_family_italic: str = "",
     font_family_bold_italic: str = "",
     font_weight: u32 = 400u32,
     font_style: BtFontStyle = .Regular,
-    font_size: f32 = 13.0,
+    font_size: f32 = 12.0,
     line_height: f32 = 1.0,
     cell_width: f32 = 1.0,
     font_features: Vec<str> = [],
-    padding_x: f32 = 10.0,
-    padding_y: f32 = 8.0,
+    padding_x: f32 = 4.0,
+    padding_y: f32 = 4.0,
     background_opacity: f32 = 1.0,
     glass: bool = false,
-    unfocused_split_opacity: f32 = 0.6,
+    unfocused_split_opacity: f32 = 1.0,
     split_width: f32 = 1.0,
     minimum_contrast: f32 = 1.0,
     option_as_alt: vt.OptionAsAlt = .None,

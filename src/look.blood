@@ -371,6 +371,9 @@ priv fn bt_sync_window_frame(mut win: BtWin) needs { desktop.Host } {
         .Some(c) => .Some((c.r.to_u32() << 16u32) | (c.g.to_u32() << 8u32) | c.b.to_u32()),
         .None => .None,
     }
+    let cap_c: ui.terminal.Srgb = win.model.colors.tab_bar ?? win.model.theme.bg
+    let caption_rgb: Option<u32> = .Some((cap_c.r.to_u32() << 16u32) | (cap_c.g.to_u32() << 8u32) | cap_c.b.to_u32())
+    let bar_light: bool = !bt_bar_is_dark(win.model.colors, win.model.is_dark)
     let corners: desktop.WindowCorners = win.model.cfg.look.window_corners
     let blur: desktop.WindowBlur = if bt_effective_bg_alpha(win.model.cfg) < 1.0 {
         win.model.cfg.look.background_blur
@@ -384,7 +387,7 @@ priv fn bt_sync_window_frame(mut win: BtWin) needs { desktop.Host } {
             desktop.WindowFrame {
                 title_bar: win.model.cfg.title_bar,
                 see_through: bt_draws_window_buttons(win.model),
-                light: !bt_bar_is_dark(win.model.colors, win.model.is_dark),
+                light: bar_light,
                 bar_h: bt_chrome_bar_height(win.model),
                 drag_left: area.x,
                 drag_right: win.model.win_w - last.x - last.w,
@@ -392,6 +395,7 @@ priv fn bt_sync_window_frame(mut win: BtWin) needs { desktop.Host } {
                 keep_right: win.model.win_w - last.x,
                 corners,
                 border_rgb,
+                caption_rgb,
                 blur,
             }
         },
@@ -399,8 +403,10 @@ priv fn bt_sync_window_frame(mut win: BtWin) needs { desktop.Host } {
         .None => desktop.WindowFrame {
             title_bar: win.model.cfg.title_bar,
             see_through: bt_hides_bar(win.model),
+            light: bar_light,
             corners,
             border_rgb,
+            caption_rgb,
             blur,
         },
     }

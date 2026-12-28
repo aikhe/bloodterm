@@ -277,7 +277,8 @@ priv fn bt_step_present_window(
         kind = bt_win_step_host(mut win)
         if bt_sync_settings_scroll_model(win.scene, mut win.model) {
             let mode: ui.terminal.ScrollbarMode = win.model.cfg.look.scrollbar
-            let show_bar: bool = (mode is .Always) || ((mode is .Auto) && win.model.settings_scroll_alpha > 0.0)
+            let show_bar: bool = (mode is .Always)
+                || ((mode is .Auto) && (win.model.settings_scroll_alpha > 0.0 || win.model.settings_scroll_hovered || win.model.settings_scroll_dragging))
             if show_bar {
                 kind = bt_win_step_host(mut win)
             }
@@ -350,12 +351,23 @@ priv fn bt_tick_windows(
             app.wins[wi].model.dirty = true
         }
         if app.wins[wi].settings_scroll_shown_ns > 0u64
-            && now_ns >= app.wins[wi].settings_scroll_shown_ns.saturating_add(bt_SETTINGS_SCROLLBAR_HOLD_NS)
+            && !app.wins[wi].model.settings_scroll_hovered
+            && !app.wins[wi].model.settings_scroll_dragging
         {
-            app.wins[wi].settings_scroll_shown_ns = 0u64
-            if app.wins[wi].model.settings_scroll_alpha > 0.0 {
-                app.wins[wi].model.settings_scroll_alpha = 0.0
-                app.wins[wi].model.dirty = true
+            let fade_start: u64 = app.wins[wi].settings_scroll_shown_ns.saturating_add(bt_SETTINGS_SCROLLBAR_HOLD_NS)
+            let fade_end: u64 = fade_start.saturating_add(bt_SETTINGS_SCROLLBAR_FADE_NS)
+            if now_ns >= fade_end {
+                app.wins[wi].settings_scroll_shown_ns = 0u64
+                if app.wins[wi].model.settings_scroll_alpha > 0.0 {
+                    app.wins[wi].model.settings_scroll_alpha = 0.0
+                    app.wins[wi].model.dirty = true
+                }
+            } else if now_ns >= fade_start {
+                let next_alpha: f32 = (fade_end - now_ns).to_f32() / bt_SETTINGS_SCROLLBAR_FADE_NS.to_f32()
+                if next_alpha != app.wins[wi].model.settings_scroll_alpha {
+                    app.wins[wi].model.settings_scroll_alpha = next_alpha
+                    app.wins[wi].model.dirty = true
+                }
             }
         }
         for i in 0..app.wins[wi].model.panes.len() {
@@ -419,8 +431,15 @@ priv fn bt_win_wait_ms(w: BtWin, now_ns: u64, cur_wait: u64) -> u64 {
     if w.model.toast.len() > 0u64 && w.toast_until_ns > 0u64 {
         wait = dm_clamp_deadline_ms(wait, now_ns, .Some(w.toast_until_ns))
     }
-    if w.settings_scroll_shown_ns > 0u64 {
-        wait = dm_clamp_deadline_ms(wait, now_ns, .Some(w.settings_scroll_shown_ns.saturating_add(bt_SETTINGS_SCROLLBAR_HOLD_NS)))
+    if w.settings_scroll_shown_ns > 0u64 && !w.model.settings_scroll_hovered && !w.model.settings_scroll_dragging {
+        let fade_start: u64 = w.settings_scroll_shown_ns.saturating_add(bt_SETTINGS_SCROLLBAR_HOLD_NS)
+        let fade_end: u64 = fade_start.saturating_add(bt_SETTINGS_SCROLLBAR_FADE_NS)
+        let dl: u64 = if now_ns < fade_start {
+            fade_start
+        } else {
+            std.num.min(now_ns.saturating_add(bt_SETTINGS_SCROLLBAR_FADE_STEP_NS), fade_end)
+        }
+        wait = dm_clamp_deadline_ms(wait, now_ns, .Some(dl))
     }
     let active_pid: Option<session.PaneId> = session.ly_active_pane(w.model.ws)
     let active_pane_dirty: bool = false

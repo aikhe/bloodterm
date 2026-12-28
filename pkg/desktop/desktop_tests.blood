@@ -351,6 +351,12 @@ test "Host.Memory records reveal_file and dismiss_notification, removes matching
         desktop.reveal_file("C:\\dir\\two.txt")?
         assert desktop.MemoryDesktopCtrl.revealed_files() == ["/tmp/one.txt", "C:\\dir\\two.txt"]
 
+        assert (try desktop.open_file("")) is .Err(.InvalidInput { .. })
+        assert (try desktop.open_file("relative/config.toml")) is .Err(.InvalidInput { .. })
+        desktop.open_file("/tmp/config.toml")?
+        desktop.open_file("C:\\Users\\me\\config.toml")?
+        assert desktop.MemoryDesktopCtrl.opened_files() == ["/tmp/config.toml", "C:\\Users\\me\\config.toml"]
+
         desktop.dismiss_notification("a")?
         assert desktop.MemoryDesktopCtrl.notifications() == [n_none.clone(), n_b.clone()]
         assert desktop.MemoryDesktopCtrl.dismissed_notifications() == ["a"]

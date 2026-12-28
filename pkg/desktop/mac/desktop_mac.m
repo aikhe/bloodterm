@@ -564,6 +564,43 @@ int32_t blood_ui_desktop_reveal_file(const uint8_t *path_ptr, uint64_t path_len)
     }
 }
 
+/* Must run exclusively on the main queue/thread. */
+static int32_t desktop_open_file_on_main(NSString *path) {
+    if (!desktop_has_app()) return BLOOD_DESKTOP_ERR_NO_APP;
+    @try {
+        BOOL isDir = NO;
+        if (![[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir] || isDir) {
+            return BLOOD_DESKTOP_ERR_FAILED;
+        }
+        NSURL *url = [NSURL fileURLWithPath:path];
+        if (url == nil) return BLOOD_DESKTOP_ERR_FAILED;
+        return desktop_open_url_on_main(url) ? BLOOD_DESKTOP_OK : BLOOD_DESKTOP_ERR_FAILED;
+    } @catch (__unused NSException *ex) {
+        return BLOOD_DESKTOP_ERR_FAILED;
+    }
+}
+
+int32_t blood_ui_desktop_open_file(const uint8_t *path_ptr, uint64_t path_len) {
+    if (path_len == 0) return BLOOD_DESKTOP_ERR_INVALID_ARG;
+    @autoreleasepool {
+        NSString *path = nil;
+        if (!desktop_copy_utf8(path_ptr, path_len, false, BLOOD_DESKTOP_MAX_INPUT_BYTES, &path) ||
+            path == nil || path.length == 0 || ![path hasPrefix:@"/"]) {
+            return BLOOD_DESKTOP_ERR_INVALID_ARG;
+        }
+        if (!desktop_has_app()) return BLOOD_DESKTOP_ERR_NO_APP;
+        if ([NSThread isMainThread]) {
+            return desktop_open_file_on_main(path);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @autoreleasepool {
+                (void)desktop_open_file_on_main(path);
+            }
+        });
+        return BLOOD_DESKTOP_OK;
+    }
+}
+
 /* ---- User notifications & click FIFO ---- */
 
 #define BLOOD_DESKTOP_PENDING_NOTIF_CAP 64

@@ -38,6 +38,49 @@ test "a theme file goes before the built-in theme with its name, and is listed o
         assert names[0] == "Blood" && names[names.len() - 1u64] == "moss"
 
         cio_sync_theme(mut store, "No Such Theme")
-        assert store.theme_warnings.len() == 1u64 && store.theme_colors == BtColors {}
+        assert store.theme_warnings.len() == 1u64 && store.theme_colors == bt_blood_colors()
+    }
+}
+
+test "built-in Blood gets red tabs and sessions without leaking to other themes or custom files" {
+    let blood = bt_blood_colors()
+    assert blood.tab_bar is .None
+    assert blood.tab_active == .Some(bt_hex(0xDC1F3A))
+    assert blood.tab_active_text == .Some(bt_hex(0xF2F2F2))
+    assert blood.tab_text == .Some(bt_hex(0x666666))
+    assert blood.session_active == .Some(bt_hex(0xDC1F3A))
+    assert blood.session_active_text == .Some(bt_hex(0xF2F2F2))
+    assert blood.session_text == .Some(bt_hex(0x666666))
+
+    // User [colors] still override Blood's tab colors.
+    let cfg = cfg_default()
+    cfg.colors.tab_active = .Some(bt_hex(0x112233))
+    let eff = bt_effective_colors(cfg, blood)
+    assert eff.tab_active == .Some(bt_hex(0x112233))
+    assert eff.session_active == .Some(bt_hex(0xDC1F3A))
+
+    // Other built-in themes, including Blood Light, leave tab/session colors unset (not red).
+    for i in 0u64..BT_THEMES.len() {
+        let .Some(c) = bt_builtin_theme(BT_THEMES[i].name) else { assert false; return }
+        assert c.tab_active is .None && c.session_active is .None
+        assert c.tab_text is .None && c.session_text is .None
+    }
+
+    // Custom theme files that omit tab colors do not inherit Blood's red tabs.
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let dir: str = ciot_temp_dir("themes_red")?
+        defer { let _ = ciot_remove_tree(dir) }
+        let path: str = session.join_rel(dir, "config.toml", '/')
+        std.sys.Fs.make_dir_all(session.join_rel(dir, "themes", '/'))?
+        std.sys.write_text(session.join_rel(dir, "themes/moss.toml", '/'), "background = \"#12160f\"\n")?
+        std.sys.write_text(path, "theme = \"moss\"\n")?
+        let (_, moss_store): (BtConfig, BtConfigStore) = cio_load(path)
+        assert moss_store.theme_colors.tab_active is .None
+        assert moss_store.theme_colors.session_active is .None
+        assert moss_store.theme_colors.background == .Some(bt_hex(0x12160F))
+
+        std.sys.write_text(path, "")?
+        let (_, def_store): (BtConfig, BtConfigStore) = cio_load(path)
+        assert def_store.theme_colors == bt_blood_colors()
     }
 }

@@ -303,7 +303,7 @@ priv fn bt_run_info_cmd(
             return if dm_write_stdout(bt_fmt_cli_keybinds(km_default(platform))) { 0u8 } else { 1u8 }
         },
         .ListColors if cli_default => {
-            return if dm_write_stdout(bt_fmt_cli_colors(BtColors {})) { 0u8 } else { 1u8 }
+            return if dm_write_stdout(bt_fmt_cli_colors(bt_blood_colors())) { 0u8 } else { 1u8 }
         },
         .ListKeybinds | .ListColors | .ListThemes | .ShowConfig | .ValidateConfig => {},
     }

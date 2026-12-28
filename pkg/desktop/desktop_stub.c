@@ -38,6 +38,12 @@ int32_t blood_ui_desktop_reveal_file(const uint8_t *path, uint64_t path_len) {
     return BLOOD_DESKTOP_ERR_UNSUPPORTED;
 }
 
+int32_t blood_ui_desktop_open_file(const uint8_t *path, uint64_t path_len) {
+    (void)path;
+    (void)path_len;
+    return BLOOD_DESKTOP_ERR_UNSUPPORTED;
+}
+
 int32_t blood_ui_desktop_notify(
     const uint8_t *title, uint64_t title_len,
     const uint8_t *body, uint64_t body_len,
@@ -66,8 +72,8 @@ void blood_ui_desktop_window_position(uint64_t window, int32_t x, int32_t y) {
     (void)window; (void)x; (void)y;
 }
 
-void blood_ui_desktop_window_style(uint64_t window, uint32_t corners, uint32_t has_border, uint32_t border_rgb, uint32_t blur) {
-    (void)window; (void)corners; (void)has_border; (void)border_rgb; (void)blur;
+void blood_ui_desktop_window_style(uint64_t window, uint32_t corners, uint32_t has_border, uint32_t border_rgb, uint32_t has_caption, uint32_t caption_rgb, uint32_t blur) {
+    (void)window; (void)corners; (void)has_border; (void)border_rgb; (void)has_caption; (void)caption_rgb; (void)blur;
 }
 
 int32_t blood_ui_desktop_decode_image(

@@ -24,6 +24,8 @@ priv fn bt_dismiss_for_notif(mut m: BtWinModel) -> bool {
         m.recording = .None
         m.keys_query = ""
         m.settings_scroll_alpha = 0.0
+        m.settings_scroll_hovered = false
+        m.settings_scroll_dragging = false
         changed = true
     }
     if bt_overlay_takes_text(m.overlay) {
@@ -40,6 +42,8 @@ priv const bt_CONFIG_POLL_NS: u64 = 500_000_000u64
 priv const bt_TOAST_NS: u64 = 2_800_000_000u64
 priv const bt_ECHO_WAIT_NS: u64 = 6_000_000u64
 priv const bt_SETTINGS_SCROLLBAR_HOLD_NS: u64 = 900_000_000u64
+priv const bt_SETTINGS_SCROLLBAR_FADE_NS: u64 = 240_000_000u64
+priv const bt_SETTINGS_SCROLLBAR_FADE_STEP_NS: u64 = 16_000_000u64
 
 @derive(Copy, Eq)
 priv struct BtEchoWait {
@@ -250,6 +254,7 @@ priv struct BtWin {
     bell_until_ns: u64 = 0u64,
     toast_until_ns: u64 = 0u64,
     settings_scroll_shown_ns: u64 = 0u64,
+    settings_scroll_grab_pt: f32 = 0.0,
     taskbar_progress: desktop.WindowProgress = .Hidden,
     prev_app_pid: i32 = 0i32,
     /// The text an open question would copy or paste.
@@ -447,6 +452,9 @@ priv fn bt_clear_win_pointer_state(mut win: BtWin) needs { ui.WindowHost } {
     }
     win.pane_drag_active = false
     win.last_ptr_in_bar = false
+    win.settings_scroll_grab_pt = 0.0
+    win.model.settings_scroll_hovered = false
+    win.model.settings_scroll_dragging = false
     if win.last_cursor == .ResizeEW || win.last_cursor == .ResizeNS {
         win.last_cursor = .Default
         let _ = win.sh.set_cursor(ui.PointerCursor.Default)

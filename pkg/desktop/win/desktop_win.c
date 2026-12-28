@@ -25,6 +25,7 @@
 #include <limits.h>
 #include <objbase.h>
 #include <shellapi.h>
+#include <shlwapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <shtypes.h>
@@ -46,6 +47,12 @@
 #endif
 #ifndef DWMWA_BORDER_COLOR
 #define DWMWA_BORDER_COLOR 34
+#endif
+#ifndef DWMWA_CAPTION_COLOR
+#define DWMWA_CAPTION_COLOR 35
+#endif
+#ifndef DWMWA_TEXT_COLOR
+#define DWMWA_TEXT_COLOR 36
 #endif
 #ifndef DWMWCP_DONOTROUND
 #define DWMWCP_DONOTROUND 1
@@ -515,7 +522,9 @@ static bool desktop_win_is_absolute_path(const uint8_t *ptr, uint64_t len) {
            (ptr[2] == (uint8_t)'\\' || ptr[2] == (uint8_t)'/');
 }
 
-int32_t blood_ui_desktop_reveal_file(const uint8_t *path, uint64_t path_len) {
+static int32_t desktop_win_resolve_abs_path(const uint8_t *path, uint64_t path_len, wchar_t **out_full, size_t *out_len) {
+    *out_full = NULL;
+    if (out_len) *out_len = 0u;
     if (path_len == 0u || !desktop_win_is_absolute_path(path, path_len)) {
         return BLOOD_DESKTOP_ERR_INVALID_ARG;
     }
@@ -548,6 +557,17 @@ int32_t blood_ui_desktop_reveal_file(const uint8_t *path, uint64_t path_len) {
         free(full);
         return BLOOD_DESKTOP_ERR_INVALID_ARG;
     }
+    *out_full = full;
+    if (out_len) *out_len = full_len;
+    return BLOOD_DESKTOP_OK;
+}
+
+int32_t blood_ui_desktop_reveal_file(const uint8_t *path, uint64_t path_len) {
+    wchar_t *full = NULL;
+    int32_t rc = desktop_win_resolve_abs_path(path, path_len, &full, NULL);
+    if (rc != BLOOD_DESKTOP_OK) {
+        return rc;
+    }
     desktop_com_scope_t com = desktop_com_enter();
     if (!com.ok) {
         free(full);
@@ -563,6 +583,48 @@ int32_t blood_ui_desktop_reveal_file(const uint8_t *path, uint64_t path_len) {
     ILFree(pidl);
     desktop_com_leave(com);
     return SUCCEEDED(hr) ? BLOOD_DESKTOP_OK : BLOOD_DESKTOP_ERR_FAILED;
+}
+
+// Whether an app is set for the file's type. Without one, ShellExecuteEx would ask "How do you want to open this file?".
+static bool desktop_win_has_app(const wchar_t *file) {
+    DWORD len = 0u;
+    HRESULT hr = AssocQueryStringW(ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_COMMAND, PathFindExtensionW(file), L"open", NULL, &len);
+    return SUCCEEDED(hr) && len > 1u;
+}
+
+// Opens a file with the app set for its type, or with Notepad when there is none.
+int32_t blood_ui_desktop_open_file(const uint8_t *path, uint64_t path_len) {
+    wchar_t *full = NULL;
+    size_t full_len = 0u;
+    int32_t rc = desktop_win_resolve_abs_path(path, path_len, &full, &full_len);
+    if (rc != BLOOD_DESKTOP_OK) return rc;
+    DWORD attrs = GetFileAttributesW(full);
+    desktop_com_scope_t com = desktop_com_enter();
+    // A file name can't hold quotes, so an existing path is safe to quote.
+    size_t quoted_len = full_len + 3u;
+    wchar_t *quoted = (wchar_t *)malloc(quoted_len * sizeof(wchar_t));
+    // The full path, so a notepad.exe in the current folder is never run instead.
+    wchar_t notepad[MAX_PATH + 16];
+    UINT dir_len = GetSystemDirectoryW(notepad, MAX_PATH);
+    bool ok = false;
+    if (com.ok && quoted && dir_len > 0u && dir_len < MAX_PATH && attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u) {
+        (void)swprintf(quoted, quoted_len, L"\"%ls\"", full);
+        wcscpy(notepad + dir_len, L"\\notepad.exe");
+        bool has_app = desktop_win_has_app(full);
+        SHELLEXECUTEINFOW sei = {
+            .cbSize = sizeof(sei),
+            .fMask = SEE_MASK_FLAG_NO_UI,
+            .lpVerb = L"open",
+            .lpFile = has_app ? full : notepad,
+            .lpParameters = has_app ? NULL : quoted,
+            .nShow = SW_SHOWNORMAL,
+        };
+        ok = ShellExecuteExW(&sei) != FALSE;
+    }
+    if (com.ok) desktop_com_leave(com);
+    free(quoted);
+    free(full);
+    return ok ? BLOOD_DESKTOP_OK : BLOOD_DESKTOP_ERR_FAILED;
 }
 
 // ---- App icon ----
@@ -613,6 +675,8 @@ typedef struct {
     uint32_t corners;
     uint32_t has_border;
     uint32_t border_rgb;
+    uint32_t has_caption;
+    uint32_t caption_rgb;
     uint32_t blur;
     bool has_win11_backdrop;
     bool in_size_move;
@@ -703,12 +767,21 @@ static void desktop_apply_blur(HWND hwnd, desktop_frame_t *f) {
     }
 }
 
-// Lets Windows draw its buttons behind the app's bar, and configures Windows 11 system backdrops.
+// Lets Windows draw its buttons behind the app's bar, and configures Windows 11 caption colors and backdrops.
 static void desktop_extend_frame(HWND hwnd, desktop_frame_t *f) {
     COLORREF behind = f->title_bar ? DWMWA_COLOR_DEFAULT : f->light ? RGB(255, 255, 255) : RGB(0, 0, 0);
-    // The blur would show through the title bar too, so that gets Windows' usual colors.
-    if (f->title_bar && f->blur != 0u) behind = f->light ? RGB(243, 243, 243) : RGB(32, 32, 32);
+    COLORREF text = DWMWA_COLOR_DEFAULT;
+    if (f->title_bar) {
+        if (f->has_caption) {
+            behind = RGB((f->caption_rgb >> 16u) & 0xFFu, (f->caption_rgb >> 8u) & 0xFFu, f->caption_rgb & 0xFFu);
+            text = f->light ? RGB(17, 17, 17) : RGB(242, 242, 242);
+        } else if (f->blur != 0u) {
+            // The blur would show through the title bar too, so that gets Windows' usual colors.
+            behind = f->light ? RGB(243, 243, 243) : RGB(32, 32, 32);
+        }
+    }
     (void)DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &behind, sizeof(behind));
+    (void)DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR, &text, sizeof(text));
     int backdrop = f->title_bar ? DWMSBT_MAINWINDOW : DWMSBT_NONE;
     if (f->blur == 3u) backdrop = DWMSBT_MAINWINDOW;
     else if (f->blur == 1u || f->blur == 2u) backdrop = DWMSBT_TRANSIENTWINDOW;
@@ -872,12 +945,13 @@ void blood_ui_desktop_window_frame(uint64_t window, uint32_t title_bar, uint32_t
     (void)SetWindowPos(hwnd, NULL, 0, 0, outer.right - outer.left, outer.bottom - outer.top + bar, flags);
 }
 
-// Applies Windows 11 corner rounding/border color via DWM and behind-window blur backdrops.
-void blood_ui_desktop_window_style(uint64_t window, uint32_t corners, uint32_t has_border, uint32_t border_rgb, uint32_t blur) {
+// Applies Windows 11 corner rounding/border/caption colors via DWM and behind-window blur backdrops.
+void blood_ui_desktop_window_style(uint64_t window, uint32_t corners, uint32_t has_border, uint32_t border_rgb, uint32_t has_caption, uint32_t caption_rgb, uint32_t blur) {
     HWND hwnd = (HWND)(uintptr_t)window;
     desktop_frame_t *f = hwnd ? (desktop_frame_t *)GetPropW(hwnd, DESKTOP_FRAME_PROP) : NULL;
     if (!hwnd) return;
-    if (f && f->style_set && f->corners == corners && f->has_border == has_border && f->border_rgb == border_rgb && f->blur == blur) {
+    if (f && f->style_set && f->corners == corners && f->has_border == has_border && f->border_rgb == border_rgb
+        && f->has_caption == has_caption && f->caption_rgb == caption_rgb && f->blur == blur) {
         return;
     }
     if (!f || !f->style_set || f->corners != corners || f->has_border != has_border || f->border_rgb != border_rgb) {
@@ -892,14 +966,17 @@ void blood_ui_desktop_window_style(uint64_t window, uint32_t corners, uint32_t h
     }
     if (f) {
         bool blur_changed = !f->style_set || f->blur != blur;
+        bool caption_changed = !f->style_set || f->has_caption != has_caption || f->caption_rgb != caption_rgb;
         f->style_set = true;
         f->corners = corners;
         f->has_border = has_border;
         f->border_rgb = border_rgb;
+        f->has_caption = has_caption;
+        f->caption_rgb = caption_rgb;
         f->blur = blur;
-        if (blur_changed) {
+        if (blur_changed || caption_changed) {
             desktop_extend_frame(hwnd, f);
-            desktop_apply_blur(hwnd, f);
+            if (blur_changed) desktop_apply_blur(hwnd, f);
         }
     }
 }

@@ -116,7 +116,10 @@ priv fn bt_open_settings(mut win: BtWin) needs { ui.WindowHost } {
 priv fn bt_show_settings(mut win: BtWin, tab: BtSettingsTab) {
     if win.model.settings_page != tab {
         win.settings_scroll_shown_ns = 0u64
+        win.settings_scroll_grab_pt = 0.0
         win.model.settings_scroll_alpha = 0.0
+        win.model.settings_scroll_hovered = false
+        win.model.settings_scroll_dragging = false
         win.model.keys_query = ""
     }
     win.model.settings_page = tab
@@ -142,7 +145,10 @@ priv fn bt_close_settings(mut win: BtWin) {
         win.model.recording = .None
         win.model.keys_query = ""
         win.settings_scroll_shown_ns = 0u64
+        win.settings_scroll_grab_pt = 0.0
         win.model.settings_scroll_alpha = 0.0
+        win.model.settings_scroll_hovered = false
+        win.model.settings_scroll_dragging = false
         win.model.dirty = true
     }
 }

@@ -165,26 +165,35 @@ priv fn ch_draw_sessions(m: BtWinModel, pal: ChPalette, list: [ChSession], shown
     })
     let active_ink: ui.Color = ch_or(m.colors.session_active_text, if pal.focused { ch_ink(pal) } else { ch_quiet(pal) })
     let active = if lists_all { ch_text_style(mut v, active_ink, look.tab_font_size, ch_face(pal, ui.FACE_SEMIBOLD)) } else { idle }
+    let active_num = if lists_all && (fill is .Some(_)) {
+        ch_text_style(mut v, active_ink.with_alpha(0.8), look.tab_font_size, ch_face(pal, ui.FACE_REGULAR))
+    } else {
+        idle
+    }
     let group = ui.Box { w: if row_h is .Some(_) { .Fill } else { .Hug }, h: if row_h is .Some(_) { .Hug } else { .Fill }, gap: look.tab_gap }
     let hidden: u64 = list.len() - (shown.to - shown.from)
     if row_h is .Some(_) {
-        v.col("sessions", group) { mut v => ch_session_items(m, pal, list, shown, hidden, shape, fill, border, idle, active, mut v) }
+        v.col("sessions", group) { mut v => ch_session_items(m, pal, list, shown, hidden, shape, fill, border, active_ink, idle, active, active_num, mut v) }
     } else {
-        v.row("sessions", group) { mut v => ch_session_items(m, pal, list, shown, hidden, shape, fill, border, idle, active, mut v) }
+        v.row("sessions", group) { mut v => ch_session_items(m, pal, list, shown, hidden, shape, fill, border, active_ink, idle, active, active_num, mut v) }
     }
 }
 
 priv fn ch_session_items(
     m: BtWinModel, pal: ChPalette, list: [ChSession], shown: ChFit, hidden: u64, shape: ui.Box,
-    fill: Option<ui.Color>, border: Option<ui.Color>, idle: ui.StyleId, active: ui.StyleId, mut v: ui.View<BtMsg>,
+    fill: Option<ui.Color>, border: Option<ui.Color>, active_ink: ui.Color, idle: ui.StyleId, active: ui.StyleId, active_num: ui.StyleId, mut v: ui.View<BtMsg>,
 ) {
     let border_w: f32 = if border is .Some(_) { 1.0 } else { 0.0 }
     let idle_box_st: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ch_hover(pal)), radius: m.cfg.look.tab_radius })
+    let active_hover_bg: Option<ui.Color> = match fill {
+        .Some(f) => .Some(ui.Color.over_srgb(f, active_ink, 0.10)),
+        .None => .Some(ch_hover(pal)),
+    }
     for i in shown.from..shown.to {
         let one: view ChSession = list[i]
         let has_pill: bool = one.is_current && ((fill is .Some(_)) || (border is .Some(_)))
         let box = if has_pill {
-            shape.with_style(v.style(ui.Style { bg: fill, border, border_w, radius: m.cfg.look.tab_radius }))
+            shape.with_style(v.style(ui.Style { bg: fill, hover_bg: active_hover_bg, border, border_w, radius: m.cfg.look.tab_radius }))
         } else {
             shape.with_style(idle_box_st)
         }
@@ -193,8 +202,8 @@ priv fn ch_session_items(
             let doing: str = bt_status_text(session.PsStatus { state: one.state })
             let spoken: str = "Session ${one.name}"
             v.describe(ch_selection(one.is_current), if doing.is_empty() { spoken } else { "${spoken}, ${doing}" })
-            if !(one.state is .None) { ch_status_mark(mut v, pal, ch_alert(m, pal), one.state) }
-            if !one.number.is_empty() { v.text("number", one.number, idle) }
+            if !(one.state is .None) { ch_status_mark(mut v, ch_ink(pal), ch_quiet(pal), ch_alert(m, pal), one.state) }
+            if !one.number.is_empty() { v.text("number", one.number, if one.is_current { active_num } else { idle }) }
             v.text("name", one.name, if one.is_current { active } else { idle })
         }
     }

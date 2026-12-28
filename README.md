@@ -45,13 +45,18 @@ background = "#101010"
 
 | Keys | Action |
 | --- | --- |
-| `Ctrl+Shift+P` | Find tabs, sessions, Git projects, and commands |
-| `Ctrl+Shift+A` | Go to the coding agent that needs you |
-| `Ctrl+Shift+T`, `Ctrl+Shift+W` | Open a tab, close a split or tab |
-| `Ctrl+Tab`, `Alt+1` to `Alt+9` | Switch tabs |
-| `Ctrl+Shift+O`, `Ctrl+Shift+E` | Split to the right, split down |
-| `Ctrl+Shift+arrows` | Move between splits |
-| `Ctrl+Shift+F` | Search the output |
+| `Ctrl+Shift+P`, `Ctrl+Shift+F`, `Ctrl+Alt+S` | Find tabs, sessions, Git projects, and commands |
+| `Ctrl+Shift+A`, `Ctrl+Alt+A` | Go to the coding agent that needs you |
+| `Ctrl+Shift+T`, `Ctrl+Shift+W`, `Ctrl+Shift+Q` | Open a tab, close a split or tab |
+| `Ctrl+Tab`, `Alt+1`–`9`, `Ctrl+Alt+1`–`9` | Switch tabs |
+| `Ctrl+Alt+Shift+N`, `Ctrl+Alt+N`/`P`, `Ctrl+1`–`9` | New, next/previous, or numbered session |
+| `Ctrl+Alt+R`, `Ctrl+Alt+Shift+R`, `Ctrl+Alt+X` | Rename session, rename tab, close session |
+| `Ctrl+Shift+O`/`E`, `Ctrl+Alt+Shift+H`/`V` | Split to the right, split down |
+| `Ctrl+Alt+H`/`J`/`K`/`L`, `Ctrl+Shift+arrows` | Move between splits |
+| `Ctrl+Shift+H`/`J`/`I`/`L` | Resize splits (left, down, up, right) |
+| `Ctrl+Alt+F` | Search the output |
+| `Ctrl+Shift+N`, `Ctrl+Alt+C` | New window |
+| `Ctrl+Alt+O` | Toggle background opacity |
 
 `bloodterm +list-keybinds` prints the rest (`+validate-config`, `+list-fonts`, and `+show-config --default` inspect your setup). Change them in the settings or the config file.
 

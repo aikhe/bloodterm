@@ -53,9 +53,9 @@ void blood_ui_desktop_use_app_icon(void);
  */
 uint64_t blood_ui_desktop_adopt_window(void);
 void blood_ui_desktop_window_frame(uint64_t window, uint32_t title_bar, uint32_t see_through, uint32_t light, float bar_h, float drag_left, float drag_right, float keep_left, float keep_right);
-/* Windows 11 DWM corners/border (`corners`: 0 round, 1 small, 2 square; `border_rgb`: 0xRRGGBB)
+/* Windows 11 DWM corners/border/caption (`corners`: 0 round, 1 small, 2 square; `border_rgb`/`caption_rgb`: 0xRRGGBB)
  * and behind-window blur (`blur`: 0 none, 1 blur, 2 acrylic, 3 mica). Unsupported attributes are ignored. */
-void blood_ui_desktop_window_style(uint64_t window, uint32_t corners, uint32_t has_border, uint32_t border_rgb, uint32_t blur);
+void blood_ui_desktop_window_style(uint64_t window, uint32_t corners, uint32_t has_border, uint32_t border_rgb, uint32_t has_caption, uint32_t caption_rgb, uint32_t blur);
 void blood_ui_desktop_window_minimize(uint64_t window);
 /* Maximizes the window, or restores it when it already is. */
 void blood_ui_desktop_window_maximize(uint64_t window);
@@ -110,6 +110,11 @@ int32_t blood_ui_desktop_open_url(const uint8_t *url, uint64_t url_len);
  * queueing on the main queue.
  */
 int32_t blood_ui_desktop_reveal_file(const uint8_t *path, uint64_t path_len);
+
+/* Opens an existing absolute file path in its default application without passing it through a
+ * shell command line. On Windows, falls back to Notepad when no application is associated.
+ */
+int32_t blood_ui_desktop_open_file(const uint8_t *path, uint64_t path_len);
 
 /* Posts a local user notification. Requires a bundled macOS `.app` with a bundle identifier.
  * When `has_identifier != 0`, `identifier` must be non-empty valid UTF-8 with no embedded NUL

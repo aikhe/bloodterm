@@ -45,7 +45,7 @@ priv struct BtConfigStore {
     theme_name: str = "Blood",
     theme_path: str = "",
     theme_stamp: BtFileStamp = cio_empty_stamp(),
-    theme_colors: BtColors = BtColors {},
+    theme_colors: BtColors = bt_blood_colors(),
     theme_warnings: Vec<str> = [],
 }
 
@@ -335,7 +335,10 @@ priv fn cio_list_themes(config_path: str) -> Vec<str> needs { std.sys.Fs } {
 priv fn cio_use_builtin_theme(mut store: BtConfigStore, theme_name: str) {
     match bt_builtin_theme(theme_name) {
         .Some(colors) => store.theme_colors = colors,
-        .None => store.theme_warnings.push("unknown theme ${theme_name}: keeping Blood"),
+        .None => {
+            store.theme_colors = bt_blood_colors()
+            store.theme_warnings.push("unknown theme ${theme_name}: keeping Blood")
+        },
     }
 }
 
@@ -345,7 +348,7 @@ priv fn cio_sync_theme(mut store: BtConfigStore, theme_name: str) needs { std.sy
     store.theme_name = theme_name.clone()
     store.theme_path = ""
     store.theme_stamp = cio_empty_stamp()
-    store.theme_colors = BtColors {}
+    store.theme_colors = bt_blood_colors()
     store.theme_warnings.clear()
     if bt_is_blood_theme(theme_name) { return }
     let .Some(path) = cio_theme_file_path(store.path, theme_name) else {
@@ -504,7 +507,7 @@ priv fn cio_poll_reload(mut store: BtConfigStore) -> Option<BtConfig> needs { st
                 store.theme_name = "Blood"
                 store.theme_path = ""
                 store.theme_stamp = cio_empty_stamp()
-                store.theme_colors = BtColors {}
+                store.theme_colors = bt_blood_colors()
                 store.theme_warnings.clear()
                 if should_reset {
                     return .Some(cfg_default())

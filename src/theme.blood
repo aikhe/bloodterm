@@ -9,6 +9,18 @@ priv fn bt_srgb_is_dark(c: ui.terminal.Srgb) -> bool {
 /// White text on Blood red, as on https://blood-lang.org.
 priv const BT_BLOOD_SELECTION_TEXT: u32 = 0xFFFFFF
 
+/// Bar colors for the built-in Blood theme only: red open tab and session, quiet idle labels.
+priv fn bt_blood_colors() -> BtColors {
+    BtColors {
+        tab_text: .Some(bt_hex(0x666666)),
+        tab_active: .Some(bt_hex(0xDC1F3A)),
+        tab_active_text: .Some(bt_hex(0xF2F2F2)),
+        session_text: .Some(bt_hex(0x666666)),
+        session_active: .Some(bt_hex(0xDC1F3A)),
+        session_active_text: .Some(bt_hex(0xF2F2F2)),
+    }
+}
+
 /// The colors of Blood's website. It has no blue, cyan or bright green, so those are toned to match.
 priv fn bt_blood_theme() -> ui.terminal.Theme {
     let ansi: [u32; 16] = [
