@@ -41,7 +41,7 @@ static HANDLE redirected(DWORD which) {
 static BOOL shows_window(void) {
     HMODULE user32 = LoadLibraryW(L"user32.dll");
     DWORD(WINAPI * wait)(HANDLE, DWORD) = user32 ? (void *)GetProcAddress(user32, "WaitForInputIdle") : NULL;
-    return wait && wait(child, INFINITE) == 0;
+    return wait && wait(child, INFINITE) == 0 && WaitForSingleObject(child, 0) == WAIT_TIMEOUT;
 }
 
 // Runs the `bloodterm.exe` beside this program in this console, as bmux when this is `bmux.exe`.
