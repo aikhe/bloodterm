@@ -1,5 +1,7 @@
 # bmux
 
+> **Experimental:** `bmux` is still early and its CLI, shortcuts, and MCP interface may change.
+
 bmux runs in any terminal and keeps your shells going after you close it. It shares its sessions with Bloodterm: `bmux attach` inside Bloodterm opens the session in Bloodterm's own tabs and splits.
 
 ## Keys
@@ -74,12 +76,12 @@ bmux read -t $id --wait-command --timeout 60000
 
 `bmux mcp` runs a native JSON-RPC 2.0 stdio MCP server directly against Bloodterm's local session pipe (no Node.js or shell wrapper). It exposes six tools:
 
-- `bmux_list` — list open sessions or panes
-- `bmux_open` — open a visible split (`h` / `v`), tab, or detached session
-- `bmux_run` — run a command in a warm shell pane and wait (`command` or `idle`) in one call
-- `bmux_send` — send UTF-8 text or named keys (`C-c`, `Enter`, arrows, etc.)
-- `bmux_read` — read screen/scrollback text or wait for `command`, `exit`, or `idle`
-- `bmux_kill` — close a pane or session created by the agent
+- `bmux_list`: list open sessions or panes
+- `bmux_open`: open a visible split (`h` / `v`), tab, or detached session
+- `bmux_run`: run a command in a warm shell pane and wait (`command` or `idle`) in one call
+- `bmux_send`: send UTF-8 text or named keys (`C-c`, `Enter`, arrows, etc.)
+- `bmux_read`: read screen/scrollback text or wait for `command`, `exit`, or `idle`
+- `bmux_kill`: close a pane or session created by the agent
 
 Register `bmux.exe mcp` in your agent host:
 
@@ -96,7 +98,7 @@ args = ['mcp']
 enabled = true
 ```
 
-See [skills/bloodterm-bmux/SKILL.md](../skills/bloodterm-bmux/SKILL.md) for an agent skill teaching when to open visible splits vs. reuse warm panes. Coding agents that emit OSC 7501 (such as Claude Code and Codex) report status directly to Bloodterm without any external hook script.
+Coding agents that emit OSC 7501 (such as Claude Code and Codex) report status directly to Bloodterm without any external hook script.
 
 ## Settings
 

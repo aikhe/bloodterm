@@ -23,40 +23,40 @@ Package {
     // `transport.blood` so the background PTY worker can wake `Window.poll` without sharing `WindowHost`.
     ffi: Ffi { symbols: ["blood_ui_post_event", "blood_ui_desktop_use_app_icon", "AttachConsole", "_get_osfhandle", "_open", "_dup2"] }
     batches: [
-        Batch { name: "console", include: ["src/console.blood"] }
-        Batch { name: "args", include: ["src/args.blood"] }
-        Batch { name: "notif", include: ["src/notif.blood"] }
-        Batch { name: "agents", include: ["src/agents.blood"] }
-        Batch { name: "theme", include: ["src/theme.blood"] }
-        Batch { name: "themes", include: ["src/themes.blood"] }
-        Batch { name: "config", include: ["src/config.blood"] }
-        Batch { name: "stdio", include: ["src/stdio.blood"] }
-        Batch { name: "config_io", include: ["src/config_io.blood"] }
-        Batch { name: "keymap", include: ["src/keymap.blood"] }
-        Batch { name: "cli_cmds", include: ["src/cli_cmds.blood"] }
-        Batch { name: "transport", include: ["src/transport.blood"] }
-        Batch { name: "pane_edge", include: ["src/pane_edge.blood"] }
-        Batch { name: "chrome", include: ["src/chrome.blood"] }
-        Batch { name: "bar", include: ["src/bar.blood"] }
-        Batch { name: "settings", include: ["src/settings.blood"] }
-        Batch { name: "shortcuts", include: ["src/shortcuts.blood"] }
-        Batch { name: "worker", include: ["src/worker.blood"] }
-        Batch { name: "session_bridge", include: ["src/session_bridge.blood"] }
+        Batch { name: "console", include: ["src/cli/console.blood"] }
+        Batch { name: "args", include: ["src/cli/args.blood"] }
+        Batch { name: "notif", include: ["src/session/notif.blood"] }
+        Batch { name: "agents", include: ["src/session/agents.blood"] }
+        Batch { name: "theme", include: ["src/config/theme.blood"] }
+        Batch { name: "themes", include: ["src/config/themes.blood"] }
+        Batch { name: "config", include: ["src/config/config.blood"] }
+        Batch { name: "stdio", include: ["src/runtime/stdio.blood"] }
+        Batch { name: "config_io", include: ["src/config/config_io.blood"] }
+        Batch { name: "keymap", include: ["src/config/keymap.blood"] }
+        Batch { name: "cli_cmds", include: ["src/cli/cli_cmds.blood"] }
+        Batch { name: "transport", include: ["src/runtime/transport.blood"] }
+        Batch { name: "pane_edge", include: ["src/ui/pane_edge.blood"] }
+        Batch { name: "chrome", include: ["src/ui/chrome.blood"] }
+        Batch { name: "bar", include: ["src/ui/bar.blood"] }
+        Batch { name: "settings", include: ["src/config/settings.blood"] }
+        Batch { name: "shortcuts", include: ["src/config/shortcuts.blood"] }
+        Batch { name: "worker", include: ["src/runtime/worker.blood"] }
+        Batch { name: "session_bridge", include: ["src/session/session_bridge.blood"] }
         Batch { name: "app", include: ["src/app.blood"] }
-        Batch { name: "overlays", include: ["src/overlays.blood"] }
-        Batch { name: "fonts", include: ["src/fonts.blood"] }
-        Batch { name: "look", include: ["src/look.blood"] }
-        Batch { name: "shells", include: ["src/shells.blood"] }
-        Batch { name: "session_ops", include: ["src/session_ops.blood"] }
-        Batch { name: "panes", include: ["src/panes.blood"] }
-        Batch { name: "agent_events", include: ["src/agent_events.blood"] }
-        Batch { name: "frame", include: ["src/frame.blood"] }
-        Batch { name: "windows", include: ["src/windows.blood"] }
-        Batch { name: "settings_edit", include: ["src/settings_edit.blood"] }
-        Batch { name: "actions", include: ["src/actions.blood"] }
-        Batch { name: "input", include: ["src/input.blood"] }
-        Batch { name: "session_events", include: ["src/session_events.blood"] }
-        Batch { name: "screenshot", include: ["src/screenshot.blood"] }
+        Batch { name: "overlays", include: ["src/ui/overlays.blood"] }
+        Batch { name: "fonts", include: ["src/ui/fonts.blood"] }
+        Batch { name: "look", include: ["src/ui/look.blood"] }
+        Batch { name: "shells", include: ["src/runtime/shells.blood"] }
+        Batch { name: "session_ops", include: ["src/session/session_ops.blood"] }
+        Batch { name: "panes", include: ["src/runtime/panes.blood"] }
+        Batch { name: "agent_events", include: ["src/session/agent_events.blood"] }
+        Batch { name: "frame", include: ["src/ui/frame.blood"] }
+        Batch { name: "windows", include: ["src/runtime/windows.blood"] }
+        Batch { name: "settings_edit", include: ["src/config/settings_edit.blood"] }
+        Batch { name: "actions", include: ["src/runtime/actions.blood"] }
+        Batch { name: "input", include: ["src/runtime/input.blood"] }
+        Batch { name: "session_events", include: ["src/session/session_events.blood"] }
+        Batch { name: "screenshot", include: ["src/runtime/screenshot.blood"] }
         Batch { name: "bloodterm", marks: [.Leaf], include: ["src/main.blood"] }
         Batch { name: "tests", marks: [.Test, .Leaf], include: ["src/*_tests.blood"] }
     ]

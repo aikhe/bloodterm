@@ -168,15 +168,19 @@ function Complete-BloodtermStagedFile {
         [string]$StagedPath,
         [string]$Destination
     )
+    $oldPath = $null
     if (Test-Path -LiteralPath $Destination) {
         if ((Get-FileHash -LiteralPath $Destination).Hash -eq (Get-FileHash -LiteralPath $StagedPath).Hash) {
             Remove-Item -LiteralPath $StagedPath -Force
             return $false
         }
         $leaf = Split-Path $Destination -Leaf
-        Rename-Item -LiteralPath $Destination "$leaf.old-$([guid]::NewGuid().ToString('N'))"
+        $oldName = "$leaf.old-$([guid]::NewGuid().ToString('N'))"
+        Rename-Item -LiteralPath $Destination $oldName
+        $oldPath = Join-Path (Split-Path $Destination) $oldName
     }
     Rename-Item -LiteralPath $StagedPath (Split-Path $Destination -Leaf)
+    if ($oldPath) { Remove-Item -LiteralPath $oldPath -Force -ErrorAction SilentlyContinue }
     return $true
 }
 
@@ -398,6 +402,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         Get-ChildItem -LiteralPath $InstallDir -Recurse -File -ErrorAction SilentlyContinue | Where-Object Name -notmatch "\.old-" | ForEach-Object { $sizeBytes += $_.Length }
         $sizeKb = [int][Math]::Ceiling($sizeBytes / 1024.0)
         Set-ItemProperty $uninstallReg DisplayName "Bloodterm"
+        Set-ItemProperty $uninstallReg DisplayVersion "0.1.0"
         Set-ItemProperty $uninstallReg Publisher "Bloodterm"
         Set-ItemProperty $uninstallReg DisplayIcon "$target,0"
         Set-ItemProperty $uninstallReg InstallLocation $InstallDir

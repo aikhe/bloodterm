@@ -1,80 +1,59 @@
-# Bloodterm
+<div align="center">
 
-A terminal for Windows with tabs, splits, and shells that keep running after you close the window. Written in [Blood](https://github.com/anomalyco/blood).
+<img width="500" alt="bloodterm" src="https://github.com/user-attachments/assets/6697dfbc-403b-4410-b486-08b517c16413" />
 
-> Comes with [bmux](#bmux), a tmux for Windows that shares its sessions.
+**Fast, native GPU-accelerated terminal emulator written in <a href="https://github.com/anomalyco/blood">Blood</a>.**
+
+[Install](#install) · [Configuration](docs/config.md) · [Documentation](#documentation) · [Development](docs/development.md)
+
+</div>
+
+<br>
+
+Bloodterm is built on Blood's VT terminal engine and native UI stack. Compiling directly through LLVM with no garbage collector or runtime keeps startup, input latency, and memory minimal.
+
+| Platform | Status / Needs |
+| --- | --- |
+| Windows 10/11 x86-64 | Available. Pre-built zip bundles ConPTY (`OpenConsole.exe` / `conpty.dll`). Building from source needs Blood 0.0.26, Clang 16+, and Visual Studio C++ build tools. |
+| macOS | Planned (`pkg/desktop/mac` desktop integration in progress) |
+| Linux | Planned (cross-platform `blood check` active in CI) |
+
+> [!NOTE]
+> **Built on [Blood](https://github.com/anomalyco/blood) (currently pre-alpha).** Expect breaking config changes and unsigned binaries.
 
 ## Install
 
-Needs [Blood](https://github.com/anomalyco/blood) 0.0.26, Clang 16 or newer, and the Visual Studio C++ build tools. Run this in the repo:
+### Download (Windows)
+
+Download `Bloodterm-win-x64.zip` from [Releases](https://github.com/aikhe/bloodterm/releases) and extract it:
+
+- **Portable:** run `bloodterm.exe` directly from the extracted folder.
+- **Full install (Start menu + `PATH`):** run this inside the extracted folder:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File install.ps1
+```
+
+This adds Bloodterm to the Start menu, puts `bloodterm` and `bmux` on `PATH` for new terminals, and registers uninstall in Windows Settings > Apps.
+
+### Build from source
+
+Requires [Blood](https://github.com/anomalyco/blood) 0.0.26, Clang 16 or newer, and the Visual Studio C++ build tools:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 ```
 
-It builds Bloodterm, then adds it to the Start menu and the `bloodterm` and `bmux` commands to new terminals. Uninstall from Windows Settings > Apps. [Development](docs/development.md) covers tests and faster builds.
+## Documentation
 
-## How it works
-
-1. **Host.** A [background process](pkg/session/mux_host.blood) owns every shell, tab, and split. Windows are clients that connect to it over a [private pipe](pkg/pipe/win_pipe.blood), so closing or crashing one leaves the shells running.
-2. **Shells.** Each split runs in Microsoft's [ConPTY](pkg/session/console_win.c). PowerShell reports its folder and prompts, so new splits open where you are.
-3. **Terminal.** Blood's terminal engine parses the output, and its Direct3D renderer draws the text. Both come from a [fork](https://github.com/aikhe/blood/tree/fast-windows) with a faster Windows renderer.
-4. **Window.** [Tabs, splits, and settings](src/chrome.blood) are drawn by the app. Windows still draws its own minimize, maximize, and close buttons.
-
-## Settings
-
-`Ctrl+,` opens the settings over the terminal, and `Esc` goes back. They live in `%APPDATA%\bloodterm\config.toml`, which reloads when you save it.
-
-```toml
-font_family = "JetBrainsMono Nerd Font"
-background_opacity = 0.9
-background_blur = "acrylic"
-tab_bar_position = "left"
-window_padding_x = 8
-
-[colors]
-background = "#101010"
-
-[keys]
-"ctrl+alt+right" = "next_tab"
-```
-
-[All settings](docs/config.md) · [Layouts and themes](docs/config.md#layouts)
-
-## Keys
-
-| Keys | Action |
-| --- | --- |
-| `Ctrl+Shift+P`, `Ctrl+Shift+F`, `Ctrl+Alt+S` | Find tabs, sessions, Git projects, and commands |
-| `Ctrl+Shift+A`, `Ctrl+Alt+A` | Go to the coding agent that needs you |
-| `Ctrl+Shift+T`, `Ctrl+Shift+W`, `Ctrl+Shift+Q` | Open a tab, close a split or tab |
-| `Ctrl+Tab`, `Alt+1`–`9`, `Ctrl+Alt+1`–`9` | Switch tabs |
-| `Ctrl+Alt+Shift+N`, `Ctrl+Alt+N`/`P`, `Ctrl+1`–`9` | New, next/previous, or numbered session |
-| `Ctrl+Alt+R`, `Ctrl+Alt+Shift+R`, `Ctrl+Alt+X` | Rename session, rename tab, close session |
-| `Ctrl+Shift+O`/`E`, `Ctrl+Alt+Shift+H`/`V` | Split to the right, split down |
-| `Ctrl+Alt+H`/`J`/`K`/`L`, `Ctrl+Shift+arrows` | Move between splits |
-| `Ctrl+Shift+H`/`J`/`I`/`L` | Resize splits (left, down, up, right) |
-| `Ctrl+Alt+F` | Search the output |
-| `Ctrl+Shift+N`, `Ctrl+Alt+C` | New window |
-| `Ctrl+Alt+O` | Toggle background opacity |
-
-`bloodterm +list-keybinds` prints the rest (`+validate-config`, `+list-fonts`, and `+show-config --default` inspect your setup). Change them in the settings or the config file.
-
-## bmux
-
-```powershell
-bmux              # open the last session, or start one here
-bmux pick         # pick a session or Git project
-bmux split -h     # split the current pane
-bmux mcp          # run the native stdio MCP server for coding agents
-```
-
-`Ctrl+B` starts every shortcut, and `Ctrl+B ?` lists them. A session started in Bloodterm opens in bmux with the same tabs and splits, and the other way around. Coding agents can also drive live splits and tabs via `bmux mcp` or the [bloodterm-bmux skill](skills/bloodterm-bmux/SKILL.md). [Commands and settings](docs/bmux.md)
+- [Configuration](docs/config.md): settings, themes, layouts, CLI helpers, and keyboard shortcuts (`Ctrl+,` opens Settings in-app)
+- [bmux (Experimental)](docs/bmux.md): experimental tmux-style CLI and TUI that shares sessions with Bloodterm
+- [Development](docs/development.md): architecture, dev builds, test suites, and packaging
 
 ## Feedback & Bug Reports
 
-[Open an issue](https://github.com/aikhe/bloodterm/issues/new) with your Windows version and the steps to reproduce it.
+[Open an issue](https://github.com/aikhe/bloodterm/issues/new) with your OS version and steps to reproduce.
 
 ## License
 
-[MIT](LICENSE). Bloodterm started from Blood's terminal, bterm. [Notices](licenses/NOTICE.md)
+[MIT](LICENSE). Bloodterm originated from Blood's reference terminal, bterm. See [licenses/NOTICE.md](licenses/NOTICE.md) for third-party notices.

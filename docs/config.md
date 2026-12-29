@@ -2,7 +2,35 @@
 
 Settings live in `%APPDATA%\bloodterm\config.toml`, which reloads when you save it. `Ctrl+,` changes the common ones without the file. A misspelled name or bad value shows a message and keeps the default.
 
-Plain settings go above tables such as `[colors]`. `bloodterm +show-config` prints every setting with its current value (add `--default` for built-in defaults), and `bloodterm +validate-config` checks the config file and exits non-zero on errors or warnings.
+Plain settings go above tables such as `[colors]`. You can also pass `--config <path>`, `--dir <path>`, `--cmd <command>`, or `--version` when launching `bloodterm`.
+
+```toml
+theme = "Blood"
+font_family = "JetBrainsMono Nerd Font"
+font_size = 12
+background_opacity = 0.9
+background_blur = "acrylic"
+tab_bar_position = "top"
+window_padding_x = 8
+
+[colors]
+background = "#101010"
+
+[keys]
+"ctrl+alt+right" = "next_tab"
+```
+
+Inspect or validate your setup from the CLI:
+
+```powershell
+bloodterm +show-config            # current config (add --default for built-ins)
+bloodterm +validate-config        # check config.toml and exit non-zero on errors or warnings
+bloodterm +list-themes            # list built-in and custom themes
+bloodterm +list-fonts             # list fixed-width fonts (add --family <name> to filter)
+bloodterm +list-colors            # print active colors as a [colors] table
+bloodterm +list-keybinds          # print active shortcuts (add --default for built-ins)
+bloodterm +list-actions           # list all action names for [keys]
+```
 
 ## Text
 
@@ -189,13 +217,13 @@ Apps that use the mouse, such as Neovim, get the clicks instead. Hold `Shift` to
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `shell` | `""` | A path or a program on `PATH`, such as `"cmd.exe"` or `"pwsh"`. Empty means Windows PowerShell. |
+| `shell` | `""` | A path, program on `PATH`, or command list, such as `"cmd.exe"`, `"pwsh"`, or `["pwsh", "-NoLogo"]`. Empty means Windows PowerShell. |
 | `start_folder` | `""` | The folder new shells open in, such as `"~/code"`. |
 | `inherit_folder` | `true` | Opens new tabs and splits in the current folder instead of `start_folder`. |
 | `exit_behavior` | `"close_on_clean_exit"` | What happens when a shell ends. `"close"` always closes the split, and `"hold"` always keeps it. |
 | `scrollback_lines` | `10000` | Lines of history for each new shell. |
 | `shell_integration` | `true` | Tracks the current folder and jumps between prompts in PowerShell. |
-| `projects` | `""` | A folder with your Git projects, to find them with `Ctrl+Shift+P`. |
+| `projects` | `""` | A folder (or list of folders, such as `["~/code", "~/work"]`) with your Git projects, to find them with `Ctrl+Shift+P`. |
 
 The `[env]` table sets environment variables for new shells.
 
@@ -224,13 +252,23 @@ Settings > Keys changes shortcuts. The `[keys]` table does the same, and can add
 
 `bloodterm +list-keybinds` prints the shortcuts in use, ready to copy into the table (add `--default` for built-in shortcuts). `bloodterm +list-actions` prints every action name.
 
-Session and window shortcuts in the defaults:
+Default shortcuts:
 
 | Keys | Action |
 | --- | --- |
+| `Ctrl+,` | Open Settings |
+| `Ctrl+Shift+P`, `Ctrl+Shift+F`, `Ctrl+Alt+S` | Find tabs, sessions, Git projects, and commands |
+| `Ctrl+Shift+A`, `Ctrl+Alt+A` | Jump to a coding agent that needs attention |
+| `Ctrl+Shift+T`, `Ctrl+Shift+W`, `Ctrl+Shift+Q` | New tab, close split or tab |
+| `Ctrl+Tab`, `Alt+1`–`9`, `Ctrl+Alt+1`–`9` | Switch tabs |
 | `Ctrl+Alt+Shift+N`, `Ctrl+Alt+X` | `new_session`, `close_session` |
 | `Ctrl+Alt+N`, `Ctrl+Alt+P`, `Ctrl+1` to `Ctrl+9` | `next_session`, `previous_session`, `goto_session:1` to `goto_session:9` |
 | `Ctrl+Alt+R`, `Ctrl+Alt+Shift+R` | `rename_session`, `rename_tab` |
+| `Ctrl+Shift+O`/`E`, `Ctrl+Alt+Shift+H`/`V` | Split right, split down |
+| `Ctrl+Alt+H`/`J`/`K`/`L`, `Ctrl+Shift+arrows` | Move focus between splits |
+| `Ctrl+Shift+H`/`J`/`I`/`L` | Resize splits (left, down, up, right) |
+| `Ctrl+Alt+F` | Search scrollback output |
+| `Ctrl+Shift+N`, `Ctrl+Alt+C` | New window |
 | `Ctrl+Alt+O` | `toggle_background_opacity` (until the config changes or Bloodterm closes) |
 
 A few actions have no default shortcut until you give them one, such as `toggle_tab_bar`, `toggle_always_on_top`, `equalize_splits`, `move_tab:-1`/`move_tab:1`, and `quit`.
