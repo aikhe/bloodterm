@@ -484,6 +484,7 @@ test "mx host: sessions, tabs, splits, attach, takeover, switch and kill" {
 
             // A command inside a pane asks the terminal showing it to switch.
             gui.send(.WatchStatus, MXT_WAIT_NS)?
+            let _ = mxt_wait_msg(mut gui, { m => m is .StatusList { .. } })?
             let (other, _other_pane): (u64, u64) = mxt_create(mut cli, "other", plain_shell, [], false)?
             // A window that watches hears about the new session without asking.
             let .SessionList { sessions: listed, .. } = mxt_wait_msg(mut gui, { m => m is .SessionList { .. } })? else { assert false; return }
