@@ -544,7 +544,7 @@ test "mx host: reads wait for commands, exits and quiet" {
             let first_cmd: str = if is_win {
                 "cmd /c 'echo first-result& exit 3'\r"
             } else {
-                "(echo first-result; exit 3)\r"
+                "sh -c 'echo first-result; exit 3'\r"
             }
             mxt_type(mut cli, ps, first_cmd)?
             let first: MxPaneTextReply = mxt_read(mut cli, ps, .Command, 0u32)?
