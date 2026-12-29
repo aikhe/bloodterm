@@ -1,29 +1,25 @@
 <div align="center">
-  <h1>
-    <img src="assets/bloodterm.svg" alt="Bloodterm" width="128" height="128" />
-    <br>Bloodterm<br>
-  </h1>
-  <p>
-    Fast, native GPU-accelerated terminal emulator written in <a href="https://github.com/anomalyco/blood">Blood</a>.<br />
-    Built for low latency, minimal memory, and everyday speed.
-  </p>
-  <p>
-    <a href="#about">About</a> ·
-    <a href="#install">Install</a> ·
-    <a href="#documentation">Documentation</a> ·
-    <a href="docs/development.md">Development</a>
-  </p>
+
+<img width="500" alt="bloodterm" src="https://github.com/user-attachments/assets/6697dfbc-403b-4410-b486-08b517c16413" />
+
+**Fast, native GPU-accelerated terminal emulator written in <a href="https://github.com/anomalyco/blood">Blood</a>.**
+
+[Install](#install) · [Configuration](docs/config.md) · [Documentation](#documentation) · [Development](docs/development.md)
+
 </div>
 
-## About
+<br>
 
-Bloodterm is a GPU-accelerated terminal emulator written in [Blood](https://github.com/anomalyco/blood), built on Blood's VT terminal engine and native UI stack. Compiling directly through LLVM with no garbage collector or runtime keeps startup, input latency, and memory minimal.
+Bloodterm is built on Blood's VT terminal engine and native UI stack. Compiling directly through LLVM with no garbage collector or runtime keeps startup, input latency, and memory minimal.
 
-| Platform | Status | Notes |
-| --- | --- | --- |
-| **Windows 10 / 11 (x64)** | Available | Direct3D 11, DirectWrite, bundled ConPTY |
-| **macOS** | Planned | Desktop integration in progress (`pkg/desktop/mac`) |
-| **Linux** | Planned | Cross-platform checks active in CI |
+| Platform | Status / Needs |
+| --- | --- |
+| Windows 10/11 x86-64 | Available. Pre-built zip bundles ConPTY (`OpenConsole.exe` / `conpty.dll`). Building from source needs Blood 0.0.26, Clang 16+, and Visual Studio C++ build tools. |
+| macOS | Planned (`pkg/desktop/mac` desktop integration in progress) |
+| Linux | Planned (cross-platform `blood check` active in CI) |
+
+> [!NOTE]
+> **Built on [Blood](https://github.com/anomalyco/blood) (currently pre-alpha).** Expect breaking config changes and unsigned binaries.
 
 ## Install
 
