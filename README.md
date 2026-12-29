@@ -56,4 +56,4 @@ powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 
 ## License
 
-[MIT](LICENSE). Bloodterm originated from Blood's reference terminal, bterm. See [licenses/NOTICE.md](licenses/NOTICE.md) for third-party notices.
+[MIT](LICENSE). Bloodterm originated from Blood's reference terminal, bterm. See [licenses/README.md](licenses/README.md) for third-party notices.
