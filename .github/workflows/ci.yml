@@ -152,7 +152,6 @@ jobs:
           sudo cp -r "$wgpu_dir/include/." /usr/local/include/
           sudo cp "$wgpu_dir/lib/libwgpu_native.so" /usr/local/lib/
           sudo ldconfig
-          echo "WGPU_NATIVE_DIR=$wgpu_dir" >> "$GITHUB_ENV"
           echo "BLOOD_CC=$(command -v clang-19)" >> "$GITHUB_ENV"
 
       - name: Cache Blood toolchain
@@ -231,7 +230,7 @@ jobs:
           "$dist/bmux" --pipe "$sock" send -t "$pane_id" -e "echo bloodterm-linux-ok"
           out="$("$dist/bmux" --pipe "$sock" read -t "$pane_id" --wait-idle 500 --timeout 10000)"
           echo "$out" | grep -q "bloodterm-linux-ok"
-          "$dist/bmux" --pipe "$sock" kill ci-smoke
+          "$dist/bmux" --pipe "$sock" kill --session ci-smoke
 
           # Headless Vulkan Lavapipe screenshot smoke test when software ICD is present
           if [ -f /usr/share/vulkan/icd.d/lvp_icd.x86_64.json ]; then

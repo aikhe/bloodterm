@@ -98,9 +98,9 @@ for arg in "\$@"; do
     fi
 done
 if [ "\$is_compile" -eq 1 ]; then
-    exec "$REAL_CC" -I"$WGPU_DIR/include" "\$@"
+    exec "$REAL_CC" -isystem "$WGPU_DIR/include" "\$@"
 else
-    exec "$REAL_CC" -I"$WGPU_DIR/include" -L"$WGPU_DIR/lib" "\$@"
+    exec "$REAL_CC" -isystem "$WGPU_DIR/include" -L"$WGPU_DIR/lib" "\$@"
 fi
 EOF
     chmod +x "$WRAPPER_CC"
