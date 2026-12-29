@@ -111,9 +111,10 @@ priv fn bt_is_feature_ws(b: u8) -> bool {
     b == ' ' || b == '\t' || b == '\r' || b == '\n'
 }
 
-/// Validates one OpenType feature token using the exact rules of `ui_metal_set_face_features`:
-/// optional leading `+`/`-`, 4 ASCII bytes (first in `0x21..=0x7E` excluding `+`, `-`, `,`, `=`;
-/// trailing spaces allowed only at the end of the 4-byte tag), and optional `=0..65535` when unsigned.
+/// Validates one OpenType feature token using the exact rules of `ui_metal_set_face_features`
+/// (macOS) and `ui_text_set_face_features` (Windows): optional leading `+`/`-`, 4 ASCII bytes
+/// (first in `0x21..=0x7E` excluding `+`, `-`, `,`, `=`; trailing spaces allowed only at the end
+/// of the 4-byte tag), and optional `=0..65535` when unsigned.
 priv fn bt_is_valid_ot_feature(tok: str) -> bool {
     let n: u64 = tok.len()
     if n == 0u64 || n > 64u64 {
@@ -424,14 +425,18 @@ priv fn bt_bind_ui_font(mut win: BtWin, cfg: BtConfig, term_family: str, now_ns:
     win.model.own_ui_font = true
 }
 
+priv fn bt_host_supports_font_features(platform: ui.terminal.HostPlatform, is_windows: bool) -> bool {
+    (platform is ui.terminal.HostPlatform.MacOs) || is_windows
+}
+
 priv fn bt_bind_window_fonts(mut win: BtWin, cfg: BtConfig, now_ns: u64) -> bool needs { ui.WindowHost, desktop.Host } {
     let want: str = cfg.font_family.trim()
     let (want_raw, valid_csv, rejected_count) = bt_filter_font_features(cfg.font_features.view_of())
-    let is_macos: bool = win.model.platform is ui.terminal.HostPlatform.MacOs
+    let supports_features: bool = bt_host_supports_font_features(win.model.platform, std.os.target() is .Windows)
     let styles: str = "${cfg.font_family_bold}\n${cfg.font_family_italic}\n${cfg.font_family_bold_italic}"
     let fam_same: bool = win.fonts_bound && win.bound_font_family == want && win.bound_font_weight == cfg.font_weight && win.bound_font_style == cfg.font_style && win.bound_font_styles == styles
     let raw_changed: bool = !win.fonts_bound || win.bound_font_features_raw != want_raw
-    let feat_same: bool = if is_macos && !valid_csv.is_empty() {
+    let feat_same: bool = if supports_features && !valid_csv.is_empty() {
         win.fonts_bound && !raw_changed && win.bound_font_features == valid_csv
     } else {
         win.fonts_bound && !raw_changed
@@ -496,17 +501,15 @@ priv fn bt_bind_window_fonts(mut win: BtWin, cfg: BtConfig, now_ns: u64) -> bool
     if !fam_same || !feat_same {
         if valid_csv.is_empty() {
             let cleared: bool = bt_apply_font_features(mut win, "")
-            if cleared || !is_macos || win.bound_font_features.is_empty() {
+            if cleared || !supports_features || win.bound_font_features.is_empty() {
                 win.bound_font_features = ""
                 win.bound_font_features_raw = want_raw.clone()
             }
-        } else if is_macos {
-            if bt_apply_font_features(mut win, valid_csv) {
-                win.bound_font_features = valid_csv.clone()
-                win.bound_font_features_raw = want_raw.clone()
-            }
-        } else {
-            let _ = bt_apply_font_features(mut win, valid_csv)
+        } else if bt_apply_font_features(mut win, valid_csv) {
+            win.bound_font_features = valid_csv.clone()
+            win.bound_font_features_raw = want_raw.clone()
+        } else if !supports_features {
+            win.bound_font_features = ""
             win.bound_font_features_raw = want_raw.clone()
         }
         if rejected_count > 0u64 && raw_changed {
