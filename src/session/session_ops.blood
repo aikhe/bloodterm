@@ -13,11 +13,15 @@ priv fn bt_start_folder(mut app: BtApp, win_id: u64, now_ns: u64) -> str needs {
 
 /// Adds the variables from `[env]` to the ones Bloodterm was started with.
 priv fn bt_shell_env(app: BtApp) -> Vec<session.SpEnvVar> {
+    let is_win: bool = std.os.target() is .Windows
     let env = Vec.new<session.SpEnvVar>()
     for own in app.cfg.env { env.push(session.SpEnvVar { key: own.name.clone(), value: own.value.clone() }) }
     for v in app.session_env {
-        // Windows ignores case in variable names.
-        let replaced: bool = for own in app.cfg.env { if own.name.eq_ignore_ascii_case(v.key) { break true } } else { false }
+        // Windows ignores case in variable names; POSIX env vars are case-sensitive.
+        let replaced: bool = for own in app.cfg.env {
+            let eq: bool = if is_win { own.name.eq_ignore_ascii_case(v.key) } else { own.name == v.key }
+            if eq { break true }
+        } else { false }
         if !replaced { env.push(session.SpEnvVar { key: v.key.clone(), value: v.value.clone() }) }
     }
     env

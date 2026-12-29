@@ -1,9 +1,9 @@
-/// `pipe`: pure-Blood Windows named pipe transport and detached process launcher (`namespace pipe`).
-/// Moves raw bytes over overlapped byte-mode named pipes with per-user DACL and mandatory integrity
-/// label isolation, peer user SID + integrity RID verification on both sides, bounded non-blocking
-/// write queues, a multi-connection wait helper, and detached background process spawning with Job
-/// Object breakaway handling. On macOS, Linux, and Wasm every operation compiles cleanly and fails
-/// with `Error.Unsupported`.
+/// `pipe`: Windows named pipe and Linux Unix domain socket transport plus detached process
+/// launcher (`namespace pipe`).
+/// Moves raw bytes with per-user isolation (Windows per-user DACL + mandatory integrity label;
+/// Linux `0700` runtime dir + `0600` socket + `SO_PEERCRED` UID verification), bounded non-blocking
+/// write queues, a multi-connection wait helper, and detached background process spawning. On
+/// macOS and Wasm every operation compiles cleanly and fails with `Error.Unsupported`.
 Package {
     name: "pipe"
     src: "."
@@ -69,7 +69,12 @@ Package {
             "GetSecurityDescriptorDacl",
             "GetAclInformation",
             "GetAce",
+            "blood_pipe_*",
         ]
+        linux: Link {
+            c_sources: ["unix_pipe.c"]
+            c_flags: ["-std=c11", "-D_GNU_SOURCE", "-O2", "-Wall", "-Wextra"]
+        }
         windows: Link {
             libs: ["advapi32"]
         }

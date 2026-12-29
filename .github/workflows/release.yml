@@ -17,6 +17,7 @@ env:
   BLOOD_VERSION: "0.0.26"
   # Commit SHA of anomalyco/blood tag v0.0.26 so installer scripts are pinned.
   BLOOD_INSTALLER_REF: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+  WGPU_NATIVE_VERSION: "v29.0.1.1"
 
 jobs:
   windows-release:
@@ -125,23 +126,153 @@ jobs:
             build/Bloodterm-win-x64.zip.sha256
           if-no-files-found: error
 
+  linux-release:
+    name: Linux (build and package)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build and runtime dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 lld-19 pkg-config patchelf unzip \
+            libfontconfig1-dev libfreetype-dev libharfbuzz-dev \
+            libwayland-dev wayland-protocols libxkbcommon-dev \
+            libxcb1-dev libxcb-xkb-dev libxcb-randr0-dev libxcb-icccm4-dev libxcb-keysyms1-dev \
+            libvulkan-dev mesa-vulkan-drivers fonts-dejavu-core
+          clang-19 --version
+
+      - name: Cache wgpu-native
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/wgpu-native/${{ env.WGPU_NATIVE_VERSION }}
+          key: wgpu-native-linux-x64-${{ env.WGPU_NATIVE_VERSION }}-v1
+
+      - name: Install wgpu-native ${{ env.WGPU_NATIVE_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          wgpu_dir="$HOME/.cache/wgpu-native/${WGPU_NATIVE_VERSION}"
+          if [ ! -f "$wgpu_dir/lib/libwgpu_native.so" ]; then
+            mkdir -p "$wgpu_dir"
+            curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_NATIVE_VERSION}/wgpu-linux-x86_64-release.zip" -o "$RUNNER_TEMP/wgpu.zip"
+            unzip -qo "$RUNNER_TEMP/wgpu.zip" -d "$wgpu_dir"
+            rm -f "$RUNNER_TEMP/wgpu.zip"
+          fi
+          sudo cp -r "$wgpu_dir/include/." /usr/local/include/
+          sudo cp "$wgpu_dir/lib/libwgpu_native.so" /usr/local/lib/
+          sudo ldconfig
+          echo "WGPU_NATIVE_DIR=$wgpu_dir" >> "$GITHUB_ENV"
+          echo "BLOOD_CC=$(command -v clang-19)" >> "$GITHUB_ENV"
+
+      - name: Cache Blood toolchain
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.blood
+          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-v1
+
+      - name: Cache Blood packages
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/blood/v1/pkgs
+          key: blood-pkgs-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-pkgs-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -x "$HOME/.blood/bin/blood" ]; then
+            installer="$RUNNER_TEMP/install-blood.sh"
+            curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/${BLOOD_INSTALLER_REF}/tools/install/install.sh" -o "$installer"
+            sh "$installer" --version "$BLOOD_VERSION"
+          fi
+          printf '%s\n' "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Fetch packages, check, and test
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          blood check
+          for suite in src/ pkg/desktop/ pkg/pipe/ apps/bmux/ pkg/session/; do
+            blood test "$suite"
+          done
+
+      - name: Package Linux release tarball
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/package-linux.sh
+
+      - name: Smoke-test packaged binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="build/Bloodterm-linux-x64"
+          bt_ver="$("$dir/bloodterm" --version | tr -d '\r\n')"
+          bmux_ver="$("$dir/bmux" --version | tr -d '\r\n')"
+          echo "bloodterm --version => $bt_ver"
+          echo "bmux --version => $bmux_ver"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            expected="${GITHUB_REF_NAME#v}"
+            if [ "$bt_ver" != "bloodterm $expected" ]; then
+              echo "Expected 'bloodterm $expected', got '$bt_ver'" >&2
+              exit 1
+            fi
+            if [ "$bmux_ver" != "bmux $expected" ]; then
+              echo "Expected 'bmux $expected', got '$bmux_ver'" >&2
+              exit 1
+            fi
+          fi
+          test -f build/Bloodterm-linux-x64.tar.gz
+          test -f build/Bloodterm-linux-x64.tar.gz.sha256
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: Bloodterm-linux-x64
+          path: |
+            build/Bloodterm-linux-x64.tar.gz
+            build/Bloodterm-linux-x64.tar.gz.sha256
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [windows-release, linux-release]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: release-assets
+          merge-multiple: true
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $ErrorActionPreference = "Stop"
-          $tag = $env:GITHUB_REF_NAME
-          $assets = @("build\Bloodterm-win-x64.zip", "build\Bloodterm-win-x64.zip.sha256")
-          $exists = $false
-          try {
-            gh release view $tag 2>$null | Out-Null
-            if ($LASTEXITCODE -eq 0) { $exists = $true }
-          } catch {}
-          if ($exists) {
-            gh release upload $tag @assets --clobber
-          } else {
-            gh release create $tag @assets --title "Bloodterm $tag" --generate-notes
-          }
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          assets=(
+            release-assets/Bloodterm-win-x64.zip
+            release-assets/Bloodterm-win-x64.zip.sha256
+            release-assets/Bloodterm-linux-x64.tar.gz
+            release-assets/Bloodterm-linux-x64.tar.gz.sha256
+          )
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${assets[@]}" --clobber
+          else
+            gh release create "$tag" "${assets[@]}" --title "Bloodterm $tag" --generate-notes
+          fi

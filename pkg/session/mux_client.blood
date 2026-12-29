@@ -1365,7 +1365,7 @@ priv fn sc_is_filtered_env_key(key: str) -> bool {
         || std.text.eq_ignore_ascii_case(key, "COLORTERM")
         || std.text.eq_ignore_ascii_case(key, "TERM_PROGRAM")
         || std.text.eq_ignore_ascii_case(key, "TERM_PROGRAM_VERSION")
-        || std.text.eq_ignore_ascii_case(key, "BLOODTERM_PS_HOOK")
+        || sh_is_shell_hook_env_key(key)
 }
 
 /// Captures the caller's environment variables within wire budget, stripping `BMUX_*` and
@@ -1414,16 +1414,22 @@ priv fn sc_capture_env_filtered(
     out
 }
 
-/// Resolves a shell's start folder against the window's own folder, because the host runs from the
-/// Windows folder. An empty `folder` means the window's folder.
-pub fn sc_spawn_folder(window_dir: str, folder: str) -> str {
+/// Resolves a shell's start folder against the window's own folder using `flavor`.
+/// An empty `folder` means the window's folder.
+pub fn sc_spawn_folder_for(window_dir: str, folder: str, flavor: std.path.PathFlavor) -> str {
     if window_dir.is_empty() {
         return folder.clone()
     }
     if folder.is_empty() {
         return window_dir.clone()
     }
-    std.path.normalize_in(.Windows, std.path.join_in(.Windows, window_dir, folder))
+    std.path.normalize_in(flavor, std.path.join_in(flavor, window_dir, folder))
+}
+
+/// Resolves a shell's start folder against the window's own folder, because the host runs from a
+/// neutral system directory (`C:\Windows` or `/`). An empty `folder` means the window's folder.
+pub fn sc_spawn_folder(window_dir: str, folder: str) -> str {
+    sc_spawn_folder_for(window_dir, folder, std.path.host_flavor())
 }
 
 /// Builds the `Shell` for a hosted spawn request matching `local_shell_command` and
@@ -1614,7 +1620,11 @@ priv fn sc_outbound_queue_flush_before_close(
 /// so an upgraded binary never squats an older protocol version's pipe name.
 priv fn sc_host_spawn_args(pipe_name: str, default_pipe: Option<str>) -> Vec<str> {
     let is_default: bool = match default_pipe {
-        .Some(def) => std.text.eq_ignore_ascii_case(pipe_name, def),
+        .Some(def) => if def.starts_with("\\\\") {
+            std.text.eq_ignore_ascii_case(pipe_name, def)
+        } else {
+            pipe_name == def
+        },
         .None => false,
     }
     if is_default {

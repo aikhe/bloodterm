@@ -493,12 +493,23 @@ test "Host.Live returns Unsupported on Linux and Windows and still validates inp
         assert (try desktop.set_dock_badge(.None)) is .Err(.Unsupported)
 
         if std.os.target() is .Linux {
-            // Linux links desktop_stub.c for all operations.
-            assert (try desktop.notify(desktop.Notification { title: "Hi", body: "There", subtitle: .Some("Sub"), identifier: .Some("tag-1") })) is .Err(.Unsupported)
-            assert (try desktop.dismiss_notification("tag-1")) is .Err(.Unsupported)
-            assert (try desktop.poll_notification_click()) is .Err(.Unsupported)
-            assert (try desktop.open_url("https://example.com")) is .Err(.Unsupported)
-            assert (try desktop.reveal_file("/tmp/a.txt")) is .Err(.Unsupported)
+            // Linux implements open_url, reveal_file, open_file, notifications, and fontconfig in
+            // linux/desktop_linux.c + linux/font_linux.c; avoid launching external apps during tests
+            // and verify Windows-path refusal, click polling, and fontconfig lookup.
+            assert (try desktop.reveal_file("C:\\Windows\\win.ini")) is .Err(.InvalidInput { .. })
+            assert (try desktop.reveal_file("/definitely-no-such-bloodterm-path-12345")) is .Err(.Failed { .. })
+            assert (try desktop.open_file("/definitely-no-such-bloodterm-path-12345")) is .Err(.Failed { .. })
+            assert desktop.poll_notification_click()? is .None
+            desktop.dismiss_notification("nonexistent-tag")?
+            assert (try desktop.Host.decode_image("/tmp/a.png", 64u32, 64u32, false)) is .Err(.Unsupported)
+
+            let fams: Vec<str> = desktop.Host.font_families()
+            assert desktop.Host.font_file("Definitely-No-Such-Font-Family-XYZ", 400u32, false) is .None
+            if !fams.is_empty() {
+                if desktop.Host.font_file(fams[0u64], 400u32, false) is .Some(fp) {
+                    assert fp.starts_with("/")
+                }
+            }
         } else {
             // Windows implements open_url, reveal_file, and notifications in win/desktop_win.c;
             // avoid opening Explorer or a notification, and check POSIX-path refusal.
@@ -509,19 +520,7 @@ test "Host.Live returns Unsupported on Linux and Windows and still validates inp
         // Optional string fields are borrowed into DesktopSys without heap-cloning (>23-byte strings).
         let long_s: str = repeated_ascii(64u64, 'x')
         let long_badge: Option<str> = .Some(long_s.clone())
-        let long_note = desktop.Notification {
-            title: "Hi",
-            body: "There",
-            subtitle: .Some(long_s.clone()),
-            identifier: .Some(long_s.clone()),
-        }
-        let long_path: str = with_byte("/", 'p', long_s)
         let sys_a0: u64 = std.perf.heap_allocs()
-        if std.os.target() is .Linux {
-            assert (try desktop.reveal_file(long_path)) is .Err(.Unsupported)
-            assert (try desktop.notify(long_note)) is .Err(.Unsupported)
-            assert (try desktop.dismiss_notification(long_s)) is .Err(.Unsupported)
-        }
         assert (try desktop.set_dock_badge(long_badge)) is .Err(.Unsupported)
         assert std.perf.heap_allocs() == sys_a0
     }

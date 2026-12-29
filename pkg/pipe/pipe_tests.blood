@@ -7,13 +7,37 @@ priv const TEST_PROCESS_TERMINATE: u32 = 0x0001u32
 priv const TEST_SYNCHRONIZE: u32 = 0x0010_0000u32
 
 priv fn is_windows() -> bool { std.os.target_os() == 2u8 }
+priv fn is_linux() -> bool { std.os.target_os() == 0u8 }
+priv fn is_supported_os() -> bool { is_windows() || is_linux() }
 
-/// Builds a unique per-test pipe name (never the default `bloodterm` name).
+priv fn test_current_pid() -> u32 needs { Sys } {
+    if std.os.target_os() == 2u8 {
+        Sys.win_get_current_process_id()
+    } else if std.os.target_os() == 0u8 {
+        Sys.unix_current_pid()
+    } else {
+        0u32
+    }
+}
+
+priv fn test_sleep_ms(ms: u32) needs { Sys } {
+    if std.os.target_os() == 2u8 {
+        Sys.win_sleep(ms)
+    } else if std.os.target_os() == 0u8 {
+        Sys.unix_sleep_ms(ms)
+    }
+}
+
+/// Builds a unique per-test pipe/socket name (never the default `bloodterm` name).
 priv fn unique_pipe_name(tag: str) -> str needs { Sys } {
-    let pid: u32 = if is_windows() { Sys.win_get_current_process_id() } else { 0u32 }
+    let pid: u32 = test_current_pid()
     let seq: u64 = std.sync.next_unique_id()
     let t: u64 = std.perf.now_ns() & 0xFFFF_FFFFu64
-    "\\\\.\\pipe\\bloodpipe-test-${tag}-${pid}-${seq}-${t}"
+    if is_linux() {
+        "/tmp/bp-${tag}-${pid}-${seq}-${t}.sock"
+    } else {
+        "\\\\.\\pipe\\bloodpipe-test-${tag}-${pid}-${seq}-${t}"
+    }
 }
 
 /// Polls `server.try_accept()` using `WaitSet` until a client is accepted or `timeout_ms` elapses.
@@ -85,7 +109,18 @@ priv fn transfer_all(
 
 /// Terminates and waits for a process ID started by a test (never touches any other PID).
 priv fn stop_test_pid(pid: u32) needs { Sys } {
-    if !is_windows() || pid == 0u32 {
+    if pid == 0u32 {
+        return
+    }
+    if std.os.target_os() == 0u8 {
+        let _ = Sys.unix_kill_pid(pid)
+        for _ in 0u64..100u64 {
+            if Sys.unix_pid_alive(pid) == 0i32 { break }
+            Sys.unix_sleep_ms(10u32)
+        }
+        return
+    }
+    if std.os.target_os() != 2u8 {
         return
     }
     let h: u64 = Sys.win_open_process(
@@ -102,7 +137,13 @@ priv fn stop_test_pid(pid: u32) needs { Sys } {
 }
 
 priv fn pid_is_running(pid: u32) -> bool needs { Sys } {
-    if !is_windows() || pid == 0u32 {
+    if pid == 0u32 {
+        return false
+    }
+    if std.os.target_os() == 0u8 {
+        return Sys.unix_pid_alive(pid) != 0i32
+    }
+    if std.os.target_os() != 2u8 {
         return false
     }
     let h: u64 = Sys.win_open_process(TEST_SYNCHRONIZE | WIN_PROCESS_QUERY_LIMITED_INFO, 0i32, pid)
@@ -113,8 +154,11 @@ priv fn pid_is_running(pid: u32) -> bool needs { Sys } {
     Sys.win_wait_for_single_object(h, 0u32) == WIN_WAIT_TIMEOUT
 }
 
-priv fn process_cpu_100ns() -> u64 needs { Sys } {
-    if !is_windows() {
+priv fn process_cpu_ms() -> u64 needs { Sys } {
+    if std.os.target_os() == 0u8 {
+        return Sys.unix_process_cpu_ns() / 1_000_000u64
+    }
+    if std.os.target_os() != 2u8 {
         return 0u64
     }
     let create: u64 = 0u64
@@ -122,7 +166,7 @@ priv fn process_cpu_100ns() -> u64 needs { Sys } {
     let kernel: u64 = 0u64
     let user: u64 = 0u64
     if Sys.win_get_process_times(Sys.win_get_current_process(), mut create, mut exit, mut kernel, mut user) != 0i32 {
-        kernel + user
+        (kernel + user) / 10_000u64
     } else {
         0u64
     }
@@ -219,10 +263,22 @@ test "pure helpers: default name, SDDL with mandatory label, integrity RID, peer
     let bad_nul: bool = try { validate_pipe_name("\\\\.\\pipe\\a\0b")?; false } catch { err => err is Error.Invalid(_) }
     validate_pipe_name("\\\\.\\pipe\\ok-1")?
     assert bad_empty && bad_prefix && bad_bare && bad_nul
+
+    // Unix socket pure helpers.
+    assert format_unix_default("/run/user/1000/bloodterm", "bmux", 1000u32, 2u32) == "/run/user/1000/bloodterm/bmux-1000-v2.sock"
+    assert format_unix_default("/run/user/1000/bloodterm/", "bloodterm", 1000u32, 2u32) == "/run/user/1000/bloodterm/bloodterm-1000-v2.sock"
+    validate_unix_pipe_name("/tmp/test.sock")?
+    let u_empty: bool = try { validate_unix_pipe_name("")?; false } catch { err => err is Error.Invalid(_) }
+    let u_rel: bool = try { validate_unix_pipe_name("tmp/test.sock")?; false } catch { err => err is Error.Invalid(_) }
+    let u_slash: bool = try { validate_unix_pipe_name("/tmp/")?; false } catch { err => err is Error.Invalid(_) }
+    let u_nul: bool = try { validate_unix_pipe_name("/tmp/a\0b")?; false } catch { err => err is Error.Invalid(_) }
+    let long_path: str = "/tmp/${"a".repeat(105u64)}"
+    let u_long: bool = try { validate_unix_pipe_name(long_path)?; false } catch { err => err is Error.Invalid(_) }
+    assert u_empty && u_rel && u_slash && u_nul && u_long
 }
 
-test "non-Windows returns Error.Unsupported cleanly" {
-    if is_windows() { return }
+test "unsupported OS returns Error.Unsupported cleanly" {
+    if is_supported_os() { return }
     provide { Sys } {
         let e1: bool = try { let _ = default_name_for("bmux", 1u32)?; false } catch { err => err is Error.Unsupported }
         let e2: bool = try {
@@ -244,23 +300,34 @@ test "non-Windows returns Error.Unsupported cleanly" {
 }
 
 // ---------------------------------------------------------------------------
-// Live Windows integration tests
+// Live Windows & Linux integration tests
 // ---------------------------------------------------------------------------
 
-test "default_name_for formats per-user SID and integrity RID pipe name without touching default pipe" {
-    if !is_windows() { return }
+test "default_name_for formats per-user pipe/socket name without touching default listener" {
+    if !is_supported_os() { return }
     provide { Sys } {
-        let (sid, rid): (str, u32) = win_current_user_sid_and_rid()?
-        assert is_valid_sid_text(sid)
-        assert rid > 0u32
-        assert current_user_sid()? == sid
-        let bmux_name: str = default_name_for("bmux", 2u32)?
-        assert bmux_name == "\\\\.\\pipe\\bmux-${sid}-${rid}-v2"
+        if std.os.target_os() == 2u8 {
+            let (sid, rid): (str, u32) = win_current_user_sid_and_rid()?
+            assert is_valid_sid_text(sid)
+            assert rid > 0u32
+            assert current_user_sid()? == sid
+            let bmux_name: str = default_name_for("bmux", 2u32)?
+            assert bmux_name == "\\\\.\\pipe\\bmux-${sid}-${rid}-v2"
+        } else if std.os.target_os() == 0u8 {
+            let uid: u32 = Sys.unix_current_uid()
+            let bmux_name: str = default_name_for("bmux", 2u32)?
+            assert bmux_name.starts_with("/")
+            assert bmux_name.ends_with("/bmux-${uid}-v2.sock")
+            assert bmux_name.len() <= UNIX_SUN_PATH_MAX
+            // current_user_sid is Windows-only.
+            let sid_unsupported: bool = try { let _ = current_user_sid()?; false } catch { err => err is Error.Unsupported }
+            assert sid_unsupported
+        }
     }
 }
 
 test "round trip both ways including transfer larger than the 64 KiB pipe buffer" {
-    if !is_windows() { return }
+    if !is_supported_os() { return }
     provide { Sys } {
         let name: str = unique_pipe_name("roundtrip")
         let server: Server = Server.listen(name)?
@@ -280,8 +347,8 @@ test "round trip both ways including transfer larger than the 64 KiB pipe buffer
         let srv_conn: Conn = accept_within(mut server, 2000u64)?
         defer Conn.close(move srv_conn)
 
-        assert client.peer_pid() == Sys.win_get_current_process_id()
-        assert srv_conn.peer_pid() == Sys.win_get_current_process_id()
+        assert client.peer_pid() == test_current_pid()
+        assert srv_conn.peer_pid() == test_current_pid()
 
         let empty_buf: std.bytes.Bytes = std.bytes.Bytes.new()
         assert srv_conn.read(mut empty_buf)? == .Empty
@@ -315,7 +382,7 @@ test "round trip both ways including transfer larger than the 64 KiB pipe buffer
 }
 
 test "server accepts two clients concurrently and exchanges independent streams" {
-    if !is_windows() { return }
+    if !is_supported_os() { return }
     provide { Sys } {
         let name: str = unique_pipe_name("two-clients")
         let server: Server = Server.listen(name)?
@@ -344,7 +411,7 @@ test "server accepts two clients concurrently and exchanges independent streams"
 }
 
 test "second listener on the same pipe name fails with AlreadyExists" {
-    if !is_windows() { return }
+    if !is_supported_os() { return }
     provide { Sys } {
         let name: str = unique_pipe_name("dup-listen")
         let s1: Server = Server.listen(name)?
@@ -362,7 +429,7 @@ test "second listener on the same pipe name fails with AlreadyExists" {
 }
 
 test "connecting with no server fails NotFound within the time limit" {
-    if !is_windows() { return }
+    if !is_supported_os() { return }
     provide { Sys } {
         let name: str = unique_pipe_name("no-server")
         let t0: u64 = std.perf.now_ns()
@@ -391,7 +458,7 @@ test "connecting with no server fails NotFound within the time limit" {
 }
 
 test "connecting to a busy single-instance pipe fails Busy within the time limit" {
-    if !is_windows() { return }
+    if std.os.target_os() != 2u8 { return }
     provide { Sys } {
         let name: str = unique_pipe_name("busy-pipe")
         let name_u16: Vec<u16> = std.sys.utf8_to_utf16_nul(name)
@@ -430,7 +497,7 @@ test "connecting to a busy single-instance pipe fails Busy within the time limit
 }
 
 test "peer closing is reported as Closed only after remaining bytes are read" {
-    if !is_windows() { return }
+    if !is_supported_os() { return }
     provide { Sys } {
         let name: str = unique_pipe_name("eof-after-data")
         let server: Server = Server.listen(name)?
@@ -485,7 +552,7 @@ test "peer closing is reported as Closed only after remaining bytes are read" {
 }
 
 test "peer that never reads hits write cap without blocking and closing with pending writes is safe" {
-    if !is_windows() { return }
+    if !is_supported_os() { return }
     provide { Sys } {
         let name: str = unique_pipe_name("backpressure-close")
         let server: Server = Server.listen(name)?
@@ -501,7 +568,8 @@ test "peer that never reads hits write cap without blocking and closing with pen
             client.set_write_cap(196_608u64)
             let t0: u64 = std.perf.now_ns()
             let hit_full: bool = false
-            for _ in 0u64..32u64 {
+            // Linux Unix domain socket send/recv kernel buffers can absorb ~400 KiB before EAGAIN.
+            for _ in 0u64..128u64 {
                 match client.write(chunk.view_of())? {
                     .Accepted => (),
                     .QueueFull => {
@@ -519,14 +587,14 @@ test "peer that never reads hits write cap without blocking and closing with pen
             assert client.pending_len() > 0u64
         }
 
-        // Repeat rapid pending-write + close cycles to stress CancelIoEx + GetOverlappedResult.
+        // Repeat rapid pending-write + close cycles to stress cleanup under backpressure.
         for _ in 0u64..4u64 {
             let c_rep: Conn = connect(name, std.time.millis(2000i64))?
             defer Conn.close(move c_rep)
             let s_rep: Conn = accept_within(mut server, 2000u64)?
             defer Conn.close(move s_rep)
             c_rep.set_write_cap(196_608u64)
-            for _ in 0u64..16u64 {
+            for _ in 0u64..128u64 {
                 if c_rep.write(chunk.view_of())? == .QueueFull { break }
             }
             assert c_rep.pending_len() > 0u64
@@ -535,7 +603,7 @@ test "peer that never reads hits write cap without blocking and closing with pen
 }
 
 test "wait helper wakes promptly on data and on timeout with near-zero idle CPU" {
-    if !is_windows() { return }
+    if !is_supported_os() { return }
     provide { Sys } {
         let name: str = unique_pipe_name("wait-helper")
         let server: Server = Server.listen(name)?
@@ -549,7 +617,7 @@ test "wait helper wakes promptly on data and on timeout with near-zero idle CPU"
         let w: WaitSet = WaitSet.new()
         defer WaitSet.close(move w)
 
-        let cpu0: u64 = process_cpu_100ns()
+        let cpu0: u64 = process_cpu_ms()
         let wall0: u64 = std.perf.now_ns()
         w.clear()
         w.add_server(server)
@@ -557,7 +625,7 @@ test "wait helper wakes promptly on data and on timeout with near-zero idle CPU"
         w.add_conn(client)
         assert w.wait(std.time.millis(250i64))? == .TimedOut
         let wall_ms: u64 = (std.perf.now_ns() - wall0) / 1_000_000u64
-        let cpu_ms: u64 = (process_cpu_100ns() - cpu0) / 10_000u64
+        let cpu_ms: u64 = process_cpu_ms() - cpu0
         assert wall_ms >= 200u64 && wall_ms < 2000u64
         assert cpu_ms < 50u64
 
@@ -584,7 +652,7 @@ test "wait helper wakes promptly on data and on timeout with near-zero idle CPU"
 }
 
 test "pipe DACL contains only current user, mandatory label enforces NWNR at current integrity RID, and handles are non-inheritable" {
-    if !is_windows() { return }
+    if std.os.target_os() != 2u8 { return }
     provide { Sys } {
         let name: str = unique_pipe_name("dacl-label-check")
         let server: Server = Server.listen(name)?
@@ -609,7 +677,7 @@ test "pipe DACL contains only current user, mandatory label enforces NWNR at cur
 }
 
 test "server never goes deaf after burst of clients connecting and closing immediately" {
-    if !is_windows() { return }
+    if std.os.target_os() != 2u8 { return }
     provide { Sys } {
         let name: str = unique_pipe_name("disconnect-storm")
         let name_u16: Vec<u16> = std.sys.utf8_to_utf16_nul(name)
@@ -680,7 +748,7 @@ test "server never goes deaf after burst of clients connecting and closing immed
 }
 
 test "spawn_detached requires an absolute existing file, handles job breakaway, and starts non-inheriting children" {
-    if !is_windows() { return }
+    if std.os.target_os() != 2u8 { return }
     provide { Sys } {
         // Reject empty, bare, relative, directory, and batch paths with Error.Invalid.
         let bad_empty: bool = try { let _ = spawn_detached("", [])?; false } catch { err => err is Error.Invalid(_) }
@@ -814,7 +882,7 @@ test "spawn_detached requires an absolute existing file, handles job breakaway, 
 }
 
 test "WakeEvent signals and resets WaitSet cleanly via raw handle" {
-    if !is_windows() { return }
+    if !is_supported_os() { return }
     provide { Sys } {
         let wake: WakeEvent = WakeEvent.new()?
         defer WakeEvent.close(move wake)
@@ -893,17 +961,17 @@ priv fn mv_check_roundtrip(mut srv: Server, mut c: Conn) -> str needs { Sys } fa
                 if c.read(mut buf)? is .Data(_) {
                     return std.text.from_utf8_lossy(buf.view_of())
                 }
-                Sys.win_sleep(5u32)
+                test_sleep_ms(5u32)
             }
             return "NOTHING"
         }
-        Sys.win_sleep(5u32)
+        test_sleep_ms(5u32)
     }
     "NO CLIENT"
 }
 
-test "mv enum: Conn and Server keep overlapped I/O intact after multi-field enum move" {
-    if !is_windows() { return }
+test "mv enum: Conn and Server keep I/O intact after multi-field enum move" {
+    if !is_supported_os() { return }
     provide { Sys } {
         let name: str = unique_pipe_name("mv-enum")
         let srv: Server = match mv_wrap_srv_enum(Server.listen(name)?) {
@@ -926,8 +994,8 @@ test "mv enum: Conn and Server keep overlapped I/O intact after multi-field enum
     }
 }
 
-test "mv struct: Conn and Server keep overlapped I/O intact after struct move" {
-    if !is_windows() { return }
+test "mv struct: Conn and Server keep I/O intact after struct move" {
+    if !is_supported_os() { return }
     provide { Sys } {
         let name: str = unique_pipe_name("mv-struct")
         let MvSrvStruct { srv, extra: se } = mv_wrap_srv_struct(Server.listen(name)?)
@@ -937,5 +1005,77 @@ test "mv struct: Conn and Server keep overlapped I/O intact after struct move" {
         let _ = ce.len()
         defer Conn.close(move c)
         assert mv_check_roundtrip(mut srv, mut c)? == "ping"
+    }
+}
+
+test "Linux Unix socket permissions, CLOEXEC, stale recovery, and detached spawn" {
+    if std.os.target_os() != 0u8 { return }
+    provide { Sys } {
+        let name: str = unique_pipe_name("unix-sec")
+        let server: Server = Server.listen(name)?
+        defer Server.close(move server)
+
+        // Socket file must be owned by current euid, mode 0600, and S_IFSOCK (0140000).
+        let mode: u32 = 0u32
+        let uid: u32 = 0u32
+        let name_bytes: Vec<u8> = std.bytes.of_str(name)
+        assert Sys.unix_stat_mode(name_bytes.view_of(), name_bytes.len(), mut mode, mut uid) == UNIX_PIPE_OK
+        assert uid == Sys.unix_current_uid()
+        assert (mode & 0xF000u32) == 0xC000u32
+        assert (mode & 0o777u32) == 0o600u32
+        assert Sys.unix_fd_has_cloexec(server.unix_fd) == 1i32
+
+        let client: Conn = connect(name, std.time.millis(2000i64))?
+        defer Conn.close(move client)
+        let srv_conn: Conn = accept_within(mut server, 2000u64)?
+        defer Conn.close(move srv_conn)
+        assert Sys.unix_fd_has_cloexec(client.unix_fd) == 1i32
+        assert Sys.unix_fd_has_cloexec(srv_conn.unix_fd) == 1i32
+
+        // Reject invalid/missing detached spawn targets.
+        let bad_empty: bool = try { let _ = spawn_detached("", [])?; false } catch { err => err is Error.Invalid(_) }
+        let bad_rel: bool = try { let _ = spawn_detached("sleep", ["1"])?; false } catch { err => err is Error.Invalid(_) }
+        let bad_dir: bool = try { let _ = spawn_detached("/tmp", [])?; false } catch { err => err is Error.Invalid(_) }
+        let missing: bool = try { let _ = spawn_detached("/bin/definitely-no-such-bloodpipe-bin", [])?; false } catch { err => err is Error.NotFound }
+        assert bad_empty && bad_rel && bad_dir && missing
+
+        // Detached spawn closes even non-CLOEXEC fds so parent EOF propagates immediately.
+        let inh_name: str = unique_pipe_name("unix-noinh")
+        let s_inh: Server = Server.listen(inh_name)?
+        defer Server.close(move s_inh)
+        let (a_inh, child_pid): (Conn, u32) = {
+            let c_inh: Conn = connect(inh_name, std.time.millis(2000i64))?
+            defer Conn.close(move c_inh)
+            let sc: Conn = accept_within(mut s_inh, 2000u64)?
+            errdefer Conn.close(move sc)
+            assert Sys.unix_fd_clear_cloexec(c_inh.unix_fd) == 1i32
+            let pid: u32 = spawn_detached("/bin/sleep", ["15"])?
+            assert pid > 0u32 && pid != test_current_pid()
+            assert pid_is_running(pid)
+            (move sc, pid)
+        }
+        defer Conn.close(move a_inh)
+        defer stop_test_pid(child_pid)
+
+        let w: WaitSet = WaitSet.new()
+        defer WaitSet.close(move w)
+        let drain_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let saw_eof: bool = false
+        let dl: u64 = std.perf.now_ns() + 2_000_000_000u64
+        loop {
+            match a_inh.read(mut drain_buf)? {
+                .Closed => { saw_eof = true; break },
+                .Data(_) => continue,
+                .Empty => {
+                    let now: u64 = std.perf.now_ns()
+                    if now >= dl { break }
+                    w.clear()
+                    w.add_conn(a_inh)
+                    let _ = w.wait(std.time.nanos(dl - now))?
+                },
+            }
+        }
+        assert saw_eof
+        assert pid_is_running(child_pid)
     }
 }

@@ -16,8 +16,9 @@ Package {
             frameworks: ["AppKit", "Foundation", "UserNotifications"]
         }
         linux: Link {
-            c_sources: ["desktop_stub.c"]
-            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            c_sources: ["linux/desktop_linux.c", "linux/font_linux.c"]
+            c_flags: ["-std=c11", "-D_GNU_SOURCE", "-O2", "-Wall", "-Wextra"]
+            libs: ["fontconfig", "pthread", "dl"]
         }
         windows: Link {
             c_sources: ["win/desktop_win.c", "win/font_win.c", "win/toast_win.c"]

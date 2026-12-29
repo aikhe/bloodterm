@@ -322,6 +322,104 @@ pub shareable extern service Sys {
     ) -> i32 = "GetAclInformation";
     @target(os = "windows")
     priv fn win_get_ace(acl: Option<WinPtr>, index: u32, mut ace: u64) -> i32 = "GetAce";
+
+    // Linux Unix domain socket primitives (`unix_pipe.c`)
+    @target(os = "linux")
+    priv fn unix_current_uid() -> u32 = "blood_pipe_current_uid";
+    @target(os = "linux")
+    priv fn unix_current_pid() -> u32 = "blood_pipe_current_pid";
+    @target(os = "linux")
+    priv fn unix_default_dir(@ptr mut buf: [u8], cap: u64, mut out_len: u64) -> i32 = "blood_pipe_default_dir";
+    @target(os = "linux")
+    priv fn unix_listen(
+        @ptr path: [u8],
+        path_len: u64,
+        mut out_listen_fd: i32,
+        mut out_lock_fd: i32,
+    ) -> i32 = "blood_pipe_listen";
+    @target(os = "linux")
+    priv fn unix_close_server(
+        listen_fd: i32,
+        lock_fd: i32,
+        @ptr path: [u8],
+        path_len: u64,
+    ) = "blood_pipe_close_server";
+    @target(os = "linux")
+    priv fn unix_accept(
+        listen_fd: i32,
+        mut out_conn_fd: i32,
+        mut out_peer_pid: u32,
+    ) -> i32 = "blood_pipe_accept";
+    @target(os = "linux")
+    priv fn unix_connect(
+        @ptr path: [u8],
+        path_len: u64,
+        timeout_ms: i32,
+        mut out_conn_fd: i32,
+        mut out_peer_pid: u32,
+    ) -> i32 = "blood_pipe_connect";
+    @target(os = "linux")
+    priv fn unix_read(
+        fd: i32,
+        @ptr mut buf: [u8],
+        cap: u64,
+        mut out_n: u64,
+    ) -> i32 = "blood_pipe_read";
+    @target(os = "linux")
+    priv fn unix_write(
+        fd: i32,
+        @ptr buf: [u8],
+        len: u64,
+        mut out_n: u64,
+    ) -> i32 = "blood_pipe_write";
+    @target(os = "linux")
+    priv fn unix_close_fd(fd: i32) = "blood_pipe_close_fd";
+    @target(os = "linux")
+    priv fn unix_wake_new(mut out_handle: u64) -> i32 = "blood_pipe_wake_new";
+    @target(os = "linux")
+    priv fn unix_wake_signal(handle: u64) = "blood_pipe_wake_signal";
+    @target(os = "linux")
+    priv fn unix_wake_reset(handle: u64) = "blood_pipe_wake_reset";
+    @target(os = "linux")
+    priv fn unix_wake_close(handle: u64) = "blood_pipe_wake_close";
+    @target(os = "linux")
+    priv fn unix_poll(
+        @ptr fds: [i32],
+        @ptr events: [i16],
+        count: u64,
+        timeout_ns: i64,
+        mut out_ready: i32,
+    ) -> i32 = "blood_pipe_poll";
+    @target(os = "linux")
+    priv fn unix_set_cwd(@ptr path: [u8], path_len: u64) -> i32 = "blood_pipe_set_cwd";
+    @target(os = "linux")
+    priv fn unix_spawn_detached(
+        @ptr prog: [u8],
+        prog_len: u64,
+        @ptr args_packed: [u8],
+        args_packed_len: u64,
+        argc: u64,
+        mut out_pid: u32,
+    ) -> i32 = "blood_pipe_spawn_detached";
+    @target(os = "linux")
+    priv fn unix_stat_mode(
+        @ptr path: [u8],
+        path_len: u64,
+        mut out_mode: u32,
+        mut out_uid: u32,
+    ) -> i32 = "blood_pipe_stat_mode";
+    @target(os = "linux")
+    priv fn unix_fd_has_cloexec(fd: i32) -> i32 = "blood_pipe_fd_has_cloexec";
+    @target(os = "linux")
+    priv fn unix_fd_clear_cloexec(fd: i32) -> i32 = "blood_pipe_fd_clear_cloexec";
+    @target(os = "linux")
+    priv fn unix_kill_pid(pid: u32) -> i32 = "blood_pipe_kill_pid";
+    @target(os = "linux")
+    priv fn unix_pid_alive(pid: u32) -> i32 = "blood_pipe_pid_alive";
+    @target(os = "linux")
+    priv fn unix_process_cpu_ns() -> u64 = "blood_pipe_process_cpu_ns";
+    @target(os = "linux")
+    priv fn unix_sleep_ms(ms: u32) = "blood_pipe_sleep_ms";
 }
 
 /// Linearity proof ensuring `Server` and `Conn` are always disposed via `close(move ...)`
@@ -343,6 +441,8 @@ pub struct Server {
     priv accept_in_flight: bool,
     priv accept_ready: bool,
     priv write_cap: u64,
+    priv unix_fd: i32,
+    priv unix_lock_fd: i32,
 }
 
 /// Full-duplex non-blocking named pipe connection (client or accepted server end).
@@ -368,6 +468,7 @@ pub struct Conn {
     priv write_queue_off: u64,
     priv write_cap: u64,
     priv write_closed: bool,
+    priv unix_fd: i32,
 }
 
 /// Readiness wait set collecting a `Server` and any number of `Conn`s so an event loop can sleep
@@ -379,6 +480,8 @@ pub struct Conn {
 pub struct WaitSet {
     priv guard: PipeGuard,
     priv handles: Vec<u64>,
+    priv poll_fds: Vec<i32>,
+    priv poll_events: Vec<i16>,
     priv ready_now: bool,
     priv h_timer: u64,
     priv timer_failed: bool,
@@ -393,11 +496,16 @@ pub fn current_user_sid() -> str needs { Sys } fails { Error } {
     win_current_user_sid()?
 }
 
-/// Returns the default per-user, per-integrity-level pipe name
-/// `\\.\pipe\<prefix>-<user SID>-<integrity RID>-v<protocol_version>`.
-/// Fails `Error.Unsupported` off Windows or `Error.Invalid` if `prefix` is empty or contains `\` or NUL.
+/// Returns the default per-user pipe name:
+/// - Windows: `\\.\pipe\<prefix>-<user SID>-<integrity RID>-v<protocol_version>`
+/// - Linux: `$XDG_RUNTIME_DIR/bloodterm/<prefix>-<uid>-v<protocol_version>.sock` (or `/tmp/bloodterm-<uid>/...`)
+/// Fails `Error.Unsupported` on macOS/Wasm or `Error.Invalid` if `prefix` is empty or contains a path separator or NUL.
 pub fn default_name_for(prefix: str, protocol_version: u32) -> str needs { Sys } fails { Error } {
-    if std.os.target_os() != 2u8 {
+    let os: u8 = std.os.target_os()
+    if os == 0u8 {
+        return unix_default_name_for(prefix, protocol_version)?
+    }
+    if os != 2u8 {
         fail .Unsupported
     }
     if prefix.is_empty() || has_nul(prefix) || std.text.find_byte_in(prefix, 0u64, prefix.len(), '\\') < prefix.len() {
@@ -407,13 +515,14 @@ pub fn default_name_for(prefix: str, protocol_version: u32) -> str needs { Sys }
     format_named_default(prefix, sid, rid, protocol_version)
 }
 
-/// Creates a named pipe listener for `name` with `FILE_FLAG_FIRST_PIPE_INSTANCE`,
-/// `PIPE_REJECT_REMOTE_CLIENTS`, non-inheritable handles, a protected DACL granting access only
-/// to the current user's SID, and a mandatory integrity label at the caller's own level blocking
-/// lower-integrity reads and writes (`NWNR`). Fails `Error.AlreadyExists` if the pipe name is
-/// already taken, or `Error.Unsupported` off Windows.
+/// Creates a per-user IPC listener for `name` (Windows named pipe or Linux Unix domain socket).
+/// Fails `Error.AlreadyExists` if already listening, or `Error.Unsupported` on macOS/Wasm.
 pub fn Server.listen(name: str) -> Server needs { Sys } fails { Error } {
-    if std.os.target_os() != 2u8 {
+    let os: u8 = std.os.target_os()
+    if os == 0u8 {
+        return unix_server_listen(name)?
+    }
+    if os != 2u8 {
         fail .Unsupported
     }
     validate_pipe_name(name)?
@@ -424,28 +533,36 @@ pub fn Server.listen(name: str) -> Server needs { Sys } fails { Error } {
 pub fn Server.name(s: Server) -> str { s.name.clone() }
 
 /// Non-blocking accept: returns `.Some(conn)` if a client has connected, or `.None` if no client
-/// is waiting. Immediately arms a fresh pipe instance so additional clients can connect while
-/// existing ones remain active. Verifies the connecting client matches both the current user SID
-/// and token integrity level.
+/// is waiting. Verifies peer user identity (`SID + integrity RID` on Windows, `SO_PEERCRED` UID
+/// on Linux).
 pub fn Server.try_accept(mut s: Server) -> Option<Conn> needs { Sys } fails { Error } {
-    if std.os.target_os() != 2u8 {
+    let os: u8 = std.os.target_os()
+    if os == 0u8 {
+        return unix_server_try_accept(mut s)?
+    }
+    if os != 2u8 {
         fail .Unsupported
     }
     win_server_try_accept(mut s)?
 }
 
-/// Cancels any pending accept, waits synchronously for kernel completion, closes all handles, and
-/// frees the security descriptor and buffers.
+/// Closes the listener and releases all associated OS handles and socket files.
 pub fn Server.close(move s: Server) needs { Sys } {
-    win_server_close(move s)
+    if std.os.target_os() == 0u8 {
+        unix_server_close(move s)
+    } else {
+        win_server_close(move s)
+    }
 }
 
-/// Connects to named pipe `name`, waiting up to `timeout` while the pipe does not yet exist or
-/// all server instances are busy. Opens with `SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS` so a
-/// pipe squatter cannot impersonate or inspect the client token, and verifies that the server
-/// process matches both the current user SID and token integrity level before returning.
+/// Connects to `name`, waiting up to `timeout` while the server does not yet exist or is busy.
+/// Verifies server user identity before returning.
 pub fn connect(name: str, timeout: std.time.Duration) -> Conn needs { Sys } fails { Error } {
-    if std.os.target_os() != 2u8 {
+    let os: u8 = std.os.target_os()
+    if os == 0u8 {
+        return unix_connect(name, timeout)?
+    }
+    if os != 2u8 {
         fail .Unsupported
     }
     validate_pipe_name(name)?
@@ -456,27 +573,38 @@ pub fn connect(name: str, timeout: std.time.Duration) -> Conn needs { Sys } fail
 /// Distinguishes new bytes (`ReadStatus.Data`), nothing ready yet (`ReadStatus.Empty`), and peer
 /// close (`ReadStatus.Closed`, reported only after all remaining buffered bytes are read).
 pub fn Conn.read(mut c: Conn, mut into: std.bytes.Bytes) -> ReadStatus needs { Sys } fails { Error } {
-    if std.os.target_os() != 2u8 {
+    let os: u8 = std.os.target_os()
+    if os == 0u8 {
+        return unix_conn_read(mut c, mut into)?
+    }
+    if os != 2u8 {
         fail .Unsupported
     }
     win_conn_read(mut c, mut into)?
 }
 
-/// Non-blocking write that accepts `bytes` if `pending_len() + bytes.len() <= write_cap()` and
-/// immediately starts or continues overlapped transmission. Returns `WriteStatus.QueueFull`
-/// without queuing partial bytes when the cap would be exceeded; never blocks on a stalled peer.
+/// Non-blocking write that accepts `bytes` if `pending_len() + bytes.len() <= write_cap()`.
+/// Returns `WriteStatus.QueueFull` without queuing partial bytes when the cap would be exceeded;
+/// never blocks on a stalled peer.
 pub fn Conn.write(mut c: Conn, bytes: [u8]) -> WriteStatus needs { Sys } fails { Error } {
-    if std.os.target_os() != 2u8 {
+    let os: u8 = std.os.target_os()
+    if os == 0u8 {
+        return unix_conn_write(mut c, bytes)?
+    }
+    if os != 2u8 {
         fail .Unsupported
     }
     win_conn_write(mut c, bytes)?
 }
 
-/// Non-blocking write progress pump: reaps any completed overlapped write chunk and submits the
-/// next queued chunk without blocking. Call after `WaitSet.wait` wakes or whenever draining pending
-/// bytes.
+/// Non-blocking write progress pump: submits or reaps queued write chunks without blocking.
 pub fn Conn.flush(mut c: Conn) needs { Sys } fails { Error } {
-    if std.os.target_os() != 2u8 {
+    let os: u8 = std.os.target_os()
+    if os == 0u8 {
+        unix_conn_pump_write(mut c)?
+        return
+    }
+    if os != 2u8 {
         fail .Unsupported
     }
     win_conn_pump_write(mut c)?
@@ -505,7 +633,11 @@ pub fn Conn.peer_pid(c: Conn) -> u32 { c.peer_pid }
 /// Queued outbound bytes that have not been flushed are discarded on close; callers that need the
 /// last message delivered must call `Conn.flush` until `Conn.pending_len() == 0` before closing.
 pub fn Conn.close(move c: Conn) needs { Sys } {
-    win_conn_close(move c)
+    if std.os.target_os() == 0u8 {
+        unix_conn_close(move c)
+    } else {
+        win_conn_close(move c)
+    }
 }
 
 /// Creates an empty `WaitSet`. Must be consumed via `WaitSet.close(move w)`.
@@ -513,6 +645,8 @@ pub fn WaitSet.new() -> WaitSet {
     WaitSet {
         guard: pipe_guard_open(),
         handles: Vec.with_capacity<u64>(16u64),
+        poll_fds: Vec.with_capacity<i32>(16u64),
+        poll_events: Vec.with_capacity<i16>(16u64),
         ready_now: false,
         h_timer: 0u64,
         timer_failed: false,
@@ -527,12 +661,21 @@ pub fn WaitSet.close(move w: WaitSet) needs { Sys } {
 /// Clears all registered servers and connections from the wait set without releasing its buffer.
 pub fn WaitSet.clear(mut w: WaitSet) {
     w.handles.clear()
+    w.poll_fds.clear()
+    w.poll_events.clear()
     w.ready_now = false
 }
 
 /// Registers `s` so `wait` wakes when a client connects, or immediately if a client is already
 /// waiting or the server needs `try_accept` called to re-arm.
 pub fn WaitSet.add_server(mut w: WaitSet, s: Server) {
+    if std.os.target_os() == 0u8 {
+        if s.unix_fd >= 0i32 {
+            w.poll_fds.push(s.unix_fd)
+            w.poll_events.push(UNIX_POLLIN)
+        }
+        return
+    }
     if s.accept_ready || (!s.accept_in_flight && win_handle_valid(s.h_pending)) {
         w.ready_now = true
     } else if s.accept_in_flight && win_handle_valid(s.h_accept_ev) {
@@ -543,6 +686,26 @@ pub fn WaitSet.add_server(mut w: WaitSet, s: Server) {
 /// Registers `c` so `wait` wakes when bytes arrive, the peer closes, or an in-flight write finishes
 /// so `flush()` can submit the next chunk.
 pub fn WaitSet.add_conn(mut w: WaitSet, c: Conn) {
+    if std.os.target_os() == 0u8 {
+        if c.peer_closed && !c.eof_reported {
+            w.ready_now = true
+            return
+        }
+        if c.unix_fd >= 0i32 {
+            let ev: i16 = 0i16
+            if !c.peer_closed {
+                ev = ev | UNIX_POLLIN
+            }
+            if !c.write_closed && c.pending_len() > 0u64 {
+                ev = ev | UNIX_POLLOUT
+            }
+            if ev != 0i16 {
+                w.poll_fds.push(c.unix_fd)
+                w.poll_events.push(ev)
+            }
+        }
+        return
+    }
     if c.read_pos < c.read_end || (c.peer_closed && !c.eof_reported) || c.pending_read_err != 0u32 {
         w.ready_now = true
     } else if c.read_in_flight && win_handle_valid(c.h_read_ev) {
@@ -557,16 +720,29 @@ pub fn WaitSet.add_conn(mut w: WaitSet, c: Conn) {
     }
 }
 
-/// Manual-reset Windows event handle that wakes a `WaitSet` from another thread.
-/// Must be consumed via `WakeEvent.close(move e)` after no thread is waiting on or signaling it.
+/// Registers a raw POSIX readable file descriptor (such as a PTY master fd) on Linux so `wait`
+/// wakes when bytes or EOF are ready. No-op on Windows.
+pub fn WaitSet.add_read_fd(mut w: WaitSet, fd: i32) {
+    if std.os.target_os() == 0u8 && fd >= 0i32 {
+        w.poll_fds.push(fd)
+        w.poll_events.push(UNIX_POLLIN)
+    }
+}
+
+/// Manual-reset wake event handle (Windows `Event` or Linux `eventfd`) that wakes a `WaitSet`
+/// from another thread. Must be consumed via `WakeEvent.close(move e)`.
 pub struct WakeEvent {
     priv guard: PipeGuard,
     priv h_event: u64,
 }
 
-/// Creates a manual-reset non-inheritable wake event. Fails `Error.Unsupported` off Windows.
+/// Creates a manual-reset non-inheritable wake event. Fails `Error.Unsupported` on macOS/Wasm.
 pub fn WakeEvent.new() -> WakeEvent needs { Sys } fails { Error } {
-    if std.os.target_os() != 2u8 {
+    let os: u8 = std.os.target_os()
+    if os == 0u8 {
+        return unix_wake_event_new()?
+    }
+    if os != 2u8 {
         fail .Unsupported
     }
     win_wake_event_new()?
@@ -578,63 +754,87 @@ pub fn WakeEvent.raw_handle(e: WakeEvent) -> u64 { e.h_event }
 
 /// Closes the underlying OS event handle.
 pub fn WakeEvent.close(move e: WakeEvent) needs { Sys } {
-    win_close_handle_quiet(e.h_event)
+    if std.os.target_os() == 0u8 {
+        Sys.unix_wake_close(e.h_event)
+    } else {
+        win_close_handle_quiet(e.h_event)
+    }
     pipe_guard_close(move e.guard)
 }
 
 /// Signals a raw event handle obtained from `WakeEvent.raw_handle`.
 pub fn signal_raw_wake(h_event: u64) needs { Sys } {
-    if std.os.target_os() == 2u8 && win_handle_valid(h_event) {
+    let os: u8 = std.os.target_os()
+    if os == 0u8 && h_event != 0u64 {
+        Sys.unix_wake_signal(h_event)
+    } else if os == 2u8 && win_handle_valid(h_event) {
         let _ = Sys.win_set_event(h_event)
     }
 }
 
 /// Resets a raw event handle obtained from `WakeEvent.raw_handle`.
 pub fn reset_raw_wake(h_event: u64) needs { Sys } {
-    if std.os.target_os() == 2u8 && win_handle_valid(h_event) {
+    let os: u8 = std.os.target_os()
+    if os == 0u8 && h_event != 0u64 {
+        Sys.unix_wake_reset(h_event)
+    } else if os == 2u8 && win_handle_valid(h_event) {
         let _ = Sys.win_reset_event(h_event)
     }
 }
 
 /// Registers a raw wake event handle so `wait` wakes when `signal_raw_wake` is called.
 pub fn WaitSet.add_wake_handle(mut w: WaitSet, h_event: u64) {
+    if std.os.target_os() == 0u8 {
+        if h_event != 0u64 && h_event <= 0x7FFF_FFFFu64 {
+            w.poll_fds.push(h_event.to_i32())
+            w.poll_events.push(UNIX_POLLIN)
+        }
+        return
+    }
     if win_handle_valid(h_event) {
         w.handles.push(h_event)
     }
 }
 
-/// Sleeps until any registered server or connection becomes ready or `timeout` elapses, without
-/// busy polling. Fails `Error.Invalid` if more than 64 Windows wait handles are registered, or
-/// `Error.Unsupported` off Windows.
+/// Sleeps until any registered server, connection, fd, or wake handle becomes ready or `timeout`
+/// elapses, without busy polling.
 pub fn WaitSet.wait(mut w: WaitSet, timeout: std.time.Duration) -> WaitOutcome needs { Sys } fails { Error } {
-    if std.os.target_os() != 2u8 {
+    let os: u8 = std.os.target_os()
+    if os == 0u8 {
+        return unix_wait_set(mut w, timeout)?
+    }
+    if os != 2u8 {
         fail .Unsupported
     }
     win_wait_set(mut w, timeout)?
 }
 
-/// Returns the number of Windows wait handles currently registered in `w`.
-pub fn WaitSet.len(w: WaitSet) -> u64 { w.handles.len() }
+/// Returns the number of OS wait handles/descriptors currently registered in `w`.
+pub fn WaitSet.len(w: WaitSet) -> u64 { w.handles.len() + w.poll_fds.len() }
 
-/// Changes the calling process's working directory on Windows (returns `false` on error or off
-/// Windows). Used by the background session host so it never locks the folder it was launched from.
+/// Changes the calling process's working directory (Windows and Linux; returns `false` on error
+/// or unsupported platforms). Used by the background session host so it never locks the folder it
+/// was launched from.
 pub fn set_current_dir(path: str) -> bool needs { Sys } {
-    if std.os.target_os() != 2u8 {
+    let os: u8 = std.os.target_os()
+    if os == 0u8 {
+        return unix_set_current_dir(path)
+    }
+    if os != 2u8 {
         return false
     }
     win_set_current_dir(path)
 }
 
 /// Starts `program` with `args` as a detached background process in `program`'s own folder: no
-/// console window, no inherited handles, and survives the parent exiting. `program` must be an
-/// absolute path to an existing executable file (no PATH or extension search). Returns the child's
-/// OS process ID.
-///
-/// If the parent is inside a Windows Job Object that kills its children on close, attempts
-/// `CREATE_BREAKAWAY_FROM_JOB` and fails `Error.BreakawayDenied` if the job forbids breakaway.
-/// Fails `Error.Unsupported` off Windows.
+/// console/controlling terminal, no inherited handles/fds, and survives the parent exiting.
+/// `program` must be an absolute path to an existing executable file. Returns the child's OS PID.
 pub fn spawn_detached(program: str, args: [str]) -> u32 needs { Sys } fails { Error } {
-    if std.os.target_os() != 2u8 {
+    let os: u8 = std.os.target_os()
+    if os == 0u8 {
+        return unix_spawn_detached(program, args)?
+    }
+    if os != 2u8 {
         fail .Unsupported
     }
     win_spawn_detached(program, args)?

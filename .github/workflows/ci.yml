@@ -16,6 +16,7 @@ env:
   BLOOD_VERSION: "0.0.26"
   # Commit SHA of anomalyco/blood tag v0.0.26 so installer scripts are pinned.
   BLOOD_INSTALLER_REF: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+  WGPU_NATIVE_VERSION: "v29.0.1.1"
 
 jobs:
   windows:
@@ -108,18 +109,151 @@ jobs:
         shell: pwsh
         run: blood test pkg/session/
 
-  unix-check:
-    name: ${{ matrix.name }} (check)
-    runs-on: ${{ matrix.os }}
+  linux:
+    name: Linux (check, tests, and package)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build and runtime dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 lld-19 pkg-config patchelf unzip \
+            libfontconfig1-dev libfreetype-dev libharfbuzz-dev \
+            libwayland-dev wayland-protocols libxkbcommon-dev \
+            libxcb1-dev libxcb-xkb-dev libxcb-randr0-dev libxcb-icccm4-dev libxcb-keysyms1-dev \
+            libvulkan-dev mesa-vulkan-drivers fonts-dejavu-core
+          clang-19 --version
+
+      - name: Cache wgpu-native
+        id: cache-wgpu
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/wgpu-native/${{ env.WGPU_NATIVE_VERSION }}
+          key: wgpu-native-linux-x64-${{ env.WGPU_NATIVE_VERSION }}-v1
+
+      - name: Install wgpu-native ${{ env.WGPU_NATIVE_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          wgpu_dir="$HOME/.cache/wgpu-native/${WGPU_NATIVE_VERSION}"
+          if [ ! -f "$wgpu_dir/lib/libwgpu_native.so" ]; then
+            mkdir -p "$wgpu_dir"
+            curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_NATIVE_VERSION}/wgpu-linux-x86_64-release.zip" -o "$RUNNER_TEMP/wgpu.zip"
+            unzip -qo "$RUNNER_TEMP/wgpu.zip" -d "$wgpu_dir"
+            rm -f "$RUNNER_TEMP/wgpu.zip"
+          fi
+          sudo cp -r "$wgpu_dir/include/." /usr/local/include/
+          sudo cp "$wgpu_dir/lib/libwgpu_native.so" /usr/local/lib/
+          sudo ldconfig
+          echo "WGPU_NATIVE_DIR=$wgpu_dir" >> "$GITHUB_ENV"
+          echo "BLOOD_CC=$(command -v clang-19)" >> "$GITHUB_ENV"
+
+      - name: Cache Blood toolchain
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.blood
+          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-v1
+
+      - name: Cache Blood packages
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/blood/v1/pkgs
+          key: blood-pkgs-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-pkgs-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -x "$HOME/.blood/bin/blood" ]; then
+            installer="$RUNNER_TEMP/install-blood.sh"
+            curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/${BLOOD_INSTALLER_REF}/tools/install/install.sh" -o "$installer"
+            sh "$installer" --version "$BLOOD_VERSION"
+          fi
+          printf '%s\n' "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Fetch packages and check
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          blood check
+
+      - name: Test src
+        shell: bash
+        run: blood test src/
+
+      - name: Test pkg/desktop
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: blood test pkg/desktop/
+
+      - name: Test pkg/pipe
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: blood test pkg/pipe/
+
+      - name: Test apps/bmux
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: blood test apps/bmux/
+
+      - name: Test pkg/session (isolated)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: blood test pkg/session/
+
+      - name: Package and smoke-test Linux binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/package-linux.sh
+          dist="build/Bloodterm-linux-x64"
+          "$dist/bloodterm" --version
+          "$dist/bloodterm" +list-fonts | head -n 10
+          "$dist/bloodterm" +show-config | head -n 10
+          "$dist/bmux" --version
+
+          # Headless bmux Unix socket round-trip
+          sock="/tmp/ci-bmux-$$.sock"
+          "$dist/bmux" --pipe "$sock" new -d ci-smoke
+          pane_id="$("$dist/bmux" --pipe "$sock" list --panes | awk 'NR==1 {print $1}')"
+          test -n "$pane_id"
+          "$dist/bmux" --pipe "$sock" send -t "$pane_id" -e "echo bloodterm-linux-ok"
+          out="$("$dist/bmux" --pipe "$sock" read -t "$pane_id" --wait-idle 500 --timeout 10000)"
+          echo "$out" | grep -q "bloodterm-linux-ok"
+          "$dist/bmux" --pipe "$sock" kill ci-smoke
+
+          # Headless Vulkan Lavapipe screenshot smoke test when software ICD is present
+          if [ -f /usr/share/vulkan/icd.d/lvp_icd.x86_64.json ]; then
+            VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
+              "$dist/bloodterm" --demo --screenshot "$RUNNER_TEMP/demo.png"
+            test -s "$RUNNER_TEMP/demo.png"
+          fi
+
+      - name: Upload Linux test tarball
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: Bloodterm-linux-x64-ci
+          path: |
+            build/Bloodterm-linux-x64.tar.gz
+            build/Bloodterm-linux-x64.tar.gz.sha256
+          retention-days: 7
+          if-no-files-found: error
+
+  macos-check:
+    name: macOS (check)
+    runs-on: macos-15
     timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Linux
-            os: ubuntu-24.04
-          - name: macOS
-            os: macos-15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:

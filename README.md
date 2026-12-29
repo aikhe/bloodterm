@@ -15,8 +15,8 @@ Bloodterm is built on Blood's VT terminal engine and native UI stack. Compiling 
 | Platform | Status / Needs |
 | --- | --- |
 | Windows 10/11 x86-64 | Available. Pre-built zip bundles ConPTY (`OpenConsole.exe` / `conpty.dll`). Building from source needs Blood 0.0.26, Clang 16+, and Visual Studio C++ build tools. |
+| Linux x86-64 | Available (Wayland with X11 fallback, Vulkan via bundled `wgpu-native`). Pre-built tarball includes `bloodterm`, `bmux`, `install.sh`, and a `.desktop` entry. Building from source needs Blood 0.0.26, Clang 19+, Vulkan/Wayland/X11/FreeType/HarfBuzz/Fontconfig dev libs, and `wgpu-native` v29. |
 | macOS | Planned (`pkg/desktop/mac` desktop integration in progress) |
-| Linux | Planned (cross-platform `blood check` active in CI) |
 
 > [!NOTE]
 > **Built on [Blood](https://github.com/anomalyco/blood) (currently pre-alpha).** Expect breaking config changes and unsigned binaries.
@@ -36,12 +36,30 @@ powershell -ExecutionPolicy Bypass -File install.ps1
 
 This adds Bloodterm to the Start menu, puts `bloodterm` and `bmux` on `PATH` for new terminals, and registers uninstall in Windows Settings > Apps.
 
+### Download (Linux x86-64)
+
+Download `Bloodterm-linux-x64.tar.gz` from [Releases](https://github.com/aikhe/bloodterm/releases) and extract it:
+
+```bash
+tar -xzf Bloodterm-linux-x64.tar.gz
+cd Bloodterm-linux-x64
+./install.sh
+```
+
+This installs `bloodterm` and `bmux` into `~/.local/share/bloodterm` (symlinked into `~/.local/bin`) along with the desktop launcher entry and icon. You can also run `./bloodterm` or `./bmux` directly from the extracted directory without installing.
+
 ### Build from source
 
-Requires [Blood](https://github.com/anomalyco/blood) 0.0.26, Clang 16 or newer, and the Visual Studio C++ build tools:
+**Windows** — requires [Blood](https://github.com/anomalyco/blood) 0.0.26, Clang 16+, and Visual Studio C++ build tools:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1
+```
+
+**Linux x86-64** — requires [Blood](https://github.com/anomalyco/blood) 0.0.26, Clang 19+, Wayland/X11/Fontconfig/FreeType/HarfBuzz/Vulkan development libraries, and `patchelf` (`install.sh` automatically fetches `wgpu-native` v29 when not already installed):
+
+```bash
+bash scripts/install.sh
 ```
 
 ## Documentation

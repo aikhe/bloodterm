@@ -330,11 +330,25 @@ priv fn dm_sanitize_title(raw: str) -> str {
 /// Returns the shell setting after `current` among those that are always there or installed. An empty
 /// setting is the default shell.
 priv fn bt_next_shell(current: str) -> str needs { std.sys.Env, std.sys.Fs } {
-    if !(std.os.target() is .Windows) { return "" }
-    let order: [str; 3] = ["", "cmd.exe", "pwsh.exe"]
-    let at: u64 = 2u64
-    for i in 0..order.len() { if current.trim().eq_ignore_ascii_case(order[i]) { at = i } }
-    let next: str = order[(at + 1u64) % order.len()]
-    if next == "pwsh.exe" && std.sys.which_for(.Windows, next, .BinaryOnly) is .None { return "" }
-    next.clone()
+    if std.os.target() is .Windows {
+        let order: [str; 3] = ["", "cmd.exe", "pwsh.exe"]
+        let at: u64 = 2u64
+        for i in 0..order.len() { if current.trim().eq_ignore_ascii_case(order[i]) { at = i } }
+        let next: str = order[(at + 1u64) % order.len()]
+        if next == "pwsh.exe" && std.sys.which_for(.Windows, next, .BinaryOnly) is .None { return "" }
+        return next.clone()
+    }
+    if std.os.target() is .Linux {
+        let order: [str; 4] = ["", "bash", "zsh", "fish"]
+        let cur: str = current.trim()
+        let at: u64 = 3u64
+        for i in 0..order.len() { if cur == order[i] { at = i } }
+        for step in 1u64..=order.len() {
+            let cand: str = order[(at + step) % order.len()]
+            if cand.is_empty() || (std.sys.which_for(.Posix, cand, .BinaryOnly) is .Some(_)) {
+                return cand.clone()
+            }
+        }
+    }
+    ""
 }

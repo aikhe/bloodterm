@@ -61,7 +61,7 @@ bmux send -t $id -e "git status"
 bmux read -t $id --wait-command --timeout 60000
 ```
 
-`--wait-exit` waits for the program to end, and `--wait-command` for the command typed last, in PowerShell. For anything else, `--wait-idle 500` waits until the pane has been quiet for that many milliseconds.
+`--wait-exit` waits for the program to end, and `--wait-command` waits for the command typed last in PowerShell (Windows) or `bash`/`zsh`/`fish` (Linux). For anything else, `--wait-idle 500` waits until the pane has been quiet for that many milliseconds.
 
 | Exit code | Meaning |
 | ---: | --- |
@@ -83,17 +83,22 @@ bmux read -t $id --wait-command --timeout 60000
 - `bmux_read`: read screen/scrollback text or wait for `command`, `exit`, or `idle`
 - `bmux_kill`: close a pane or session created by the agent
 
-Register `bmux.exe mcp` in your agent host:
+Register `bmux mcp` in your agent host:
 
 ```powershell
-# Claude Code
+# Claude Code (Windows)
 claude mcp add -s user bmux -- "$env:LOCALAPPDATA\Programs\bloodterm\bmux.exe" mcp
+```
+
+```bash
+# Claude Code (Linux)
+claude mcp add -s user bmux -- "$HOME/.local/bin/bmux" mcp
 ```
 
 ```toml
 # Codex (~/.codex/config.toml)
 [mcp_servers.bmux]
-command = 'C:\Users\<you>\AppData\Local\Programs\bloodterm\bmux.exe'
+command = 'bmux' # or full path to bmux / bmux.exe
 args = ['mcp']
 enabled = true
 ```
@@ -102,7 +107,7 @@ Coding agents that emit OSC 7501 (such as Claude Code and Codex) report status d
 
 ## Settings
 
-`%APPDATA%\bmux\config.toml` is optional and reloads when you save it.
+`%APPDATA%\bmux\config.toml` (Windows) or `$XDG_CONFIG_HOME/bmux/config.toml` (`~/.config/bmux/config.toml`, Linux) is optional and reloads when you save it.
 
 ```toml
 prefix = "ctrl+a"
