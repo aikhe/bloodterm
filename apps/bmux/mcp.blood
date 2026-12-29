@@ -5,7 +5,7 @@ namespace bmux
 priv const MCP_MAX_FRAME_BYTES: u64 = 8_388_608u64
 priv const MCP_DEFAULT_PROTO: str = "2025-03-26"
 priv const MCP_SERVER_NAME: str = "bmux"
-priv const MCP_SERVER_VERSION: str = "1.0.0"
+priv const MCP_SERVER_VERSION: str = BMUX_VERSION
 
 priv const MCP_INSTRUCTIONS: str = "Control live panes, splits, tabs, and sessions in Bloodterm via bmux. Use bmux_list to inspect open sessions/panes, bmux_open to create a visible split/tab for dev servers, watchers, or builds, bmux_run to run a command in a warm pane and wait for completion in one call, bmux_send/bmux_read for interactive control, and bmux_kill only for panes/sessions you created. Never hijack a pane the user is actively using."
 

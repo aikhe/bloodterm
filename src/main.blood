@@ -1,7 +1,7 @@
 /// Standalone interactive terminal application (`bloodterm.main`, `namespace bloodterm`).
 /// Supports multi-window/tab/split local sessions, `--demo`, `--cmd <command>`,
 /// `--dir <path>`, `--config <path>`, `--cols <n>`, `--rows <n>`, `--screenshot <path>`,
-/// `--headless-mode <m>`, and `-h`/`--help`.
+/// `--headless-mode <m>`, `-V`/`--version`, and `-h`/`--help`.
 namespace bloodterm
 
 priv const dm_WORKER_BATCH_BYTES: u64 = 16_384u64
@@ -505,7 +505,7 @@ priv fn bt_run_app(parsed: DmArgs) -> u8
 priv fn dm_run(parsed: DmArgs) -> u8
     needs { ConsoleSys, ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, ui.terminal.KittyTransferSys, DmHostPostSys, std.tasks.Tasks, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.Log, std.sys.Clock, std.sys.Poll }
 {
-    if (parsed.error is .Some(_)) || parsed.show_help || (parsed.info is .Some(_)) {
+    if (parsed.error is .Some(_)) || parsed.show_help || parsed.show_version || (parsed.info is .Some(_)) {
         console_attach_parent()
     }
     if parsed.error is .Some(msg) {
@@ -514,6 +514,9 @@ priv fn dm_run(parsed: DmArgs) -> u8
     }
     if parsed.show_help {
         return if dm_write_stdout(dm_help_text()) { 0u8 } else { 1u8 }
+    }
+    if parsed.show_version {
+        return if dm_write_stdout(dm_version_text()) { 0u8 } else { 1u8 }
     }
     if parsed.info is .Some(cmd) {
         return bt_run_info_cmd(cmd, parsed.config_path, parsed.cli_default, parsed.font_family)
@@ -549,7 +552,7 @@ pub fn main() -> u8 {
         pty.PtySys,
     } {
         let parsed: DmArgs = dm_parse_args(words)
-        if (parsed.error is .None) && !parsed.show_help && parsed.session_host {
+        if (parsed.error is .None) && !parsed.show_help && !parsed.show_version && parsed.session_host {
             .Some(session.mx_run_cli(parsed.session_pipe))
         } else {
             .None

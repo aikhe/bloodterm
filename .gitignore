@@ -1,6 +1,5 @@
 .blood/
 build/
-__pycache__/
 *.exe
 *.pdb
 /AGENTS.md

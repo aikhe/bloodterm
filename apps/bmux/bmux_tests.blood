@@ -372,6 +372,11 @@ test "parse_cli handles plain bmux, attach, pick, new, --cmd, --pipe, --config, 
     assert p1 is .None
     let .Ok(.SessionHost { pipe_name: p2 }) = parse_cli(["--session-host", "--session-pipe", "\\\\.\\pipe\\bmux-test"]) else { assert false; return }
     assert p2 == .Some("\\\\.\\pipe\\bmux-test")
+    assert parse_cli(["--help"]) == .Ok(.Help)
+    assert parse_cli(["-h"]) == .Ok(.Help)
+    assert parse_cli(["--version"]) == .Ok(.Version)
+    assert parse_cli(["-V"]) == .Ok(.Version)
+    assert cmd_help_text(.Main).contains("--version")
     assert parse_cli(["--session-host", "--session-pipe"]) is .Err(_)
     assert parse_cli(["--session-host", "--session-pipe", ""]) is .Err(_)
     assert parse_cli(["--cmd"]) is .Err(_)
