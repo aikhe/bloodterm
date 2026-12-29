@@ -385,8 +385,8 @@ priv fn bt_sync_window_frame(mut win: BtWin) needs { desktop.Host } {
             // With something in the center, the bar is empty before and after it.
             let last: ui.Rect = win.scene.rect_of(bt_drag_rest_id()) ?? area
             desktop.WindowFrame {
-                title_bar: win.model.cfg.title_bar,
-                see_through: bt_draws_window_buttons(win.model),
+                title_bar: !bt_owns_title_bar(win.model),
+                see_through: bt_owns_title_bar(win.model),
                 light: bar_light,
                 bar_h: bt_chrome_bar_height(win.model),
                 drag_left: area.x,
@@ -399,10 +399,10 @@ priv fn bt_sync_window_frame(mut win: BtWin) needs { desktop.Host } {
                 blur,
             }
         },
-        // Without a bar there is no place for Windows' buttons, so it must not react to clicks there.
+        // Without a bar or with `window_buttons = false`, Windows must not draw its buttons or react to clicks there.
         .None => desktop.WindowFrame {
-            title_bar: win.model.cfg.title_bar,
-            see_through: bt_hides_bar(win.model),
+            title_bar: !bt_owns_title_bar(win.model),
+            see_through: bt_hides_bar(win.model) || !win.model.cfg.window_buttons,
             light: bar_light,
             corners,
             border_rgb,

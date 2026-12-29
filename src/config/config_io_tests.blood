@@ -103,6 +103,7 @@ priv layer CiotEnv(vars: Vec<(str, str)>): std.sys.Env {
 test "cfg_clone deep-copies all fields independently" {
     let orig: BtConfig = BtConfig {
         title_bar: true,
+        window_buttons: false,
         font_family: "Commit Mono",
         font_size: 15.5,
         line_height: 1.2,

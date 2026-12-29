@@ -256,8 +256,9 @@ test "bt_fmt_cli_show_config diffs defaults, lists all fields, clamps, and forma
 
     let full: str = bt_fmt_cli_show_config(cfg_default(), true, defs)
     let full_lines: Vec<str> = std.text.lines(full)
-    assert full_lines.len() == 97u64
+    assert full_lines.len() == 98u64
     assert full.contains("title_bar = true\n")
+    assert full.contains("window_buttons = true\n")
     assert full.contains("font_family = \"\"\n")
     assert full.contains("font_size = 12.0\n")
     assert full.contains("line_height = 1.0\n")
