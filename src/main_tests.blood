@@ -840,3 +840,99 @@ test "bt_pane_is_busy uses OSC 133 marks and alt-screen and bt_pane_label drops 
     m.panes[0u64].title = "nvim notes.md"
     assert bt_pane_label(m, 0u64) == "nvim notes.md"
 }
+
+test "bt_filter_font_features and bt_host_supports_font_features cover macOS, Windows, and Linux" {
+    assert bt_host_supports_font_features(.MacOs, false)
+    assert bt_host_supports_font_features(.Other, true)
+    assert !bt_host_supports_font_features(.Other, false)
+
+    let feats: Vec<str> = ["-calt", "-liga", "ss01", "cv02=1", "-calt=1", "xy"]
+    let (raw, csv, rejected) = bt_filter_font_features(feats.view_of())
+    assert !raw.is_empty()
+    assert csv == "-calt,-liga,ss01,cv02=1"
+    assert rejected == 2u64
+}
+
+test "bt_bind_window_fonts tracks bound_font_features and CAP_ICONS on headless host" {
+    provide { ui.WindowHost, desktop.DesktopSys } {
+        provide { desktop.Host.Live } {
+            let sh: ui.Window = ui.Window.open(320.0, 200.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x })
+            if !sh.is_open() { return }
+            let supports: bool = (std.os.target() is .Windows) || (std.os.target() is .MacOs)
+            if supports {
+                assert sh.has_cap(ui.CAP_ICONS)
+            }
+            let (ws, _) = session.ly_workspace_new()
+            let scene: ui.Scene<BtMsg> = ui.Scene.open<BtMsg>(16u64, 320.0, 200.0)
+            let platform: ui.terminal.HostPlatform = ui.terminal.HostPlatform.current()
+            let cfg: BtConfig = cfg_default()
+            cfg.font_features = ["-calt", "-liga"]
+            let model: BtWinModel = BtWinModel {
+                win_id: 1u64,
+                is_quick: false,
+                is_focused: true,
+                win_w: 320.0,
+                win_h: 200.0,
+                top_inset: 0.0,
+                ws: move ws,
+                panes: Vec.new<BtPaneEntry>(),
+                cfg: cfg_clone(cfg),
+                theme: bt_blood_theme(),
+                is_dark: true,
+                home: "",
+                platform,
+                overlay: .None,
+                palette_entries: Vec.new<BtPaletteEntry>(),
+                palette_filtered: Vec.new<u64>(),
+                config_error: "",
+                config_warn_count: 0u64,
+                config_path: "",
+                has_ghostty: false,
+                toast: "",
+                bell_flash: false,
+                native_title: "test",
+                dirty: false,
+                pending_msgs: Vec.new<BtMsg>(),
+            }
+            let win: BtWin = BtWin {
+                sh: move sh,
+                scene: move scene,
+                model: move model,
+                reg_face: ui.FACE_MONO,
+                bold_face: ui.FACE_MONO,
+                italic_face: ui.FACE_MONO,
+                bold_italic_face: ui.FACE_MONO,
+                bound_font_family: "",
+                ime_scratch: std.buf.filled<u8>(64u64, 0u8),
+                tracker: ui.terminal.InputTracker.new(),
+                last_ime: DmCursorIme {},
+                chrome_theme_synced: true,
+                last_chrome_dark: true,
+                pending_show: false,
+            }
+            assert bt_bind_window_fonts(mut win, cfg, 1_000u64)
+            if supports {
+                assert win.bound_font_features == "-calt,-liga"
+            }
+            // Identical config must not trigger redundant rebinding.
+            assert !bt_bind_window_fonts(mut win, cfg, 2_000u64)
+
+            // Updating font_features applies the new spec and updates bound_font_features.
+            cfg.font_features = ["ss01"]
+            assert bt_bind_window_fonts(mut win, cfg, 3_000u64)
+            if supports {
+                assert win.bound_font_features == "ss01"
+            }
+            assert !bt_bind_window_fonts(mut win, cfg, 4_000u64)
+
+            // Clearing font_features resets bound_font_features cleanly.
+            cfg.font_features = []
+            assert bt_bind_window_fonts(mut win, cfg, 5_000u64)
+            assert win.bound_font_features.is_empty()
+            assert !bt_bind_window_fonts(mut win, cfg, 6_000u64)
+
+            win.scene.close()
+            win.sh.close()
+        }
+    }
+}
