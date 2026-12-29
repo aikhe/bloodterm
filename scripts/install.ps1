@@ -304,7 +304,7 @@ if ($MyInvocation.InvocationName -ne '.') {
 
     $resolvedExe = (Resolve-Path -LiteralPath $Exe).ProviderPath
     $exeDir = Split-Path $resolvedExe
-    $assetIco = Join-Path $root "assets\bloodterm.ico"
+    $assetIco = Join-Path $root "assets\icon\bloodterm.ico"
     $hasAssetIco = Test-Path -LiteralPath $assetIco
 
     $InstallDir = [IO.Path]::GetFullPath($InstallDir).TrimEnd("\")

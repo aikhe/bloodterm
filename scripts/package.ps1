@@ -23,7 +23,7 @@ $folder = Join-Path $OutDir $name
 if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force }
 New-Item -ItemType Directory -Force $folder | Out-Null
 
-Write-BloodtermGuiExe -SourceExe $build -DestExe (Join-Path $folder "bloodterm.exe") -IcoPath (Join-Path $root "assets\bloodterm.ico")
+Write-BloodtermGuiExe -SourceExe $build -DestExe (Join-Path $folder "bloodterm.exe") -IcoPath (Join-Path $root "assets\icon\bloodterm.ico")
 Copy-Item -LiteralPath $launcher (Join-Path $folder "bmux.exe")
 Copy-Item -LiteralPath $launcher (Join-Path $folder "bloodterm.com")
 Install-BloodtermConpty -DestDir $folder -CacheDir (Join-Path $root "build") -SiblingDir $buildDir -Required
