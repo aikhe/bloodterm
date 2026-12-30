@@ -890,13 +890,23 @@ test "bt_filter_font_features and bt_host_supports_font_features cover macOS, Wi
     assert rejected == 2u64
 }
 
+priv fn bt_test_linux_color_emoji_font() -> bool needs { std.sys.Fs } {
+    if !(std.os.target() is .Linux) { return false }
+    for path in ["/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf", "/usr/share/fonts/noto/NotoColorEmoji.ttf"] {
+        if (std.sys.Fs.exists(path) ?? false) { return true }
+    }
+    false
+}
+
 test "bt_bind_window_fonts tracks bound_font_features and CAP_ICONS on headless host" {
     provide { ui.WindowHost, desktop.DesktopSys } {
         provide { desktop.Host.Live } {
             let sh: ui.Window = ui.Window.open(320.0, 200.0, "test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x })
             if !sh.is_open() { return }
             let supports: bool = (std.os.target() is .Windows) || (std.os.target() is .MacOs)
-            if supports {
+            // On Linux the host has it when a color emoji font is installed, as on the CI runner.
+            let linux_emoji: bool = provide { std.sys.FsSys, std.sys.SystemFs } { bt_test_linux_color_emoji_font() }
+            if supports || linux_emoji {
                 assert sh.has_cap(ui.CAP_ICONS)
             }
             let (ws, _) = session.ly_workspace_new()

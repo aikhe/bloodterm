@@ -129,7 +129,7 @@ jobs:
             libfontconfig1-dev libfreetype-dev libharfbuzz-dev \
             libwayland-dev wayland-protocols libxkbcommon-dev \
             libxcb1-dev libxcb-xkb-dev libxcb-randr0-dev libxcb-icccm4-dev libxcb-keysyms1-dev \
-            libvulkan-dev mesa-vulkan-drivers fonts-dejavu-core
+            libvulkan-dev mesa-vulkan-drivers fonts-dejavu-core fonts-noto-color-emoji
           clang-19 --version
 
       - name: Cache wgpu-native
