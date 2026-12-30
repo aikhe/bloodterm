@@ -637,6 +637,16 @@ priv fn bt_handle_msg(
                 app.cfg.title_bar = prev
             }
         }
+        .ToggleWindowButtons => {
+            let prev: bool = app.cfg.window_buttons
+            app.cfg.window_buttons = !prev
+            let raw: str = if app.cfg.window_buttons { "true" } else { "false" }
+            if bt_persist_field(mut app, win_id, "window_buttons", raw, false, now_ns) {
+                bt_apply_config_all(mut app, mux, now_ns, false)
+            } else {
+                app.cfg.window_buttons = prev
+            }
+        }
         .ToggleCursorBlink => {
             let prev: bool = app.cfg.cursor_blink
             app.cfg.cursor_blink = !prev

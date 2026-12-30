@@ -131,6 +131,7 @@ palette = [
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `title_bar` | `true` | Shows the Windows title bar above the tabs. Follows `tab_bar` (or `background`) on Windows 11; Windows 10 keeps its system title bar color. |
+| `window_buttons` | `true` | Shows the minimize, maximize and close buttons. `false` also hides the Windows title bar, whatever `title_bar` says, so the terminal reaches the top of the window unless the tabs are there. Windows only: on Linux the desktop decides. |
 | `window_columns`, `window_rows` | `100`, `30` | Size of a new window. |
 | `window_maximized` | `false` | Opens windows maximized. |
 | `window_fullscreen` | `false` | Opens windows in fullscreen. |
@@ -327,6 +328,14 @@ tab_radius = 8
 tab_gap = 4
 tab_bar_height = 40
 tab_bar_padding_y = 6
+```
+
+Tabs at the bottom and the terminal up to the top edge, without window buttons. `Win` with the arrow keys moves the window:
+
+```toml
+window_buttons = false
+tab_bar_position = "bottom"
+tab_bar_height = 24
 ```
 
 Only the terminal. `Win` with the arrow keys moves the window:

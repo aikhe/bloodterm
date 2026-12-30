@@ -59,7 +59,9 @@ priv fn bt_open_window_opt(
     let (theme, _, is_dark) = bt_active_theme(colors)
     let top_inset: f32 = if is_quick { 0.0 } else { dm_top_inset_pt(app.platform, app.is_headless) }
     let can_own_bar: bool = !is_quick && !app.is_headless && (std.os.target() is .Windows)
-    let init_bar_h: f32 = if can_own_bar && !app.cfg.title_bar {
+    // Without its own buttons, a window has the same bars as one below the Windows title bar.
+    let has_button_bar: bool = can_own_bar && !app.cfg.title_bar && app.cfg.window_buttons
+    let init_bar_h: f32 = if has_button_bar {
         bt_title_bar_height(app.cfg.look)
     } else if !is_quick && top_inset > 0.0 {
         BT_TABBAR_H_PT
@@ -151,7 +153,7 @@ priv fn bt_open_window_opt(
     if !app.is_headless && !is_quick {
         let taken: ui.Insets = bt_ws_insets(win.model)
         let want_w_u32: u32 = dm_ceil_u32(cols.to_f32() * metrics.cell_w + pad.left + pad.right + taken.left + taken.right)
-        let top_bar_h: f32 = if can_own_bar && !app.cfg.title_bar { init_bar_h } else { bt_chrome_bar_height(win.model) }
+        let top_bar_h: f32 = if has_button_bar { init_bar_h } else { bt_chrome_bar_height(win.model) }
         let bars_h: f32 = top_bar_h - bt_chrome_bar_height(win.model) + taken.top + taken.bottom
         let want_h_u32: u32 = dm_ceil_u32(rows.to_f32() * metrics.cell_h + pad.top + pad.bottom + bars_h)
         win.sh.set_logical_size(want_w_u32, want_h_u32)
