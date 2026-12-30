@@ -281,6 +281,7 @@ priv struct BtWinModel {
     bg_image_src_w: u32 = 0u32,
     bg_image_src_h: u32 = 0u32,
     bg_image_scale: f32 = 1.0,
+    trail: BtTrail = BtTrail {},
 }
 
 /// The style of the search, questions, find bar and settings.
@@ -2174,7 +2175,7 @@ priv fn bt_settings_look(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
     }
     v.spacer("cursor_gap", .Fill, .Fixed { pt: 16.0 })
     ch_set_heading(mut v, "cursor", pal, "Cursor")
-    ch_set_picks(m, pal, [.CursorStyle], mut v)
+    ch_set_picks(m, pal, [.CursorStyle, .CursorTrail], mut v)
     ch_set_toggle(mut v, "blink", pal, "Blinking cursor", m.cfg.cursor_blink, .ToggleCursorBlink)
     v.spacer("term_gap", .Fill, .Fixed { pt: 16.0 })
     ch_set_heading(mut v, "terminal", pal, "Terminal")
@@ -2764,6 +2765,7 @@ priv fn bt_draw_window(m: BtWinModel, mut v: ui.View<BtMsg>) {
             }
             if bottom_h > 0.0 { bt_draw_bottom_bar(m, bt_bar_palette(m, pal), bottom_h, mut v) }
         }
+        bt_draw_trail(m, mut v)
         bt_draw_toasts(m, pal, bar_h, mut v)
         match m.overlay {
             .None => {}

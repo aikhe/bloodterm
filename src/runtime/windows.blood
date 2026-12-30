@@ -290,6 +290,9 @@ priv fn bt_close_window_force(
             if !model.bg_image.is_none() {
                 sh.release_image(model.bg_image)
             }
+            for id in model.trail.images {
+                if !id.is_none() { sh.release_image(id) }
+            }
             scene.close()
             sh.close()
         }

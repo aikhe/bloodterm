@@ -41,6 +41,12 @@ priv const CFG_CLICKS: [(str, BtClick); 4] = [("none", .None), ("copy", .Copy), 
 priv const CFG_EXITS: [(str, BtExitBehavior); 3] = [("close_on_clean_exit", .CloseOnCleanExit), ("close", .Close), ("hold", .Hold)]
 priv const CFG_CURSORS: [(str, vt.CursorShape); 3] = [("block", .Block), ("bar", .Bar), ("underline", .Underline)]
 
+/// What follows the cursor when it jumps.
+@derive(Copy, Eq, Show)
+priv enum BtCursorTrail { None, Smooth, Blood }
+
+priv const CFG_CURSOR_TRAILS: [(str, BtCursorTrail); 3] = [("none", .None), ("smooth", .Smooth), ("blood", .Blood)]
+
 /// When the tabs show. `Auto` hides a single tab, unless the bar also stands in for the title bar.
 @derive(Copy, Eq, Show)
 priv enum BtTabBar { Auto, Always, Never }
@@ -93,6 +99,7 @@ priv struct BtColors {
     background: Option<vt.Rgb> = .None,
     cursor: Option<vt.Rgb> = .None,
     cursor_text: Option<vt.Rgb> = .None,
+    cursor_trail: Option<vt.Rgb> = .None,
     selection: Option<vt.Rgb> = .None,
     selection_text: Option<vt.Rgb> = .None,
     link: Option<vt.Rgb> = .None,
@@ -190,6 +197,16 @@ priv struct BtLook {
     cursor_opacity: f32 = 1.0,
     cursor_thickness: f32 = 2.0,
     cursor_blink_interval: u64 = 530u64,
+    cursor_trail: BtCursorTrail = .None,
+    /// Seconds until the end of the trail catches up.
+    cursor_trail_duration: f32 = 0.4,
+    /// Jumps of this many cells or fewer leave no trail.
+    cursor_trail_threshold: u64 = 2u64,
+    /// How much blood a jump spills.
+    cursor_trail_blood: f32 = 1.0,
+    cursor_trail_gravity: f32 = 1.0,
+    /// Seconds until a stain is gone.
+    cursor_trail_fade: f32 = 6.0,
     scrollbar: ui.terminal.ScrollbarMode = .Auto,
     split_gap: f32 = 0.0,
     /// Space around all splits.
@@ -686,6 +703,7 @@ priv fn cfg_apply_color(mut colors: BtColors, mut warnings: Vec<str>, name: str,
         "background" => colors.background = cfg_parse_toml_color(val, key, mut warnings),
         "cursor" => colors.cursor = cfg_parse_toml_color(val, key, mut warnings),
         "cursor_text" => colors.cursor_text = cfg_parse_toml_color(val, key, mut warnings),
+        "cursor_trail" => colors.cursor_trail = cfg_parse_toml_color(val, key, mut warnings),
         "selection" => colors.selection = cfg_parse_toml_color(val, key, mut warnings),
         "selection_text" => colors.selection_text = cfg_parse_toml_color(val, key, mut warnings),
         "link" => colors.link = cfg_parse_toml_color(val, key, mut warnings),
@@ -863,6 +881,12 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
         "cursor_opacity" => if cfg_parse_toml_f32(val, key, 0.1, 1.0, mut warnings) is .Some(v) { cfg.look.cursor_opacity = v },
         "cursor_thickness" => if cfg_parse_toml_f32(val, key, 0.5, 12.0, mut warnings) is .Some(v) { cfg.look.cursor_thickness = v },
         "cursor_blink_interval" => if cfg_parse_toml_count(val, key, 100i64, 5000i64, mut warnings) is .Some(v) { cfg.look.cursor_blink_interval = v },
+        "cursor_trail" => if cfg_parse_toml_name(val, key, CFG_CURSOR_TRAILS, mut warnings) is .Some(v) { cfg.look.cursor_trail = v },
+        "cursor_trail_duration" => if cfg_parse_toml_f32(val, key, 0.05, 3.0, mut warnings) is .Some(v) { cfg.look.cursor_trail_duration = v },
+        "cursor_trail_threshold" => if cfg_parse_toml_count(val, key, 0i64, 500i64, mut warnings) is .Some(v) { cfg.look.cursor_trail_threshold = v },
+        "cursor_trail_blood" => if cfg_parse_toml_f32(val, key, 0.1, 3.0, mut warnings) is .Some(v) { cfg.look.cursor_trail_blood = v },
+        "cursor_trail_gravity" => if cfg_parse_toml_f32(val, key, 0.0, 4.0, mut warnings) is .Some(v) { cfg.look.cursor_trail_gravity = v },
+        "cursor_trail_fade" => if cfg_parse_toml_f32(val, key, 0.5, 120.0, mut warnings) is .Some(v) { cfg.look.cursor_trail_fade = v },
         "scrollbar" => if cfg_parse_toml_name(val, key, CFG_SCROLLBARS, mut warnings) is .Some(v) { cfg.look.scrollbar = v },
         "split_gap" => if cfg_parse_toml_f32(val, key, 0.0, 64.0, mut warnings) is .Some(v) { cfg.look.split_gap = v },
         "window_padding_x" => if cfg_parse_toml_sides(val, key, mut warnings) is .Some((first, second)) { cfg.look.window_padding_x = BtSides { first, second } },
@@ -1690,6 +1714,12 @@ priv fn cfg_push_look(mut out: std.bytes.Bytes, look: BtLook, own: BtLook, all: 
     if all || look.cursor_opacity != own.cursor_opacity { cfg_push_kv_f32(mut out, "cursor_opacity", look.cursor_opacity) }
     if all || look.cursor_thickness != own.cursor_thickness { cfg_push_kv_f32(mut out, "cursor_thickness", look.cursor_thickness) }
     if all || look.cursor_blink_interval != own.cursor_blink_interval { cfg_push_kv_u64(mut out, "cursor_blink_interval", look.cursor_blink_interval) }
+    if all || look.cursor_trail != own.cursor_trail { cfg_push_kv_str(mut out, "cursor_trail", cfg_name_of(CFG_CURSOR_TRAILS, look.cursor_trail)) }
+    if all || look.cursor_trail_duration != own.cursor_trail_duration { cfg_push_kv_f32(mut out, "cursor_trail_duration", look.cursor_trail_duration) }
+    if all || look.cursor_trail_threshold != own.cursor_trail_threshold { cfg_push_kv_u64(mut out, "cursor_trail_threshold", look.cursor_trail_threshold) }
+    if all || look.cursor_trail_blood != own.cursor_trail_blood { cfg_push_kv_f32(mut out, "cursor_trail_blood", look.cursor_trail_blood) }
+    if all || look.cursor_trail_gravity != own.cursor_trail_gravity { cfg_push_kv_f32(mut out, "cursor_trail_gravity", look.cursor_trail_gravity) }
+    if all || look.cursor_trail_fade != own.cursor_trail_fade { cfg_push_kv_f32(mut out, "cursor_trail_fade", look.cursor_trail_fade) }
     if all || look.tab_bar != own.tab_bar { cfg_push_kv_str(mut out, "tab_bar", cfg_name_of(CFG_TAB_BARS, look.tab_bar)) }
     if all || look.tab_bar_position != own.tab_bar_position { cfg_push_kv_str(mut out, "tab_bar_position", cfg_name_of(CFG_BAR_SIDES, look.tab_bar_position)) }
     if all || look.tab_bar_height != own.tab_bar_height { cfg_push_kv_f32(mut out, "tab_bar_height", look.tab_bar_height) }
@@ -1748,6 +1778,7 @@ priv fn cfg_push_colors_table(mut out: std.bytes.Bytes, colors: BtColors) {
     cfg_push_color(mut out, "background", colors.background)
     cfg_push_color(mut out, "cursor", colors.cursor)
     cfg_push_color(mut out, "cursor_text", colors.cursor_text)
+    cfg_push_color(mut out, "cursor_trail", colors.cursor_trail)
     cfg_push_color(mut out, "selection", colors.selection)
     cfg_push_color(mut out, "selection_text", colors.selection_text)
     cfg_push_color(mut out, "link", colors.link)

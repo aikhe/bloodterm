@@ -76,6 +76,7 @@ priv fn bt_merge_colors(base: BtColors, over: BtColors) -> BtColors {
         background: bt_or(over.background, base.background),
         cursor: bt_or(over.cursor, base.cursor),
         cursor_text: bt_or(over.cursor_text, base.cursor_text),
+        cursor_trail: bt_or(over.cursor_trail, base.cursor_trail),
         selection: bt_or(over.selection, base.selection),
         selection_text: bt_or(over.selection_text, base.selection_text),
         link: bt_or(over.link, base.link),

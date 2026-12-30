@@ -460,6 +460,12 @@ tab_gap = 3
 tab_radius = 6
 scrollbar = "never"
 cursor_blink_interval = 300
+cursor_trail = "blood"
+cursor_trail_duration = 0.6
+cursor_trail_threshold = 0
+cursor_trail_blood = 1.5
+cursor_trail_gravity = 0
+cursor_trail_fade = 20
 ui_font_size = 15
 ui_radius = 0
 ui_shadow = false
@@ -470,6 +476,7 @@ search_position = "center"
 [colors]
 ui_panel = "#303030"
 ui_selected = "#dc1f3a"
+cursor_trail = "#8a0010"
 split_active = "#ff0000"
 gap = "#101010"
 tab_active = "#202020"
@@ -480,6 +487,9 @@ tab_active = "#202020"
     assert load.config.padding_x == 4.0 && look.padding_right == .Some(12.0) && look.padding_bottom is .None && look.padding_balance
     assert (look.tab_bar is BtTabBar.Always) && (look.tab_bar_position is BtBarSide.Bottom) && cfg_place_of(look.bar, .Tabs) == .Some(.Center)
     assert look.window_padding_x == BtSides { first: 8.0, second: .Some(16.0) } && look.tab_bar_padding_y == BtSides { first: 4.0 } && look.tab_radius == 6.0
+    assert (look.cursor_trail is BtCursorTrail.Blood) && look.cursor_trail_duration == 0.6 && look.cursor_trail_threshold == 0u64
+    assert look.cursor_trail_blood == 1.5 && look.cursor_trail_gravity == 0.0 && look.cursor_trail_fade == 20.0
+    assert load.config.colors.cursor_trail == .Some(bt_hex(0x8A0010))
     assert look.ui_font_size == 15.0 && look.ui_radius == 0.0 && !look.ui_shadow && look.search_rows == 6u64 && (look.search_position is BtSearchPos.Center)
     assert load.config.colors.ui_panel == .Some(bt_hex(0x303030)) && load.config.colors.ui_selected == .Some(bt_hex(0xDC1F3A))
     assert load.config.colors.split_active == .Some(bt_hex(0xFF0000)) && load.config.colors.gap == .Some(bt_hex(0x101010))

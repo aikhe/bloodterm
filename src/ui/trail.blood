@@ -1,0 +1,459 @@
+/// The cursor trail: a smooth streak behind the cursor when it jumps, or one of blood that drips
+/// and leaves stains (`blood_fluid.blood`). `cursor_trail` picks one.
+namespace bloodterm
+
+/// How long the cursor has to stay in one place before the trail follows it there, so a program
+/// that prints a lot or draws its screen doesn't smear the window.
+priv const TR_SETTLE_NS: u64 = 5_000_000u64
+priv const TR_MOVE_FRAME_NS: u64 = dm_MIN_FRAME_NS
+priv const TR_FLOW_FRAME_NS: u64 = 15_000_000u64
+priv const TR_STAIN_FRAME_NS: u64 = 100_000_000u64
+/// The first text height a drop of blood is measured by.
+priv const TR_UNIT_CELL_H: f32 = 18.0
+
+@derive(Copy, Eq)
+priv struct BtTrailPt { x: f32, y: f32 }
+
+/// Where the cursor is in the window.
+@derive(Copy, Eq)
+priv struct BtTrailSpot {
+    at: BlRect,
+    cell_w: f32,
+    cell_h: f32,
+    /// Whether it is a filled block, with a letter that has to stay readable.
+    is_solid: bool,
+    /// False while it is blinked off, or only an outline because the window lost focus.
+    is_shown: bool,
+}
+
+/// What the cursor trail of a window looks like right now.
+priv struct BtTrail {
+    /// Where the cursor was seen last, and since when.
+    seen: Option<BtTrailSpot> = .None,
+    seen_ns: u64 = 0u64,
+    /// Where the trail goes.
+    goal: Option<BtTrailSpot> = .None,
+    /// The tab and size that the places above belong to.
+    tab: u64 = 0u64,
+    area: BlRect = BlRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+    /// The corners of the streak: top left, top right, bottom right, bottom left.
+    corners: [BtTrailPt; 4] = [BtTrailPt { x: 0.0, y: 0.0 }; 4],
+    is_moving: bool = false,
+    last_ns: u64 = 0u64,
+    /// The two ends of the strand of blood, and the way it goes.
+    head: BtTrailPt = BtTrailPt { x: 0.0, y: 0.0 },
+    tail: BtTrailPt = BtTrailPt { x: 0.0, y: 0.0 },
+    dir: BtTrailPt = BtTrailPt { x: 0.0, y: 0.0 },
+    way: f32 = 0.0,
+    will_splash: bool = false,
+    /// One glass while there is blood, otherwise empty.
+    glass: Vec<BlFluid> = [],
+    /// The uploaded image of each tile of the glass, or `ImageId.none()`.
+    images: Vec<ui.ImageId> = [],
+}
+
+priv fn tr_center(r: BlRect) -> BtTrailPt { BtTrailPt { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 } }
+
+priv fn tr_dist(a: BtTrailPt, b: BtTrailPt) -> f32 { std.f32.hypot(b.x - a.x, b.y - a.y) }
+
+priv fn tr_corners_of(r: BlRect) -> [BtTrailPt; 4] {
+    [
+        BtTrailPt { x: r.x, y: r.y },
+        BtTrailPt { x: r.x + r.w, y: r.y },
+        BtTrailPt { x: r.x + r.w, y: r.y + r.h },
+        BtTrailPt { x: r.x, y: r.y + r.h },
+    ]
+}
+
+/// How much of the way to go in `dt` seconds, slowing down so that `duration` covers nearly all of it.
+priv fn tr_ease(dt: f32, duration: f32) -> f32 { 1.0 - std.f32.exp2(-10.0 * dt / std.f32.max(duration, 0.01)) }
+
+/// Moves the corners toward `goal`. Those on the side it is heading for hurry and the others lag,
+/// which stretches the streak. Returns whether it is still on its way.
+priv fn tr_step_corners(mut corners: [BtTrailPt; 4], goal: BlRect, dt: f32, duration: f32) -> bool {
+    let ends: [BtTrailPt; 4] = tr_corners_of(goal)
+    let mid: BtTrailPt = tr_center(goal)
+    let lead: [f32; 4] = [0.0; 4]
+    let low: f32 = std.f32.MAX
+    let high: f32 = std.f32.MIN
+    for i in 0u64..4u64 {
+        let gap: f32 = tr_dist(corners[i], ends[i])
+        if gap < 0.001 { continue }
+        let out: f32 = std.f32.max(tr_dist(mid, ends[i]), 0.001)
+        lead[i] = ((ends[i].x - corners[i].x) * (ends[i].x - mid.x) + (ends[i].y - corners[i].y) * (ends[i].y - mid.y)) / (gap * out)
+        low = std.f32.min(low, lead[i])
+        high = std.f32.max(high, lead[i])
+    }
+    let moving: bool = false
+    for i in 0u64..4u64 {
+        let rank: f32 = if high - low > 0.001 { (lead[i] - low) / (high - low) } else { 0.0 }
+        let step: f32 = tr_ease(dt, duration * (1.0 - 0.75 * std.f32.clamp(rank, 0.0, 1.0)))
+        corners[i].x += (ends[i].x - corners[i].x) * step
+        corners[i].y += (ends[i].y - corners[i].y) * step
+        if tr_dist(corners[i], ends[i]) > 0.5 { moving = true }
+    }
+    if !moving { corners = ends }
+    moving
+}
+
+/// Cuts `poly` along one line of the grid: keeps what is below `at` on the axis, or above it.
+priv fn tr_cut(poly: [BtTrailPt], on_x: bool, keep_low: bool, at: f32) -> Vec<BtTrailPt> {
+    let out: Vec<BtTrailPt> = Vec.with_capacity<BtTrailPt>(poly.len() + 1u64)
+    for i in 0u64..poly.len() {
+        let a: BtTrailPt = poly[i]
+        let b: BtTrailPt = poly[(i + 1u64) % poly.len()]
+        let da: f32 = (if on_x { a.x } else { a.y }) - at
+        let db: f32 = (if on_x { b.x } else { b.y }) - at
+        let has_a: bool = if keep_low { da <= 0.0 } else { da >= 0.0 }
+        let has_b: bool = if keep_low { db <= 0.0 } else { db >= 0.0 }
+        if has_a { out.push(a) }
+        if has_a != has_b {
+            let t: f32 = da / (da - db)
+            out.push(BtTrailPt { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t })
+        }
+    }
+    out
+}
+
+/// The parts of `poly` outside `hole`, so the letter under the cursor stays readable.
+priv fn tr_cut_out(poly: [BtTrailPt], hole: BlRect) -> Vec<Vec<BtTrailPt>> {
+    let right: f32 = hole.x + hole.w
+    let low: f32 = hole.y + hole.h
+    let between: Vec<BtTrailPt> = tr_cut(tr_cut(poly, true, false, hole.x).view_of(), true, true, right)
+    let out: Vec<Vec<BtTrailPt>> = []
+    out.push(tr_cut(poly, true, true, hole.x))
+    out.push(tr_cut(poly, true, false, right))
+    out.push(tr_cut(between.view_of(), false, true, hole.y))
+    out.push(tr_cut(between.view_of(), false, false, low))
+    out
+}
+
+/// Draws the smooth streak. Its edges fade over one pixel here, as not every GPU backend smooths
+/// triangles itself.
+priv fn tr_paint_streak(mut ctx: ui.canvas.Ctx, corners: [BtTrailPt; 4], hole: BlRect, ink: ui.Color, px: f32) {
+    let sharp: u32 = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
+    let halves: [[BtTrailPt; 3]; 2] = [[corners[0], corners[1], corners[2]], [corners[0], corners[2], corners[3]]]
+    for half in halves {
+        for part in tr_cut_out(half, hole) {
+            for i in 2u64..part.len() {
+                ctx.tri_solid(tr_pt(part[0u64]), tr_pt(part[i - 1u64]), tr_pt(part[i]), ink, sharp)
+            }
+        }
+    }
+    let none: ui.Color = ui.Color { a: 0.0, ..ink }
+    let mid: BtTrailPt = BtTrailPt {
+        x: (corners[0].x + corners[1].x + corners[2].x + corners[3].x) * 0.25,
+        y: (corners[0].y + corners[1].y + corners[2].y + corners[3].y) * 0.25,
+    }
+    for i in 0u64..4u64 {
+        let a: BtTrailPt = corners[i]
+        let b: BtTrailPt = corners[(i + 1u64) % 4u64]
+        let len: f32 = tr_dist(a, b)
+        if len < 0.01 { continue }
+        let nx: f32 = (b.y - a.y) / len * px
+        let ny: f32 = (a.x - b.x) / len * px
+        let out: f32 = if (a.x - mid.x) * nx + (a.y - mid.y) * ny < 0.0 { -1.0 } else { 1.0 }
+        let c: ui.canvas.Pt = ui.canvas.Pt.new(a.x + nx * out, a.y + ny * out)
+        let d: ui.canvas.Pt = ui.canvas.Pt.new(b.x + nx * out, b.y + ny * out)
+        ctx.tri(tr_pt(a), tr_pt(b), c, ink, ink, none, sharp)
+        ctx.tri(tr_pt(b), d, c, ink, none, none, sharp)
+    }
+}
+
+priv fn tr_pt(p: BtTrailPt) -> ui.canvas.Pt { ui.canvas.Pt.new(p.x, p.y) }
+
+/// Finds the cursor of the split you are in, unless it is hidden or scrolled away.
+priv fn tr_find_cursor(m: BtWinModel) -> Option<BtTrailSpot> {
+    let .Some(pid) = session.ly_active_pane(m.ws) else { return .None }
+    let .Some(pi) = bt_find_pane_idx(m.panes.view_of(), pid) else { return .None }
+    let state: view ui.terminal.PaneState = m.panes[pi].state
+    let .Visible { row, col, shape, blink } = state.snap.cursor else { return .None }
+    let is_wide: bool = row < state.snap.rows.len() && !(state.snap.rows[row].line_size is vt.LineSize.Single)
+    let cell_w: f32 = state.metrics.cell_w * (if is_wide { 2.0 } else { 1.0 })
+    let cell_h: f32 = state.metrics.cell_h
+    if !(cell_w > 0.0) || !(cell_h > 0.0) { return .None }
+    let rect: session.LyRect = bt_pane_rect_for(m, pid)
+    let x: f32 = rect.x + state.metrics.pad_x + col.to_f32() * cell_w
+    let y: f32 = rect.y + state.metrics.pad_y + row.to_f32() * cell_h
+    let thick: f32 = m.cfg.look.cursor_thickness
+    let at: BlRect = match shape {
+        .Block => BlRect { x, y, w: cell_w, h: cell_h },
+        .Bar => BlRect { x, y, w: std.f32.min(thick, cell_w), h: cell_h },
+        .Underline => BlRect { x, y: y + std.f32.max(cell_h - thick, 0.0), w: cell_w, h: std.f32.min(thick, cell_h) },
+    }
+    let is_shown: bool = !blink || !state.cursor_blink_enabled || state.cursor_blink_on
+    .Some(BtTrailSpot { at, cell_w, cell_h, is_solid: shape is .Block, is_shown: is_shown && state.focused })
+}
+
+/// How far apart two places are, in whole cells.
+priv fn tr_cells_between(a: BtTrailSpot, b: BtTrailSpot) -> u64 {
+    let cols: f32 = std.f32.round(std.f32.abs(b.at.x - a.at.x) / b.cell_w)
+    let rows: f32 = std.f32.round(std.f32.abs(b.at.y - a.at.y) / b.cell_h)
+    (cols + rows).to_u64()
+}
+
+/// The strength, speed and color of the blood from the settings.
+priv fn tr_blood_tune(m: BtWinModel) -> BlTune {
+    let look: view BtLook = m.cfg.look
+    let tune: BlTune = BlTune { amount: look.cursor_trail_blood, gravity: look.cursor_trail_gravity, fade: look.cursor_trail_fade }
+    if m.colors.cursor_trail is .Some(c) {
+        tune.r = c.r.to_f32() / 255.0
+        tune.g = c.g.to_f32() / 255.0
+        tune.b = c.b.to_f32() / 255.0
+    }
+    tune
+}
+
+/// Puts the trail on the cursor without drawing the way there.
+priv fn tr_snap(mut t: BtTrail, spot: Option<BtTrailSpot>) {
+    t.goal = spot
+    t.is_moving = false
+    t.will_splash = false
+    if spot is .Some(s) {
+        t.corners = tr_corners_of(s.at)
+        t.head = tr_center(s.at)
+        t.tail = t.head
+    }
+}
+
+/// Notes where the cursor is, right before a frame is drawn. In blood mode the cursor itself is
+/// part of the glass, so it has to change in the same frame as the terminal's.
+priv fn bt_sync_trail_cursor(mut win: BtWin, now_ns: u64) needs { ui.WindowHost } {
+    if win.model.cfg.look.cursor_trail is BtCursorTrail.None { return }
+    let spot: Option<BtTrailSpot> = tr_find_cursor(win.model)
+    if tr_moved(win.model.trail.seen, spot) { win.model.trail.seen_ns = now_ns }
+    win.model.trail.seen = spot
+    if !(win.model.cfg.look.cursor_trail is BtCursorTrail.Blood) || bt_shows_settings(win.model) { return }
+    if win.model.trail.glass.is_empty() {
+        if tr_body_of(win.model.trail) is .None { return }
+        tr_open_glass(mut win.model)
+    }
+    if win.model.trail.glass[0u64].body == tr_body_of(win.model.trail) { return }
+    tr_draw_glass(mut win, 0.0)
+}
+
+/// The cursor as a part of the glass, unless it is hidden or blinked off.
+priv fn tr_body_of(t: BtTrail) -> Option<BlBody> {
+    let .Some(spot) = t.seen else { return .None }
+    if !spot.is_shown { return .None }
+    let at: BlRect = BlRect { x: spot.at.x - t.area.x, y: spot.at.y - t.area.y, w: spot.at.w, h: spot.at.h }
+    .Some(BlBody { at, is_solid: spot.is_solid })
+}
+
+priv fn tr_open_glass(mut m: BtWinModel) {
+    let .Some(spot) = m.trail.seen else { return }
+    let scale: f32 = if m.panes.is_empty() { 1.0 } else { m.panes[0u64].state.metrics.scale_factor }
+    m.trail.glass.push(bl_new(m.trail.area.w, m.trail.area.h, scale, spot.cell_h / TR_UNIT_CELL_H))
+    m.trail.images = Vec.filled<ui.ImageId>(m.trail.glass[0u64].tiles.len(), ui.ImageId.none())
+}
+
+/// Moves the blood on by `dt` seconds and sends what changed to the GPU.
+priv fn tr_draw_glass(mut win: BtWin, dt: f32) needs { ui.WindowHost } {
+    let tune: BlTune = tr_blood_tune(win.model)
+    let area: BlRect = win.model.trail.area
+    bl_set_body(mut win.model.trail.glass[0u64], tr_body_of(win.model.trail))
+    bl_advance(mut win.model.trail.glass[0u64], dt, tune)
+    if win.model.trail.is_moving && win.model.trail.goal is .Some(goal) {
+        let head: BtTrailPt = win.model.trail.head
+        let tail: BtTrailPt = win.model.trail.tail
+        bl_strand(mut win.model.trail.glass[0u64], tail.x - area.x, tail.y - area.y, head.x - area.x, head.y - area.y, goal.cell_h * 0.5)
+    }
+    bl_splat_body(mut win.model.trail.glass[0u64])
+    bl_paint(mut win.model.trail.glass[0u64], tune)
+    tr_upload(mut win)
+}
+
+priv fn tr_moved(a: Option<BtTrailSpot>, b: Option<BtTrailSpot>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x.at != y.at,
+        (.None, .None) => false,
+        _ => true,
+    }
+}
+
+/// Whether the trail has yet to follow the cursor.
+priv fn tr_is_behind(t: BtTrail) -> bool { (t.seen is .Some(_)) && tr_moved(t.goal, t.seen) }
+
+/// When the trail needs its next frame, or `.None` while there is nothing to draw.
+priv fn bt_trail_deadline_ns(m: BtWinModel) -> Option<u64> {
+    if (m.cfg.look.cursor_trail is BtCursorTrail.None) || bt_shows_settings(m) { return .None }
+    let t: view BtTrail = m.trail
+    if t.is_moving { return .Some(t.last_ns.saturating_add(TR_MOVE_FRAME_NS)) }
+    if tr_is_behind(t) { return .Some(std.num.max(t.seen_ns.saturating_add(TR_SETTLE_NS), t.last_ns.saturating_add(TR_MOVE_FRAME_NS))) }
+    if t.glass.is_empty() { return .None }
+    if bl_is_flowing(t.glass[0u64]) { return .Some(t.last_ns.saturating_add(TR_FLOW_FRAME_NS)) }
+    // The cursor alone keeps still, so it costs nothing.
+    if t.glass[0u64].has_stains { .Some(t.last_ns.saturating_add(TR_STAIN_FRAME_NS)) } else { .None }
+}
+
+/// Frees the blood and its images.
+priv fn bt_release_trail(mut win: BtWin) needs { ui.WindowHost } {
+    if win.model.trail.glass.is_empty() && win.model.trail.images.is_empty() { return }
+    for i in 0u64..win.model.trail.images.len() {
+        let id: ui.ImageId = win.model.trail.images[i]
+        if !id.is_none() { win.sh.release_image(id) }
+    }
+    win.model.trail.images.clear()
+    win.model.trail.glass.clear()
+    win.model.dirty = true
+}
+
+/// Moves the trail on when it is due, and marks the window for drawing when it changed.
+priv fn bt_step_trail(mut win: BtWin, now_ns: u64) needs { ui.WindowHost } {
+    let mode: BtCursorTrail = win.model.cfg.look.cursor_trail
+    if !(mode is BtCursorTrail.Blood) { bt_release_trail(mut win) }
+    if mode is BtCursorTrail.None {
+        if win.model.trail.is_moving { win.model.dirty = true }
+        tr_snap(mut win.model.trail, .None)
+        win.model.trail.seen = .None
+        return
+    }
+    let bounds: session.LyRect = bt_ws_bounds(win.model)
+    let area: BlRect = BlRect { x: bounds.x, y: bounds.y, w: bounds.w, h: bounds.h }
+    if area != win.model.trail.area || win.model.ws.active != win.model.trail.tab {
+        // Blood stays on the glass when the tab changes, but not when the glass does.
+        if area != win.model.trail.area { bt_release_trail(mut win) }
+        win.model.trail.area = area
+        win.model.trail.tab = win.model.ws.active
+        bt_sync_trail_cursor(mut win, now_ns)
+        tr_snap(mut win.model.trail, win.model.trail.seen)
+        return
+    }
+    let .Some(due) = bt_trail_deadline_ns(win.model) else { return }
+    if now_ns < due { return }
+    let was_moving: bool = win.model.trail.is_moving
+    let dt: f32 = if was_moving || !win.model.trail.glass.is_empty() {
+        std.f32.min(dm_elapsed_ns(win.model.trail.last_ns, now_ns).to_f32() / 1_000_000_000.0, 0.12)
+    } else {
+        TR_MOVE_FRAME_NS.to_f32() / 1_000_000_000.0
+    }
+    win.model.trail.last_ns = now_ns
+    if tr_is_behind(win.model.trail) && dm_elapsed_ns(win.model.trail.seen_ns, now_ns) >= TR_SETTLE_NS {
+        tr_retarget(mut win.model.trail, win.model.cfg.look.cursor_trail_threshold)
+    }
+    if mode is BtCursorTrail.Smooth {
+        if win.model.trail.is_moving && win.model.trail.goal is .Some(goal) {
+            win.model.trail.is_moving = tr_step_corners(mut win.model.trail.corners, goal.at, dt, win.model.cfg.look.cursor_trail_duration)
+            win.model.dirty = true
+        }
+        return
+    }
+    bt_step_blood(mut win, dt)
+}
+
+/// Sends the trail to where the cursor is now. A short hop, such as typing, moves it at once.
+priv fn tr_retarget(mut t: BtTrail, threshold: u64) {
+    let .Some(spot) = t.seen else { return }
+    let .Some(old) = t.goal else {
+        tr_snap(mut t, .Some(spot))
+        return
+    }
+    if tr_cells_between(old, spot) <= threshold {
+        // A trail that is still on its way ends at the new place, without spilling more.
+        if t.is_moving { t.goal = .Some(spot) } else { tr_snap(mut t, .Some(spot)) }
+        return
+    }
+    t.goal = .Some(spot)
+    t.is_moving = true
+    t.will_splash = true
+    let to: BtTrailPt = tr_center(spot.at)
+    t.way = std.f32.max(tr_dist(t.head, to), 0.001)
+    t.dir = BtTrailPt { x: (to.x - t.head.x) / t.way, y: (to.y - t.head.y) / t.way }
+}
+
+priv fn bt_step_blood(mut win: BtWin, dt: f32) needs { ui.WindowHost } {
+    let tune: BlTune = tr_blood_tune(win.model)
+    let duration: f32 = win.model.cfg.look.cursor_trail_duration
+    let area: BlRect = win.model.trail.area
+    let from: BtTrailPt = win.model.trail.head
+    if win.model.trail.is_moving && win.model.trail.goal is .Some(goal) {
+        if win.model.trail.glass.is_empty() { tr_open_glass(mut win.model) }
+        if win.model.trail.glass.is_empty() { return }
+        let to: BtTrailPt = tr_center(goal.at)
+        let quick: f32 = tr_ease(dt, duration * 0.4)
+        let slow: f32 = tr_ease(dt, duration)
+        win.model.trail.head.x += (to.x - from.x) * quick
+        win.model.trail.head.y += (to.y - from.y) * quick
+        win.model.trail.tail.x += (to.x - win.model.trail.tail.x) * slow
+        win.model.trail.tail.y += (to.y - win.model.trail.tail.y) * slow
+        let head: BtTrailPt = win.model.trail.head
+        let half_w: f32 = goal.cell_w * 0.5
+        let half_h: f32 = goal.cell_h * 0.5
+        if win.model.trail.will_splash {
+            bl_smear(mut win.model.trail.glass[0u64], from.x - area.x, from.y - area.y, head.x - area.x, head.y - area.y,
+                (head.x - from.x) / dt, (head.y - from.y) / dt, half_w, half_h, tune)
+            if tr_dist(head, to) < half_h * 0.7 {
+                win.model.trail.will_splash = false
+                bl_splash(mut win.model.trail.glass[0u64], to.x - area.x, to.y - area.y,
+                    win.model.trail.dir.x, win.model.trail.dir.y, win.model.trail.way, half_w, half_h, tune)
+            }
+        }
+        win.model.trail.is_moving = win.model.trail.will_splash || tr_dist(win.model.trail.tail, to) > goal.cell_h
+    }
+    if win.model.trail.glass.is_empty() { return }
+    tr_draw_glass(mut win, dt)
+    if !win.model.trail.is_moving && !bl_is_alive(win.model.trail.glass[0u64]) { bt_release_trail(mut win) }
+}
+
+/// Sends the tiles that changed to the GPU.
+priv fn tr_upload(mut win: BtWin) needs { ui.WindowHost } {
+    for i in 0u64..win.model.trail.images.len() {
+        let id: ui.ImageId = win.model.trail.images[i]
+        if win.model.trail.glass[0u64].tiles[i].rgba.is_empty() {
+            if !id.is_none() {
+                win.sh.release_image(id)
+                win.model.trail.images[i] = ui.ImageId.none()
+                win.model.dirty = true
+            }
+            continue
+        }
+        if !win.model.trail.glass[0u64].tiles[i].is_dirty { continue }
+        win.model.trail.glass[0u64].tiles[i].is_dirty = false
+        let next: ui.ImageId = win.sh.replace_image(id, win.model.trail.glass[0u64].tiles[i].rgba.view_of(), BL_TILE, BL_TILE)
+        if !next.is_none() { win.model.trail.images[i] = next }
+        win.model.dirty = true
+    }
+}
+
+/// Draws the trail over the splits.
+priv fn bt_draw_trail(m: BtWinModel, mut v: ui.View<BtMsg>) {
+    if bt_shows_settings(m) { return }
+    let t: view BtTrail = m.trail
+    if (m.cfg.look.cursor_trail is BtCursorTrail.Smooth) && t.is_moving {
+        let scale: f32 = if m.panes.is_empty() { 1.0 } else { m.panes[0u64].state.metrics.scale_factor }
+        let ink: ui.Color = ui.terminal.srgb_to_ui(m.colors.cursor_trail ?? m.theme.cursor, ch_clamp_f32(m.cfg.look.cursor_opacity, 0.1, 1.0))
+        let corners: [BtTrailPt; 4] = t.corners
+        // Where the cursor is blinked off there is no letter on it to keep clear.
+        let hole: BlRect = match t.seen {
+            .Some(s) if s.is_shown => s.at,
+            _ => BlRect { x: -9999.0, y: -9999.0, w: 0.0, h: 0.0 },
+        }
+        v.canvas("trail", ui.Size { w: m.win_w, h: m.win_h }) { mut ctx, _ =>
+            tr_paint_streak(mut ctx, corners, hole, ink, 1.0 / std.f32.max(scale, 0.5))
+        }
+        v.decorative()
+        return
+    }
+    if t.glass.is_empty() { return }
+    let side: f32 = BL_TILE.to_f32() / t.glass[0u64].k
+    let tiles_x: u64 = t.glass[0u64].tiles_x
+    v.col("trail", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: t.area.x, top: t.area.y, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.decorative()
+        v.stack("glass", ui.Box {
+            w: .Fixed { pt: t.area.w }, h: .Fixed { pt: t.area.h },
+            style: v.style(ui.Style { clip_children: true }),
+        }) { mut v =>
+            v.decorative()
+            for i in 0u64..t.images.len() {
+                if t.images[i].is_none() { continue }
+                let left: f32 = (i % tiles_x).to_f32() * side
+                let top: f32 = (i / tiles_x).to_f32() * side
+                v.col_ix(i, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    v.decorative()
+                    v.image("tile", ui.Size { w: side, h: side }, t.images[i])
+                    v.decorative()
+                }
+            }
+        }
+    }
+}

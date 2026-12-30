@@ -757,7 +757,7 @@ test "every setting on the Look and Layout pages has a name the config file know
     let dials: [BtDial] = [.WindowPaddingX, .WindowPaddingY, .SplitGap, .SplitWidth, .TabBarHeight, .TabBarWidth, .TabBarPaddingX,
         .TabBarPaddingY, .TabWidth, .TabPadding, .TabGap, .TabRadius, .TabFontSize, .SessionWidth, .ImageOpacity,
         .UiFontSize, .UiRowHeight, .UiRadius, .UiDim, .SearchWidth]
-    let picks: [BtPick] = [.Blur, .Corners, .CursorStyle, .Scrollbar, .ImageFit, .PaddingBalance, .TabBar,
+    let picks: [BtPick] = [.Blur, .Corners, .CursorStyle, .CursorTrail, .Scrollbar, .ImageFit, .PaddingBalance, .TabBar,
         .TabBarPosition, .TabFill, .TabCloseButton, .SessionList, .SessionNumbers, .FontStyle, .UiFontStyle, .UiShadow, .SearchPosition]
     let warnings: Vec<str> = []
     for dial in dials {

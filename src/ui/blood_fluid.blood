@@ -1,0 +1,755 @@
+/// Blood on glass: a small particle fluid that sticks, beads up, drips and dries, drawn into
+/// image tiles. It knows nothing about windows or the GPU, so it looks the same on every platform.
+///
+/// Each drop pulls on its neighbors (surface tension) and sticks to the glass until enough of them
+/// gather to slide down. Drops add up to one height field, which is lit like a wet surface, and
+/// leave a stain that dries and fades.
+namespace bloodterm
+
+/// Texels along one side of an image tile.
+priv const BL_TILE: u64 = 256u64
+/// Texels along one side of a block, the smallest part that is drawn again.
+priv const BL_BLOCK: u64 = 32u64
+priv const BL_TILE_BLOCKS: u64 = 8u64
+priv const BL_MAX_DROPS: u64 = 1100u64
+/// Above this many texels, large or dense screens get a coarser picture.
+priv const BL_MAX_TEXELS: f32 = 2_600_000.0
+priv const BL_STEP_S: f32 = 0.008333333
+priv const BL_STAIN_TICK_S: f32 = 0.1
+/// The height at which the surface of the blood begins.
+priv const BL_ISO: f32 = 0.35
+priv const BL_NOISE_N: u64 = 128u64
+
+priv const BL_WET: u8 = 1u8
+priv const BL_WAS_WET: u8 = 2u8
+priv const BL_STAINED: u8 = 4u8
+priv const BL_REDRAW: u8 = 8u8
+
+/// What the settings change.
+@derive(Copy, Eq)
+priv struct BlTune {
+    amount: f32 = 1.0,
+    gravity: f32 = 1.0,
+    /// Seconds until a stain is gone.
+    fade: f32 = 6.0,
+    r: f32 = 0.7,
+    g: f32 = 0.03,
+    b: f32 = 0.05,
+}
+
+@derive(Copy, Eq)
+priv struct BlRect { x: f32, y: f32, w: f32, h: f32 }
+
+/// The cursor. The letter inside a solid one stays readable: only light and shade fall on it.
+@derive(Copy, Eq)
+priv struct BlBody { at: BlRect, is_solid: bool }
+
+@derive(Copy)
+priv struct BlDrop {
+    x: f32,
+    y: f32,
+    vx: f32,
+    vy: f32,
+    ox: f32 = 0.0,
+    oy: f32 = 0.0,
+    /// Radius of the drop when it is full and alone.
+    r: f32,
+    /// How much is left of it, from 1 down to 0.
+    vol: f32 = 1.0,
+    rho: f32 = 0.0,
+    near: f32 = 0.0,
+    /// Seconds until a flung drop hits the glass.
+    air: f32 = 0.0,
+}
+
+@derive(Copy)
+priv struct BlPair { i: u32, j: u32, q: f32, nx: f32, ny: f32 }
+
+priv struct BlTile {
+    /// Straight-alpha sRGB texels. Empty while the tile has nothing to show.
+    rgba: Vec<u8> = [],
+    is_dirty: bool = false,
+}
+
+priv struct BlFluid {
+    w: f32,
+    h: f32,
+    /// Texels per point.
+    k: f32,
+    /// Size of a drop, from the size of the text.
+    unit: f32,
+    tex_w: u64,
+    tex_h: u64,
+    blocks_x: u64,
+    blocks_y: u64,
+    tiles_x: u64,
+    tiles_y: u64,
+    drops: Vec<BlDrop>,
+    pairs: Vec<BlPair> = [],
+    heads: Vec<u32> = [],
+    links: Vec<u32> = [],
+    field: Vec<f32>,
+    stain: Vec<f32>,
+    flags: Vec<u8>,
+    tiles: Vec<BlTile>,
+    noise: Vec<f32>,
+    rng: u32 = 2463534242u32,
+    lag_s: f32 = 0.0,
+    stain_lag_s: f32 = 0.0,
+    /// The cursor, which is a drop of blood too, and where it was last.
+    body: Option<BlBody> = .None,
+    last_body: Option<BlBody> = .None,
+    /// The heights without the cursor in the texels around it, as only those leave a stain.
+    under: Vec<f32> = [],
+    under_x: u64 = 0u64,
+    under_y: u64 = 0u64,
+    under_w: u64 = 0u64,
+    under_h: u64 = 0u64,
+    /// How much the cursor still wobbles after a move, 1 to 0.
+    jolt: f32 = 0.0,
+    phase: f32 = 0.0,
+    has_stains: bool = false,
+}
+
+priv fn bl_rand(mut f: BlFluid) -> f32 {
+    let x: u32 = f.rng
+    x = x ^ (x << 13u32)
+    x = x ^ (x >> 17u32)
+    x = x ^ (x << 5u32)
+    f.rng = x
+    (x >> 8u32).to_f32() / 16_777_216.0
+}
+
+/// A random number around 0, mostly near it.
+priv fn bl_spread(mut f: BlFluid) -> f32 { bl_rand(mut f) + bl_rand(mut f) + bl_rand(mut f) - 1.5 }
+
+priv fn bl_hash(x: u64, y: u64, seed: u64) -> f32 {
+    let h: u32 = (x * 374_761u64 + y * 668_265u64 + seed * 982_451u64).to_u32()
+    h = (h ^ (h >> 13u32)).wrapping_mul(1_274_126_177u32)
+    h = h ^ (h >> 16u32)
+    (h & 65_535u32).to_f32() / 65_535.0
+}
+
+priv fn bl_ease(t: f32) -> f32 { t * t * (3.0 - 2.0 * t) }
+
+/// Smooth noise that repeats every `BL_NOISE_N`, for uneven edges and uneven glass.
+priv fn bl_make_noise() -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(BL_NOISE_N * BL_NOISE_N)
+    let octaves: [(u64, f32); 3] = [(16u64, 0.5), (8u64, 0.3), (4u64, 0.2)]
+    for y in 0u64..BL_NOISE_N {
+        for x in 0u64..BL_NOISE_N {
+            let sum: f32 = 0.0
+            for o in 0u64..3u64 {
+                let (cell, weight): (u64, f32) = octaves[o]
+                let n: u64 = BL_NOISE_N / cell
+                let cx: u64 = x / cell
+                let cy: u64 = y / cell
+                let tx: f32 = bl_ease((x % cell).to_f32() / cell.to_f32())
+                let ty: f32 = bl_ease((y % cell).to_f32() / cell.to_f32())
+                let a: f32 = bl_hash(cx, cy, o)
+                let b: f32 = bl_hash((cx + 1u64) % n, cy, o)
+                let c: f32 = bl_hash(cx, (cy + 1u64) % n, o)
+                let d: f32 = bl_hash((cx + 1u64) % n, (cy + 1u64) % n, o)
+                let top: f32 = a + (b - a) * tx
+                let low: f32 = c + (d - c) * tx
+                sum += (top + (low - top) * ty) * weight
+            }
+            out.push(sum)
+        }
+    }
+    out
+}
+
+/// Clean glass of `w` by `h` points. `unit` is the size of a drop: 1 suits text 18 points high.
+priv fn bl_new(w: f32, h: f32, scale: f32, unit: f32) -> BlFluid {
+    let k: f32 = std.f32.clamp(scale, 0.5, 3.0)
+    let want: f32 = w * h * k * k
+    if want > BL_MAX_TEXELS { k *= std.f32.sqrt(BL_MAX_TEXELS / want) }
+    let blocks_x: u64 = std.f32.ceil(w * k / BL_BLOCK.to_f32()).to_u64() + 1u64
+    let blocks_y: u64 = std.f32.ceil(h * k / BL_BLOCK.to_f32()).to_u64() + 1u64
+    let tiles_x: u64 = (blocks_x + BL_TILE_BLOCKS - 1u64) / BL_TILE_BLOCKS
+    let tiles_y: u64 = (blocks_y + BL_TILE_BLOCKS - 1u64) / BL_TILE_BLOCKS
+    let tex_w: u64 = blocks_x * BL_BLOCK
+    let tex_h: u64 = blocks_y * BL_BLOCK
+    let tiles: Vec<BlTile> = Vec.with_capacity<BlTile>(tiles_x * tiles_y)
+    for _ in 0u64..tiles_x * tiles_y { tiles.push(BlTile {}) }
+    BlFluid {
+        w, h, k, unit: std.f32.clamp(unit, 0.4, 4.0), tex_w, tex_h, blocks_x, blocks_y, tiles_x, tiles_y,
+        drops: Vec.with_capacity<BlDrop>(BL_MAX_DROPS),
+        field: Vec.filled<f32>(tex_w * tex_h, 0.0),
+        stain: Vec.filled<f32>(tex_w * tex_h, 0.0),
+        flags: Vec.filled<u8>(blocks_x * blocks_y, 0u8),
+        tiles: move tiles,
+        noise: bl_make_noise(),
+    }
+}
+
+/// How far apart two drops still pull on each other.
+priv fn bl_reach(f: BlFluid) -> f32 { 7.0 * f.unit }
+
+priv fn bl_noise_at(f: BlFluid, x: f32, y: f32) -> f32 {
+    let ix: u64 = std.f32.max(x, 0.0).to_u64() % BL_NOISE_N
+    let iy: u64 = std.f32.max(y, 0.0).to_u64() % BL_NOISE_N
+    f.noise[iy * BL_NOISE_N + ix]
+}
+
+priv fn bl_stain_at(f: BlFluid, x: f32, y: f32) -> f32 {
+    let ix: u64 = std.f32.max(x * f.k, 0.0).to_u64()
+    let iy: u64 = std.f32.max(y * f.k, 0.0).to_u64()
+    if ix >= f.tex_w || iy >= f.tex_h { 0.0 } else { f.stain[iy * f.tex_w + ix] }
+}
+
+priv fn bl_add(mut f: BlFluid, d: BlDrop) {
+    if f.drops.len() >= BL_MAX_DROPS {
+        // The oldest drops come first. They have dried the most, so a new one takes their place.
+        let at: u64 = (bl_rand(mut f) * (BL_MAX_DROPS / 4u64).to_f32()).to_u64()
+        f.drops[at] = d
+        return
+    }
+    f.drops.push(d)
+}
+
+/// Smears blood from one point to the next while the cursor moves over the glass at `(vx, vy)`
+/// points per second. `half_w` and `half_h` are half the size of the cursor.
+priv fn bl_smear(mut f: BlFluid, x0: f32, y0: f32, x1: f32, y1: f32, vx: f32, vy: f32, half_w: f32, half_h: f32, tune: BlTune) {
+    let dx: f32 = x1 - x0
+    let dy: f32 = y1 - y0
+    let len: f32 = std.f32.sqrt(dx * dx + dy * dy)
+    if !(len > 0.01) { return }
+    let want: f32 = len / f.unit * 0.8 * tune.amount
+    let n: u64 = std.f32.min(want + bl_rand(mut f), 220.0).to_u64()
+    for _ in 0u64..n {
+        let t: f32 = bl_rand(mut f)
+        let cx: f32 = x0 + dx * t
+        let cy: f32 = y0 + dy * t
+        // Uneven pressure leaves gaps and heavy spots along the way.
+        let press: f32 = bl_noise_at(f, cx * 0.55 + 31.0, cy * 0.55 + 77.0)
+        if press < 0.3 + 0.35 * bl_rand(mut f) { continue }
+        let r: f32 = f.unit * (1.3 + 4.6 * press * bl_rand(mut f) * bl_rand(mut f) + 1.5 * bl_rand(mut f))
+        let carry: f32 = 0.04 + 0.16 * bl_rand(mut f)
+        bl_add(mut f, BlDrop {
+            x: cx + bl_spread(mut f) * half_w * 0.75,
+            y: cy + bl_spread(mut f) * half_h * 0.75,
+            vx: vx * carry + bl_spread(mut f) * 26.0 * f.unit,
+            vy: vy * carry + bl_spread(mut f) * 26.0 * f.unit,
+            r,
+        })
+    }
+}
+
+/// The cursor stops: what it carried pools under it and splashes on past it.
+/// `(dir_x, dir_y)` is where it was going, and `way` is how far it came. A short hop spills little.
+priv fn bl_splash(mut f: BlFluid, x: f32, y: f32, dir_x: f32, dir_y: f32, way: f32, half_w: f32, half_h: f32, tune: BlTune) {
+    let force: f32 = std.f32.min(way / (500.0 * f.unit), 1.0)
+    let start: f32 = std.f32.min(way / (140.0 * f.unit), 1.0)
+    let pool: u64 = ((1.0 + 7.0 * start + 26.0 * force) * tune.amount).to_u64()
+    for _ in 0u64..pool {
+        let r: f32 = f.unit * (2.2 + 2.2 * bl_rand(mut f))
+        bl_add(mut f, BlDrop {
+            x: x + bl_spread(mut f) * half_w * 1.6,
+            y: y + half_h * (0.35 + 0.9 * bl_rand(mut f)),
+            vx: dir_x * 10.0 * force * bl_rand(mut f),
+            vy: dir_y * 40.0 * force * bl_rand(mut f),
+            r,
+        })
+    }
+    let spray: u64 = ((1.0 + 4.0 * start + 26.0 * force) * tune.amount).to_u64()
+    for _ in 0u64..spray {
+        let speed: f32 = f.unit * (90.0 + 620.0 * force * bl_rand(mut f) * bl_rand(mut f) + 160.0 * bl_rand(mut f))
+        let turn: f32 = bl_spread(mut f) * 0.62
+        let c: f32 = std.f32.cos(turn)
+        let s: f32 = std.f32.sin(turn)
+        let small: f32 = bl_rand(mut f)
+        bl_add(mut f, BlDrop {
+            x: x + bl_spread(mut f) * half_w * 0.6,
+            y: y + bl_spread(mut f) * half_h * 0.7,
+            vx: (dir_x * c - dir_y * s) * speed,
+            vy: (dir_x * s + dir_y * c) * speed - 30.0 * f.unit * bl_rand(mut f),
+            r: f.unit * (0.7 + 2.3 * small * small),
+            air: 0.04 + 0.16 * bl_rand(mut f),
+        })
+    }
+}
+
+/// Finds which drops touch, and how much is around each of them.
+priv fn bl_find_pairs(mut f: BlFluid) {
+    let n: u64 = f.drops.len()
+    f.pairs.clear()
+    let reach: f32 = bl_reach(f)
+    let lo_x: f32 = std.f32.MAX
+    let lo_y: f32 = std.f32.MAX
+    let hi_x: f32 = 0.0
+    let hi_y: f32 = 0.0
+    for i in 0u64..n {
+        lo_x = std.f32.min(lo_x, f.drops[i].x)
+        lo_y = std.f32.min(lo_y, f.drops[i].y)
+        hi_x = std.f32.max(hi_x, f.drops[i].x)
+        hi_y = std.f32.max(hi_y, f.drops[i].y)
+        f.drops[i].rho = 0.0
+        f.drops[i].near = 0.0
+    }
+    if n < 2u64 { return }
+    let nx: u64 = ((hi_x - lo_x) / reach).to_u64() + 1u64
+    let ny: u64 = ((hi_y - lo_y) / reach).to_u64() + 1u64
+    let none: u32 = std.u32.MAX
+    f.heads.clear()
+    for _ in 0u64..nx * ny { f.heads.push(none) }
+    f.links.clear()
+    for i in 0u64..n {
+        let a: BlDrop = f.drops[i]
+        let cx: u64 = ((a.x - lo_x) / reach).to_u64()
+        let cy: u64 = ((a.y - lo_y) / reach).to_u64()
+        if a.air <= 0.0 {
+            // Only the drops before this one are in the lists, so each pair is found once.
+            for gy in cy.saturating_sub(1u64)..std.num.min(cy + 2u64, ny) {
+                for gx in cx.saturating_sub(1u64)..std.num.min(cx + 2u64, nx) {
+                    let j: u32 = f.heads[gy * nx + gx]
+                    while j != none {
+                        let b: BlDrop = f.drops[j.to_u64()]
+                        let dx: f32 = b.x - a.x
+                        let dy: f32 = b.y - a.y
+                        let d2: f32 = dx * dx + dy * dy
+                        if d2 < reach * reach {
+                            let d: f32 = std.f32.sqrt(d2)
+                            let q: f32 = 1.0 - d / reach
+                            let (ux, uy): (f32, f32) = if d > 0.001 { (dx / d, dy / d) } else { (0.0, 1.0) }
+                            f.pairs.push(BlPair { i: i.to_u32(), j, q, nx: ux, ny: uy })
+                            let wa: f32 = bl_mass(a, f.unit)
+                            let wb: f32 = bl_mass(b, f.unit)
+                            f.drops[i].rho += q * q * wb
+                            f.drops[i].near += q * q * q * wb
+                            f.drops[j.to_u64()].rho += q * q * wa
+                            f.drops[j.to_u64()].near += q * q * q * wa
+                        }
+                        j = f.links[j.to_u64()]
+                    }
+                }
+            }
+            f.links.push(f.heads[cy * nx + cx])
+            f.heads[cy * nx + cx] = i.to_u32()
+        } else {
+            f.links.push(none)
+        }
+    }
+}
+
+priv fn bl_mass(d: BlDrop, unit: f32) -> f32 {
+    let r: f32 = d.r / (3.6 * unit)
+    std.f32.min(r * r, 2.0) * d.vol
+}
+
+/// Moves the blood on by `BL_STEP_S`.
+priv fn bl_step(mut f: BlFluid, tune: BlTune) {
+    let dt: f32 = BL_STEP_S
+    let u: f32 = f.unit
+    let fall: f32 = 540.0 * u * tune.gravity
+    let dry: f32 = 1.0 / std.f32.max(tune.fade * 0.55, 0.3)
+    bl_find_pairs(mut f)
+    // Neighbors drag each other along.
+    for p in 0u64..f.pairs.len() {
+        let pair: BlPair = f.pairs[p]
+        let i: u64 = pair.i.to_u64()
+        let j: u64 = pair.j.to_u64()
+        let c: f32 = 0.09 * pair.q
+        let dvx: f32 = (f.drops[j].vx - f.drops[i].vx) * c
+        let dvy: f32 = (f.drops[j].vy - f.drops[i].vy) * c
+        f.drops[i].vx += dvx
+        f.drops[i].vy += dvy
+        f.drops[j].vx -= dvx
+        f.drops[j].vy -= dvy
+    }
+    for i in 0u64..f.drops.len() {
+        let d: BlDrop = f.drops[i]
+        if d.air > 0.0 {
+            d.air -= dt
+            d.vy += fall * 1.6 * dt
+            if d.air <= 0.0 {
+                d.vx *= 0.12
+                d.vy *= 0.12
+            }
+        } else {
+            // A thin film sticks to the glass. A thick one slides, and faster the thicker it is.
+            // Rough spots hold it back, and glass that is wet already lets it pass.
+            let depth: f32 = d.rho + bl_mass(d, u) * 0.7
+            let grip: f32 = 0.75 + 1.35 * bl_noise_at(f, d.x, d.y * 0.6) - 0.45 * std.f32.min(bl_stain_at(f, d.x, d.y + 2.0 * u), 1.0)
+            let slide: f32 = std.f32.clamp((depth - grip) * 0.55, 0.0, 1.6)
+            d.vy += fall * slide * dt
+            let drag: f32 = 4.5 + 26.0 / (1.0 + 9.0 * slide)
+            let keep: f32 = 1.0 / (1.0 + drag * dt)
+            d.vx *= keep * (1.0 - 0.02 * slide)
+            d.vy *= keep
+            // Sliding wets the glass behind, so a drip runs out in the end.
+            let path: f32 = std.f32.sqrt(d.vx * d.vx + d.vy * d.vy) * dt
+            d.vol -= path * 0.0021 / u + dt * dry / (1.0 + 0.8 * d.rho)
+        }
+        d.ox = d.x
+        d.oy = d.y
+        d.x += d.vx * dt
+        d.y += d.vy * dt
+        f.drops[i] = d
+    }
+    // Too close pushes apart, a little further away pulls together.
+    let reach: f32 = bl_reach(f)
+    for p in 0u64..f.pairs.len() {
+        let pair: BlPair = f.pairs[p]
+        let i: u64 = pair.i.to_u64()
+        let j: u64 = pair.j.to_u64()
+        let rho: f32 = (f.drops[i].rho + f.drops[j].rho) * 0.5
+        let near: f32 = (f.drops[i].near + f.drops[j].near) * 0.5
+        let push: f32 = reach * ((rho - 2.6) * 0.0032 * pair.q + near * 0.0085 * pair.q * pair.q)
+        let by: f32 = std.f32.clamp(push, -0.05 * reach, 0.045 * reach) * 0.5
+        f.drops[i].x -= pair.nx * by
+        f.drops[i].y -= pair.ny * by
+        f.drops[j].x += pair.nx * by
+        f.drops[j].y += pair.ny * by
+    }
+    let i: u64 = 0u64
+    let kept: u64 = 0u64
+    while i < f.drops.len() {
+        let d: BlDrop = f.drops[i]
+        if d.air <= 0.0 {
+            d.vx = (d.x - d.ox) / dt
+            d.vy = (d.y - d.oy) / dt
+        }
+        let inside: bool = d.x > 1.0 && d.y > -40.0 && d.x < f.w - 1.0 && d.y < f.h - 1.0
+        if d.vol > 0.12 && inside {
+            f.drops[kept] = d
+            kept += 1u64
+        }
+        i += 1u64
+    }
+    f.drops.truncate(kept)
+}
+
+/// Adds a round bump to the height field.
+priv fn bl_splat(mut f: BlFluid, x: f32, y: f32, r: f32, height: f32) {
+    let k: f32 = f.k
+    // The surface starts at `BL_ISO`, which is this much further in than the edge of the bump.
+    let big: f32 = std.f32.max(r / 0.64, 1.2 / k) * k
+    let cx: f32 = x * k - 0.5
+    let cy: f32 = y * k - 0.5
+    let max_x: f32 = (f.tex_w - 2u64).to_f32()
+    let max_y: f32 = (f.tex_h - 2u64).to_f32()
+    if cx + big < 1.0 || cy + big < 1.0 || cx - big > max_x || cy - big > max_y { return }
+    let x0: u64 = std.f32.max(cx - big, 1.0).to_u64()
+    let y0: u64 = std.f32.max(cy - big, 1.0).to_u64()
+    let x1: u64 = std.f32.min(cx + big + 1.0, max_x).to_u64()
+    let y1: u64 = std.f32.min(cy + big + 1.0, max_y).to_u64()
+    let inv: f32 = 1.0 / (big * big)
+    let tex_w: u64 = f.tex_w
+    for ty in y0..y1 + 1u64 {
+        let dy: f32 = ty.to_f32() - cy
+        let row: [f32] = f.field.slice_mut(ty * tex_w + x0, ty * tex_w + x1 + 1u64)
+        let left: f32 = 1.0 - dy * dy * inv
+        if left <= 0.0 { continue }
+        for i in 0u64..row.len() {
+            let dx: f32 = (x0 + i).to_f32() - cx
+            let v: f32 = left - dx * dx * inv
+            if v > 0.0 { row[i] += v * v * height }
+        }
+    }
+    // The light on a texel depends on the ones beside it.
+    for by in (y0 - 1u64) / BL_BLOCK..(y1 + 1u64) / BL_BLOCK + 1u64 {
+        for bx in (x0 - 1u64) / BL_BLOCK..(x1 + 1u64) / BL_BLOCK + 1u64 {
+            let at: u64 = by * f.blocks_x + bx
+            f.flags[at] = f.flags[at] | BL_WET
+        }
+    }
+}
+
+/// The liquid that still hangs on the moving cursor, thick at its head and thin at its tail.
+priv fn bl_strand(mut f: BlFluid, tail_x: f32, tail_y: f32, x: f32, y: f32, half: f32) {
+    let dx: f32 = x - tail_x
+    let dy: f32 = y - tail_y
+    let len: f32 = std.f32.sqrt(dx * dx + dy * dy)
+    if len < f.unit * 2.0 { return }
+    let n: u64 = std.f32.clamp(len / (f.unit * 2.4), 2.0, 260.0).to_u64()
+    for i in 0u64..n {
+        let t: f32 = (i.to_f32() + 0.5) / n.to_f32()
+        let px: f32 = tail_x + dx * t
+        let py: f32 = tail_y + dy * t
+        let wave: f32 = bl_noise_at(f, px * 0.7 + 9.0, py * 0.7 + 40.0) - 0.5
+        let r: f32 = half * (0.12 + 0.62 * t * t) * (1.0 + 0.9 * wave)
+        bl_splat(mut f, px - dy / len * wave * half * 0.5, py + dx / len * wave * half * 0.5, r, 0.62)
+    }
+}
+
+/// Puts the cursor on the glass, or takes it away. It wobbles when it moves.
+priv fn bl_set_body(mut f: BlFluid, body: Option<BlBody>) {
+    if f.body == body { return }
+    f.body = body
+    let .Some(new) = body else { return }
+    if f.last_body is .Some(old) && old.at != new.at {
+        let way: f32 = std.f32.hypot(new.at.x - old.at.x, new.at.y - old.at.y)
+        f.jolt = std.f32.min(f.jolt * 0.6 + 0.35 + way / (220.0 * f.unit), 1.0)
+    }
+    f.last_body = body
+}
+
+/// How far the cursor's blood reaches past its cell.
+priv fn bl_body_grow(f: BlFluid, body: BlBody) -> f32 { f.unit * (if body.is_solid { 1.5 } else { 0.9 }) }
+
+/// Adds the cursor to the height field: a cell with round corners that hangs down a little.
+priv fn bl_splat_body(mut f: BlFluid) {
+    f.under.clear()
+    f.under_h = 0u64
+    let .Some(body) = f.body else { return }
+    let k: f32 = f.k
+    let unit: f32 = f.unit
+    let grow: f32 = bl_body_grow(f, body)
+    let half_w: f32 = body.at.w * 0.5 + grow
+    let half_h: f32 = body.at.h * 0.5 + grow
+    let cx: f32 = body.at.x + body.at.w * 0.5
+    let cy: f32 = body.at.y + body.at.h * 0.5
+    let round: f32 = std.f32.min(3.2 * grow, std.f32.min(half_w, half_h))
+    let reach: f32 = 3.0 * unit
+    let pad: f32 = reach + 3.0 * unit
+    let max_x: f32 = (f.tex_w - 2u64).to_f32()
+    let max_y: f32 = (f.tex_h - 2u64).to_f32()
+    let x0: u64 = std.f32.clamp((cx - half_w - pad) * k, 1.0, max_x).to_u64()
+    let y0: u64 = std.f32.clamp((cy - half_h - pad) * k, 1.0, max_y).to_u64()
+    let x1: u64 = std.f32.clamp((cx + half_w + pad) * k, 1.0, max_x).to_u64()
+    let y1: u64 = std.f32.clamp((cy + half_h + pad) * k, 1.0, max_y).to_u64()
+    f.under_x = x0
+    f.under_y = y0
+    f.under_w = x1 + 1u64 - x0
+    f.under_h = y1 + 1u64 - y0
+    for ty in y0..y1 + 1u64 {
+        for tx in x0..x1 + 1u64 { f.under.push(f.field[ty * f.tex_w + tx]) }
+        let py: f32 = (ty.to_f32() + 0.5) / k
+        let low: f32 = std.f32.clamp((py - cy) / half_h, 0.0, 1.0)
+        for tx in x0..x1 + 1u64 {
+            let px: f32 = (tx.to_f32() + 0.5) / k
+            let sag: f32 = low * low * unit * 3.4 * std.f32.max(bl_noise_at(f, px * 1.7 / unit + 13.0, 77.0) - 0.3, 0.0)
+            let ripple: f32 = f.jolt * unit * 1.2 * std.f32.sin(f.phase + (px - cx) * 0.5 / unit + (py - cy) * 0.33 / unit)
+            let dx: f32 = std.f32.abs(px - cx) - half_w + round
+            let dy: f32 = std.f32.abs(py - cy) - half_h + round
+            let out: f32 = std.f32.hypot(std.f32.max(dx, 0.0), std.f32.max(dy, 0.0)) + std.f32.min(std.f32.max(dx, dy), 0.0) - round
+            let d: f32 = out - sag - std.f32.max(ripple, 0.0)
+            if d >= reach { continue }
+            let v: f32 = if d > 0.0 {
+                let t: f32 = 1.0 - d / reach
+                BL_ISO * t * t
+            } else {
+                BL_ISO + 0.95 * d / (d - 1.6 * unit)
+            }
+            f.field[ty * f.tex_w + tx] += v
+        }
+    }
+    for by in (y0 - 1u64) / BL_BLOCK..(y1 + 1u64) / BL_BLOCK + 1u64 {
+        for bx in (x0 - 1u64) / BL_BLOCK..(x1 + 1u64) / BL_BLOCK + 1u64 {
+            f.flags[by * f.blocks_x + bx] = f.flags[by * f.blocks_x + bx] | BL_WET
+        }
+    }
+}
+
+/// Whether anything is left to see or to move.
+priv fn bl_is_alive(f: BlFluid) -> bool { bl_is_flowing(f) || f.has_stains || (f.body is .Some(_)) }
+
+/// Whether blood is still moving, so the next frame is due soon.
+priv fn bl_is_flowing(f: BlFluid) -> bool { f.drops.len() > 0u64 || f.jolt > 0.0 }
+
+priv fn bl_byte(v: f32) -> u8 { (std.f32.clamp(v, 0.0, 1.0) * 255.0 + 0.5).to_u8() }
+
+/// Moves on by `dt` seconds. Follow it with `bl_strand` and `bl_splat_body` for the cursor, then `bl_paint`.
+priv fn bl_advance(mut f: BlFluid, dt: f32, tune: BlTune) {
+    f.lag_s = std.f32.min(f.lag_s + dt, BL_STEP_S * 5.0)
+    while f.lag_s >= BL_STEP_S {
+        f.lag_s -= BL_STEP_S
+        bl_step(mut f, tune)
+    }
+    f.stain_lag_s += dt
+    f.phase += dt * 21.0
+    f.jolt *= std.f32.exp2(-6.0 * dt)
+    if f.jolt < 0.04 {
+        f.jolt = 0.0
+        f.phase = 0.0
+    }
+    // Wipes the heights of the last frame.
+    let tex_w: u64 = f.tex_w
+    for b in 0u64..f.flags.len() {
+        let was: u8 = f.flags[b]
+        if (was & BL_WET) == 0u8 {
+            f.flags[b] = was & (BL_STAINED | BL_REDRAW)
+            continue
+        }
+        f.flags[b] = (was & (BL_STAINED | BL_REDRAW)) | BL_WAS_WET
+        let x0: u64 = b % f.blocks_x * BL_BLOCK
+        let y0: u64 = b / f.blocks_x * BL_BLOCK
+        for y in y0..y0 + BL_BLOCK {
+            let row: [f32] = f.field.slice_mut(y * tex_w + x0, y * tex_w + x0 + BL_BLOCK)
+            for i in 0u64..row.len() { row[i] = 0.0 }
+        }
+    }
+    for i in 0u64..f.drops.len() {
+        let d: BlDrop = f.drops[i]
+        let r: f32 = d.r * (0.5 + 0.5 * std.f32.sqrt(std.f32.max(d.vol, 0.0)))
+        if d.air > 0.0 {
+            // A flying drop is a streak along its way.
+            for n in 0u64..7u64 {
+                let back: f32 = n.to_f32() / 7.0
+                bl_splat(mut f, d.x - d.vx * 0.016 * back, d.y - d.vy * 0.016 * back, r * (0.9 - 0.6 * back), 0.8 - 0.35 * back)
+            }
+        } else {
+            // Small drops lie flatter than big ones.
+            bl_splat(mut f, d.x, d.y, r, 0.66 + 0.34 * std.f32.min(d.r / (4.0 * f.unit), 1.0))
+        }
+    }
+}
+
+/// Draws what changed into the tiles, and lets the stains fade.
+priv fn bl_paint(mut f: BlFluid, tune: BlTune) {
+    let fade: f32 = 0.0
+    if f.stain_lag_s >= BL_STAIN_TICK_S {
+        fade = f.stain_lag_s / std.f32.max(tune.fade, 0.2)
+        f.stain_lag_s = 0.0
+    }
+    let has_stains: bool = false
+    for b in 0u64..f.flags.len() {
+        let flag: u8 = f.flags[b]
+        let wet: bool = (flag & (BL_WET | BL_WAS_WET | BL_REDRAW)) != 0u8
+        if !wet && ((flag & BL_STAINED) == 0u8 || fade == 0.0) {
+            if (flag & BL_STAINED) != 0u8 { has_stains = true }
+            continue
+        }
+        let stained: bool = bl_paint_block(mut f, b % f.blocks_x, b / f.blocks_x, fade, tune)
+        f.flags[b] = (flag & BL_WET) | (if stained { BL_STAINED } else { 0u8 })
+        if stained { has_stains = true }
+    }
+    f.has_stains = has_stains
+    for t in 0u64..f.tiles.len() {
+        if f.tiles[t].rgba.is_empty() || f.tiles[t].is_dirty { continue }
+        if !bl_tile_shows(f, t) { f.tiles[t].rgba = Vec.new<u8>() }
+    }
+}
+
+priv fn bl_tile_shows(f: BlFluid, t: u64) -> bool {
+    let bx: u64 = t % f.tiles_x * BL_TILE_BLOCKS
+    let by: u64 = t / f.tiles_x * BL_TILE_BLOCKS
+    for y in by..std.num.min(by + BL_TILE_BLOCKS, f.blocks_y) {
+        for x in bx..std.num.min(bx + BL_TILE_BLOCKS, f.blocks_x) {
+            if (f.flags[y * f.blocks_x + x] & (BL_WET | BL_STAINED)) != 0u8 { return true }
+        }
+    }
+    false
+}
+
+/// Lights one block and stains the glass under it. Returns whether it keeps a stain.
+priv fn bl_paint_block(mut f: BlFluid, bx: u64, by: u64, fade: f32, tune: BlTune) -> bool {
+    let tile_at: u64 = by / BL_TILE_BLOCKS * f.tiles_x + bx / BL_TILE_BLOCKS
+    if f.tiles[tile_at].rgba.is_empty() {
+        f.tiles[tile_at].rgba = Vec.filled<u8>(BL_TILE * BL_TILE * 4u64, 0u8)
+    }
+    f.tiles[tile_at].is_dirty = true
+    let tex_w: u64 = f.tex_w
+    let x0: u64 = bx * BL_BLOCK
+    let y0: u64 = by * BL_BLOCK
+    let tile_x: u64 = bx % BL_TILE_BLOCKS * BL_BLOCK
+    let tile_y: u64 = by % BL_TILE_BLOCKS * BL_BLOCK
+    let solid: BlRect = match f.body {
+        .Some(body) if body.is_solid => body.at,
+        _ => BlRect { x: -9.0, y: -9.0, w: 0.0, h: 0.0 },
+    }
+    let under: [f32] = f.under
+    let bump: f32 = f.k * f.unit * 3.9
+    let per_pt: f32 = 1.0 / f.k
+    let keeps: bool = false
+    let field: [f32] = f.field
+    let noise: [f32] = f.noise
+    for iy in 0u64..BL_BLOCK {
+        let y: u64 = y0 + iy
+        let row: u64 = y * tex_w
+        let py: f32 = (y.to_f32() + 0.5) * per_pt
+        let ny: u64 = (py.to_u64() % BL_NOISE_N) * BL_NOISE_N
+        let edge_y: bool = y == 0u64 || y + 1u64 >= f.tex_h
+        let in_solid_y: bool = py >= solid.y && py < solid.y + solid.h
+        let in_under_y: bool = y >= f.under_y && y < f.under_y + f.under_h
+        let stains: [f32] = f.stain.slice_mut(row + x0, row + x0 + BL_BLOCK)
+        let px_at: u64 = ((tile_y + iy) * BL_TILE + tile_x) * 4u64
+        let out: [u8] = f.tiles[tile_at].rgba.slice_mut(px_at, px_at + BL_BLOCK * 4u64)
+        for ix in 0u64..BL_BLOCK {
+            let x: u64 = x0 + ix
+            let raw: f32 = field[row + x]
+            let s: f32 = stains[ix]
+            let o: u64 = ix * 4u64
+            if raw <= 0.0 && s <= 0.0 {
+                out[o + 3u64] = 0u8
+                continue
+            }
+            let px: f32 = (x.to_f32() + 0.5) * per_pt
+            let grain: f32 = noise[ny + px.to_u64() % BL_NOISE_N]
+            let cover: f32 = 0.0
+            let depth: f32 = 0.0
+            let lit: f32 = 1.0
+            let glow: f32 = 0.0
+            let shine: f32 = 0.0
+            if raw > 0.12 && !edge_y && x > 0u64 && x + 1u64 < tex_w {
+                let v: f32 = raw * (0.86 + 0.28 * grain)
+                let gx: f32 = (field[row + x + 1u64] - field[row + x - 1u64]) * 0.5
+                let gy: f32 = (field[row + x + tex_w] - field[row + x - tex_w]) * 0.5
+                let slope: f32 = std.f32.sqrt(gx * gx + gy * gy)
+                cover = std.f32.clamp((v - BL_ISO) / std.f32.max(slope, 0.03) + 0.5, 0.0, 1.0)
+                if cover > 0.0 {
+                    // Deep blood levels off, so a pool is flat with round edges.
+                    let over: f32 = std.f32.max(v - BL_ISO, 0.0)
+                    let level: f32 = 1.0 / (1.0 + 0.55 * over)
+                    let flat: f32 = over * level
+                    let rise: f32 = std.f32.sqrt(flat)
+                    let tilt: f32 = bump * level * level / (2.0 * rise + 0.35)
+                    let sx: f32 = 0.0 - gx * tilt
+                    let sy: f32 = 0.0 - gy * tilt
+                    let inv: f32 = 1.0 / std.f32.sqrt(sx * sx + sy * sy + 1.0)
+                    let nx: f32 = sx * inv
+                    let nyy: f32 = sy * inv
+                    depth = over / (over + 0.9)
+                    lit = 0.58 + 0.62 * std.f32.max(nyy * -0.62 + nx * -0.42 + inv * 0.66, 0.0)
+                    glow = std.f32.max(nx * 0.52 + nyy * 0.74, 0.0) * (1.0 - depth * 0.6)
+                    let h: f32 = std.f32.max(nx * -0.33 + nyy * -0.49 + inv * 0.81, 0.0)
+                    let h2: f32 = h * h
+                    let h4: f32 = h2 * h2
+                    let h8: f32 = h4 * h4
+                    let h16: f32 = h8 * h8
+                    shine = h16 * h16 * h4 * (0.34 + 0.3 * depth)
+                    // Blood dries from the edge in, which leaves a darker line around a drop.
+                    let ring: f32 = if over < 0.4 { 1.0 - over * 1.4 } else { 0.44 }
+                    let mark: f32 = (0.42 + 0.3 * grain + 0.28 * ring) * cover
+                    let in_under: bool = in_under_y && x >= f.under_x && x < f.under_x + f.under_w
+                    let is_bare: bool = in_under && under[(y - f.under_y) * f.under_w + x - f.under_x] < BL_ISO
+                    if s < mark && !is_bare { s += (mark - s) * 0.35 }
+                }
+            }
+            if fade > 0.0 && cover < 0.5 { s = std.f32.max(s - fade * (0.55 + 0.9 * grain), 0.0) }
+            stains[ix] = s
+            if s > 0.0 { keeps = true }
+            if cover <= 0.0 && s <= 0.004 {
+                out[o + 3u64] = 0u8
+                continue
+            }
+            let film: f32 = std.f32.min(s * 1.9, 1.0)
+            let under: f32 = film * (0.4 + 0.32 * s) * (1.0 - cover)
+            let wet_a: f32 = cover * (0.8 + 0.18 * depth)
+            let a: f32 = wet_a + under
+            // Thin blood is bright red and deep blood nearly black. Dried blood turns brown.
+            let tone: f32 = (1.2 - 0.78 * depth) * lit + 0.6 * glow
+            if in_solid_y && px >= solid.x && px < solid.x + solid.w {
+                let shade: f32 = std.f32.clamp(1.0 - tone, 0.0, 0.4)
+                let light: f32 = std.f32.min(shine + std.f32.max(tone - 1.0, 0.0) * 0.25, 0.7)
+                let over: f32 = shade + light - shade * light
+                let bright: f32 = light / std.f32.max(over, 0.0001)
+                out[o] = bl_byte(bright)
+                out[o + 1u64] = bl_byte(bright * 0.86)
+                out[o + 2u64] = bl_byte(bright * 0.84)
+                out[o + 3u64] = bl_byte(over)
+                continue
+            }
+            let part: f32 = wet_a / std.f32.max(a, 0.0001)
+            let dried: f32 = 0.36 + 0.52 * s
+            let gloss: f32 = shine
+            out[o] = bl_byte((tune.r * tone + gloss) * part + (tune.r * dried + 0.035) * (1.0 - part))
+            out[o + 1u64] = bl_byte((tune.g * tone + gloss * 0.86) * part + (tune.g * dried + 0.018) * (1.0 - part))
+            out[o + 2u64] = bl_byte((tune.b * tone + gloss * 0.84) * part + (tune.b * dried + 0.012) * (1.0 - part))
+            out[o + 3u64] = bl_byte(a)
+        }
+    }
+    keeps
+}

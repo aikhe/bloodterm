@@ -64,7 +64,7 @@ bloodterm +list-actions           # list all action names for [keys]
 The `[colors]` table overrides the theme. Colors you leave out are made from `background`, so a new background alone already changes the tabs, search and settings with it. `bloodterm +list-colors` prints every color in use as a table you can copy:
 
 - `foreground`, `background`
-- `cursor`, `cursor_text`
+- `cursor`, `cursor_text`, `cursor_trail`: the trail is the color of the cursor unless you set one. With `cursor_trail = "blood"` it is blood red and colors the cursor too
 - `selection`, `selection_text`
 - `link`
 - `search`, `search_active`
@@ -125,6 +125,12 @@ palette = [
 | `cursor_blink_interval` | `530` | Milliseconds it stays on, and then off. 100 to 5000. |
 | `cursor_opacity` | `1.0` | 0.1 to 1. |
 | `cursor_thickness` | `2` | Thickness of the bar and the underline, 0.5 to 12. |
+| `cursor_trail` | `"none"` | What follows the cursor when it jumps. `"smooth"` is a streak that catches up. `"blood"` smears, splashes and drips, and leaves stains that dry and fade, and the cursor itself is a drop of blood. |
+| `cursor_trail_duration` | `0.4` | Seconds until the end of the trail catches up, 0.05 to 3. |
+| `cursor_trail_threshold` | `2` | Jumps of this many cells or fewer leave no trail, so typing stays clean. 0 to 500. |
+| `cursor_trail_blood` | `1.0` | How much blood a jump spills, 0.1 to 3. |
+| `cursor_trail_gravity` | `1.0` | How hard the blood runs down, 0 to 4. At 0 it stays where it lands. |
+| `cursor_trail_fade` | `6.0` | Seconds until a stain is gone, 0.5 to 120. |
 
 ## Window
 

@@ -155,6 +155,7 @@ priv fn bt_fmt_cli_colors(own: BtColors) -> str {
         background: .Some(theme.bg),
         cursor: .Some(theme.cursor),
         cursor_text: .Some(theme.cursor_text),
+        cursor_trail: own.cursor_trail,
         selection: .Some(theme.selection_bg),
         selection_text: bt_selection_text(own),
         link: .Some(theme.link_color),
