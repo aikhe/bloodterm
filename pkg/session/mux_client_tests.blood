@@ -83,7 +83,7 @@ test "mx worker: a stalled window reconnects and still gets every line once" {
                 let script: str = r##"$pad = 'X' * 2400; 1..120 | ForEach-Object { [Console]::WriteLine(('NUM_' + $_.ToString('D3') + ' ' + $pad)); Start-Sleep -Milliseconds 15 }; exit 0"##
                 ("powershell.exe", ["-NoLogo", "-NoProfile", "-Command", script])
             } else {
-                let script: str = r##"pad=$(printf '%2400s' '' | tr ' ' 'X'); for ((i=1; i<=120; i++)); do printf 'NUM_%03d %s\n' "$i" "$pad"; sleep 0.015; done; exit 0"##
+                let script: str = r##"pad=$(printf '%6000s' '' | tr ' ' 'X'); for ((i=1; i<=120; i++)); do printf 'NUM_%03d %s\n' "$i" "$pad"; sleep 0.005; done; exit 0"##
                 ("/bin/bash", ["-c", script])
             }
             mx_push_cmd(handle, .CreateSession(MxCreateSessionReq {
@@ -113,7 +113,7 @@ test "mx worker: a stalled window reconnects and still gets every line once" {
                             term.feed(data.view_of())
                             if !paused_once && sht_term_all_text(term).contains("NUM_010") {
                                 paused_once = true
-                                std.sys.Clock.sleep(std.time.millis(1500i64))
+                                std.sys.Clock.sleep(std.time.millis(1800i64))
                             }
                         },
                         .HostMsg(.Exited { pane_id, .. }) => {

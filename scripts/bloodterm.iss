@@ -65,8 +65,8 @@ Source: "{#SourceDir}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversi
 Source: "{#IconFile}"; DestDir: "{app}"; DestName: "bloodterm.ico"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\Bloodterm"; Filename: "{app}\bloodterm.exe"; WorkingDir: "{userprofile}"; IconFilename: "{app}\bloodterm.ico"
-Name: "{autodesktop}\Bloodterm"; Filename: "{app}\bloodterm.exe"; WorkingDir: "{userprofile}"; IconFilename: "{app}\bloodterm.ico"; Tasks: desktopicon
+Name: "{autoprograms}\Bloodterm"; Filename: "{app}\bloodterm.exe"; WorkingDir: "{%USERPROFILE}"; IconFilename: "{app}\bloodterm.ico"
+Name: "{autodesktop}\Bloodterm"; Filename: "{app}\bloodterm.exe"; WorkingDir: "{%USERPROFILE}"; IconFilename: "{app}\bloodterm.ico"; Tasks: desktopicon
 
 [Registry]
 Root: HKCU; Subkey: "Software\Classes\AppUserModelId\Bloodterm"; ValueType: string; ValueName: "DisplayName"; ValueData: "Bloodterm"; Flags: uninsdeletekey
