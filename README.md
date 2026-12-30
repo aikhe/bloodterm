@@ -14,8 +14,8 @@ Bloodterm is built on Blood's VT terminal engine and native UI stack. Compiling 
 
 | Platform | Status / Needs |
 | --- | --- |
-| Windows 10/11 x86-64 | Available. Pre-built zip bundles ConPTY (`OpenConsole.exe` / `conpty.dll`). Building from source needs Blood 0.0.26, Clang 16+, and Visual Studio C++ build tools. |
-| Linux x86-64 | Available (Wayland with X11 fallback, Vulkan via bundled `wgpu-native`). Pre-built tarball includes `bloodterm`, `bmux`, `install.sh`, and a `.desktop` entry. Building from source needs Blood 0.0.26, Clang 19+, Vulkan/Wayland/X11/FreeType/HarfBuzz/Fontconfig dev libs, and `wgpu-native` v29. |
+| Windows 10/11 x86-64 | Available. Pre-built installer (`setup.exe`) and portable zip bundle ConPTY (`OpenConsole.exe` / `conpty.dll`). Building from source needs Blood 0.0.26, Clang 16+, and Visual Studio C++ build tools. |
+| Linux x86-64 / ARM64 | Available (Wayland with X11 fallback, Vulkan via bundled `wgpu-native`). Pre-built `.deb`, `.AppImage`, and `.tar.gz` packages include `bloodterm`, `bmux`, and desktop integration. Building from source needs Blood 0.0.26, Clang 19+, Vulkan/Wayland/X11/FreeType/HarfBuzz/Fontconfig dev libs, and `wgpu-native` v29. |
 | macOS | Planned (`pkg/desktop/mac` desktop integration in progress) |
 
 > [!NOTE]
@@ -25,28 +25,30 @@ Bloodterm is built on Blood's VT terminal engine and native UI stack. Compiling 
 
 ### Download (Windows)
 
-Download `Bloodterm-win-x64.zip` from [Releases](https://github.com/aikhe/bloodterm/releases) and extract it:
+Download from [Releases](https://github.com/aikhe/bloodterm/releases):
 
-- **Portable:** run `bloodterm.exe` directly from the extracted folder.
-- **Full install (Start menu + `PATH`):** run this inside the extracted folder:
+- **Installer:** run `bloodterm-<version>-windows-x64-setup.exe` for Start menu shortcuts, `PATH` integration, and Windows Settings > Apps uninstall.
+- **Portable:** extract `bloodterm-<version>-windows-x64.zip` and run `bloodterm.exe` directly, or run `install.ps1` inside the extracted folder:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File install.ps1
 ```
 
-This adds Bloodterm to the Start menu, puts `bloodterm` and `bmux` on `PATH` for new terminals, and registers uninstall in Windows Settings > Apps.
+### Download (Linux x86-64 / ARM64)
 
-### Download (Linux x86-64)
+Download from [Releases](https://github.com/aikhe/bloodterm/releases):
 
-Download `Bloodterm-linux-x64.tar.gz` from [Releases](https://github.com/aikhe/bloodterm/releases) and extract it:
-
-```bash
-tar -xzf Bloodterm-linux-x64.tar.gz
-cd Bloodterm-linux-x64
-./install.sh
-```
-
-This installs `bloodterm` and `bmux` into `~/.local/share/bloodterm` (symlinked into `~/.local/bin`) along with the desktop launcher entry and icon. You can also run `./bloodterm` or `./bmux` directly from the extracted directory without installing.
+- **Debian / Ubuntu (`.deb`):**
+  ```bash
+  sudo apt install ./bloodterm-0.1.0-amd64.deb   # or arm64
+  ```
+- **AppImage:** make `bloodterm-0.1.0-x86_64.AppImage` (or `arm64`) executable and run it directly.
+- **Tarball:** extract and run `./bloodterm` directly or install into `~/.local`:
+  ```bash
+  tar -xzf bloodterm-0.1.0-linux-x64.tar.gz      # or linux-arm64
+  cd bloodterm-0.1.0-linux-x64
+  ./install.sh
+  ```
 
 ### Build from source
 

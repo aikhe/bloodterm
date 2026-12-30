@@ -1,27 +1,68 @@
 #!/usr/bin/env bash
-# Builds and packages Bloodterm + bmux for Linux x86-64 into build/Bloodterm-linux-x64.tar.gz.
+# Builds and packages Bloodterm + bmux for Linux (x86-64 and ARM64) into:
+#   - build/bloodterm-<version>-linux-<arch>.tar.gz (+ .sha256)
+#   - build/bloodterm-<version>-<deb-arch>.deb (+ .sha256)         when BUILD_DEB=1
+#   - build/bloodterm-<version>-<appimage-arch>.AppImage (+ .sha256) when BUILD_APPIMAGE=1
 #
 # Environment variables (all optional):
-#   BLOOD_BIN        Path to `blood` executable (default: `blood` on PATH)
-#   BLOOD_CC         C compiler (Clang 19+ required for pkg/ui's #embed shaders)
-#   BLOOD_CPU        Target CPU microarchitecture (default: `generic` for broad x86-64 compatibility)
-#   WGPU_NATIVE_DIR  Directory containing `include/webgpu/webgpu.h` and `lib/libwgpu_native.so`
-#                    (auto-detected in /usr/local or downloaded if missing when FETCH_WGPU=1)
-#   FETCH_WGPU       Set to 1 to download pinned wgpu-native v29.0.1.1 into build/.wgpu-native
-#   DEV_BUILD        Set to 1 for faster `--dev` builds
+#   BLOOD_BIN          Path to `blood` executable (default: `blood` on PATH)
+#   BLOOD_CC           C compiler (Clang 19+ required for pkg/ui's #embed shaders)
+#   BLOOD_CPU          Target CPU microarchitecture (default: `generic` for broad compatibility)
+#   WGPU_NATIVE_DIR    Directory containing `include/webgpu/webgpu.h` and `lib/libwgpu_native.so`
+#                      (auto-detected in /usr/local or downloaded if missing when FETCH_WGPU=1)
+#   FETCH_WGPU         Set to 1 to download pinned wgpu-native v29.0.1.1 into build/.wgpu-native
+#   BUILD_DEB          Set to 1 to also build a .deb package via dpkg-deb
+#   BUILD_APPIMAGE     Set to 1 to also build an AppImage via appimagetool
+#   APPIMAGETOOL       Path to appimagetool executable (or auto-downloaded when FETCH_APPIMAGETOOL=1)
+#   FETCH_APPIMAGETOOL Set to 1 to download pinned appimagetool 1.9.1 into build/.appimagetool
+#   DEV_BUILD          Set to 1 for faster `--dev` builds
 
 set -euo pipefail
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
+HOST_ARCH="$(uname -m)"
+case "$HOST_ARCH" in
+    x86_64|amd64)
+        ARCH_SHORT="x64"
+        DEB_ARCH="amd64"
+        APPIMAGE_ARCH="x86_64"
+        APPIMAGE_NAME_ARCH="x86_64"
+        WGPU_ARCH="x86_64"
+        WGPU_SHA256="95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a"
+        APPIMAGETOOL_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+        ;;
+    aarch64|arm64)
+        ARCH_SHORT="arm64"
+        DEB_ARCH="arm64"
+        APPIMAGE_ARCH="aarch64"
+        APPIMAGE_NAME_ARCH="arm64"
+        WGPU_ARCH="aarch64"
+        WGPU_SHA256="015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a"
+        APPIMAGETOOL_SHA256="f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158"
+        ;;
+    *)
+        echo "error: unsupported Linux architecture: $HOST_ARCH (expected x86_64 or aarch64)" >&2
+        exit 1
+        ;;
+esac
+
+VERSION="${VERSION:-$(sed -nE 's/^priv const dm_VERSION: str = "([^"]+)"$/\1/p' "$ROOT_DIR/src/cli/args.blood")}"
+if [ -z "$VERSION" ]; then
+    echo "error: could not read dm_VERSION from src/cli/args.blood" >&2
+    exit 1
+fi
+
+PACKAGE_NAME="bloodterm-${VERSION}-linux-${ARCH_SHORT}"
 BLOOD_BIN="${BLOOD_BIN:-blood}"
 export BLOOD_CPU="${BLOOD_CPU:-generic}"
-OUT_DIR="${OUT_DIR:-$ROOT_DIR/build/Bloodterm-linux-x64}"
-ARCHIVE="$ROOT_DIR/build/Bloodterm-linux-x64.tar.gz"
+OUT_DIR="${OUT_DIR:-$ROOT_DIR/build/$PACKAGE_NAME}"
+ARCHIVE="$ROOT_DIR/build/$(basename -- "$OUT_DIR").tar.gz"
 WGPU_VERSION="v29.0.1.1"
-WGPU_SHA256="95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a"
-WGPU_ZIP_URL="https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_VERSION}/wgpu-linux-x86_64-release.zip"
+WGPU_ZIP_URL="https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_VERSION}/wgpu-linux-${WGPU_ARCH}-release.zip"
+APPIMAGETOOL_VERSION="1.9.1"
+APPIMAGETOOL_URL="https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-${APPIMAGE_ARCH}.AppImage"
 
 find_clang19() {
     if [ -n "${BLOOD_CC:-}" ] && command -v "$BLOOD_CC" >/dev/null 2>&1; then
@@ -49,7 +90,7 @@ fi
 
 locate_wgpu() {
     local d
-    for d in "${WGPU_NATIVE_DIR:-}" "$ROOT_DIR/build/.wgpu-native" "/usr/local" "/usr"; do
+    for d in "${WGPU_NATIVE_DIR:-}" "$ROOT_DIR/build/.wgpu-native-${WGPU_ARCH}" "$ROOT_DIR/build/.wgpu-native" "/usr/local" "/usr"; do
         [ -n "$d" ] || continue
         if [ -f "$d/include/webgpu/webgpu.h" ] && [ -f "$d/lib/libwgpu_native.so" ]; then
             printf '%s' "$d"
@@ -61,10 +102,10 @@ locate_wgpu() {
 
 WGPU_DIR="$(locate_wgpu || true)"
 if [ -z "$WGPU_DIR" ] && [ "${FETCH_WGPU:-0}" = "1" ]; then
-    WGPU_DIR="$ROOT_DIR/build/.wgpu-native"
+    WGPU_DIR="$ROOT_DIR/build/.wgpu-native-${WGPU_ARCH}"
     mkdir -p "$WGPU_DIR"
-    tmp_zip="$ROOT_DIR/build/wgpu-linux-x86_64-release.zip"
-    echo "Downloading wgpu-native ${WGPU_VERSION}..."
+    tmp_zip="$ROOT_DIR/build/wgpu-linux-${WGPU_ARCH}-release.zip"
+    echo "Downloading wgpu-native ${WGPU_VERSION} (${WGPU_ARCH})..."
     curl -fsSL "$WGPU_ZIP_URL" -o "$tmp_zip"
     echo "$WGPU_SHA256  $tmp_zip" | sha256sum -c -
     unzip -qo "$tmp_zip" -d "$WGPU_DIR"
@@ -119,10 +160,10 @@ fi
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR/lib" "$OUT_DIR/licenses"
 
-echo "Building bloodterm with BLOOD_CC=$REAL_CC (wgpu-native: $WGPU_DIR)..."
+echo "Building bloodterm (${ARCH_SHORT}) with BLOOD_CC=$REAL_CC (wgpu-native: $WGPU_DIR)..."
 "$BLOOD_BIN" build "${BUILD_FLAGS[@]}" bloodterm.main -o "$OUT_DIR/bloodterm"
 
-echo "Building bmux..."
+echo "Building bmux (${ARCH_SHORT})..."
 "$BLOOD_BIN" build "${BUILD_FLAGS[@]}" bmux_cli.main -o "$OUT_DIR/bmux"
 
 cp -L "$WGPU_DIR/lib/libwgpu_native.so" "$OUT_DIR/lib/libwgpu_native.so"
@@ -162,3 +203,136 @@ tar -C "$ROOT_DIR/build" -czf "$ARCHIVE" "$(basename -- "$OUT_DIR")"
 
 echo "Packaged: $ARCHIVE"
 cat "$ARCHIVE.sha256"
+
+DEB_FILE=""
+if [ "${BUILD_DEB:-0}" = "1" ]; then
+    if ! command -v dpkg-deb >/dev/null 2>&1; then
+        echo "error: dpkg-deb is required when BUILD_DEB=1" >&2
+        exit 1
+    fi
+    DEB_STAGE="$ROOT_DIR/build/.deb-stage-${DEB_ARCH}"
+    DEB_FILE="bloodterm-${VERSION}-${DEB_ARCH}.deb"
+    DEB_PATH="$ROOT_DIR/build/$DEB_FILE"
+    rm -rf "$DEB_STAGE" "$DEB_PATH" "$DEB_PATH.sha256"
+    mkdir -p \
+        "$DEB_STAGE/DEBIAN" \
+        "$DEB_STAGE/usr/bin" \
+        "$DEB_STAGE/usr/lib/bloodterm/lib" \
+        "$DEB_STAGE/usr/share/applications" \
+        "$DEB_STAGE/usr/share/icons/hicolor/scalable/apps" \
+        "$DEB_STAGE/usr/share/doc/bloodterm/licenses"
+
+    install -m 0755 "$OUT_DIR/bloodterm" "$DEB_STAGE/usr/lib/bloodterm/bloodterm"
+    install -m 0755 "$OUT_DIR/bmux" "$DEB_STAGE/usr/lib/bloodterm/bmux"
+    install -m 0755 "$OUT_DIR/lib/libwgpu_native.so" "$DEB_STAGE/usr/lib/bloodterm/lib/libwgpu_native.so"
+    ln -s ../lib/bloodterm/bloodterm "$DEB_STAGE/usr/bin/bloodterm"
+    ln -s ../lib/bloodterm/bmux "$DEB_STAGE/usr/bin/bmux"
+
+    install -m 0644 "$ROOT_DIR/assets/linux/bloodterm.desktop" "$DEB_STAGE/usr/share/applications/bloodterm.desktop"
+    install -m 0644 "$ROOT_DIR/assets/icon/bloodterm.svg" "$DEB_STAGE/usr/share/icons/hicolor/scalable/apps/bloodterm.svg"
+    install -m 0644 "$ROOT_DIR/LICENSE" "$DEB_STAGE/usr/share/doc/bloodterm/copyright"
+    install -m 0644 "$ROOT_DIR/licenses/README.md" "$DEB_STAGE/usr/share/doc/bloodterm/licenses/README.md"
+    install -m 0644 "$ROOT_DIR/licenses/BLOOD.md" "$DEB_STAGE/usr/share/doc/bloodterm/licenses/BLOOD.md"
+    install -m 0644 "$ROOT_DIR/licenses/WGPU.md" "$DEB_STAGE/usr/share/doc/bloodterm/licenses/WGPU.md"
+
+    INSTALLED_KB="$(du -sk "$DEB_STAGE/usr" | awk '{print $1}')"
+    cat >"$DEB_STAGE/DEBIAN/control" <<EOF
+Package: bloodterm
+Version: ${VERSION}
+Section: x11
+Priority: optional
+Architecture: ${DEB_ARCH}
+Installed-Size: ${INSTALLED_KB}
+Maintainer: aikhe <ikeandrie.ro@gmail.com>
+Homepage: https://github.com/aikhe/bloodterm
+Depends: libc6, libfontconfig1, libfreetype6, libharfbuzz0b, libvulkan1, libwayland-client0, libxkbcommon0, libxcb1, libxcb-xkb1, libxcb-randr0, libxcb-icccm4, libxcb-keysyms1
+Description: Fast, native GPU-accelerated terminal emulator written in Blood
+ Bloodterm is a native GPU-accelerated terminal emulator with tabs, splits,
+ live settings, themes, and the experimental bmux session multiplexer.
+EOF
+    dpkg-deb --root-owner-group --build "$DEB_STAGE" "$DEB_PATH"
+    rm -rf "$DEB_STAGE"
+    (
+        cd "$ROOT_DIR/build"
+        sha256sum "$DEB_FILE" > "${DEB_FILE}.sha256"
+    )
+    echo "Packaged: $DEB_PATH"
+    cat "$DEB_PATH.sha256"
+fi
+
+APPIMAGE_FILE=""
+if [ "${BUILD_APPIMAGE:-0}" = "1" ]; then
+    TOOL="${APPIMAGETOOL:-}"
+    if [ -z "$TOOL" ] && command -v appimagetool >/dev/null 2>&1; then
+        TOOL="$(command -v appimagetool)"
+    fi
+    if [ -z "$TOOL" ] && [ "${FETCH_APPIMAGETOOL:-0}" = "1" ]; then
+        TOOL="$ROOT_DIR/build/.appimagetool-${APPIMAGE_ARCH}.AppImage"
+        if [ ! -x "$TOOL" ] || ! echo "$APPIMAGETOOL_SHA256  $TOOL" | sha256sum -c - >/dev/null 2>&1; then
+            echo "Downloading appimagetool ${APPIMAGETOOL_VERSION} (${APPIMAGE_ARCH})..."
+            curl -fsSL "$APPIMAGETOOL_URL" -o "$TOOL"
+            echo "$APPIMAGETOOL_SHA256  $TOOL" | sha256sum -c -
+            chmod 0755 "$TOOL"
+        fi
+    fi
+    if [ -z "$TOOL" ] || [ ! -x "$TOOL" ]; then
+        echo "error: appimagetool not found; set APPIMAGETOOL or rerun with FETCH_APPIMAGETOOL=1" >&2
+        exit 1
+    fi
+
+    APPDIR="$ROOT_DIR/build/.AppDir-${APPIMAGE_ARCH}"
+    APPIMAGE_FILE="bloodterm-${VERSION}-${APPIMAGE_NAME_ARCH}.AppImage"
+    APPIMAGE_PATH="$ROOT_DIR/build/$APPIMAGE_FILE"
+    rm -rf "$APPDIR" "$APPIMAGE_PATH" "$APPIMAGE_PATH.sha256"
+    mkdir -p \
+        "$APPDIR/usr/bin" \
+        "$APPDIR/usr/lib" \
+        "$APPDIR/usr/share/applications" \
+        "$APPDIR/usr/share/icons/hicolor/scalable/apps" \
+        "$APPDIR/usr/share/doc/bloodterm/licenses"
+
+    install -m 0755 "$OUT_DIR/bloodterm" "$APPDIR/usr/bin/bloodterm"
+    install -m 0755 "$OUT_DIR/bmux" "$APPDIR/usr/bin/bmux"
+    install -m 0755 "$OUT_DIR/lib/libwgpu_native.so" "$APPDIR/usr/lib/libwgpu_native.so"
+    if command -v patchelf >/dev/null 2>&1; then
+        patchelf --set-rpath '$ORIGIN/../lib:$ORIGIN:/usr/local/lib' "$APPDIR/usr/bin/bloodterm"
+    fi
+
+    install -m 0644 "$ROOT_DIR/assets/linux/bloodterm.desktop" "$APPDIR/bloodterm.desktop"
+    install -m 0644 "$ROOT_DIR/assets/linux/bloodterm.desktop" "$APPDIR/usr/share/applications/bloodterm.desktop"
+    install -m 0644 "$ROOT_DIR/assets/icon/bloodterm.svg" "$APPDIR/bloodterm.svg"
+    install -m 0644 "$ROOT_DIR/assets/icon/bloodterm.svg" "$APPDIR/usr/share/icons/hicolor/scalable/apps/bloodterm.svg"
+    ln -sf bloodterm.svg "$APPDIR/.DirIcon"
+    install -m 0644 "$ROOT_DIR/LICENSE" "$APPDIR/usr/share/doc/bloodterm/LICENSE"
+    install -m 0644 "$ROOT_DIR/licenses/README.md" "$APPDIR/usr/share/doc/bloodterm/licenses/README.md"
+    install -m 0644 "$ROOT_DIR/licenses/BLOOD.md" "$APPDIR/usr/share/doc/bloodterm/licenses/BLOOD.md"
+    install -m 0644 "$ROOT_DIR/licenses/WGPU.md" "$APPDIR/usr/share/doc/bloodterm/licenses/WGPU.md"
+
+    cat >"$APPDIR/AppRun" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+case "$(basename -- "${ARGV0:-$0}")" in
+    bmux|bmux.*) exec "$HERE/usr/bin/bmux" "$@" ;;
+    *) exec "$HERE/usr/bin/bloodterm" "$@" ;;
+esac
+EOF
+    chmod 0755 "$APPDIR/AppRun"
+
+    ARCH="$APPIMAGE_ARCH" APPIMAGE_EXTRACT_AND_RUN=1 "$TOOL" --no-appstream "$APPDIR" "$APPIMAGE_PATH"
+    chmod 0755 "$APPIMAGE_PATH"
+    rm -rf "$APPDIR"
+    (
+        cd "$ROOT_DIR/build"
+        sha256sum "$APPIMAGE_FILE" > "${APPIMAGE_FILE}.sha256"
+    )
+    echo "Packaged: $APPIMAGE_PATH"
+    cat "$APPIMAGE_PATH.sha256"
+fi
+
+if [ -n "${GITHUB_OUTPUT:-}" ]; then
+    printf 'name=%s\narchive=%s\n' "$(basename -- "$OUT_DIR")" "$(basename -- "$ARCHIVE")" >> "$GITHUB_OUTPUT"
+    if [ -n "$DEB_FILE" ]; then printf 'deb=%s\n' "$DEB_FILE" >> "$GITHUB_OUTPUT"; fi
+    if [ -n "$APPIMAGE_FILE" ]; then printf 'appimage=%s\n' "$APPIMAGE_FILE" >> "$GITHUB_OUTPUT"; fi
+fi
