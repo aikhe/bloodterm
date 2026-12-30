@@ -276,7 +276,7 @@ priv struct BtConfig {
     exit_behavior: BtExitBehavior = .CloseOnCleanExit,
     shell_integration: bool = true,
     confirm_close: bool = true,
-    persist_sessions: bool = true,
+    persist_sessions: bool = false,
     window_columns: u64 = 100u64,
     window_rows: u64 = 30u64,
     window_maximized: bool = false,

@@ -232,7 +232,7 @@ The `[env]` table sets environment variables for new shells.
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `persist_sessions` | `true` | Keeps shells running after the window closes. Needs a restart. |
+| `persist_sessions` | `false` | Keeps shells running after the window closes and shares sessions with `bmux`. Needs a restart. |
 | `confirm_close` | `true` | Asks before closing something that is running. |
 | `paste_protection` | `true` | Asks before pasting several lines, which could run right away. |
 | `clipboard_write` | `"allow"` | Whether apps can set the clipboard: `"allow"`, `"ask"` or `"deny"`. |

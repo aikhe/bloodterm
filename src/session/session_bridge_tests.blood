@@ -572,6 +572,13 @@ test "bt_mx_search_entries_from_items orders tabs, other sessions, projects, and
             last_active_ns: 0u64,
         },
     ]
+    // By default (persist_sessions = false), picking a project maps to BtPlace.Folder.
+    assert !m.cfg.persist_sessions
+    let entries_np: Vec<BtPaletteEntry> = bt_mx_search_entries_from_items(m, 10u64, items.view_of(), km)
+    assert entries_np.len() >= 4u64
+    assert entries_np[2u64].place == .Folder("C:\\code\\myrepo")
+
+    m.cfg.persist_sessions = true
     let entries: Vec<BtPaletteEntry> = bt_mx_search_entries_from_items(m, 10u64, items.view_of(), km)
     assert entries.len() >= 4u64
     // 0: other tab in current window (tab 0 since tab 1 is active)
@@ -586,11 +593,6 @@ test "bt_mx_search_entries_from_items orders tabs, other sessions, projects, and
     assert entries[2u64].category == "main"
     // 3+: commands
     assert entries[3u64].place == .None
-
-    // With persist_sessions = false, picking a project falls back to BtPlace.Folder.
-    m.cfg.persist_sessions = false
-    let entries_np: Vec<BtPaletteEntry> = bt_mx_search_entries_from_items(m, 10u64, items.view_of(), km)
-    assert entries_np[2u64].place == .Folder("C:\\code\\myrepo")
 }
 
 test "session shortcuts go by name, wrap around and skip sessions in use after a close" {

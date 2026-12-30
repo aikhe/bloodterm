@@ -2,7 +2,7 @@
 
 > **Experimental:** `bmux` is still early and its CLI, shortcuts, and MCP interface may change.
 
-bmux runs in any terminal and keeps your shells going after you close it. It shares its sessions with Bloodterm: `bmux attach` inside Bloodterm opens the session in Bloodterm's own tabs and splits.
+bmux runs in any terminal and keeps your shells going after you close it. It can share its sessions with Bloodterm: once you turn on `persist_sessions = true` in `config.toml` (or **Keep shells running after closing** in Settings) and restart Bloodterm, `bmux attach` inside Bloodterm opens the session in Bloodterm's own tabs and splits.
 
 ## Keys
 
