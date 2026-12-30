@@ -25,7 +25,7 @@ Bloodterm is built on Blood's VT terminal engine and native UI stack. Compiling 
 
 ### Download (Windows)
 
-Download `Bloodterm-win-x64.zip` from [Releases](https://github.com/aikhe/bloodterm/releases) and extract it:
+Download `bloodterm-<version>-windows-x64.zip` from [Releases](https://github.com/aikhe/bloodterm/releases) and extract it:
 
 - **Portable:** run `bloodterm.exe` directly from the extracted folder.
 - **Full install (Start menu + `PATH`):** run this inside the extracted folder:
@@ -38,11 +38,11 @@ This adds Bloodterm to the Start menu, puts `bloodterm` and `bmux` on `PATH` for
 
 ### Download (Linux x86-64)
 
-Download `Bloodterm-linux-x64.tar.gz` from [Releases](https://github.com/aikhe/bloodterm/releases) and extract it:
+Download `bloodterm-<version>-linux-x64.tar.gz` from [Releases](https://github.com/aikhe/bloodterm/releases) and extract it:
 
 ```bash
-tar -xzf Bloodterm-linux-x64.tar.gz
-cd Bloodterm-linux-x64
+tar -xzf bloodterm-0.1.0-linux-x64.tar.gz
+cd bloodterm-0.1.0-linux-x64
 ./install.sh
 ```
 

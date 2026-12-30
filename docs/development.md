@@ -63,5 +63,6 @@ blood test pkg/session/   # on its own, it measures time
 
 ## Packaging
 
-- Windows: `scripts\package.ps1` builds `build\Bloodterm-win-x64.zip`.
-- Linux x86-64: `FETCH_WGPU=1 bash scripts/package-linux.sh` builds `build/Bloodterm-linux-x64.tar.gz` with bundled `lib/libwgpu_native.so` (`$ORIGIN/lib` rpath), `install.sh`, `uninstall.sh`, icon, and `.desktop` file.
+- Windows: `scripts\package.ps1` builds `build\bloodterm-<version>-windows-x64.zip`.
+- Linux x86-64: `FETCH_WGPU=1 bash scripts/package-linux.sh` builds `build/bloodterm-<version>-linux-x64.tar.gz` with bundled `lib/libwgpu_native.so` (`$ORIGIN/lib` rpath), `install.sh`, `uninstall.sh`, icon, and `.desktop` file.
+- See [.github/RELEASING.md](../.github/RELEASING.md) for the release and draft-publishing workflow.

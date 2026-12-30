@@ -14,8 +14,14 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 if [ -x "$SCRIPT_DIR/bloodterm" ] && [ -x "$SCRIPT_DIR/bmux" ]; then
     SRC_DIR="$SCRIPT_DIR"
 elif [ -f "$SCRIPT_DIR/package-linux.sh" ]; then
-    FETCH_WGPU="${FETCH_WGPU:-1}" bash "$SCRIPT_DIR/package-linux.sh"
-    SRC_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)/build/Bloodterm-linux-x64"
+    ROOT_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+    VERSION="${VERSION:-$(sed -nE 's/^priv const dm_VERSION: str = "([^"]+)"$/\1/p' "$ROOT_DIR/src/cli/args.blood")}"
+    if [ -z "$VERSION" ]; then
+        echo "error: could not read dm_VERSION from src/cli/args.blood" >&2
+        exit 1
+    fi
+    FETCH_WGPU="${FETCH_WGPU:-1}" VERSION="$VERSION" bash "$SCRIPT_DIR/package-linux.sh"
+    SRC_DIR="$ROOT_DIR/build/bloodterm-${VERSION}-linux-x64"
 else
     echo "error: could not locate built bloodterm/bmux binaries next to install.sh" >&2
     exit 1

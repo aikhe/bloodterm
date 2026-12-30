@@ -1,17 +1,27 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
+    inputs:
+      draft:
+        description: Create a draft GitHub Release after testing the archives
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/releases/**
+      - scripts/package.ps1
+      - scripts/package-linux.sh
+      - scripts/install.ps1
+      - scripts/install.sh
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   BLOOD_VERSION: "0.0.26"
@@ -21,23 +31,65 @@ env:
   WGPU_NATIVE_SHA256: "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a"
 
 jobs:
+  check:
+    name: Resolve version and release notes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: version
+        name: Resolve version and verify release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -nE 's/^priv const dm_VERSION: str = "([^"]+)"$/\1/p' src/cli/args.blood)
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Could not parse valid version from src/cli/args.blood (got '$version')" >&2
+            exit 1
+          fi
+          bmux_version=$(sed -nE 's/^pub const BMUX_VERSION: str = "([^"]+)"$/\1/p' apps/bmux/commands.blood)
+          if [[ "$bmux_version" != "$version" ]]; then
+            echo "Version mismatch: src/cli/args.blood=$version, apps/bmux/commands.blood=$bmux_version" >&2
+            exit 1
+          fi
+          win_version=$(sed -nE 's/.*DisplayVersion "([^"]+)".*/\1/p' scripts/install.ps1)
+          if [[ "$win_version" != "$version" ]]; then
+            echo "Version mismatch: src/cli/args.blood=$version, scripts/install.ps1=$win_version" >&2
+            exit 1
+          fi
+          notes_file=".github/releases/v$version.md"
+          if [[ ! -s "$notes_file" ]]; then
+            echo "Missing or empty release notes: $notes_file" >&2
+            exit 1
+          fi
+          echo "Resolved release v$version ($notes_file)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+
   windows-release:
     name: Windows (build and package)
+    needs: check
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Cache Blood toolchain
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/AppData/Local/Blood/toolchains/v${{ env.BLOOD_VERSION }}
           key: blood-toolchain-win-x64-${{ env.BLOOD_VERSION }}-v1
 
       - name: Cache Blood packages
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/AppData/Local/blood/cache/v1/pkgs
           key: blood-pkgs-win-x64-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
@@ -91,48 +143,63 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
-      - name: Package Windows release zip
+      - id: package
+        name: Package Windows release zip
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Smoke-test packaged binaries
+      - name: Smoke-test extracted archive
         shell: pwsh
+        env:
+          EXPECTED_VERSION: ${{ needs.check.outputs.version }}
+          PACKAGE_NAME: ${{ steps.package.outputs.name }}
+          ARCHIVE_NAME: ${{ steps.package.outputs.archive }}
         run: |
           $ErrorActionPreference = "Stop"
-          $dir = "build\Bloodterm-win-x64"
-          $btVer = (& (Join-Path $dir "bloodterm.com") --version | Out-String).Trim()
-          if ($LASTEXITCODE -ne 0 -or -not $btVer) { throw "bloodterm --version failed" }
-          Write-Host "bloodterm --version => $btVer"
-          $bmuxVer = (& (Join-Path $dir "bmux.exe") --version | Out-String).Trim()
-          if ($LASTEXITCODE -ne 0 -or -not $bmuxVer) { throw "bmux --version failed" }
-          Write-Host "bmux --version => $bmuxVer"
-          if ($env:GITHUB_REF -like "refs/tags/v*") {
-            $expected = $env:GITHUB_REF_NAME.TrimStart("v")
-            if ($btVer -ne "bloodterm $expected") { throw "Expected 'bloodterm $expected', got '$btVer'" }
-            if ($bmuxVer -ne "bmux $expected") { throw "Expected 'bmux $expected', got '$bmuxVer'" }
-          }
-          foreach ($req in @("build\Bloodterm-win-x64.zip", "build\Bloodterm-win-x64.zip.sha256")) {
+          $zipPath = Join-Path "build" $env:ARCHIVE_NAME
+          $shaPath = "$zipPath.sha256"
+          foreach ($req in @($zipPath, $shaPath)) {
             if (-not (Test-Path -LiteralPath $req)) { throw "Missing artifact: $req" }
           }
+          $expectedLine = (Get-Content -LiteralPath $shaPath -Raw).Trim()
+          $actualHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLower()
+          if ($expectedLine -ne "$actualHash  $($env:ARCHIVE_NAME)") {
+            throw "Checksum mismatch: expected '$expectedLine', got '$actualHash  $($env:ARCHIVE_NAME)'"
+          }
+          $extractRoot = Join-Path $env:RUNNER_TEMP "win-smoke"
+          if (Test-Path -LiteralPath $extractRoot) { Remove-Item -LiteralPath $extractRoot -Recurse -Force }
+          Expand-Archive -LiteralPath $zipPath -DestinationPath $extractRoot
+          $dir = Join-Path $extractRoot $env:PACKAGE_NAME
+          $btVer = (& (Join-Path $dir "bloodterm.com") --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $btVer -ne "bloodterm $($env:EXPECTED_VERSION)") {
+            throw "Expected 'bloodterm $($env:EXPECTED_VERSION)', got '$btVer'"
+          }
+          Write-Host "bloodterm --version => $btVer"
+          $bmuxVer = (& (Join-Path $dir "bmux.exe") --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $bmuxVer -ne "bmux $($env:EXPECTED_VERSION)") {
+            throw "Expected 'bmux $($env:EXPECTED_VERSION)', got '$bmuxVer'"
+          }
+          Write-Host "bmux --version => $bmuxVer"
 
       - name: Upload workflow artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: Bloodterm-win-x64
+          name: ${{ steps.package.outputs.name }}
           path: |
-            build/Bloodterm-win-x64.zip
-            build/Bloodterm-win-x64.zip.sha256
+            build/${{ steps.package.outputs.archive }}
+            build/${{ steps.package.outputs.archive }}.sha256
           if-no-files-found: error
 
   linux-release:
     name: Linux (build and package)
+    needs: check
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -146,11 +213,11 @@ jobs:
             libfontconfig1-dev libfreetype-dev libharfbuzz-dev \
             libwayland-dev wayland-protocols libxkbcommon-dev \
             libxcb1-dev libxcb-xkb-dev libxcb-randr0-dev libxcb-icccm4-dev libxcb-keysyms1-dev \
-            libvulkan-dev mesa-vulkan-drivers fonts-dejavu-core
+            libvulkan-dev mesa-vulkan-drivers fonts-dejavu-core fonts-noto-color-emoji
           clang-19 --version
 
       - name: Cache wgpu-native
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/wgpu-native/${{ env.WGPU_NATIVE_VERSION }}
           key: wgpu-native-linux-x64-${{ env.WGPU_NATIVE_VERSION }}-v2
@@ -173,13 +240,13 @@ jobs:
           echo "BLOOD_CC=$(command -v clang-19)" >> "$GITHUB_ENV"
 
       - name: Cache Blood toolchain
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.blood
           key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-v1
 
       - name: Cache Blood packages
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/blood/v1/pkgs
           key: blood-pkgs-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
@@ -208,74 +275,132 @@ jobs:
             blood test "$suite"
           done
 
-      - name: Package Linux release tarball
+      - id: package
+        name: Package Linux release tarball
         shell: bash
         run: |
           set -euo pipefail
           bash scripts/package-linux.sh
 
-      - name: Smoke-test packaged binaries
+      - name: Smoke-test extracted archive
         shell: bash
+        env:
+          EXPECTED_VERSION: ${{ needs.check.outputs.version }}
+          PACKAGE_NAME: ${{ steps.package.outputs.name }}
+          ARCHIVE_NAME: ${{ steps.package.outputs.archive }}
         run: |
           set -euo pipefail
-          dir="build/Bloodterm-linux-x64"
+          (cd build && sha256sum -c "$ARCHIVE_NAME.sha256")
+          extract_root="$RUNNER_TEMP/linux-smoke"
+          rm -rf "$extract_root"
+          mkdir -p "$extract_root"
+          tar -xzf "build/$ARCHIVE_NAME" -C "$extract_root"
+          dir="$extract_root/$PACKAGE_NAME"
           bt_ver="$("$dir/bloodterm" --version | tr -d '\r\n')"
           bmux_ver="$("$dir/bmux" --version | tr -d '\r\n')"
           echo "bloodterm --version => $bt_ver"
           echo "bmux --version => $bmux_ver"
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            expected="${GITHUB_REF_NAME#v}"
-            if [ "$bt_ver" != "bloodterm $expected" ]; then
-              echo "Expected 'bloodterm $expected', got '$bt_ver'" >&2
-              exit 1
-            fi
-            if [ "$bmux_ver" != "bmux $expected" ]; then
-              echo "Expected 'bmux $expected', got '$bmux_ver'" >&2
-              exit 1
-            fi
+          if [ "$bt_ver" != "bloodterm $EXPECTED_VERSION" ]; then
+            echo "Expected 'bloodterm $EXPECTED_VERSION', got '$bt_ver'" >&2
+            exit 1
           fi
-          test -f build/Bloodterm-linux-x64.tar.gz
-          test -f build/Bloodterm-linux-x64.tar.gz.sha256
+          if [ "$bmux_ver" != "bmux $EXPECTED_VERSION" ]; then
+            echo "Expected 'bmux $EXPECTED_VERSION', got '$bmux_ver'" >&2
+            exit 1
+          fi
+          "$dir/bloodterm" +show-config | head -n 10
+
+          # Headless bmux Unix socket round-trip
+          sock="/tmp/release-bmux-$$.sock"
+          "$dir/bmux" --pipe "$sock" new -d release-smoke
+          pane_id="$("$dir/bmux" --pipe "$sock" list --panes | awk 'NR==1 {print $1}')"
+          test -n "$pane_id"
+          "$dir/bmux" --pipe "$sock" send -t "$pane_id" -e "echo bloodterm-release-ok"
+          out="$("$dir/bmux" --pipe "$sock" read -t "$pane_id" --wait-idle 500 --timeout 10000)"
+          echo "$out" | grep -q "bloodterm-release-ok"
+          "$dir/bmux" --pipe "$sock" kill --session release-smoke
+
+          # Headless Vulkan Lavapipe screenshot smoke test when software ICD is present
+          if [ -f /usr/share/vulkan/icd.d/lvp_icd.x86_64.json ]; then
+            VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json \
+              "$dir/bloodterm" --demo --screenshot "$RUNNER_TEMP/demo.png"
+            test -s "$RUNNER_TEMP/demo.png"
+          fi
 
       - name: Upload workflow artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: Bloodterm-linux-x64
+          name: ${{ steps.package.outputs.name }}
           path: |
-            build/Bloodterm-linux-x64.tar.gz
-            build/Bloodterm-linux-x64.tar.gz.sha256
+            build/${{ steps.package.outputs.archive }}
+            build/${{ steps.package.outputs.archive }}.sha256
           if-no-files-found: error
 
-  publish-release:
-    name: Publish GitHub Release
-    needs: [windows-release, linux-release]
-    if: startsWith(github.ref, 'refs/tags/v')
+  draft:
+    name: Draft GitHub Release
+    needs: [check, windows-release, linux-release]
+    if: github.event_name == 'workflow_dispatch' && inputs.draft && github.ref == 'refs/heads/main'
+    concurrency: bloodterm-release-draft
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
-      - name: Download release artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: release-assets
-          merge-multiple: true
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Publish GitHub Release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: bloodterm-*
+          merge-multiple: true
+          path: dist
+
+      - name: Verify downloads and prepare unpublished release
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # There is no checkout in this job for gh to read the repository from.
-          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
         run: |
           set -euo pipefail
-          tag="$GITHUB_REF_NAME"
-          assets=(
-            release-assets/Bloodterm-win-x64.zip
-            release-assets/Bloodterm-win-x64.zip.sha256
-            release-assets/Bloodterm-linux-x64.tar.gz
-            release-assets/Bloodterm-linux-x64.tar.gz.sha256
-          )
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" "${assets[@]}" --clobber
-          else
-            gh release create "$tag" "${assets[@]}" --title "Bloodterm $tag" --generate-notes
+          (cd dist && test "$(find . -maxdepth 1 -name '*.sha256' | wc -l)" -eq 2 && sha256sum -c *.sha256)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "A release already exists for $TAG" >&2
+            exit 1
           fi
+          tags=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq '.[].ref')
+          if grep -Fxq "refs/tags/$TAG" <<< "$tags"; then
+            echo "Tag $TAG already exists" >&2
+            exit 1
+          fi
+          notes="$RUNNER_TEMP/release.md"
+          previous=$(gh release list --exclude-drafts --exclude-pre-releases \
+            --json tagName,isLatest --jq '.[] | select(.isLatest) | .tagName')
+          args=(-f tag_name="$TAG" -f target_commitish="$GITHUB_SHA")
+          repo="https://github.com/$GITHUB_REPOSITORY"
+          if [[ -n "$previous" ]]; then
+            args+=(-f previous_tag_name="$previous")
+            range="$previous..$GITHUB_SHA"
+            label="$previous...$TAG"
+            url="$repo/compare/$previous...$GITHUB_SHA"
+          else
+            range="$GITHUB_SHA"
+            label="Bloodterm $TAG"
+            url="$repo/commits/$GITHUB_SHA"
+          fi
+          changes=$(git rev-list --count "$range")
+          authors=$(git shortlog -sne "$range" | wc -l)
+          change_word=changes
+          author_word=contributors
+          if [[ $changes == 1 ]]; then change_word=change; fi
+          if [[ $authors == 1 ]]; then author_word=contributor; fi
+          printf '**%s** · %s %s from %s %s\n\n' "$TAG" "$changes" "$change_word" "$authors" "$author_word" > "$notes"
+          cat ".github/releases/$TAG.md" >> "$notes"
+          printf '\n<details>\n<summary>Full changelog</summary>\n\n' >> "$notes"
+          # The new tag does not exist while the release is a draft.
+          gh api --method POST "repos/$GITHUB_REPOSITORY/releases/generate-notes" \
+            "${args[@]}" --jq '.body' | sed '/^\*\*Full Changelog\*\*:/d' >> "$notes"
+          printf '\n**Full Changelog**: [%s](%s)\n\n</details>\n' "$label" "$url" >> "$notes"
+          gh release create "$TAG" dist/* --draft --target "$GITHUB_SHA" \
+            --title "Bloodterm $TAG" --notes-file "$notes"

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds and packages Bloodterm + bmux for Linux x86-64 into build/Bloodterm-linux-x64.tar.gz.
+# Builds and packages Bloodterm + bmux for Linux x86-64 into build/bloodterm-<version>-linux-x64.tar.gz.
 #
 # Environment variables (all optional):
 #   BLOOD_BIN        Path to `blood` executable (default: `blood` on PATH)
@@ -15,10 +15,16 @@ set -euo pipefail
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
+VERSION="${VERSION:-$(sed -nE 's/^priv const dm_VERSION: str = "([^"]+)"$/\1/p' "$ROOT_DIR/src/cli/args.blood")}"
+if [ -z "$VERSION" ]; then
+    echo "error: could not read dm_VERSION from src/cli/args.blood" >&2
+    exit 1
+fi
+PACKAGE_NAME="bloodterm-${VERSION}-linux-x64"
 BLOOD_BIN="${BLOOD_BIN:-blood}"
 export BLOOD_CPU="${BLOOD_CPU:-generic}"
-OUT_DIR="${OUT_DIR:-$ROOT_DIR/build/Bloodterm-linux-x64}"
-ARCHIVE="$ROOT_DIR/build/Bloodterm-linux-x64.tar.gz"
+OUT_DIR="${OUT_DIR:-$ROOT_DIR/build/$PACKAGE_NAME}"
+ARCHIVE="$ROOT_DIR/build/$(basename -- "$OUT_DIR").tar.gz"
 WGPU_VERSION="v29.0.1.1"
 WGPU_SHA256="95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a"
 WGPU_ZIP_URL="https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_VERSION}/wgpu-linux-x86_64-release.zip"
@@ -162,3 +168,6 @@ tar -C "$ROOT_DIR/build" -czf "$ARCHIVE" "$(basename -- "$OUT_DIR")"
 
 echo "Packaged: $ARCHIVE"
 cat "$ARCHIVE.sha256"
+if [ -n "${GITHUB_OUTPUT:-}" ]; then
+    printf 'name=%s\narchive=%s\n' "$(basename -- "$OUT_DIR")" "$(basename -- "$ARCHIVE")" >> "$GITHUB_OUTPUT"
+fi

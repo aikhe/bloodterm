@@ -3,14 +3,24 @@
 #   scripts\package.ps1 -Exe build\install\Bloodterm.exe  packs an existing build, with the bmux.exe beside it
 param(
     [string]$Exe,
-    [string]$OutDir
+    [string]$OutDir,
+    [string]$Version
 )
 $ErrorActionPreference = "Stop"
 $build = $Exe  # Loading install.ps1 resets the parameters it also has.
+$ver = $Version
 . (Join-Path $PSScriptRoot "install.ps1")
 
 $root = Split-Path $PSScriptRoot
 if (-not $OutDir) { $OutDir = Join-Path $root "build" }
+if (-not $ver) {
+    $argsText = Get-Content -LiteralPath (Join-Path $root "src\cli\args.blood") -Raw
+    if ($argsText -match '(?m)^priv const dm_VERSION: str = "([^"]+)"\r?$') {
+        $ver = $Matches[1]
+    } else {
+        throw "Could not read dm_VERSION from src\cli\args.blood"
+    }
+}
 if (-not $build) {
     $build = Join-Path $root "build\install\Bloodterm.exe"
     Invoke-BloodtermBuild -RootDir $root -OutExe $build
@@ -18,7 +28,7 @@ if (-not $build) {
 $buildDir = Split-Path (Resolve-Path -LiteralPath $build).ProviderPath
 $launcher = Join-Path $buildDir "bmux.exe"
 
-$name = "Bloodterm-win-x64"
+$name = "bloodterm-$ver-windows-x64"
 $folder = Join-Path $OutDir $name
 if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force }
 New-Item -ItemType Directory -Force $folder | Out-Null
@@ -35,6 +45,10 @@ if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [IO.Compression.ZipFile]::CreateFromDirectory($folder, $zip, "Optimal", $true)
 $hash = (Get-FileHash -LiteralPath $zip).Hash.ToLower()
-[IO.File]::WriteAllText("$zip.sha256", "$hash  $name.zip`n")
+$utf8NoBom = [Text.UTF8Encoding]::new($false)
+[IO.File]::WriteAllText("$zip.sha256", "$hash  $name.zip`n", $utf8NoBom)
+if ($env:GITHUB_OUTPUT) {
+    [IO.File]::AppendAllText($env:GITHUB_OUTPUT, "name=$name`narchive=$name.zip`n", $utf8NoBom)
+}
 "$zip"
 "SHA-256 $hash"
