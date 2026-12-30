@@ -15,17 +15,17 @@ test "parse_subcommand parses bmux mcp with --pipe, --config, and --help" {
 test "mcp_try_pop_frame handles newline-delimited JSON and Content-Length framing" {
     let r: McpReader = mcp_reader_new()
     r.buf.push_str("\n  {\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\r\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n")
-    let .Some(f1) = mcp_try_pop_frame(mut r) else { assert false; return }
+    let .Some(.Body(f1)) = mcp_try_pop_frame(mut r) else { assert false; return }
     assert !r.use_content_length
     assert (try { std.text.from_utf8(f1)? } catch { _ => "" }) == "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
-    let .Some(f2) = mcp_try_pop_frame(mut r) else { assert false; return }
+    let .Some(.Body(f2)) = mcp_try_pop_frame(mut r) else { assert false; return }
     assert (try { std.text.from_utf8(f2)? } catch { _ => "" }) == "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}"
     assert mcp_try_pop_frame(mut r) is .None
 
     let r2: McpReader = mcp_reader_new()
     let body: str = "{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"method\":\"ping\"}"
     r2.buf.push_str("Content-Length: ${body.len()}\r\n\r\n$body")
-    let .Some(f3) = mcp_try_pop_frame(mut r2) else { assert false; return }
+    let .Some(.Body(f3)) = mcp_try_pop_frame(mut r2) else { assert false; return }
     assert r2.use_content_length
     assert (try { std.text.from_utf8(f3)? } catch { _ => "" }) == body
     let framed: Vec<u8> = mcp_frame_response("{}", true)
@@ -73,4 +73,414 @@ test "mcp_handle_request serves initialize, ping, tools/list, notifications, and
         let .Some(bm_res) = mcp_handle_request(cfg, std.bytes.of_str(bad_m).view_of()) else { assert false; return }
         assert bm_res.contains("-32601")
     }
+}
+
+priv fn mt_text(bytes: [u8]) -> str {
+    try { std.text.from_utf8_slice(bytes)? } catch { _ => "<bad utf-8>" }
+}
+
+/// Pops one event and names it: the payload text, or `<oversized>`, `<bad-header>`, `<truncated>`, `<none>`.
+priv fn mt_show(frame: Option<McpFrame>) -> str {
+    match frame {
+        .Some(.Body(b)) => mt_text(b.view_of()),
+        .Some(.Oversized) => "<oversized>",
+        .Some(.BadHeader) => "<bad-header>",
+        .Some(.Truncated) => "<truncated>",
+        .None => "<none>",
+    }
+}
+
+priv fn mt_fill(mut r: McpReader, n: u64) {
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for _ in 0u64..n {
+        chunk.push_byte('x')
+    }
+    r.buf.push_bytes(chunk.view_of())
+}
+
+/// Sends one raw frame to the handler, or `<none>` when it is not answered.
+priv fn mt_rpc(raw: str) -> str
+    needs { pipe.Sys, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process }
+{
+    mcp_handle_request(McpCmd {}, std.bytes.of_str(raw).view_of()) ?? "<none>"
+}
+
+priv fn mt_is_error(reply: str, id_json: str, code: i64) -> bool {
+    reply.starts_with("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":$code,")
+}
+
+priv fn mt_json(text: str) -> std.json.Value {
+    try { std.json.Value.parse(text)? } catch { _ => .Null }
+}
+
+/// The validation message for `args_json`, or `<ok>`. Never reaches a session host.
+priv fn mt_why(tool: str, args_json: str) -> str {
+    let v: std.json.Value = mt_json(args_json)
+    let cfg: McpCmd = McpCmd {}
+    match tool {
+        "bmux_list" => match mcp_parse_list(cfg, .Some(v)) { .Err(e) => e, .Ok(_) => "<ok>" },
+        "bmux_open" => match mcp_parse_open(cfg, .Some(v)) { .Err(e) => e, .Ok(_) => "<ok>" },
+        "bmux_send" => match mcp_parse_send(.Some(v)) { .Err(e) => e, .Ok(_) => "<ok>" },
+        "bmux_read" => match mcp_parse_read(cfg, .Some(v)) { .Err(e) => e, .Ok(_) => "<ok>" },
+        "bmux_run" => match mcp_parse_run(.Some(v)) { .Err(e) => e, .Ok(_) => "<ok>" },
+        "bmux_kill" => match mcp_parse_kill(cfg, .Some(v)) { .Err(e) => e, .Ok(_) => "<ok>" },
+        _ => "<no such tool>",
+    }
+}
+
+priv fn mt_sent(args_json: str) -> str {
+    let v: std.json.Value = mt_json(args_json)
+    match mcp_parse_send(.Some(v)) {
+        .Ok(s) => mt_text(s.payload.view_of()),
+        .Err(e) => "error: $e",
+    }
+}
+
+test "mcp framing finds Content-Length in any header order" {
+    let body: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+    let r: McpReader = mcp_reader_new()
+    r.buf.push_str("Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+    r.buf.push_str("content-length:${body.len()}\r\nContent-Type: x\r\n\r\n$body\nX-Trace: 1\r\nCONTENT-LENGTH:  ${body.len()} \r\nX-Last: 2\r\n\r\n$body")
+    assert mt_show(mcp_try_pop_frame(mut r)) == body
+    assert r.use_content_length
+    assert mt_show(mcp_try_pop_frame(mut r)) == body
+    assert mt_show(mcp_try_pop_frame(mut r)) == body
+    assert mt_show(mcp_try_pop_frame(mut r)) == "<none>"
+    assert mt_show(mcp_finish(mut r)) == "<none>"
+}
+
+test "mcp framing accepts input one byte at a time" {
+    let wire: str = "Content-Type: a\r\nContent-Length: 2\r\n\r\n{}\n[1]\r\n"
+    let r: McpReader = mcp_reader_new()
+    let got: Vec<str> = Vec.new<str>()
+    for i in 0u64..wire.len() {
+        r.buf.push_byte(wire.byte(i))
+        if mcp_try_pop_frame(mut r) is .Some(.Body(b)) {
+            got.push(mt_text(b.view_of()))
+        }
+    }
+    assert got.len() == 2u64 && got[0u64] == "{}" && got[1u64] == "[1]"
+}
+
+test "mcp framing reports a header block without a usable Content-Length" {
+    for block in ["Content-Type: x\r\n\r\n{}", "Content-Length: abc\r\n\r\n{}", "Content-Length: -1\r\n\r\n{}",
+        "Content-Length:\r\n\r\n{}", "Content-Length: 99999999999999999999999\r\n\r\n{}",
+        "Content-Length: 2\r\nContent-Length: 3\r\n\r\n{}"] {
+        let r: McpReader = mcp_reader_new()
+        r.buf.push_str(block)
+        assert mt_show(mcp_try_pop_frame(mut r)) == "<bad-header>"
+    }
+    let same: McpReader = mcp_reader_new()
+    same.buf.push_str("Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}")
+    assert mt_show(mcp_try_pop_frame(mut same)) == "{}"
+}
+
+test "mcp framing keeps non-header lines newline-delimited" {
+    let r: McpReader = mcp_reader_new()
+    r.buf.push_str("{invalid json\nfoo: bar\n\"a: b\"\r\nfoo: bar\r\n{\"id\":1}\n")
+    assert mt_show(mcp_try_pop_frame(mut r)) == "{invalid json"
+    assert mt_show(mcp_try_pop_frame(mut r)) == "foo: bar"
+    assert mt_show(mcp_try_pop_frame(mut r)) == "\"a: b\""
+    assert mt_show(mcp_try_pop_frame(mut r)) == "foo: bar"
+    assert mt_show(mcp_try_pop_frame(mut r)) == "{\"id\":1}"
+    assert !r.use_content_length
+}
+
+test "mcp framing drains exactly the declared bytes of an oversized frame" {
+    let r: McpReader = mcp_reader_new()
+    r.buf.push_str("Content-Type: x\r\nContent-Length: 9000000\r\n\r\n")
+    mt_fill(mut r, 5_000u64)
+    assert mt_show(mcp_try_pop_frame(mut r)) == "<oversized>"
+    assert r.use_content_length
+    let left: u64 = 9_000_000u64 - 5_000u64
+    while left > 0u64 {
+        assert mt_show(mcp_try_pop_frame(mut r)) == "<none>"
+        assert r.buf.len() == 0u64
+        let n: u64 = if left < 1_000_000u64 { left } else { 1_000_000u64 }
+        // Newlines and headers inside the body are not frames.
+        r.buf.push_str("\n{}\n")
+        mt_fill(mut r, n - 4u64)
+        left -= n
+    }
+    r.buf.push_str("Content-Length: 2\r\n\r\n{}")
+    assert mt_show(mcp_try_pop_frame(mut r)) == "{}"
+    assert mt_show(mcp_finish(mut r)) == "<none>"
+}
+
+test "mcp framing accepts a frame of exactly the size limit" {
+    let r: McpReader = mcp_reader_new()
+    r.buf.push_str("Content-Length: $MCP_MAX_FRAME_BYTES\r\n\r\n")
+    mt_fill(mut r, MCP_MAX_FRAME_BYTES)
+    r.buf.push_str("{}\n")
+    let .Some(.Body(b)) = mcp_try_pop_frame(mut r) else { assert false; return }
+    assert b.len() == MCP_MAX_FRAME_BYTES
+    assert mt_show(mcp_try_pop_frame(mut r)) == "{}"
+}
+
+test "mcp framing discards an oversized line and resumes after it" {
+    // The newline arrives later.
+    let r: McpReader = mcp_reader_new()
+    mt_fill(mut r, MCP_MAX_FRAME_BYTES + 1u64)
+    assert mt_show(mcp_try_pop_frame(mut r)) == "<oversized>"
+    assert mt_show(mcp_try_pop_frame(mut r)) == "<none>"
+    mt_fill(mut r, 100u64)
+    assert mt_show(mcp_try_pop_frame(mut r)) == "<none>"
+    r.buf.push_str("tail\n{\"id\":1}\n")
+    assert mt_show(mcp_try_pop_frame(mut r)) == "{\"id\":1}"
+    // The whole line is already buffered.
+    mt_fill(mut r, MCP_MAX_FRAME_BYTES + 1u64)
+    r.buf.push_str("\n{\"id\":2}\n")
+    assert mt_show(mcp_try_pop_frame(mut r)) == "<oversized>"
+    assert mt_show(mcp_try_pop_frame(mut r)) == "{\"id\":2}"
+}
+
+test "mcp framing at end of input" {
+    let line: McpReader = mcp_reader_new()
+    line.buf.push_str("  {\"id\":1} ")
+    assert mt_show(mcp_try_pop_frame(mut line)) == "<none>"
+    assert mt_show(mcp_finish(mut line)) == "{\"id\":1}"
+    assert mt_show(mcp_finish(mut line)) == "<none>"
+    for cut in ["Content-Length: 5\r\n\r\n{}", "Content-Type: x\r\nContent-Le"] {
+        let r: McpReader = mcp_reader_new()
+        r.buf.push_str(cut)
+        assert mt_show(mcp_try_pop_frame(mut r)) == "<none>"
+        assert mt_show(mcp_finish(mut r)) == "<truncated>"
+    }
+    let big: McpReader = mcp_reader_new()
+    big.buf.push_str("Content-Length: 9000000\r\n\r\nabc")
+    assert mt_show(mcp_try_pop_frame(mut big)) == "<oversized>"
+    assert mt_show(mcp_try_pop_frame(mut big)) == "<none>"
+    assert mt_show(mcp_finish(mut big)) == "<truncated>"
+}
+
+test "mcp framing failures are answered, and only lost framing stops the server" {
+    provide { std.sys.Host, pipe.Sys } {
+        let big: McpStep = mcp_handle_frame(McpCmd {}, .Oversized)
+        assert !big.stop && mt_is_error(big.reply ?? "", "null", -32600i64)
+        let bad: McpStep = mcp_handle_frame(McpCmd {}, .BadHeader)
+        assert bad.stop && mt_is_error(bad.reply ?? "", "null", -32700i64)
+        let cut: McpStep = mcp_handle_frame(McpCmd {}, .Truncated)
+        assert cut.stop && mt_is_error(cut.reply ?? "", "null", -32700i64)
+        let junk: McpStep = mcp_handle_frame(McpCmd {}, .Body(std.bytes.of_str("{")))
+        assert !junk.stop && mt_is_error(junk.reply ?? "", "null", -32700i64)
+    }
+}
+
+test "mcp JSON-RPC answers malformed JSON with -32700" {
+    provide { std.sys.Host, pipe.Sys } {
+        for raw in ["{invalid json", "", "{\"a\":1} x", "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", "Content-Length: 5"] {
+            assert mt_is_error(mt_rpc(raw), "null", -32700i64)
+        }
+        let .Some(reply) = mcp_handle_request(McpCmd {}, [0x22u8, 0xffu8, 0x22u8]) else { assert false; return }
+        assert mt_is_error(reply, "null", -32700i64)
+    }
+}
+
+test "mcp JSON-RPC tells a null id from a missing one and rejects other types" {
+    provide { std.sys.Host, pipe.Sys } {
+        assert mt_rpc("{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}") == "{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":{}}"
+        assert mt_rpc("{\"jsonrpc\":\"2.0\",\"id\":-7,\"method\":\"ping\"}") == "{\"jsonrpc\":\"2.0\",\"id\":-7,\"result\":{}}"
+        assert mt_rpc("{\"jsonrpc\":\"2.0\",\"id\":\"a\\\"b\",\"method\":\"ping\"}") == "{\"jsonrpc\":\"2.0\",\"id\":\"a\\\"b\",\"result\":{}}"
+        assert mt_rpc("{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}") == "<none>"
+        assert mt_rpc("{\"jsonrpc\":\"2.0\",\"method\":\"nope\"}") == "<none>"
+        for id in ["true", "false", "{}", "[]", "[1]"] {
+            assert mt_is_error(mt_rpc("{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"ping\"}"), "null", -32600i64)
+        }
+    }
+}
+
+test "mcp JSON-RPC rejects invalid requests with -32600" {
+    provide { std.sys.Host, pipe.Sys } {
+        for raw in ["1", "\"ping\"", "null", "true", "{}", "{\"foo\":\"boo\"}", "{\"jsonrpc\":\"2.0\"}"] {
+            assert mt_is_error(mt_rpc(raw), "null", -32600i64)
+        }
+        for fields in ["\"jsonrpc\":\"2.0\"", "\"jsonrpc\":\"2.0\",\"method\":1", "\"jsonrpc\":\"2.0\",\"method\":null",
+            "\"method\":\"ping\"", "\"jsonrpc\":\"1.0\",\"method\":\"ping\"", "\"jsonrpc\":2.0,\"method\":\"ping\"",
+            "\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"params\":\"bar\"", "\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"params\":null"] {
+            assert mt_is_error(mt_rpc("{\"id\":1,$fields}"), "1", -32600i64)
+        }
+        // Responses are never answered.
+        assert mt_rpc("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}") == "<none>"
+        assert mt_rpc("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"x\"}}") == "<none>"
+    }
+}
+
+test "mcp JSON-RPC handles batches" {
+    provide { std.sys.Host, pipe.Sys } {
+        let ping: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+        let pong: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}"
+        let note: str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+        assert mt_rpc("[$ping]") == "[$pong]"
+        assert mt_rpc("[$ping,$note,$ping]") == "[$pong,$pong]"
+        assert mt_rpc("[$note,$note]") == "<none>"
+        assert mt_is_error(mt_rpc("[]"), "null", -32600i64)
+
+        let mixed: std.json.Value = mt_json(mt_rpc("[1,[],$ping,{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"nope\"}]"))
+        assert mixed.is_array() && mixed.len() == 4u64
+        let codes: Vec<str> = Vec.new<str>()
+        for i in 0u64..mixed.len() {
+            let .Some(item) = mixed.at_view(i) else { assert false; return }
+            codes.push(match item.get_view("error") {
+                .Some(e) => match e.get_view("code") { .Some(c) => c.encode(), .None => "?" },
+                .None => "ok",
+            })
+        }
+        assert codes[0u64] == "-32600" && codes[1u64] == "-32600" && codes[2u64] == "ok" && codes[3u64] == "-32601"
+
+        assert mt_rpc("[{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"initialize\",\"params\":{}}]").contains("-32600")
+    }
+}
+
+test "mcp JSON-RPC rejects malformed params with -32602" {
+    provide { std.sys.Host, pipe.Sys } {
+        for params in ["{}", "[]", "{\"arguments\":[]}", "{\"name\":5}", "{\"name\":null}", "{\"name\":\"bmux_kill\",\"arguments\":[]}",
+            "{\"name\":\"bmux_kill\",\"arguments\":null}", "{\"name\":\"bmux_kill\",\"arguments\":\"x\"}"] {
+            assert mt_is_error(mt_rpc("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":$params}"), "2", -32602i64)
+        }
+        assert mt_is_error(mt_rpc("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\"}"), "2", -32602i64)
+        for params in ["[]", "{\"protocolVersion\":1}"] {
+            assert mt_is_error(mt_rpc("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":$params}"), "2", -32602i64)
+        }
+        assert mt_rpc("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\"}").contains(MCP_DEFAULT_PROTO)
+    }
+}
+
+test "mcp tool validation errors come back as tool results" {
+    provide { std.sys.Host, pipe.Sys } {
+        let both: str = mt_rpc("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bmux_kill\",\"arguments\":{\"session\":\"work\",\"target\":\"12\"}}}")
+        assert both.contains("\"isError\":true") && both.contains("Specify only one of 'target' or 'session'.")
+        let typed: str = mt_rpc("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bmux_send\",\"arguments\":{\"target\":\"5\",\"text\":\"x\",\"enter\":\"false\"}}}")
+        assert typed.contains("\"isError\":true") && typed.contains("'enter' must be true or false")
+    }
+}
+
+test "mcp bmux_kill takes exactly one of target and session" {
+    assert mt_why("bmux_kill", "{\"session\":\"work\",\"target\":\"12\"}") == "Specify only one of 'target' or 'session'."
+    assert mt_why("bmux_kill", "{}") == "Provide 'target' (pane id) or 'session'."
+    // A bad value never falls through to the other mode.
+    assert mt_why("bmux_kill", "{\"session\":\"work\",\"target\":12}") == "'target' must be a string"
+    assert mt_why("bmux_kill", "{\"session\":\"work\",\"target\":\"\"}") == "'target' must not be empty"
+    assert mt_why("bmux_kill", "{\"session\":\"work\",\"target\":null}") == "'target' must be a string"
+    let .Ok(pane) = mcp_parse_kill(McpCmd {}, .Some(mt_json("{\"target\":\"12\"}"))) else { assert false; return }
+    assert pane.mode == .Pane(.Some("12"))
+    let .Ok(sess) = mcp_parse_kill(McpCmd {}, .Some(mt_json("{\"session\":\"work\"}"))) else { assert false; return }
+    assert sess.mode == .Session("work")
+}
+
+test "mcp tools reject unknown arguments" {
+    for tool in ["bmux_list", "bmux_open", "bmux_send", "bmux_read", "bmux_run", "bmux_kill"] {
+        assert mt_why(tool, "{\"pane\":\"5\"}").starts_with("unknown argument 'pane' for $tool (expected: ")
+    }
+    assert mt_why("bmux_kill", "{\"Target\":\"5\"}") == "unknown argument 'Target' for bmux_kill (expected: target, session)"
+}
+
+test "mcp tools accept every argument their schema declares, and mark extras as errors" {
+    let catalog: std.json.Value = mt_json(MCP_TOOLS_JSON)
+    let .Some(tools) = catalog.get_view("tools") else { assert false; return }
+    assert tools.len() == 6u64
+    for i in 0u64..tools.len() {
+        let .Some(tool) = tools.at_view(i) else { assert false; return }
+        let .Some(name_val) = tool.get_view("name") else { assert false; return }
+        let name: str = name_val.as_str() ?? ""
+        let .Some(schema) = tool.get_view("inputSchema") else { assert false; return }
+        let .Some(props) = schema.get_view("properties") else { assert false; return }
+        match props {
+            .Object { keys, .. } => {
+                assert keys.len() > 0u64
+                for k in 0u64..keys.len() {
+                    assert !mt_why(name, "{\"${keys[k]}\":{}}").contains("unknown argument")
+                }
+            },
+            _ => { assert false },
+        }
+    }
+    assert MCP_TOOLS_JSON.contains("\"maximum\":1000000") && MCP_TOOLS_JSON.contains("\"maximum\":3600000")
+}
+
+test "mcp tools reject wrong-typed and empty arguments" {
+    for tool in ["bmux_open", "bmux_send", "bmux_read", "bmux_kill"] {
+        assert mt_why(tool, "{\"target\":5}") == "'target' must be a string"
+        assert mt_why(tool, "{\"target\":\"  \"}") == "'target' must not be empty"
+    }
+    assert mt_why("bmux_run", "{\"command\":\"ls\",\"target\":5}") == "'target' must be a string"
+    assert mt_why("bmux_list", "{\"panes\":\"true\"}") == "'panes' must be true or false"
+    assert mt_why("bmux_list", "{\"session\":\"\"}") == "'session' must not be empty"
+    assert mt_why("bmux_read", "{\"scrollback\":1}") == "'scrollback' must be true or false"
+    assert mt_why("bmux_open", "{\"name\":false}") == "'name' must be a string"
+    assert mt_why("bmux_open", "{\"cwd\":7}") == "'cwd' must be a string"
+    assert mt_why("bmux_open", "{\"cwd\":\"\"}") == "'cwd' must not be empty"
+    assert mt_why("bmux_open", "{\"kind\":\"window\"}").starts_with("invalid 'kind'")
+    assert mt_why("bmux_open", "{\"direction\":\"x\"}").starts_with("invalid 'direction'")
+    assert mt_why("bmux_read", "{\"wait\":\"done\"}").starts_with("invalid 'wait'")
+    assert mt_why("bmux_run", "{\"command\":\"ls\",\"wait\":\"exit\"}").starts_with("invalid 'wait'")
+    assert mt_why("bmux_run", "{\"command\":[\"ls\"]}") == "'command' must be a string"
+    assert mt_why("bmux_run", "{}") == "'command' is required."
+    assert mt_why("bmux_run", "{\"command\":\" \"}") == "'command' is required."
+}
+
+test "mcp tools reject integers of the wrong type or out of range" {
+    for bad in ["0", "-1", "\"20\"", "1.5", "true", "null", "1000001", "2000000"] {
+        assert mt_why("bmux_read", "{\"lines\":$bad}") == "'lines' must be an integer between 1 and 1000000"
+        assert mt_why("bmux_run", "{\"command\":\"ls\",\"lines\":$bad}") == "'lines' must be an integer between 1 and 1000000"
+    }
+    for bad in ["9", "91", "-50", "\"50\""] {
+        assert mt_why("bmux_open", "{\"percent\":$bad}") == "'percent' must be an integer between 10 and 90"
+    }
+    for bad in ["49", "3600001", "\"800\"", "-800"] {
+        // Checked even when the wait mode does not use it.
+        assert mt_why("bmux_read", "{\"idle_ms\":$bad}") == "'idle_ms' must be an integer between 50 and 3600000"
+        assert mt_why("bmux_run", "{\"command\":\"ls\",\"wait\":\"idle\",\"idle_ms\":$bad}") == "'idle_ms' must be an integer between 50 and 3600000"
+    }
+    for bad in ["99", "3600001", "\"5000\"", "-1", "18446744073709551616"] {
+        assert mt_why("bmux_read", "{\"wait\":\"exit\",\"timeout_ms\":$bad}") == "'timeout_ms' must be an integer between 100 and 3600000"
+        assert mt_why("bmux_run", "{\"command\":\"ls\",\"timeout_ms\":$bad}") == "'timeout_ms' must be an integer between 100 and 3600000"
+    }
+}
+
+test "mcp bmux_send builds the payload and never presses Enter by mistake" {
+    assert mt_sent("{\"text\":\"ls\"}") == "ls\r"
+    assert mt_sent("{\"text\":\" ls \",\"enter\":true}") == " ls \r"
+    assert mt_sent("{\"text\":\"ls\",\"enter\":false}") == "ls"
+    assert mt_sent("{\"text\":\"\"}") == "\r"
+    assert mt_sent("{\"key\":\"C-c\"}") == "\u{3}"
+    assert mt_sent("{\"key\":\"C-c\",\"enter\":false}") == "\u{3}"
+    for bad in ["\"false\"", "0", "null"] {
+        assert mt_sent("{\"text\":\"rm -rf /tmp/dir\",\"enter\":$bad}") == "error: 'enter' must be true or false"
+    }
+    assert mt_sent("{\"text\":\"ls\",\"key\":\"Enter\"}") == "error: Specify only one of 'text' or 'key'."
+    assert mt_sent("{\"text\":\"\",\"key\":\"Enter\"}") == "error: Specify only one of 'text' or 'key'."
+    assert mt_sent("{\"key\":\"C-c\",\"enter\":true}") == "error: 'enter' only applies to 'text', not 'key'."
+    assert mt_sent("{\"text\":\"\",\"enter\":false}").starts_with("error: nothing to send")
+    assert mt_sent("{\"text\":5}") == "error: 'text' must be a string"
+    assert mt_sent("{\"key\":\"\"}") == "error: 'key' must not be empty"
+    assert mt_sent("{\"key\":\"Nope\"}") == "error: unknown key 'Nope'"
+    assert mt_sent("{}") == "error: Provide either 'text' or 'key'."
+}
+
+test "mcp bmux_open validates command and fills defaults" {
+    assert mt_why("bmux_open", "{\"command\":[\"\",\"-c\",\"echo hi\"]}") == "'command[0]' must not be empty"
+    assert mt_why("bmux_open", "{\"command\":\"npm run dev\"}") == "'command' must be an array of strings"
+    assert mt_why("bmux_open", "{\"command\":null}") == "'command' must be an array of strings"
+    assert mt_why("bmux_open", "{\"command\":[\"npm\",1]}") == "'command[1]' must be a string"
+    let .Ok(.Split(split)) = mcp_parse_open(McpCmd {}, .None) else { assert false; return }
+    assert split.percent == 50u64 && split.dir is .Horizontal && split.program.is_empty()
+    let .Ok(.Split(v)) = mcp_parse_open(McpCmd {}, .Some(mt_json("{\"direction\":\"v\",\"percent\":90,\"target\":\"3\",\"command\":[\"sh\",\"\",\"-c\"]}"))) else { assert false; return }
+    assert v.percent == 90u64 && v.dir is .Vertical && v.target == .Some("3")
+    assert v.program == "sh" && v.args.len() == 2u64 && v.args[0u64] == "" && v.args[1u64] == "-c"
+    let .Ok(.Tab(tab)) = mcp_parse_open(McpCmd {}, .Some(mt_json("{\"kind\":\"tab\",\"name\":\"logs\"}"))) else { assert false; return }
+    assert tab.title == .Some("logs")
+    let .Ok(.Session(sess)) = mcp_parse_open(McpCmd {}, .Some(mt_json("{\"kind\":\"session\",\"name\":\"work\"}"))) else { assert false; return }
+    assert sess.name == .Some("work") && sess.detached
+}
+
+test "mcp bmux_read and bmux_run keep valid values and defaults" {
+    assert mt_why("bmux_read", "{\"lines\":5,\"scrollback\":true}") == "Specify only one of 'lines' or 'scrollback'."
+    let .Ok(plain) = mcp_parse_read(McpCmd {}, .None) else { assert false; return }
+    assert plain.lines == 0u32 && !plain.scrollback && plain.wait_mode is .None && plain.timeout_ms == 0u32
+    let .Ok(lines) = mcp_parse_read(McpCmd {}, .Some(mt_json("{\"lines\":1000000,\"scrollback\":false,\"wait\":\"exit\"}"))) else { assert false; return }
+    assert lines.lines == 1_000_000u32 && lines.wait_mode is .Exit && lines.timeout_ms == 30_000u32
+    let .Ok(idle) = mcp_parse_read(McpCmd {}, .Some(mt_json("{\"wait\":\"idle\",\"idle_ms\":3600000,\"timeout_ms\":100}"))) else { assert false; return }
+    assert idle.wait_mode == .Idle { ms: 3_600_000u32 } && idle.timeout_ms == 100u32
+    let .Ok(run) = mcp_parse_run(.Some(mt_json("{\"command\":\" ls\"}"))) else { assert false; return }
+    assert run.command == " ls" && run.lines == 80u32 && run.timeout_ms == 60_000u32 && run.wait_mode is .Command
 }
