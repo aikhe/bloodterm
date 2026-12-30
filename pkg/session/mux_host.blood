@@ -107,6 +107,7 @@ priv struct MxHost {
     store: MxStore,
     clients: Vec<MxClient>,
     panes: Vec<ShPtyRuntime>,
+    closing: Vec<ShClosing>,
     snap_queues: Vec<MxSessionSnapQueue>,
     read_waiters: Vec<MxReadWaiter>,
     next_client_id: u64,
@@ -136,6 +137,7 @@ priv fn mx_new_host(pipe_name: str, is_default_pipe: bool, cfg: ShConfig, env: S
         store: mx_store_new(cfg.scrollback_lines),
         clients: Vec.new<MxClient>(),
         panes: Vec.new<ShPtyRuntime>(),
+        closing: Vec.new<ShClosing>(),
         snap_queues: Vec.new<MxSessionSnapQueue>(),
         read_waiters: Vec.new<MxReadWaiter>(),
         next_client_id: 1u64,
@@ -202,10 +204,10 @@ priv fn mx_clear_session_delivery(mut host: MxHost, session_id: u64) {
     }
 }
 
-priv fn mx_remove_pane_runtime(mut host: MxHost, pane_id: u64, kill: bool) needs { pty.PtySys, std.os.Libc } {
+priv fn mx_remove_pane_runtime(mut host: MxHost, pane_id: u64) needs { pty.PtySys, std.os.Libc } {
     if sh_find_rt_idx(host.panes, pane_id) is .Some(pidx) {
         if host.panes.try_remove(pidx) is .Some(removed) {
-            sh_rt_close(move removed, kill)
+            sh_begin_close(mut host.closing, move removed)
         }
     }
 }
@@ -884,7 +886,7 @@ priv fn mx_close_panes(
     let i: u64 = 0u64
     while i < pane_ids.len() {
         let _ = mx_resolve_read_waiters(mut host, pane_ids[i], now_ns, false, false)
-        mx_remove_pane_runtime(mut host, pane_ids[i], true)
+        mx_remove_pane_runtime(mut host, pane_ids[i])
         i += 1u64
     }
 }
@@ -1416,7 +1418,7 @@ priv fn mx_dispatch_client_msg(
             // Answer every waiting read BEFORE AckExit removes the pane from the store.
             let _ = mx_resolve_read_waiters(mut host, pane_id, now_ns, true, false)
             if mx_ack_exit(mut host.store, pane_id, now_ns) is .Ok(res) {
-                mx_remove_pane_runtime(mut host, pane_id, false)
+                mx_remove_pane_runtime(mut host, pane_id)
                 if res.session_closed {
                     mx_finish_session_close(mut host, res.session_id, res.detached_client)
                 } else {
@@ -1845,14 +1847,22 @@ priv fn mx_compute_wait_ns(host: MxHost, now_ns: u64, has_stop_flag: bool) -> u6
     sh_clamp_shell_cadence_wait_ns(host.panes, host.fast_until_ns, host.cfg, now_ns, wait_ns)
 }
 
-priv fn mx_cleanup_host(move server: pipe.Server, move host: MxHost) needs { pipe.Sys, pty.PtySys, std.os.Libc } {
+priv fn mx_cleanup_host(move server: pipe.Server, move host: MxHost) needs { pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Clock } {
     pipe.Server.close(move server)
-    let MxHost { clients, panes, .. } = move host
+    let MxHost { clients, panes, closing, .. } = move host
     for c in move clients {
         mx_close_client(move c)
     }
     for p in move panes {
-        sh_rt_close(move p, true)
+        sh_begin_close(mut closing, move p)
+    }
+    while closing.len() > 0u64 {
+        sh_poll_closing(mut closing, std.sys.Clock.now())
+        if closing.len() > 0u64 { std.sys.Clock.sleep(std.time.nanos(SH_DRAIN_POLL_NS)) }
+    }
+    for left in move closing {
+        let ShClosing { pty, .. } = move left
+        let _ = PtyShell.kill_and_close(move pty)
     }
 }
 
@@ -1895,6 +1905,7 @@ priv fn mx_run_host_stoppable(
         let client_work: bool = mx_poll_clients(mut host, now_ns)
         let flushed_before: bool = mx_flush_all_delivery(mut host)
         let shell_io: bool = mx_poll_panes(mut host, now_ns)
+        sh_poll_closing(mut host.closing, now_ns)
         let waiters_done: bool = if host.read_waiters.len() > 0u64 {
             mx_resolve_read_waiters(mut host, 0u64, now_ns, false, true)
         } else {
@@ -1928,6 +1939,9 @@ priv fn mx_run_host_stoppable(
 
         mx_tidy_scrollback(mut host.store, now_ns)
         let wait_ns: u64 = mx_compute_wait_ns(host, std.sys.Clock.now(), has_stop)
+        if host.closing.len() > 0u64 && wait_ns > SH_DRAIN_POLL_NS {
+            wait_ns = SH_DRAIN_POLL_NS
+        }
         if wait_ns == 0u64 {
             continue
         }
@@ -2038,6 +2052,8 @@ priv const SH_FAST_WINDOW_NS: u64 = 100_000_000u64
 priv const SH_FAST_POLL_NS: u64 = 500_000u64
 priv const SH_IDLE_POLL_NS: u64 = 20_000_000u64
 priv const SH_DRAIN_POLL_NS: u64 = 5_000_000u64
+/// How long a closed shell gets to save its history before it is killed.
+priv const SH_CLOSE_GRACE_NS: u64 = 2_000_000_000u64
 priv const SH_LISTEN_RETRY_NS: u64 = 100_000_000u64
 priv const SH_TX_BACKOFF_NS: u64 = 50_000_000u64
 priv const SH_LINE_MODE_CHECK_NS: u64 = 50_000_000u64
@@ -2273,6 +2289,14 @@ priv struct ShPtyRuntime {
     held_out: std.bytes.Bytes,
     held_off: u64,
     exit_notify_pending: bool,
+    exit_drain: ExitDrain,
+}
+
+/// A shell whose pane is gone, told to exit but not finished yet.
+priv struct ShClosing {
+    pty: PtyShell,
+    /// Set by the first `sh_poll_closing` that sees it.
+    kill_at_ns: Option<u64>,
 }
 
 priv fn sh_conn_pipe_new(id: u64, move conn: pipe.Conn, now_ns: u64) -> ShConnPipe {
@@ -2467,16 +2491,38 @@ priv fn sh_rt_new(id: u64, move local: PtyShell) -> ShPtyRuntime {
         held_out: std.bytes.Bytes.new(),
         held_off: 0u64,
         exit_notify_pending: false,
+        exit_drain: ExitDrain.new(),
     }
 }
 
-priv fn sh_rt_close(move rt: ShPtyRuntime, kill: bool) needs { pty.PtySys, std.os.Libc } {
+/// Hangs up a pane's shell and leaves `sh_poll_closing` to finish it, so other panes never wait.
+priv fn sh_begin_close(mut closing: Vec<ShClosing>, move rt: ShPtyRuntime) needs { pty.PtySys, std.os.Libc } {
     let ShPtyRuntime { pty, .. } = move rt
-    if move pty is .Some(local) {
-        if kill {
-            let _ = PtyShell.kill_and_close(move local)
-        } else {
-            let _ = PtyShell.close(move local)
+    let .Some(local) = move pty else { return }
+    if local.hang_up() {
+        closing.push(ShClosing { pty: move local, kill_at_ns: .None })
+    } else {
+        let _ = PtyShell.kill_and_close(move local)
+    }
+}
+
+/// Releases closed shells that have exited and kills those whose grace period is over.
+priv fn sh_poll_closing(mut closing: Vec<ShClosing>, now_ns: u64) needs { pty.PtySys, std.os.Libc } {
+    let i: u64 = 0u64
+    while i < closing.len() {
+        // A program can block on printing its last words, so keep reading them.
+        let sink: std.bytes.Bytes = std.bytes.Bytes.new()
+        let _ = try { closing[i].pty.poll_read(mut sink)? } catch { _ => PollRead.Eof }
+        let exited: bool = closing[i].pty.try_wait() is .Some(_)
+        let kill_at_ns: u64 = closing[i].kill_at_ns ?? now_ns.saturating_add(SH_CLOSE_GRACE_NS)
+        closing[i].kill_at_ns = .Some(kill_at_ns)
+        if !exited && now_ns < kill_at_ns {
+            i += 1u64
+            continue
+        }
+        if closing.try_remove(i) is .Some(done) {
+            let ShClosing { pty, .. } = move done
+            let _ = if exited { PtyShell.close(move pty) } else { PtyShell.kill_and_close(move pty) }
         }
     }
 }
@@ -2625,6 +2671,12 @@ priv fn sh_rt_poll_pty_read(
     let reads: u64 = 0u64
     let read_bytes: u64 = 0u64
     let hit_eof: bool = false
+    let ran_dry: bool = false
+    // Asked before reading, so output printed right before the exit is read after it is seen.
+    if s.exit_drain.is_check_due(now_ns) {
+        let exited: bool = local.try_wait() is .Some(_)
+        s.exit_drain.note_check(now_ns, exited)
+    }
     out_buf.clear()
     while reads < SH_MAX_SHELL_READS_PER_TICK && out_buf.len() < SH_MAX_SHELL_READ_PER_TICK {
         let status: PollRead = try {
@@ -2640,14 +2692,18 @@ priv fn sh_rt_poll_pty_read(
                     break
                 }
             },
-            .Pending => { break },
+            .Pending => {
+                ran_dry = true
+                break
+            },
             .Eof => {
                 hit_eof = true
-                local.clear_tx()
                 break
             },
         }
     }
+    if s.exit_drain.note_read(now_ns, read_bytes, ran_dry) { hit_eof = true }
+    if hit_eof { local.clear_tx() }
 
     let pw_sample: Option<bool> = .None
     if !hit_eof && std.os.target_os() < 2u8 {

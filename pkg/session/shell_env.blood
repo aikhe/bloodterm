@@ -53,7 +53,15 @@ priv fn is_sep(b: u8) -> bool {
 
 /// Returns `true` when `key` starts with `BMUX_` (ASCII case-insensitive).
 priv fn sh_is_bmux_env_key(key: str) -> bool {
-    key.len() >= 5u64 && std.text.eq_ignore_ascii_case(key[0u64..5u64], "BMUX_")
+    // Compares bytes: slicing `key` traps when byte 5 is inside a multi-byte character.
+    let prefix: str = "BMUX_"
+    if key.len() < prefix.len() { return false }
+    for i in 0u64..prefix.len() {
+        let b: u8 = key.byte(i)
+        let upper: u8 = if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+        if upper != prefix.byte(i) { return false }
+    }
+    true
 }
 
 /// Returns `true` when `key` is an internal Bloodterm shell-integration staging variable.

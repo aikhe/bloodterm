@@ -49,6 +49,13 @@ priv fn dm_close_transport(move transport: DmTransport)
     }
 }
 
+/// Closes a shell the user is done with. Hangs up first, so it can save its history, and kills it if
+/// it is still there after about two seconds: call it off the UI thread when there is a choice.
+/// ConPTY has no hangup, so Windows ends the shell at once.
+priv fn dm_close_local(move local: ui.terminal.LocalSession) needs { pty.PtySys, std.os.Libc } {
+    let _ = if std.os.target_os() < 2u8 { local.close() } else { local.kill_and_close() }
+}
+
 priv fn dm_transport_active(transport: DmTransport) -> bool {
     !(transport is DmTransport.Static)
 }

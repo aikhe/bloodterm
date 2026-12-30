@@ -341,3 +341,58 @@ pub fn PtyShell.close(move shell: PtyShell) -> pty.ExitStatus needs { pty.PtySys
 pub fn PtyShell.kill_and_close(move shell: PtyShell) -> pty.ExitStatus needs { pty.PtySys, std.os.Libc } {
     shell.handle.kill_and_close()
 }
+
+/// Asks a running shell to exit the way a closing terminal does (`SIGHUP` to its session), without
+/// waiting. Returns `false` where that is not possible, such as on Windows, where ConPTY can only
+/// terminate the process.
+pub fn PtyShell.hang_up(mut shell: PtyShell) -> bool needs { pty.PtySys } {
+    if std.os.target_os() >= 2u8 { return false }
+    try {
+        shell.handle.signal(pty.Signal.Hangup)?
+        true
+    } catch {
+        // Already gone: `try_wait` now has its status.
+        _ => shell.handle.try_wait() is .Some(_),
+    }
+}
+
+priv const EXIT_CHECK_NS: u64 = 50_000_000u64
+priv const EXIT_QUIET_NS: u64 = 50_000_000u64
+/// More than a POSIX kernel buffers for one PTY, so everything the shell wrote has been read by then.
+priv const EXIT_DRAIN_MAX_BYTES: u64 = 1_048_576u64
+
+/// Notices a shell that exited while something it started still holds the PTY open, so end of file
+/// never arrives. The shell's last output is read before the pane counts as finished. Only needed on
+/// POSIX: on Windows reads already end once the process does.
+pub struct ExitDrain {
+    priv checked_ns: u64 = 0u64,
+    priv exited_ns: Option<u64> = .None,
+    priv read_bytes: u64 = 0u64,
+}
+
+pub fn ExitDrain.new() -> ExitDrain { ExitDrain {} }
+
+/// Whether it is time to ask if the shell has exited.
+pub fn ExitDrain.is_check_due(d: ExitDrain, now_ns: u64) -> bool {
+    std.os.target_os() < 2u8
+        && d.exited_ns is .None
+        && (d.checked_ns == 0u64 || now_ns < d.checked_ns || now_ns - d.checked_ns >= EXIT_CHECK_NS)
+}
+
+/// Records the answer to `is_check_due`.
+pub fn ExitDrain.note_check(mut d: ExitDrain, now_ns: u64, exited: bool) {
+    d.checked_ns = now_ns
+    if exited && d.exited_ns is .None { d.exited_ns = .Some(now_ns) }
+}
+
+/// Whether the shell has exited and its last output is still being read.
+pub fn ExitDrain.is_exiting(d: ExitDrain) -> bool { d.exited_ns is .Some(_) }
+
+/// Records one round of reading and returns `true` once the shell's own output has all been read:
+/// either nothing was left (`ran_dry`) a moment after the exit, or a background job keeps printing.
+pub fn ExitDrain.note_read(mut d: ExitDrain, now_ns: u64, bytes: u64, ran_dry: bool) -> bool {
+    let .Some(since) = d.exited_ns else { return false }
+    d.read_bytes = d.read_bytes.saturating_add(bytes)
+    let quiet: bool = ran_dry && now_ns >= since && now_ns - since >= EXIT_QUIET_NS
+    quiet || d.read_bytes >= EXIT_DRAIN_MAX_BYTES
+}

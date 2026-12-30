@@ -1,0 +1,25 @@
+/// Tests for `pty_shell.blood`: noticing an exit without end of file.
+namespace session
+
+test "ExitDrain waits for the shell's last output, but not for a job that keeps printing" {
+    if std.os.target_os() >= 2u8 { return }
+    let ms: u64 = 1_000_000u64
+    let d: ExitDrain = ExitDrain.new()
+    assert d.is_check_due(1000u64 * ms)
+    d.note_check(1000u64 * ms, false)
+    assert !d.is_check_due(1049u64 * ms) && d.is_check_due(1050u64 * ms)
+    assert !d.note_read(1050u64 * ms, 0u64, true) && !d.is_exiting()
+
+    d.note_check(1050u64 * ms, true)
+    assert d.is_exiting() && !d.is_check_due(9000u64 * ms)
+    // Output may still be on its way right after the exit, and unread output always comes first.
+    assert !d.note_read(1050u64 * ms, 0u64, true)
+    assert !d.note_read(1200u64 * ms, 65_536u64, false)
+    assert d.note_read(1200u64 * ms, 10u64, true)
+
+    let busy: ExitDrain = ExitDrain.new()
+    busy.note_check(1000u64 * ms, true)
+    let rounds: u64 = 0u64
+    while !busy.note_read(1001u64 * ms, 65_536u64, false) { rounds += 1u64 }
+    assert rounds == 15u64
+}

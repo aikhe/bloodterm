@@ -1,0 +1,26 @@
+/// Tests for environment names in `shell_env.blood`.
+namespace session
+
+test "BMUX_ prefix check accepts any name, including one with a character across byte 5" {
+    for name in ["BMUX_", "BMUX_PANE", "bmux_pane", "Bmux_Ключ"] {
+        assert sh_is_bmux_env_key(name)
+    }
+    // Two, three and four byte characters that start before byte 5 and end after it.
+    for name in ["ПУТЬ", "BMUXé", "BMU€X", "BM🩸", "BMUX🩸", "日本語", "", "BMUX", "BMUX-PANE", "é", "XBMUX_"] {
+        assert !sh_is_bmux_env_key(name)
+    }
+}
+
+test "non-ASCII environment names from a client reach the shell" {
+    let req: Vec<SpEnvVar> = [
+        SpEnvVar { key: "ПУТЬ", value: "x" },
+        SpEnvVar { key: "BMUX_PANE", value: "7" },
+    ]
+    let .Clear(vars) = sh_build_spawn_env_policy(req.view_of(), [], [], [], [], false) else { assert false; return }
+    let found: bool = false
+    for pair in vars {
+        if pair.0 == "ПУТЬ" && pair.1 == "x" { found = true }
+        assert pair.0 != "BMUX_PANE"
+    }
+    assert found
+}
