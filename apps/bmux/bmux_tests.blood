@@ -723,3 +723,279 @@ test "copy mode navigation, word motion, search, selection, output freeze, and s
     assert parse_action_name("copy_mode") == .Some(.Action(.EnterCopyMode))
     assert parse_action_name("copy_mode_page_up") == .Some(.Action(.CopyModePageUp))
 }
+
+priv layer BmuxTestNoopWake: session.ScWake {
+    fn wake(_handle: u64) -> bool { false }
+}
+
+test "attach startup errors classify permission, version, busy, timeout, and not-found accurately (#45)" {
+    let (r_nf, _) = session.mx_classify_connect_error(.Pipe(.NotFound))
+    assert r_nf == .NotFound
+    let (r_pd, m_pd) = session.mx_classify_connect_error(.Pipe(.PermissionDenied))
+    assert r_pd == .PermissionDenied && m_pd.contains("permission")
+    let (r_pm, _) = session.mx_classify_connect_error(.Pipe(.PeerMismatch))
+    assert r_pm == .PermissionDenied
+    let (r_vm, m_vm) = session.mx_classify_connect_error(.VersionMismatch { host_version: 99u32 })
+    assert r_vm == .VersionMismatch && m_vm.contains("version")
+    let (r_busy, m_busy) = session.mx_classify_connect_error(.Pipe(.Busy))
+    assert r_busy == .Busy && m_busy.contains("busy")
+    let (r_to, _) = session.mx_classify_connect_error(.TimedOut)
+    assert r_to == .TimedOut
+    let (r_inv, _) = session.mx_classify_connect_error(.Pipe(.Invalid("bad")))
+    assert r_inv == .InvalidPipe
+
+    // Named attach: only NotFound produces exit 3 "session not found"; other failures keep true exit codes.
+    let f_nf: CmdFail = map_attach_startup_failure(.Named("work"), .NotFound, "Session host unavailable")
+    assert f_nf.code == EXIT_NOT_FOUND && f_nf.message.contains("session 'work' not found")
+
+    let f_perm: CmdFail = map_attach_startup_failure(.Named("work"), .PermissionDenied, "Session host permission mismatch")
+    assert f_perm.code == EXIT_PERMISSION && !f_perm.message.contains("not found")
+
+    let f_ver: CmdFail = map_attach_startup_failure(.Named("work"), .VersionMismatch, "Session host version mismatch")
+    assert f_ver.code == EXIT_ERROR && f_ver.message.contains("version") && !f_ver.message.contains("not found")
+
+    let f_busy: CmdFail = map_attach_startup_failure(.Named("work"), .Busy, "Session host is busy; try again")
+    assert f_busy.code == EXIT_ERROR && f_busy.message.contains("busy") && !f_busy.message.contains("not found")
+
+    let f_to: CmdFail = map_attach_startup_failure(.Named("work"), .TimedOut, "timed out connecting to session host")
+    assert f_to.code == EXIT_TIMEOUT
+
+    let f_inv: CmdFail = map_attach_startup_failure(.Named("work"), .InvalidPipe, "Invalid session host pipe: bad")
+    assert f_inv.code == EXIT_USAGE
+
+    // Auto and Pick modes also honor EXIT_PERMISSION (5) and EXIT_TIMEOUT (4).
+    assert map_attach_startup_failure(.Auto, .PermissionDenied, "Session host permission mismatch").code == EXIT_PERMISSION
+    assert map_attach_startup_failure(.Pick, .TimedOut, "timed out connecting to session host").code == EXIT_TIMEOUT
+    assert map_attach_startup_failure(.Auto, .NotFound, "Session host unavailable").code == EXIT_ERROR
+
+    // Live worker check: fail_fast_not_found fails immediately with .NotFound even with a 2s busy retry budget.
+    provide {
+        pipe.Sys,
+        std.sys.Clock.Live,
+        std.sys.SystemProcess,
+        BmuxTestNoopWake,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let pid: u64 = std.sys.Process.pid().to_u64()
+        let missing_pipe: str = if std.os.target() is .Windows {
+            "\\\\.\\pipe\\bmux-missing-test-${pid}"
+        } else {
+            "/tmp/bmux-missing-test-${pid}.sock"
+        }
+        let wake: pipe.WakeEvent = pipe.WakeEvent.new()?
+        let wake_h: u64 = wake.raw_handle()
+        let shared: std.sync.Shared<std.sync.Mutex<Vec<session.MxClientShared>>> = session.mx_new_shared()
+        let cfg: session.MxClientConfig = session.MxClientConfig {
+            connect: session.MxConnectConfig {
+                pipe_name: missing_pipe,
+                client_kind: .Tui,
+                exe_path: "",
+                connect_budget_ns: CMD_BUSY_CONNECT_BUDGET_NS,
+                fail_fast_not_found: true,
+            },
+        }
+        let t0: u64 = std.sys.Clock.now()
+        scope {
+            let worker = fork { session.mx_worker_main(0u64, cfg, wake_h, shared.share()) }
+            std.tasks.Task.join_ok(move worker)
+        }
+        let elapsed_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000u64
+        let handle: session.MxClientHandle = session.MxClientHandle { shared: shared.share(), wake_handle: wake_h }
+        let evs: Vec<session.MxClientEvent> = session.mx_drain_events(handle, session.SC_MAX_QUEUED_OUTPUT_BYTES)
+        let reason: session.MxFallbackReason = session.mx_fallback_reason(shared)
+        session.mx_release_handle(move handle)
+        session.mx_release_shared(move shared)
+        pipe.WakeEvent.close(move wake)
+
+        assert elapsed_ms < 1000u64
+        assert reason == .NotFound
+        assert evs.len() == 1u64 && (evs[0u64] is .Fallback { .. })
+    }
+}
+
+test "clipboard selection chooses platform tools, avoids false copied notice, and pipes UTF-8 safely (#46)" {
+    // Linux candidate ordering: Wayland first, then X11 fallbacks; none when headless/SSH.
+    let linux_both: Vec<Vec<str>> = clipboard_tool_candidates(.Linux, .Some("wayland-0"), .Some(":0"))
+    assert linux_both == [
+        ["wl-copy"],
+        ["xclip", "-in", "-selection", "clipboard"],
+        ["xsel", "--clipboard", "--input"],
+    ]
+    assert clipboard_tool_candidates(.Linux, .Some("wayland-0"), .None) == [["wl-copy"]]
+    assert clipboard_tool_candidates(.Linux, .None, .Some(":0")) == [
+        ["xclip", "-in", "-selection", "clipboard"],
+        ["xsel", "--clipboard", "--input"],
+    ]
+    assert clipboard_tool_candidates(.Linux, .None, .None).is_empty()
+    assert clipboard_tool_candidates(.Linux, .Some("   "), .Some("")).is_empty()
+    assert clipboard_tool_candidates(.MacOs, .None, .None) == [["pbcopy"]]
+    assert clipboard_tool_candidates(.Windows, .Some("wayland-0"), .Some(":0")).is_empty()
+
+    // Fallback resolution never reports success when both native and OSC 52 fail.
+    assert resolve_clipboard_copy(.Linux, "hello", false, .None, { => false }) == .Failed
+    assert resolve_clipboard_copy(.Linux, "hello", false, .None, { => true }) == .CopiedNative
+    let osc_res: ClipboardCopyResult = resolve_clipboard_copy(.Linux, "hello", true, .None, { => false })
+    assert osc_res is .CopiedOsc52(seq) && !seq.is_empty()
+
+    assert resolve_clipboard_copy(.Windows, "hello", false, .None, { => true }) == .CopiedNative
+    assert resolve_clipboard_copy(.Windows, "hello", false, .None, { => false }) == .Failed
+    let win_osc: ClipboardCopyResult = resolve_clipboard_copy(.Windows, "hello", true, .None, { => false })
+    assert win_osc is .CopiedOsc52(seq2) && !seq2.is_empty()
+    assert resolve_clipboard_copy(.Linux, "", true, .None, { => true }) == .Failed
+
+    // Live subprocess test on POSIX: stdin UTF-8 delivery, failure detection, and missing binary handling.
+    if !(std.os.target() is .Windows) {
+        provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+            let tmp = std.r#test.TempDir.with_prefix("bmux-clip")?
+            defer { let _ = try { std.r#test.TempDir.close(move tmp)?; true } catch { _ => false } }
+            let out_file: str = session.join_rel(tmp.path().clone(), "clip.txt", '/')
+            let payload: str = "copied line 1\n日本語 ✓"
+            let ok: bool = write_clipboard_via_command(
+                ["/bin/sh", "-c", "cat > \"$1\"; (sleep 3 &)", "sh", out_file.clone()],
+                payload,
+            )
+            assert ok
+            assert std.sys.Fs.read_text(out_file)? == payload
+            assert !write_clipboard_via_command(["/bin/false"], "hello")
+            assert !write_clipboard_via_command(["bmux-nonexistent-clip-tool-99999"], "hello")
+        }
+    }
+}
+
+test "copy mode clears stale anchor/matches on alt-screen switch and exits cleanly on SendPrefix (#47)" {
+    let t: vt.Terminal = vt.Terminal.with_config(vt.Config {
+        size: vt.GridSize.new(5u64, 30u64),
+        scrollback: .Lines(100u64),
+        color_scheme: .Dark,
+    })
+    for i in 1u64..=30u64 {
+        t.feed(std.bytes.of_str("primary ${i} needle\r\n").view_of())
+    }
+    let cm: CopyModeState = copy_mode_enter(1u64, mut t, false)
+    assert cm.screen == .Primary
+    // Start a selection and search in deep primary scrollback.
+    assert handle_copy_mode_key(mut cm, mut t, 'v', 0u8, terminal.KEY_PRESS, 'v') == .Stay
+    assert handle_copy_mode_key(mut cm, mut t, '/', 0u8, terminal.KEY_PRESS, '/') == .Stay
+    let needle_keys: Vec<u32> = ['n', 'e', 'e', 'd', 'l', 'e']
+    for ch in needle_keys {
+        assert handle_copy_mode_key(mut cm, mut t, ch, 0u8, terminal.KEY_PRESS, ch) == .Stay
+    }
+    assert handle_copy_mode_key(mut cm, mut t, terminal.KEY_ENTER, 0u8, terminal.KEY_PRESS, terminal.KEY_ENTER) == .Stay
+    assert cm.anchor is .Some(_) && cm.matches.len() >= 25u64
+
+    // Switch to alternate screen (no "needle" on alt screen).
+    let ev_b: u64 = t.primary.evicted_rows
+    let sb_b: u64 = t.primary.scrollback_len()
+    let off_b: u64 = t.primary.scroll_offset
+    t.feed_str("\x1b[?1049h\x1b[Halt screen line 1\r\nalt screen line 2")
+    copy_mode_after_feed(mut cm, mut t, ev_b, sb_b, off_b)
+
+    assert cm.screen == .Alternate
+    assert cm.anchor is .None
+    assert t.alt.selection is .None
+    assert cm.cursor_abs < t.total_rows() && cm.cursor_col < t.cols()
+    assert cm.matches.is_empty()
+
+    let g: terminal.Grid = terminal.new_grid(30u64, 6u64)
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.new()
+    render_vt_in_rect_with_overlay(
+        t, CellRect { x: 0u64, y: 0u64, w: 30u64, h: 5u64 }, true,
+        .Some((cm.cursor_abs, cm.cursor_col)), cm.matches.view_of(),
+        mut g, true, mut scratch,
+    )
+    assert terminal.verify_invariants(g)
+
+    // Updating alt screen with matching text refreshes matches within alt bounds.
+    t.feed_str("\r\nalt needle here")
+    copy_mode_after_feed(mut cm, mut t, ev_b, sb_b, off_b)
+    assert cm.matches.len() == 1u64
+    assert cm.matches[0u64].abs_row < t.total_rows()
+
+    // Leaving alternate screen back to primary clears alt anchor and refreshes primary matches.
+    cm.anchor = .Some(vt.AbsPoint.new(0u64, 0u64))
+    t.feed_str("\x1b[?1049l")
+    copy_mode_after_feed(mut cm, mut t, ev_b, sb_b, off_b)
+    assert cm.screen == .Primary
+    assert cm.anchor is .None
+    assert cm.cursor_abs < t.total_rows()
+    assert cm.matches.len() >= 25u64
+
+    // SendPrefix exits copy mode cleanly before scrolling to bottom and forwarding the prefix key.
+    provide { pipe.Sys, std.sys.SystemEnv, std.sys.SystemFs } {
+        let wake: pipe.WakeEvent = pipe.WakeEvent.new()?
+        let wake_h: u64 = wake.raw_handle()
+        let shared: std.sync.Shared<std.sync.Mutex<Vec<session.MxClientShared>>> = session.mx_new_shared()
+        let client: session.MxClientHandle = session.MxClientHandle { shared: shared.share(), wake_handle: wake_h }
+        let (cfg0, cfg_store0, _): (BmuxConfig, ConfigStore, Option<str>) = config_store_load(.None, .None)
+        let ws: terminal.Winsize = terminal.winsize_cells(30u16, 6u16)
+        let st: ScreenState = ScreenState {
+            session_id: 1u64,
+            active_tab: 1u64,
+            tabs: [session.MxTabState {
+                tab_id: 1u64,
+                title: .None,
+                focused_pane: 1u64,
+                zoomed_pane: .None,
+                root: 0u64,
+                nodes: [.Leaf { pane: session.PaneId { raw: 1u64 } }],
+            }],
+            pane_terms: [PaneTerm { pane_id: 1u64, term: t, snap_done: true }],
+            config: move cfg0,
+            cfg_store: move cfg_store0,
+            outer_cols: 30u16,
+            outer_rows: 6u16,
+            inner_cols: 30u16,
+            inner_rows: 5u16,
+            outer_ws: ws,
+        }
+        let cm2: CopyModeState = copy_mode_enter(1u64, mut st.pane_terms[0u64].term, true)
+        st.copy_mode = .Some(move cm2)
+        assert st.pane_terms[0u64].term.viewport_offset() > 0u64
+
+        handle_prefix_action(mut st, .SendPrefix, client, false, 100u64)
+        assert st.copy_mode is .None
+        assert st.pane_terms[0u64].term.viewport_offset() == 0u64
+        assert st.pane_terms[0u64].term.primary.selection is .None
+
+        session.mx_release_handle(move client)
+        session.mx_release_shared(move shared)
+        pipe.WakeEvent.close(move wake)
+    }
+}
+
+test "consumed key tracker suppresses stray KEY_RELEASE events and paste routing guards overlays (#48)" {
+    let tr: ConsumedKeyTracker = ConsumedKeyTracker {}
+
+    // Ctrl+B z (prefix + command): both key releases are swallowed even under rollover.
+    consumed_key_record(mut tr, 'b', 'b')
+    consumed_key_record(mut tr, 'z', 'z')
+    assert consumed_key_take_release(mut tr, 'b', 'b')
+    assert consumed_key_take_release(mut tr, 'z', 'z')
+    assert !consumed_key_take_release(mut tr, 'z', 'z')
+
+    // Shifted key pressed with Shift held (`?` on `/` key) and released after Shift is released.
+    consumed_key_record(mut tr, '?', '/')
+    assert consumed_key_take_release(mut tr, '/', '/')
+    assert !consumed_key_take_release(mut tr, '/', '/')
+
+    // Shifted uppercase key without separate base key code normalizes case.
+    consumed_key_record(mut tr, 'C', 0u32)
+    assert consumed_key_take_release(mut tr, 'c', 0u32)
+
+    // Modal dismissal (`q` / `Esc`) swallows its release; a later pane press clears any stale entry.
+    consumed_key_record(mut tr, 'q', 'q')
+    consumed_key_record(mut tr, terminal.KEY_ESCAPE, terminal.KEY_ESCAPE)
+    assert consumed_key_take_release(mut tr, terminal.KEY_ESCAPE, terminal.KEY_ESCAPE)
+    consumed_key_clear_on_press(mut tr, 'q', 'q')
+    assert !consumed_key_take_release(mut tr, 'q', 'q')
+
+    // Paste routing blocks leaks while help overlay or prefix mode is active.
+    assert paste_target_for_state(false, false, true, false, false, false) == .Ignore
+    assert paste_target_for_state(false, false, false, true, false, false) == .Ignore
+    assert paste_target_for_state(false, false, false, true, true, true) == .Ignore
+    assert paste_target_for_state(true, false, false, false, false, false) == .Picker
+    assert paste_target_for_state(false, true, false, false, false, false) == .Prompt
+    assert paste_target_for_state(false, false, false, false, true, true) == .CopySearch
+    assert paste_target_for_state(false, false, false, false, true, false) == .Ignore
+    assert paste_target_for_state(false, false, false, false, false, false) == .Pane
+}

@@ -3,6 +3,8 @@
 /// on `vt.Terminal` so they can be unit tested without a console or host.
 namespace bmux
 
+priv const CLIPBOARD_CMD_TIMEOUT_NS: u64 = 1_500_000_000u64
+
 pub extern service BmuxClipSys {
     @target(os = "windows")
     fn write_clipboard(utf8: [u8]) -> i32 = "bmux_win_clipboard_write";
@@ -14,6 +16,160 @@ pub fn write_win_clipboard(text: str) -> bool needs { BmuxClipSys } {
         return false
     }
     BmuxClipSys.write_clipboard(std.bytes.of_str(text).view_of()) != 0i32
+}
+
+/// Outcome of attempting to copy text to the clipboard via native tools or OSC 52.
+@derive(Eq, Show)
+pub enum ClipboardCopyResult {
+    CopiedNative,
+    CopiedOsc52(str),
+    Failed,
+}
+
+/// Returns ordered native clipboard CLI candidates for `target` and display environment variables.
+pub fn clipboard_tool_candidates(
+    target: std.os.Os,
+    wayland_display: Option<str>,
+    x_display: Option<str>,
+) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = Vec.new<Vec<str>>()
+    match target {
+        .Linux => {
+            if wayland_display is .Some(wd) && !wd.trim().is_empty() {
+                out.push(["wl-copy"])
+            }
+            if x_display is .Some(xd) && !xd.trim().is_empty() {
+                out.push(["xclip", "-in", "-selection", "clipboard"])
+                out.push(["xsel", "--clipboard", "--input"])
+            }
+        },
+        .MacOs => {
+            out.push(["pbcopy"])
+        },
+        .Windows | .Wasm => {},
+    }
+    out
+}
+
+/// Writes `text` to `argv`'s stdin with stdout/stderr redirected to `/dev/null` so background
+/// clipboard daemons (`wl-copy`, `xclip`, `xsel`) never block waiting on inherited pipes.
+pub fn write_clipboard_via_command(argv: [str], text: str) -> bool needs { std.sys.Process } {
+    if argv.len() == 0u64 {
+        return false
+    }
+    std.sys.Process.ignore_sigpipe()
+    let cmd: std.sys.Command = std.sys.command(argv[0u64])
+    let i: u64 = 1u64
+    while i < argv.len() {
+        std.sys.arg(mut cmd, argv[i])
+        i += 1u64
+    }
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child_res: Result<std.sys.IoChild, std.sys.IoError> = try {
+        .Ok(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        err => .Err(err),
+    }
+    let .Ok(child) = move child_res else { return false }
+    let wrote_ok: bool = try {
+        child.write_all(std.bytes.of_str(text).view_of())?
+        true
+    } catch {
+        _ => false,
+    }
+    child.close_stdin()
+    if !wrote_ok {
+        std.sys.IoChild.abort(move child)
+        return false
+    }
+    let wait_res: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+        .Ok(child.wait_within(CLIPBOARD_CMD_TIMEOUT_NS)?)
+    } catch {
+        err => .Err(err),
+    }
+    match wait_res {
+        .Ok(.Some(exit)) => {
+            let _ = try { let _ = std.sys.IoChild.close_exit(move child)?; true } catch { _ => false }
+            exit is .Code { code: 0u8 }
+        },
+        _ => {
+            std.sys.IoChild.abort(move child)
+            false
+        },
+    }
+}
+
+/// Copies `text` using the first working native Linux/macOS clipboard utility.
+pub fn write_unix_clipboard(text: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    let candidates: Vec<Vec<str>> = clipboard_tool_candidates(
+        std.os.target(),
+        std.sys.Env.var("WAYLAND_DISPLAY"),
+        std.sys.Env.var("DISPLAY"),
+    )
+    let i: u64 = 0u64
+    while i < candidates.len() {
+        if write_clipboard_via_command(candidates[i].view_of(), text) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Copies `text` to the host's native clipboard backend (Win32 on Windows, CLI tools on Linux/macOS).
+pub fn write_native_clipboard(text: str) -> bool needs { BmuxClipSys, std.sys.Env, std.sys.Process } {
+    match std.os.target() {
+        .Windows => write_win_clipboard(text),
+        .Linux | .MacOs => write_unix_clipboard(text),
+        .Wasm => false,
+    }
+}
+
+/// Resolves clipboard copy order across native backends and OSC 52, returning `.Failed` only when
+/// neither a native write succeeded nor a non-empty OSC 52 sequence was emitted.
+pub fn resolve_clipboard_copy(
+    target: std.os.Os,
+    text: str,
+    osc52: bool,
+    mux: terminal.Mux,
+    try_native: () -> bool,
+) -> ClipboardCopyResult {
+    if text.is_empty() {
+        return .Failed
+    }
+    match target {
+        .Windows => {
+            if try_native() {
+                return .CopiedNative
+            }
+            if osc52 {
+                let seq: str = terminal.clip_seq_for(text, mux)
+                if !seq.is_empty() {
+                    return .CopiedOsc52(seq)
+                }
+            }
+            .Failed
+        },
+        .Linux | .MacOs | .Wasm => {
+            if osc52 {
+                let seq: str = terminal.clip_seq_for(text, mux)
+                if !seq.is_empty() {
+                    return .CopiedOsc52(seq)
+                }
+            }
+            if try_native() {
+                return .CopiedNative
+            }
+            .Failed
+        },
+    }
 }
 
 /// Direction of an incremental `/` or `?` copy-mode search.
@@ -28,6 +184,7 @@ pub struct CopyModeState {
     pub pane_id: u64,
     pub cursor_abs: u64,
     pub cursor_col: u64,
+    pub screen: vt.ActiveScreen = .Primary,
     pub anchor: Option<vt.AbsPoint> = .None,
     pub search_prompt: Option<CopySearchDir> = .None,
     pub search_input: str = "",
@@ -220,7 +377,7 @@ pub fn copy_mode_enter(pane_id: u64, mut t: vt.Terminal, page_up: bool) -> CopyM
     let cursor_abs: u64 = vp_top + cur_row
     let cursor_col: u64 = if off == 0u64 || page_up { cur_col } else { 0u64 }
     t.clear_selection()
-    let cm: CopyModeState = CopyModeState { pane_id, cursor_abs, cursor_col }
+    let cm: CopyModeState = CopyModeState { pane_id, cursor_abs, cursor_col, screen: t.modes.screen }
     copy_mode_ensure_visible(mut cm, mut t)
     cm
 }
@@ -275,7 +432,8 @@ pub fn copy_mode_after_resize(mut cm: CopyModeState, mut t: vt.Terminal) {
 }
 
 /// Anchors copy-mode scrollback and cursor coordinates after `t.feed(...)` adds new lines
-/// underneath while the user is reading history.
+/// underneath while the user is reading history, and resets/recomputes selection and search
+/// highlights across primary <-> alternate screen switches.
 pub fn copy_mode_after_feed(
     mut cm: CopyModeState,
     mut t: vt.Terminal,
@@ -283,10 +441,63 @@ pub fn copy_mode_after_feed(
     sb_before: u64,
     off_before: u64,
 ) {
-    if !(t.modes.screen is .Primary) {
+    let cur_screen: vt.ActiveScreen = t.modes.screen
+    if cur_screen != cm.screen {
+        cm.screen = cur_screen
+        cm.anchor = .None
+        t.clear_selection()
+        cm.matches.clear()
+        cm.matches_gen = 0u64
         let total: u64 = t.total_rows()
-        if total > 0u64 && cm.cursor_abs >= total {
+        let cols: u64 = t.cols()
+        if total == 0u64 || cols == 0u64 {
+            cm.cursor_abs = 0u64
+            cm.cursor_col = 0u64
+        } else {
+            if cur_screen is .Primary {
+                let sb: u64 = t.primary.scrollback_len()
+                let off: u64 = t.primary.scroll_offset
+                let vp_top: u64 = if off >= sb { 0u64 } else { sb - off }
+                cm.cursor_abs = std.num.min<u64>(vp_top.saturating_add(cm.cursor_abs), total - 1u64)
+            } else if cm.cursor_abs >= total {
+                cm.cursor_abs = total - 1u64
+            }
+            if cm.cursor_col >= cols {
+                cm.cursor_col = cols - 1u64
+            }
+        }
+        copy_mode_ensure_visible(mut cm, mut t)
+        if !cm.search_query.is_empty() {
+            refresh_search_matches(mut cm, t)
+        }
+        return
+    }
+    if !(cur_screen is .Primary) {
+        let total: u64 = t.total_rows()
+        let cols: u64 = t.cols()
+        if total == 0u64 || cols == 0u64 {
+            cm.cursor_abs = 0u64
+            cm.cursor_col = 0u64
+            cm.anchor = .None
+            t.clear_selection()
+            cm.matches.clear()
+            return
+        }
+        if cm.cursor_abs >= total {
             cm.cursor_abs = total - 1u64
+        }
+        if cm.cursor_col >= cols {
+            cm.cursor_col = cols - 1u64
+        }
+        if cm.anchor is .Some(anc) {
+            cm.anchor = .Some(vt.AbsPoint.new(
+                std.num.min<u64>(anc.abs_row, total - 1u64),
+                std.num.min<u64>(anc.col, cols - 1u64),
+            ))
+            copy_mode_sync_selection(cm, mut t)
+        }
+        if !cm.search_query.is_empty() {
+            refresh_search_matches(mut cm, t)
         }
         return
     }
@@ -311,10 +522,18 @@ pub fn copy_mode_after_feed(
         }
     }
     let total: u64 = t.total_rows()
+    let cols: u64 = t.cols()
     if total > 0u64 && cm.cursor_abs >= total {
         cm.cursor_abs = total - 1u64
     }
-    if cm.anchor is .Some(_) {
+    if cols > 0u64 && cm.cursor_col >= cols {
+        cm.cursor_col = cols - 1u64
+    }
+    if cm.anchor is .Some(anc) && total > 0u64 && cols > 0u64 {
+        cm.anchor = .Some(vt.AbsPoint.new(
+            std.num.min<u64>(anc.abs_row, total - 1u64),
+            std.num.min<u64>(anc.col, cols - 1u64),
+        ))
         copy_mode_sync_selection(cm, mut t)
     }
     if !cm.search_query.is_empty() {
