@@ -331,12 +331,14 @@ jobs:
           set -euo pipefail
           BUILD_DEB=1 BUILD_APPIMAGE=1 FETCH_APPIMAGETOOL=1 bash scripts/package-linux.sh
 
-      - name: Smoke-test tarball, deb, and AppImage
+      - name: Smoke-test tarballs, deb, and AppImage
         shell: bash
         env:
           EXPECTED_VERSION: ${{ needs.check.outputs.version }}
           PACKAGE_NAME: ${{ steps.package.outputs.name }}
           ARCHIVE_NAME: ${{ steps.package.outputs.archive }}
+          BMUX_PACKAGE_NAME: ${{ steps.package.outputs.bmux_name }}
+          BMUX_ARCHIVE_NAME: ${{ steps.package.outputs.bmux_archive }}
           DEB_NAME: ${{ steps.package.outputs.deb }}
           APPIMAGE_NAME: ${{ steps.package.outputs.appimage }}
           LAVAPIPE_ICD: ${{ matrix.lavapipe_icd }}
@@ -345,32 +347,38 @@ jobs:
           (
             cd build
             sha256sum -c "$ARCHIVE_NAME.sha256"
+            sha256sum -c "$BMUX_ARCHIVE_NAME.sha256"
             sha256sum -c "$DEB_NAME.sha256"
             sha256sum -c "$APPIMAGE_NAME.sha256"
           )
 
-          # Verify extracted tarball
+          # Verify extracted bloodterm tarball
           extract_root="$RUNNER_TEMP/linux-smoke"
           rm -rf "$extract_root"
           mkdir -p "$extract_root"
           tar -xzf "build/$ARCHIVE_NAME" -C "$extract_root"
           dir="$extract_root/$PACKAGE_NAME"
           bt_ver="$("$dir/bloodterm" --version | tr -d '\r\n')"
-          bmux_ver="$("$dir/bmux" --version | tr -d '\r\n')"
-          echo "Tarball: $bt_ver / $bmux_ver"
+          echo "Tarball: $bt_ver"
           test "$bt_ver" = "bloodterm $EXPECTED_VERSION"
-          test "$bmux_ver" = "bmux $EXPECTED_VERSION"
+          test ! -e "$dir/bmux"
           "$dir/bloodterm" +show-config | head -n 10
 
-          # Headless bmux Unix socket round-trip
+          # Verify extracted standalone bmux tarball + headless Unix socket round-trip
+          tar -xzf "build/$BMUX_ARCHIVE_NAME" -C "$extract_root"
+          bmux_dir="$extract_root/$BMUX_PACKAGE_NAME"
+          bmux_ver="$("$bmux_dir/bmux" --version | tr -d '\r\n')"
+          echo "bmux tarball: $bmux_ver"
+          test "$bmux_ver" = "bmux $EXPECTED_VERSION"
+
           sock="/tmp/release-bmux-$$.sock"
-          "$dir/bmux" --pipe "$sock" new -d release-smoke
-          pane_id="$("$dir/bmux" --pipe "$sock" list --panes | awk 'NR==1 {print $1}')"
+          "$bmux_dir/bmux" --pipe "$sock" new -d release-smoke
+          pane_id="$("$bmux_dir/bmux" --pipe "$sock" list --panes | awk 'NR==1 {print $1}')"
           test -n "$pane_id"
-          "$dir/bmux" --pipe "$sock" send -t "$pane_id" -e "echo bloodterm-release-ok"
-          out="$("$dir/bmux" --pipe "$sock" read -t "$pane_id" --wait-idle 500 --timeout 10000)"
+          "$bmux_dir/bmux" --pipe "$sock" send -t "$pane_id" -e "echo bloodterm-release-ok"
+          out="$("$bmux_dir/bmux" --pipe "$sock" read -t "$pane_id" --wait-idle 500 --timeout 10000)"
           echo "$out" | grep -q "bloodterm-release-ok"
-          "$dir/bmux" --pipe "$sock" kill --session release-smoke
+          "$bmux_dir/bmux" --pipe "$sock" kill --session release-smoke
 
           # Headless Vulkan Lavapipe screenshot smoke test when software ICD is present
           if [ -f "$LAVAPIPE_ICD" ]; then
@@ -382,18 +390,14 @@ jobs:
           # Verify .deb installation and removal
           sudo apt-get install -y "./build/$DEB_NAME"
           deb_bt_ver="$(/usr/bin/bloodterm --version | tr -d '\r\n')"
-          deb_bmux_ver="$(/usr/bin/bmux --version | tr -d '\r\n')"
-          echo "Deb: $deb_bt_ver / $deb_bmux_ver"
+          echo "Deb: $deb_bt_ver"
           test "$deb_bt_ver" = "bloodterm $EXPECTED_VERSION"
-          test "$deb_bmux_ver" = "bmux $EXPECTED_VERSION"
           sudo apt-get remove -y bloodterm
 
           # Verify AppImage execution without FUSE
           ai_bt_ver="$(APPIMAGE_EXTRACT_AND_RUN=1 "./build/$APPIMAGE_NAME" --version | tr -d '\r\n')"
-          ai_bmux_ver="$(APPIMAGE_EXTRACT_AND_RUN=1 "./build/$APPIMAGE_NAME" --bmux --version | tr -d '\r\n')"
-          echo "AppImage: $ai_bt_ver / $ai_bmux_ver"
+          echo "AppImage: $ai_bt_ver"
           test "$ai_bt_ver" = "bloodterm $EXPECTED_VERSION"
-          test "$ai_bmux_ver" = "bmux $EXPECTED_VERSION"
 
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -402,6 +406,8 @@ jobs:
           path: |
             build/${{ steps.package.outputs.archive }}
             build/${{ steps.package.outputs.archive }}.sha256
+            build/${{ steps.package.outputs.bmux_archive }}
+            build/${{ steps.package.outputs.bmux_archive }}.sha256
             build/${{ steps.package.outputs.deb }}
             build/${{ steps.package.outputs.deb }}.sha256
             build/${{ steps.package.outputs.appimage }}
@@ -436,7 +442,7 @@ jobs:
           TAG: ${{ needs.check.outputs.tag }}
         run: |
           set -euo pipefail
-          (cd dist && test "$(find . -maxdepth 1 -name '*.sha256' | wc -l)" -eq 8 && sha256sum -c *.sha256)
+          (cd dist && test "$(find . -maxdepth 1 -name '*.sha256' | wc -l)" -eq 10 && sha256sum -c *.sha256)
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "A release already exists for $TAG" >&2
             exit 1

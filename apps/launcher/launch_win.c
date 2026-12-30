@@ -53,8 +53,7 @@ static BOOL CALLBACK check_window_pid(HWND hwnd, LPARAM param) {
     return TRUE;
 }
 
-// Waits until the child shows a visible window. FALSE when it ended without one. Loads user32 only
-// here, which keeps `bmux` quick to start.
+// Waits until the child shows a visible window. FALSE when it ended without one.
 static BOOL shows_window(DWORD pid) {
     HMODULE user32 = LoadLibraryW(L"user32.dll");
     if (!user32) return FALSE;
@@ -72,16 +71,15 @@ static BOOL shows_window(DWORD pid) {
     }
 }
 
-// Runs the `bloodterm.exe` beside this program in this console, as bmux when this is `bmux.exe`.
+// Runs the `bloodterm.exe` beside this program in this console.
 // Returns its exit code, or 0 as soon as it shows a window.
 uint8_t blood_launch(void) {
     static wchar_t program[32768], command[32767];
     DWORD length = GetModuleFileNameW(NULL, program, ARRAYSIZE(program));
     while (length && program[length - 1] != L'\\') length--;
     if (!length || length + 14 > ARRAYSIZE(program)) return fail("Could not find the folder of this program.\n", 1);
-    BOOL bmux = lstrcmpiW(program + length, L"bmux.exe") == 0;
     lstrcpyW(program + length, L"bloodterm.exe");
-    lstrcpyW(command, bmux ? L"bloodterm.exe --bmux" : L"bloodterm.exe");
+    lstrcpyW(command, L"bloodterm.exe");
     const wchar_t *args = typed_arguments();
     int prefix_len = lstrlenW(command);
     int args_len = lstrlenW(args);
@@ -89,7 +87,6 @@ uint8_t blood_launch(void) {
     lstrcatW(command, args);
 
     STARTUPINFOEXW start = {.StartupInfo = {.cb = sizeof(STARTUPINFOW), .dwFlags = STARTF_USESTDHANDLES}};
-    if (bmux) start.StartupInfo.dwFlags |= STARTF_FORCEOFFFEEDBACK;
     start.StartupInfo.hStdInput = redirected(STD_INPUT_HANDLE);
     start.StartupInfo.hStdOutput = redirected(STD_OUTPUT_HANDLE);
     start.StartupInfo.hStdError = redirected(STD_ERROR_HANDLE);
@@ -124,14 +121,6 @@ uint8_t blood_launch(void) {
                     1);
     }
     child = started.hProcess;
-    if (bmux) {
-        // Stopping this program stops bmux too, but not the background sessions bmux may start.
-        HANDLE job = CreateJobObjectW(NULL, NULL);
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {0};
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
-        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof limits);
-        AssignProcessToJobObject(job, child);
-    }
     SetConsoleCtrlHandler(wait_for_child, TRUE);
     ResumeThread(started.hThread);
     CloseHandle(started.hThread);
@@ -139,7 +128,7 @@ uint8_t blood_launch(void) {
     if (start.StartupInfo.hStdInput) CloseHandle(start.StartupInfo.hStdInput);
     if (start.StartupInfo.hStdOutput) CloseHandle(start.StartupInfo.hStdOutput);
     if (start.StartupInfo.hStdError) CloseHandle(start.StartupInfo.hStdError);
-    if (!bmux && shows_window(started.dwProcessId)) return 0;
+    if (shows_window(started.dwProcessId)) return 0;
     DWORD code = 1;
     WaitForSingleObject(child, INFINITE);
     GetExitCodeProcess(child, &code);

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Builds and packages Bloodterm + bmux for Linux (x86-64 and ARM64) into:
+# Builds and packages Bloodterm (and optionally standalone bmux) for Linux (x86-64 and ARM64) into:
 #   - build/bloodterm-<version>-linux-<arch>.tar.gz (+ .sha256)
-#   - build/bloodterm-<version>-<deb-arch>.deb (+ .sha256)         when BUILD_DEB=1
+#   - build/bmux-<version>-linux-<arch>.tar.gz (+ .sha256)           when BUILD_BMUX=1 (default)
+#   - build/bloodterm-<version>-<deb-arch>.deb (+ .sha256)           when BUILD_DEB=1
 #   - build/bloodterm-<version>-<appimage-arch>.AppImage (+ .sha256) when BUILD_APPIMAGE=1
 #
 # Environment variables (all optional):
@@ -11,11 +12,12 @@
 #   WGPU_NATIVE_DIR    Directory containing `include/webgpu/webgpu.h` and `lib/libwgpu_native.so`
 #                      (auto-detected in /usr/local or downloaded if missing when FETCH_WGPU=1)
 #   FETCH_WGPU         Set to 1 to download pinned wgpu-native v29.0.1.1 into build/.wgpu-native
+#   BUILD_BMUX         Set to 1 (default) to also build standalone bmux tarball; 0 to skip bmux
 #   BUILD_DEB          Set to 1 to also build a .deb package via dpkg-deb
 #   BUILD_APPIMAGE     Set to 1 to also build an AppImage via appimagetool
 #   APPIMAGETOOL       Path to appimagetool executable (or auto-downloaded when FETCH_APPIMAGETOOL=1)
 #   FETCH_APPIMAGETOOL Set to 1 to download pinned appimagetool 1.9.1 into build/.appimagetool
-#   DEV_BUILD          Set to 1 for faster `--dev` builds
+#   DEV_BUILD          Set to 1 for faster unstripped `--dev` builds
 
 set -euo pipefail
 
@@ -55,10 +57,14 @@ if [ -z "$VERSION" ]; then
 fi
 
 PACKAGE_NAME="bloodterm-${VERSION}-linux-${ARCH_SHORT}"
+BMUX_PACKAGE_NAME="bmux-${VERSION}-linux-${ARCH_SHORT}"
 BLOOD_BIN="${BLOOD_BIN:-blood}"
 export BLOOD_CPU="${BLOOD_CPU:-generic}"
 OUT_DIR="${OUT_DIR:-$ROOT_DIR/build/$PACKAGE_NAME}"
+BMUX_OUT_DIR="${BMUX_OUT_DIR:-$ROOT_DIR/build/$BMUX_PACKAGE_NAME}"
 ARCHIVE="$ROOT_DIR/build/$(basename -- "$OUT_DIR").tar.gz"
+BMUX_ARCHIVE="$ROOT_DIR/build/$(basename -- "$BMUX_OUT_DIR").tar.gz"
+BUILD_BMUX="${BUILD_BMUX:-1}"
 WGPU_VERSION="v29.0.1.1"
 WGPU_ZIP_URL="https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_VERSION}/wgpu-linux-${WGPU_ARCH}-release.zip"
 APPIMAGETOOL_VERSION="1.9.1"
@@ -119,7 +125,7 @@ if [ -z "$WGPU_DIR" ] || [ ! -f "$WGPU_DIR/include/webgpu/webgpu.h" ] || [ ! -f 
 fi
 
 # Blood clears CPATH/C_INCLUDE_PATH/LIBRARY_PATH when invoking the C compiler, so use a thin
-# compiler wrapper whenever wgpu-native lives outside /usr/local or /usr.
+# compiler wrapper to pass wgpu-native search paths and embed the $ORIGIN/lib rpath at link time.
 WRAPPER_CC=""
 cleanup() {
     if [ -n "$WRAPPER_CC" ] && [ -f "$WRAPPER_CC" ]; then
@@ -128,10 +134,21 @@ cleanup() {
 }
 trap cleanup EXIT
 
+mkdir -p "$ROOT_DIR/build"
+# Place the wrapper in <WGPU_DIR>/bin/bloodterm-clang (no `.sh` suffix) when wgpu-native is in a
+# custom prefix so Blood's `--lto` driver check recognizes Clang and its `<prefix>/include` check
+# permits the bundled webgpu headers.
+WGPU_INC_FLAG=""
+WGPU_LIB_FLAG=""
 if [ "$WGPU_DIR" != "/usr" ] && [ "$WGPU_DIR" != "/usr/local" ]; then
-    mkdir -p "$ROOT_DIR/build"
-    WRAPPER_CC="$ROOT_DIR/build/.bloodterm-cc-wrapper.sh"
-    cat >"$WRAPPER_CC" <<EOF
+    mkdir -p "$WGPU_DIR/bin"
+    WRAPPER_CC="$WGPU_DIR/bin/bloodterm-clang"
+    WGPU_INC_FLAG="-isystem \"$WGPU_DIR/include\""
+    WGPU_LIB_FLAG="-L\"$WGPU_DIR/lib\""
+else
+    WRAPPER_CC="$ROOT_DIR/build/.bloodterm-clang"
+fi
+cat >"$WRAPPER_CC" <<EOF
 #!/usr/bin/env bash
 is_compile=0
 for arg in "\$@"; do
@@ -141,20 +158,19 @@ for arg in "\$@"; do
     fi
 done
 if [ "\$is_compile" -eq 1 ]; then
-    exec "$REAL_CC" -isystem "$WGPU_DIR/include" "\$@"
+    exec "$REAL_CC" ${WGPU_INC_FLAG} "\$@"
 else
-    exec "$REAL_CC" -isystem "$WGPU_DIR/include" -L"$WGPU_DIR/lib" "\$@"
+    exec "$REAL_CC" ${WGPU_INC_FLAG} ${WGPU_LIB_FLAG} -Wl,-rpath,'\$ORIGIN/lib:\$ORIGIN:/usr/local/lib' "\$@"
 fi
 EOF
-    chmod +x "$WRAPPER_CC"
-    export BLOOD_CC="$WRAPPER_CC"
-else
-    export BLOOD_CC="$REAL_CC"
-fi
+chmod +x "$WRAPPER_CC"
+export BLOOD_CC="$WRAPPER_CC"
 
-BUILD_FLAGS=()
 if [ "${DEV_BUILD:-0}" = "1" ]; then
-    BUILD_FLAGS+=(--dev)
+    BUILD_FLAGS=(--dev)
+else
+    # Matches Windows release size optimization flags (--opt s + full LTO + strip blame).
+    BUILD_FLAGS=(--release --opt s --lto full --strip-blame)
 fi
 
 rm -rf "$OUT_DIR"
@@ -163,16 +179,16 @@ mkdir -p "$OUT_DIR/lib" "$OUT_DIR/licenses"
 echo "Building bloodterm (${ARCH_SHORT}) with BLOOD_CC=$REAL_CC (wgpu-native: $WGPU_DIR)..."
 "$BLOOD_BIN" build "${BUILD_FLAGS[@]}" bloodterm.main -o "$OUT_DIR/bloodterm"
 
-echo "Building bmux (${ARCH_SHORT})..."
-"$BLOOD_BIN" build "${BUILD_FLAGS[@]}" bmux_cli.main -o "$OUT_DIR/bmux"
-
 cp -L "$WGPU_DIR/lib/libwgpu_native.so" "$OUT_DIR/lib/libwgpu_native.so"
-chmod 0755 "$OUT_DIR/bloodterm" "$OUT_DIR/bmux" "$OUT_DIR/lib/libwgpu_native.so"
+chmod 0755 "$OUT_DIR/bloodterm" "$OUT_DIR/lib/libwgpu_native.so"
+
+if [ "${DEV_BUILD:-0}" != "1" ] && command -v strip >/dev/null 2>&1; then
+    strip --strip-all "$OUT_DIR/bloodterm"
+    strip --strip-unneeded "$OUT_DIR/lib/libwgpu_native.so"
+fi
 
 if command -v patchelf >/dev/null 2>&1; then
     patchelf --set-rpath '$ORIGIN/lib:$ORIGIN:/usr/local/lib' "$OUT_DIR/bloodterm"
-else
-    echo "warning: patchelf not found; bundled lib/libwgpu_native.so will require LD_LIBRARY_PATH or /usr/local/lib" >&2
 fi
 
 if command -v ldd >/dev/null 2>&1; then
@@ -203,6 +219,41 @@ tar -C "$ROOT_DIR/build" -czf "$ARCHIVE" "$(basename -- "$OUT_DIR")"
 
 echo "Packaged: $ARCHIVE"
 cat "$ARCHIVE.sha256"
+echo "Bloodterm bundle sizes:"
+ls -lh "$OUT_DIR/bloodterm" "$OUT_DIR/lib/libwgpu_native.so"
+
+BMUX_ARCHIVE_FILE=""
+if [ "$BUILD_BMUX" = "1" ]; then
+    rm -rf "$BMUX_OUT_DIR"
+    mkdir -p "$BMUX_OUT_DIR/licenses"
+    echo "Building standalone bmux (${ARCH_SHORT})..."
+    BLOOD_CC="$REAL_CC" "$BLOOD_BIN" build "${BUILD_FLAGS[@]}" bmux_cli.main -o "$BMUX_OUT_DIR/bmux"
+    chmod 0755 "$BMUX_OUT_DIR/bmux"
+    if [ "${DEV_BUILD:-0}" != "1" ] && command -v strip >/dev/null 2>&1; then
+        strip --strip-all "$BMUX_OUT_DIR/bmux"
+    fi
+    if command -v ldd >/dev/null 2>&1; then
+        if ldd "$BMUX_OUT_DIR/bmux" | grep -q "not found"; then
+            echo "error: unresolved shared library dependencies in $BMUX_OUT_DIR/bmux:" >&2
+            ldd "$BMUX_OUT_DIR/bmux" >&2
+            exit 1
+        fi
+    fi
+    cp "$ROOT_DIR/LICENSE" "$BMUX_OUT_DIR/LICENSE"
+    cp "$ROOT_DIR/licenses/README.md" "$BMUX_OUT_DIR/licenses/README.md"
+    cp "$ROOT_DIR/licenses/BLOOD.md" "$BMUX_OUT_DIR/licenses/BLOOD.md"
+
+    rm -f "$BMUX_ARCHIVE" "$BMUX_ARCHIVE.sha256"
+    tar -C "$ROOT_DIR/build" -czf "$BMUX_ARCHIVE" "$(basename -- "$BMUX_OUT_DIR")"
+    (
+        cd "$ROOT_DIR/build"
+        sha256sum "$(basename -- "$BMUX_ARCHIVE")" > "$(basename -- "$BMUX_ARCHIVE").sha256"
+    )
+    BMUX_ARCHIVE_FILE="$(basename -- "$BMUX_ARCHIVE")"
+    echo "Packaged: $BMUX_ARCHIVE"
+    cat "$BMUX_ARCHIVE.sha256"
+    ls -lh "$BMUX_OUT_DIR/bmux"
+fi
 
 DEB_FILE=""
 if [ "${BUILD_DEB:-0}" = "1" ]; then
@@ -223,10 +274,8 @@ if [ "${BUILD_DEB:-0}" = "1" ]; then
         "$DEB_STAGE/usr/share/doc/bloodterm/licenses"
 
     install -m 0755 "$OUT_DIR/bloodterm" "$DEB_STAGE/usr/lib/bloodterm/bloodterm"
-    install -m 0755 "$OUT_DIR/bmux" "$DEB_STAGE/usr/lib/bloodterm/bmux"
     install -m 0755 "$OUT_DIR/lib/libwgpu_native.so" "$DEB_STAGE/usr/lib/bloodterm/lib/libwgpu_native.so"
     ln -s ../lib/bloodterm/bloodterm "$DEB_STAGE/usr/bin/bloodterm"
-    ln -s ../lib/bloodterm/bmux "$DEB_STAGE/usr/bin/bmux"
 
     install -m 0644 "$ROOT_DIR/assets/linux/bloodterm.desktop" "$DEB_STAGE/usr/share/applications/bloodterm.desktop"
     install -m 0644 "$ROOT_DIR/assets/icon/bloodterm.svg" "$DEB_STAGE/usr/share/icons/hicolor/scalable/apps/bloodterm.svg"
@@ -248,7 +297,7 @@ Homepage: https://github.com/aikhe/bloodterm
 Depends: libc6, libfontconfig1, libfreetype6, libharfbuzz0b, libvulkan1, libwayland-client0, libxkbcommon0, libxcb1, libxcb-xkb1, libxcb-randr0, libxcb-icccm4, libxcb-keysyms1
 Description: Fast, native GPU-accelerated terminal emulator written in Blood
  Bloodterm is a native GPU-accelerated terminal emulator with tabs, splits,
- live settings, themes, and the experimental bmux session multiplexer.
+ live settings, and themes.
 EOF
     dpkg-deb --root-owner-group --build "$DEB_STAGE" "$DEB_PATH"
     rm -rf "$DEB_STAGE"
@@ -292,7 +341,6 @@ if [ "${BUILD_APPIMAGE:-0}" = "1" ]; then
         "$APPDIR/usr/share/doc/bloodterm/licenses"
 
     install -m 0755 "$OUT_DIR/bloodterm" "$APPDIR/usr/bin/bloodterm"
-    install -m 0755 "$OUT_DIR/bmux" "$APPDIR/usr/bin/bmux"
     install -m 0755 "$OUT_DIR/lib/libwgpu_native.so" "$APPDIR/usr/lib/libwgpu_native.so"
     if command -v patchelf >/dev/null 2>&1; then
         patchelf --set-rpath '$ORIGIN/../lib:$ORIGIN:/usr/local/lib' "$APPDIR/usr/bin/bloodterm"
@@ -313,10 +361,7 @@ if [ "${BUILD_APPIMAGE:-0}" = "1" ]; then
 set -euo pipefail
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-case "$(basename -- "${ARGV0:-$0}")" in
-    bmux|bmux.*) exec "$HERE/usr/bin/bmux" "$@" ;;
-    *) exec "$HERE/usr/bin/bloodterm" "$@" ;;
-esac
+exec "$HERE/usr/bin/bloodterm" "$@"
 EOF
     chmod 0755 "$APPDIR/AppRun"
 
@@ -333,6 +378,9 @@ fi
 
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
     printf 'name=%s\narchive=%s\n' "$(basename -- "$OUT_DIR")" "$(basename -- "$ARCHIVE")" >> "$GITHUB_OUTPUT"
+    if [ -n "$BMUX_ARCHIVE_FILE" ]; then
+        printf 'bmux_name=%s\nbmux_archive=%s\n' "$(basename -- "$BMUX_OUT_DIR")" "$BMUX_ARCHIVE_FILE" >> "$GITHUB_OUTPUT"
+    fi
     if [ -n "$DEB_FILE" ]; then printf 'deb=%s\n' "$DEB_FILE" >> "$GITHUB_OUTPUT"; fi
     if [ -n "$APPIMAGE_FILE" ]; then printf 'appimage=%s\n' "$APPIMAGE_FILE" >> "$GITHUB_OUTPUT"; fi
 fi
