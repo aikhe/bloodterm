@@ -102,6 +102,138 @@ priv fn not_found_attach_message(name: str) -> str {
     "session '${name}' not found (use 'bmux new ${name}' to create it)"
 }
 
+/// Maps a worker startup connection failure to the documented `bmux` exit code and stderr message.
+pub fn map_attach_startup_failure(
+    mode: AttachMode,
+    reason: session.MxFallbackReason,
+    notice: str,
+) -> CmdFail {
+    match reason {
+        .NotFound => match mode {
+            .Named(target) => CmdFail { code: EXIT_NOT_FOUND, message: not_found_attach_message(target) },
+            _ => CmdFail {
+                code: EXIT_ERROR,
+                message: if notice.is_empty() { "could not start or connect to session host" } else { notice.clone() },
+            },
+        },
+        .PermissionDenied => CmdFail {
+            code: EXIT_PERMISSION,
+            message: if notice.is_empty() { "permission or privilege mismatch connecting to session host" } else { notice.clone() },
+        },
+        .TimedOut => CmdFail {
+            code: EXIT_TIMEOUT,
+            message: if notice.is_empty() { "timed out connecting to session host" } else { notice.clone() },
+        },
+        .InvalidPipe => CmdFail {
+            code: EXIT_USAGE,
+            message: if notice.is_empty() { "invalid session host pipe" } else { notice.clone() },
+        },
+        .VersionMismatch => CmdFail {
+            code: EXIT_ERROR,
+            message: if notice.is_empty() { "Session host version mismatch" } else { notice.clone() },
+        },
+        .Busy => CmdFail {
+            code: EXIT_ERROR,
+            message: if notice.is_empty() { "session host is busy; try again" } else { notice.clone() },
+        },
+        .Other | .None => CmdFail {
+            code: EXIT_ERROR,
+            message: if notice.is_empty() { "Session host unavailable" } else { notice.clone() },
+        },
+    }
+}
+
+/// Canonical physical key ID used to match a `KEY_RELEASE` against a consumed `KEY_PRESS`.
+pub fn consumed_key_id(code: u32, key: u32) -> u32 {
+    let raw: u32 = if key != 0u32 { key } else { code }
+    if raw >= 'A' && raw <= 'Z' {
+        raw + 32u32
+    } else {
+        raw
+    }
+}
+
+/// Tracks keys consumed by bmux prefix/modal handlers so their matching `KEY_RELEASE` events are
+/// swallowed instead of leaking into the focused pane.
+pub struct ConsumedKeyTracker {
+    pub keys: Vec<u32> = Vec.new<u32>(),
+}
+
+/// Records `(code, key)` as consumed by bmux so its upcoming `KEY_RELEASE` will be swallowed.
+pub fn consumed_key_record(mut tr: ConsumedKeyTracker, code: u32, key: u32) {
+    let id: u32 = consumed_key_id(code, key)
+    if id == 0u32 || is_modifier_pua(id) {
+        return
+    }
+    let i: u64 = 0u64
+    while i < tr.keys.len() {
+        if tr.keys[i] == id {
+            return
+        }
+        i += 1u64
+    }
+    if tr.keys.len() >= 16u64 {
+        let _ = tr.keys.try_remove(0u64)
+    }
+    tr.keys.push(id)
+}
+
+/// Returns `true` and removes the entry if `(code, key)` matches a previously consumed key press.
+pub fn consumed_key_take_release(mut tr: ConsumedKeyTracker, code: u32, key: u32) -> bool {
+    let id: u32 = consumed_key_id(code, key)
+    if id == 0u32 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < tr.keys.len() {
+        if tr.keys[i] == id {
+            let _ = tr.keys.try_remove(i)
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Clears any stale consumed record for `(code, key)` when a press is forwarded to the pane.
+pub fn consumed_key_clear_on_press(mut tr: ConsumedKeyTracker, code: u32, key: u32) {
+    let _ = consumed_key_take_release(mut tr, code, key)
+}
+
+/// Where an incoming outer `.Paste` event should be routed given the current UI modal/prefix state.
+@derive(Copy, Eq, Hash, Show)
+pub enum PasteTarget {
+    Picker,
+    Prompt,
+    CopySearch,
+    Ignore,
+    Pane,
+}
+
+/// Resolves the target for an incoming `.Paste` event without leaking into hidden panes.
+pub fn paste_target_for_state(
+    picker_open: bool,
+    prompt_active: bool,
+    help_open: bool,
+    prefix_active: bool,
+    copy_mode_active: bool,
+    copy_searching: bool,
+) -> PasteTarget {
+    if picker_open {
+        return .Picker
+    }
+    if prompt_active {
+        return .Prompt
+    }
+    if help_open || prefix_active {
+        return .Ignore
+    }
+    if copy_mode_active {
+        return if copy_searching { .CopySearch } else { .Ignore }
+    }
+    .Pane
+}
+
 /// `ScWake` bridge waking `terminal.WakeChannel` via `terminal.Waker`.
 priv layer BmuxTermWake(waker: terminal.Waker): session.ScWake needs { terminal.TermWakeSys } {
     fn wake(_handle: u64) -> bool {
@@ -160,6 +292,7 @@ priv struct ScreenState {
     next_cfg_poll_ns: u64 = 0u64,
     notice_is_cfg_err: bool = false,
     prefix: PrefixState = PrefixState {},
+    consumed_keys: ConsumedKeyTracker = ConsumedKeyTracker {},
     resize_repeat_until_ns: u64 = 0u64,
     prompt: PromptMode = .None,
     copy_mode: Option<CopyModeState> = .None,
@@ -488,18 +621,29 @@ priv fn copy_text_to_clipboard(
     text: str,
     caps: terminal.Caps,
     now_ns: u64,
-) needs { BmuxClipSys } {
+) needs { BmuxClipSys, std.sys.Env, std.sys.Process } {
     if text.is_empty() {
         return
     }
-    let copied_native: bool = write_win_clipboard(text)
-    if !copied_native && caps.osc52 {
-        let seq: str = terminal.clip_seq_for(text, caps.mux)
-        if !seq.is_empty() {
+    let res: ClipboardCopyResult = resolve_clipboard_copy(
+        std.os.target(),
+        text,
+        caps.osc52,
+        caps.mux,
+        { => write_native_clipboard(text) },
+    )
+    match res {
+        .CopiedNative => {
+            set_notice(mut st, "copied", now_ns)
+        },
+        .CopiedOsc52(seq) => {
             st.osc_buf.push_str(seq)
-        }
+            set_notice(mut st, "copied", now_ns)
+        },
+        .Failed => {
+            set_notice(mut st, "copy failed", now_ns)
+        },
     }
-    set_notice(mut st, "copied", now_ns)
 }
 
 priv fn exit_copy_mode(mut st: ScreenState, scroll_to_bottom: bool) {
@@ -1006,7 +1150,11 @@ priv fn handle_worker_events(
                                 set_notice(mut st, if message.is_empty() { "switch failed" } else { message }, now_ns)
                             } else {
                                 st.fail_error = .Some(CmdFail {
-                                    code: if code is .NotFound { EXIT_NOT_FOUND } else { EXIT_ERROR },
+                                    code: match code {
+                                        .NotFound => EXIT_NOT_FOUND,
+                                        .TimedOut => EXIT_TIMEOUT,
+                                        _ => EXIT_ERROR,
+                                    },
                                     message: if message.is_empty() { "attach failed" } else { message },
                                 })
                                 st.running = false
@@ -1213,10 +1361,15 @@ priv fn handle_prefix_action(
             }
         },
         .SendPrefix => {
+            if st.copy_mode is .Some(_) {
+                exit_copy_mode(mut st, true)
+            }
             if focused_pane_id(st) is .Some(fpid) {
                 if find_pane_term_idx(st, fpid) is .Some(pti) {
                     if st.pane_terms[pti].term.viewport_offset() > 0u64 {
                         st.pane_terms[pti].term.scroll(.Bottom)
+                        st.pane_terms[pti].force_redraw = true
+                        st.status_dirty = true
                         st.has_unrendered = true
                     }
                     let modes: vt.Modes = st.pane_terms[pti].term.modes
@@ -1350,7 +1503,7 @@ priv fn handle_mouse_event(
     caps: terminal.Caps,
     now_ns: u64,
     client: view session.MxClientHandle,
-) needs { pipe.Sys, BmuxClipSys, std.sys.Env, std.sys.Fs } {
+) needs { pipe.Sys, BmuxClipSys, std.sys.Env, std.sys.Fs, std.sys.Process } {
     let c64: u64 = col.to_u64()
     let r64: u64 = row.to_u64()
 
@@ -1658,7 +1811,7 @@ priv fn drain_outer_events(
     is_report: bool,
     now_ns: u64,
     client: view session.MxClientHandle,
-) needs { pipe.Sys, BmuxClipSys, std.sys.Env, std.sys.Fs } {
+) needs { pipe.Sys, BmuxClipSys, std.sys.Env, std.sys.Fs, std.sys.Process } {
     if is_report { screen.keys_from_host(host) } else { screen.keys_from_start() }
     let first: bool = true
     loop {
@@ -1673,6 +1826,9 @@ priv fn drain_outer_events(
             },
             .Key { code, mods, kind, key, us_key } => {
                 st.last_input_ns = now_ns
+                if kind == terminal.KEY_RELEASE && consumed_key_take_release(mut st.consumed_keys, code, key) {
+                    continue
+                }
                 if !st.notice.is_empty() && kind != terminal.KEY_RELEASE {
                     st.notice = ""
                     st.notice_until_ns = 0u64
@@ -1681,15 +1837,22 @@ priv fn drain_outer_events(
                     st.has_unrendered = true
                 }
                 if st.picker.open {
+                    if kind != terminal.KEY_RELEASE && !is_modifier_pua(code) && !is_modifier_pua(key) {
+                        consumed_key_record(mut st.consumed_keys, code, key)
+                    }
                     handle_picker_key(mut st, code, mods, kind, key, client)
                     continue
                 }
                 if !(st.prompt is .None) {
+                    if kind != terminal.KEY_RELEASE && !is_modifier_pua(code) && !is_modifier_pua(key) {
+                        consumed_key_record(mut st.consumed_keys, code, key)
+                    }
                     handle_prompt_key(mut st, code, mods, kind, key, client)
                     continue
                 }
                 if st.help_open {
                     if kind != terminal.KEY_RELEASE && !is_modifier_pua(code) && !is_modifier_pua(key) {
+                        consumed_key_record(mut st.consumed_keys, code, key)
                         st.help_open = false
                         st.force_full_render = true
                         st.has_unrendered = true
@@ -1704,11 +1867,21 @@ priv fn drain_outer_events(
                     st.status_dirty = true
                     st.has_unrendered = true
                     if lookup_prefix_binding(st.config.bindings.view_of(), code, mods, key) is .Some(action) {
+                        if (action is .SendPrefix) && st.session_id != 0u64 {
+                            consumed_key_clear_on_press(mut st.consumed_keys, code, key)
+                        } else {
+                            consumed_key_record(mut st.consumed_keys, code, key)
+                        }
                         handle_prefix_action(mut st, action, client, screen.keys.form.kitty_active, now_ns)
+                    } else {
+                        consumed_key_record(mut st.consumed_keys, code, key)
                     }
                     continue
                 }
                 if st.copy_mode is .Some(cm_ref) {
+                    if kind != terminal.KEY_RELEASE && !is_modifier_pua(code) && !is_modifier_pua(key) {
+                        consumed_key_record(mut st.consumed_keys, code, key)
+                    }
                     let searching: bool = cm_ref.search_prompt is .Some(_)
                     if !searching && is_prefix_trigger(st.config.prefix, code, mods, kind, key) {
                         st.prefix.active = true
@@ -1755,6 +1928,7 @@ priv fn drain_outer_events(
                     if now_ns <= st.resize_repeat_until_ns {
                         if lookup_prefix_binding(st.config.bindings.view_of(), code, mods, key) is .Some(action) {
                             if action is .ResizePane(_) {
+                                consumed_key_record(mut st.consumed_keys, code, key)
                                 handle_prefix_action(mut st, action, client, screen.keys.form.kitty_active, now_ns)
                                 continue
                             }
@@ -1763,6 +1937,7 @@ priv fn drain_outer_events(
                     st.resize_repeat_until_ns = 0u64
                 }
                 if is_prefix_trigger(st.config.prefix, code, mods, kind, key) {
+                    consumed_key_record(mut st.consumed_keys, code, key)
                     st.prefix.active = true
                     st.resize_repeat_until_ns = 0u64
                     st.status_dirty = true
@@ -1771,6 +1946,9 @@ priv fn drain_outer_events(
                 }
                 if focused_pane_id(st) is .Some(fpid) {
                     if find_pane_term_idx(st, fpid) is .Some(pti) {
+                        if kind != terminal.KEY_RELEASE {
+                            consumed_key_clear_on_press(mut st.consumed_keys, code, key)
+                        }
                         if kind != terminal.KEY_RELEASE && st.pane_terms[pti].term.viewport_offset() > 0u64 {
                             st.pane_terms[pti].term.scroll(.Bottom)
                             st.pane_terms[pti].force_redraw = true
@@ -1791,44 +1969,52 @@ priv fn drain_outer_events(
             },
             .Paste { span } => {
                 st.last_input_ns = now_ns
-                if st.picker.open {
-                    let off: u64 = span.off.to_u64()
-                    let len: u64 = span.len.to_u64()
-                    if off <= screen.rx.len() && len <= screen.rx.len() - off && len > 0u64 {
-                        let pasted: str = strip_line_breaks(std.text.from_utf8_lossy(screen.rx.view_of()[off..(off + len)]))
-                        let next: str = st.picker.query.clone()
-                        next.push(pasted)
-                        st.picker.query = next
-                        picker_refilter(mut st.picker)
-                        st.has_unrendered = true
-                    }
-                    continue
-                }
-                if !(st.prompt is .None) {
-                    let off: u64 = span.off.to_u64()
-                    let len: u64 = span.len.to_u64()
-                    if off <= screen.rx.len() && len <= screen.rx.len() - off && len > 0u64 {
-                        let pasted: str = strip_line_breaks(std.text.from_utf8_lossy(screen.rx.view_of()[off..(off + len)]))
-                        match st.prompt {
-                            .RenameTab { tab_id, buf } => {
-                                let next: str = buf.clone()
-                                next.push(pasted)
-                                st.prompt = .RenameTab { tab_id, buf: next }
-                            },
-                            .RenameSession { buf } => {
-                                let next: str = buf.clone()
-                                next.push(pasted)
-                                st.prompt = .RenameSession { buf: next }
-                            },
-                            .None | .ConfirmClosePane { .. } | .ConfirmCloseTab { .. } => {},
+                let copy_active: bool = st.copy_mode is .Some(_)
+                let copy_searching: bool = st.copy_mode is .Some(cm_ref) && (cm_ref.search_prompt is .Some(_))
+                let target: PasteTarget = paste_target_for_state(
+                    st.picker.open,
+                    !(st.prompt is .None),
+                    st.help_open,
+                    st.prefix.active,
+                    copy_active,
+                    copy_searching,
+                )
+                match target {
+                    .Picker => {
+                        let off: u64 = span.off.to_u64()
+                        let len: u64 = span.len.to_u64()
+                        if off <= screen.rx.len() && len <= screen.rx.len() - off && len > 0u64 {
+                            let pasted: str = strip_line_breaks(std.text.from_utf8_lossy(screen.rx.view_of()[off..(off + len)]))
+                            let next: str = st.picker.query.clone()
+                            next.push(pasted)
+                            st.picker.query = next
+                            picker_refilter(mut st.picker)
+                            st.has_unrendered = true
                         }
-                        st.status_dirty = true
-                        st.has_unrendered = true
-                    }
-                    continue
-                }
-                if st.copy_mode is .Some(cm_ref) {
-                    if cm_ref.search_prompt is .Some(_) {
+                    },
+                    .Prompt => {
+                        let off: u64 = span.off.to_u64()
+                        let len: u64 = span.len.to_u64()
+                        if off <= screen.rx.len() && len <= screen.rx.len() - off && len > 0u64 {
+                            let pasted: str = strip_line_breaks(std.text.from_utf8_lossy(screen.rx.view_of()[off..(off + len)]))
+                            match st.prompt {
+                                .RenameTab { tab_id, buf } => {
+                                    let next: str = buf.clone()
+                                    next.push(pasted)
+                                    st.prompt = .RenameTab { tab_id, buf: next }
+                                },
+                                .RenameSession { buf } => {
+                                    let next: str = buf.clone()
+                                    next.push(pasted)
+                                    st.prompt = .RenameSession { buf: next }
+                                },
+                                .None | .ConfirmClosePane { .. } | .ConfirmCloseTab { .. } => {},
+                            }
+                            st.status_dirty = true
+                            st.has_unrendered = true
+                        }
+                    },
+                    .CopySearch => {
                         let off: u64 = span.off.to_u64()
                         let len: u64 = span.len.to_u64()
                         if off <= screen.rx.len() && len <= screen.rx.len() - off && len > 0u64 {
@@ -1842,22 +2028,30 @@ priv fn drain_outer_events(
                             st.status_dirty = true
                             st.has_unrendered = true
                         }
-                    }
-                    continue
-                }
-                if focused_pane_id(st) is .Some(fpid) {
-                    if find_pane_term_idx(st, fpid) is .Some(pti) {
-                        if st.pane_terms[pti].term.viewport_offset() > 0u64 {
-                            st.pane_terms[pti].term.scroll(.Bottom)
-                            st.pane_terms[pti].force_redraw = true
+                    },
+                    .Ignore => {
+                        if st.prefix.active {
+                            st.prefix.active = false
                             st.status_dirty = true
                             st.has_unrendered = true
                         }
-                        let bp: bool = st.pane_terms[pti].term.modes.bracketed_paste
-                        st.tx_scratch.clear()
-                        encode_paste_span(screen.rx.view_of(), span, bp, mut st.tx_scratch)
-                        push_pane_input(client, fpid, st.tx_scratch.view_of())
-                    }
+                    },
+                    .Pane => {
+                        if focused_pane_id(st) is .Some(fpid) {
+                            if find_pane_term_idx(st, fpid) is .Some(pti) {
+                                if st.pane_terms[pti].term.viewport_offset() > 0u64 {
+                                    st.pane_terms[pti].term.scroll(.Bottom)
+                                    st.pane_terms[pti].force_redraw = true
+                                    st.status_dirty = true
+                                    st.has_unrendered = true
+                                }
+                                let bp: bool = st.pane_terms[pti].term.modes.bracketed_paste
+                                st.tx_scratch.clear()
+                                encode_paste_span(screen.rx.view_of(), span, bp, mut st.tx_scratch)
+                                push_pane_input(client, fpid, st.tx_scratch.view_of())
+                            }
+                        }
+                    },
                 }
             },
             .Mouse { kind, button, col, row, mods, sub_x, sub_y } => {
@@ -2150,7 +2344,7 @@ priv fn switch_from_inside(
 
 priv enum StartupWaitOutcome {
     Ready(Vec<session.MxSessionSummary>),
-    Fallback(str),
+    Fallback { reason: session.MxFallbackReason, notice: str },
     TimedOut,
 }
 
@@ -2164,7 +2358,10 @@ priv fn wait_worker_ready(
         for ev in move evs {
             match move ev {
                 .Ready { sessions, .. } => { return .Ready(move sessions) },
-                .Fallback { notice } => { return .Fallback(notice) },
+                .Fallback { notice } => {
+                    let reason: session.MxFallbackReason = session.mx_fallback_reason(client.shared)
+                    return .Fallback { reason, notice }
+                },
                 _ => {},
             }
         }
@@ -2188,7 +2385,7 @@ priv fn run_screen_loop(
     scan_ch: std.sync.Channel<PickerScanResult>,
 ) needs {
     pipe.Sys, BmuxClipSys, terminal.HostSys, terminal.TermWakeCtlSys,
-    std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs,
+    std.os.Libc, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Process,
 } {
     let in_buf: [u8; 4096] = [0u8; 4096]
     let _ = present_screen_frame(mut st, mut host, mut screen)
@@ -2363,7 +2560,8 @@ pub fn run_attach(
             pipe_name: pipe_name.clone(),
             client_kind: .Tui,
             exe_path,
-            connect_budget_ns: if is_named { 0u64 } else { 3_000_000_000u64 },
+            connect_budget_ns: if is_named { CMD_BUSY_CONNECT_BUDGET_NS } else { 3_000_000_000u64 },
+            fail_fast_not_found: is_named,
         },
     }
     let parent_tid: u64 = std.perf.thread_id()
@@ -2388,18 +2586,15 @@ pub fn run_attach(
 
         let ready_res: StartupWaitOutcome = wait_worker_ready(client, wch)
         match move ready_res {
-            .Fallback(notice) => {
-                if mode is .Named(target) {
-                    err_msg = not_found_attach_message(target)
-                    exit_code = EXIT_NOT_FOUND
-                } else {
-                    err_msg = notice
-                    exit_code = EXIT_ERROR
-                }
+            .Fallback { reason, notice } => {
+                let fail_info: CmdFail = map_attach_startup_failure(mode, reason, notice)
+                err_msg = fail_info.message
+                exit_code = fail_info.code
             },
             .TimedOut => {
-                err_msg = "timed out connecting to session host"
-                exit_code = EXIT_ERROR
+                let fail_info: CmdFail = map_attach_startup_failure(mode, .TimedOut, "timed out connecting to session host")
+                err_msg = fail_info.message
+                exit_code = fail_info.code
             },
             .Ready(sessions) => {
                 let is_pick: bool = mode is .Pick

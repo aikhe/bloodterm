@@ -36,6 +36,9 @@ pub struct MxConnectConfig {
     /// With `0` a missing host fails at once instead of being waited for.
     pub connect_budget_ns: u64 = SC_DEFAULT_CONNECT_BUDGET_NS,
     pub hello_timeout_ns: u64 = SC_DEFAULT_HELLO_TIMEOUT_NS,
+    /// When `true` and `exe_path` is empty, `Pipe.NotFound` fails immediately while transient
+    /// `Pipe.Busy` still retries for up to `connect_budget_ns`.
+    pub fail_fast_not_found: bool = false,
 }
 
 priv struct MxConnection {
@@ -216,6 +219,9 @@ priv fn mx_open(
             },
             .Err(.NotFound) => {
                 last_error = .Pipe(.NotFound)
+                if cfg.exe_path.is_empty() && cfg.fail_fast_not_found {
+                    fail .Pipe(.NotFound)
+                }
                 if !spawned && !cfg.exe_path.is_empty() {
                     spawned = true
                     if sc_try_spawn_host_pipe(cfg.exe_path, cfg.pipe_name) is .Err(err) {
@@ -408,6 +414,38 @@ pub enum MxClientEvent {
     HostRestarted { sessions: Vec<MxSessionSummary>, server_pid: u32 },
 }
 
+/// Structured reason recorded alongside `MxClientEvent.Fallback`.
+@derive(Copy, Eq, Hash, Show)
+pub enum MxFallbackReason {
+    None,
+    NotFound,
+    PermissionDenied,
+    VersionMismatch,
+    TimedOut,
+    Busy,
+    InvalidPipe,
+    Other,
+}
+
+/// Maps a connection/handshake `MxRpcError` to its structured `MxFallbackReason` and user notice.
+pub fn mx_classify_connect_error(err: MxRpcError) -> (MxFallbackReason, str) {
+    match err {
+        .VersionMismatch { .. } => (.VersionMismatch, "Session host version mismatch"),
+        .Pipe(.NotFound) => (.NotFound, "Session host unavailable"),
+        .Pipe(.PermissionDenied) | .Pipe(.PeerMismatch) => (.PermissionDenied, "Session host permission mismatch"),
+        .Pipe(.Invalid(msg)) => (.InvalidPipe, "Invalid session host pipe: $msg"),
+        .Pipe(.Busy) => (.Busy, "Session host is busy; try again"),
+        .TimedOut => (.TimedOut, "Timed out connecting to session host"),
+        .Pipe(.BreakawayDenied) => (.Other, "Session host cannot detach from this job object"),
+        .Pipe(.Os { code, detail }) => (.Other, "Session host failed ($detail, code $code)"),
+        .HostFailed { message, .. } => (
+            .Other,
+            if message.is_empty() { "Session host rejected connection" } else { message.clone() },
+        ),
+        _ => (.Other, "Session host unavailable"),
+    }
+}
+
 /// Shared mutex-protected mailbox between the caller thread and `mx_worker_main`.
 pub struct MxClientShared {
     cmds: Vec<MxClientMsg>,
@@ -417,6 +455,7 @@ pub struct MxClientShared {
     wake_posted: bool,
     shutdown: bool,
     inline_fallback: bool,
+    fallback_reason: MxFallbackReason,
 }
 
 /// Caller-side handle to the running session client worker.
@@ -436,6 +475,7 @@ pub fn mx_new_shared() -> std.sync.Shared<std.sync.Mutex<Vec<MxClientShared>>> {
         wake_posted: false,
         shutdown: false,
         inline_fallback: false,
+        fallback_reason: .None,
     })
     std.sync.Shared.new_mutex<Vec<MxClientShared>>(move boxed)
 }
@@ -514,6 +554,13 @@ pub fn mx_is_inline_fallback(shared: view std.sync.Shared<std.sync.Mutex<Vec<MxC
     })
 }
 
+/// Returns the structured reason recorded for the most recent `MxClientEvent.Fallback`.
+pub fn mx_fallback_reason(shared: view std.sync.Shared<std.sync.Mutex<Vec<MxClientShared>>>) -> MxFallbackReason {
+    std.sync.Shared.with_mutex<Vec<MxClientShared>, MxFallbackReason>(shared, |mut stb: Vec<MxClientShared>| -> MxFallbackReason {
+        stb[0u64].fallback_reason
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Pure reconnect decision and internal worker loop
 // ---------------------------------------------------------------------------
@@ -575,7 +622,7 @@ priv fn mx_decide_reconnect(
 priv enum MxConnectOutcome {
     Connected { conn: pipe.Conn, dec: MxDecoder, sessions: Vec<MxSessionSummary>, server_pid: u32 },
     VersionMismatch,
-    Unavailable { notice: str },
+    Unavailable { reason: MxFallbackReason, notice: str },
     Shutdown,
 }
 
@@ -692,6 +739,17 @@ priv fn mx_publish_one(
     mx_publish_events(shared, mut batch, 0u64, false)
 }
 
+priv fn mx_publish_fallback(
+    shared: view std.sync.Shared<std.sync.Mutex<Vec<MxClientShared>>>,
+    reason: MxFallbackReason,
+    notice: str,
+) needs { ScWake } {
+    std.sync.Shared.with_mutex<Vec<MxClientShared>, ()>(shared, |mut stb: Vec<MxClientShared>| {
+        stb[0u64].fallback_reason = reason
+    })
+    mx_publish_one(shared, .Fallback { notice: notice.clone() })
+}
+
 priv fn mx_worker_enqueue(mut conn: pipe.Conn, mut st: MxWorkerState, msg: MxClientMsg) -> bool needs { pipe.Sys } {
     st.tx_scratch.clear()
     if mx_encode_client(msg, mut st.tx_scratch) is .Err(_) {
@@ -717,10 +775,10 @@ priv fn mx_worker_connect(
         .Ok(c) => move c,
         .Err(.Cancelled) => { return .Shutdown },
         .Err(.VersionMismatch { .. }) => { return .VersionMismatch },
-        .Err(.Pipe(.BreakawayDenied)) => { return .Unavailable { notice: "Session host cannot detach from this job object" } },
-        .Err(.Pipe(.PermissionDenied)) | .Err(.Pipe(.PeerMismatch)) => { return .Unavailable { notice: "Session host permission mismatch" } },
-        .Err(.Pipe(.Os { code, detail })) => { return .Unavailable { notice: "Session host failed ($detail, code $code)" } },
-        .Err(_) => { return .Unavailable { notice: "Session host unavailable" } },
+        .Err(err) => {
+            let (reason, notice): (MxFallbackReason, str) = mx_classify_connect_error(err)
+            return .Unavailable { reason, notice }
+        },
     }
     let MxConnection { conn, dec, server_pid, flags } = move connection
     let deadline_ns: u64 = std.sys.Clock.now().saturating_add(cfg.connect.hello_timeout_ns)
@@ -740,9 +798,13 @@ priv fn mx_worker_connect(
             pipe.Conn.close(move conn)
             .Shutdown
         },
+        .Err(.TimedOut) => {
+            pipe.Conn.close(move conn)
+            .Unavailable { reason: .TimedOut, notice: "Timed out waiting for session host" }
+        },
         _ => {
             pipe.Conn.close(move conn)
-            .Unavailable { notice: "Session host unavailable" }
+            .Unavailable { reason: .Other, notice: "Session host unavailable" }
         },
     }
 }
@@ -1032,11 +1094,11 @@ pub fn mx_worker_main(
             move c
         },
         .VersionMismatch => {
-            mx_publish_one(shared, .Fallback { notice: "Session host version mismatch" })
+            mx_publish_fallback(shared, .VersionMismatch, "Session host version mismatch")
             return
         },
-        .Unavailable { notice } => {
-            mx_publish_one(shared, .Fallback { notice })
+        .Unavailable { reason, notice } => {
+            mx_publish_fallback(shared, reason, notice)
             return
         },
         .Shutdown => { return },
@@ -1146,6 +1208,7 @@ pub fn mx_worker_main(
             let rec_res: MxConnectOutcome = mx_worker_connect(st.cfg, st.cfg.reconnect_budget_ns, wake_handle, shared, mut st.rx_scratch)
             let rec_ok: bool = false
             let rec_ver_mismatch: bool = false
+            let rec_reason: MxFallbackReason = .Other
             let rec_notice: str = "Session host unavailable"
             let rec_pid: u32 = 0u32
             let rec_sessions: Vec<MxSessionSummary> = Vec.new<MxSessionSummary>()
@@ -1159,9 +1222,11 @@ pub fn mx_worker_main(
                 },
                 .VersionMismatch => {
                     rec_ver_mismatch = true
+                    rec_reason = .VersionMismatch
                     .None
                 },
-                .Unavailable { notice } => {
+                .Unavailable { reason, notice } => {
+                    rec_reason = reason
                     rec_notice = notice
                     .None
                 },
@@ -1248,6 +1313,10 @@ pub fn mx_worker_main(
                     st.attached_sessions.clear()
                     st.durable_kills.clear()
                     st.durable_acks.clear()
+                    let fb_reason: MxFallbackReason = if rec_ver_mismatch { .VersionMismatch } else { rec_reason }
+                    std.sync.Shared.with_mutex<Vec<MxClientShared>, ()>(shared, |mut stb: Vec<MxClientShared>| {
+                        stb[0u64].fallback_reason = fb_reason
+                    })
                     let evs: Vec<MxClientEvent> = Vec.with_capacity<MxClientEvent>(2u64 + lost_creates.len())
                     mx_drain_lost_creates(mut lost_creates, mut evs)
                     evs.push(.HostDied)
