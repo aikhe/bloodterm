@@ -44,7 +44,8 @@ test "a theme file goes before the built-in theme with its name, and is listed o
 
 test "built-in Blood gets red tabs and sessions without leaking to other themes or custom files" {
     let blood = bt_blood_colors()
-    assert blood.tab_bar is .None
+    assert blood.tab_bar == .Some(bt_hex(0x0A0A0A))
+    assert blood.bar_button == .Some(bt_hex(0xE3E1DD))
     assert blood.tab_active == .Some(bt_hex(0xDC1F3A))
     assert blood.tab_active_text == .Some(bt_hex(0xF2F2F2))
     assert blood.tab_text == .Some(bt_hex(0x666666))

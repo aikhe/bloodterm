@@ -173,7 +173,7 @@ test "km_default has unique chords and km_build applies overrides, unbinds, and 
     kmt_assert_unique_chords(def_mac.bindings.view_of())
 
     let def_other: BtKeymap = km_default(other)
-    assert def_other.bindings.len() == 82u64
+    assert def_other.bindings.len() == 54u64
     kmt_assert_unique_chords(def_other.bindings.view_of())
     assert km_match_event(def_other, kmt_key_ev(KMT_MOD_PRIMARY, ui.engine.HOST_KEY_INSERT), other) == .Some(BtAction.Copy)
     assert km_match_event(def_other, kmt_key_ev(KMT_MOD_SHIFT, ui.engine.HOST_KEY_INSERT), other) == .Some(BtAction.Paste)
@@ -254,11 +254,16 @@ test "km_normalize_host_key and km_match_event normalize keys and gate auto-repe
     assert km_match_event(km_other, kmt_key_ev(KMT_MOD_PRIMARY | KMT_MOD_SHIFT, 116i32), other) == .Some(BtAction.NewTab)
     assert km_match_event(km_other, kmt_key_ev(KMT_MOD_PRIMARY, ui.engine.HOST_KEY_TAB), other) == .Some(BtAction.NextTab)
     let ctrl_shift: u32 = KMT_MOD_PRIMARY | KMT_MOD_SHIFT
-    assert km_match_event(km_other, kmt_key_ev(ctrl_shift, ui.engine.HOST_KEY_LEFT), other) == .Some(BtAction.FocusLeft)
-    assert km_match_event(km_other, kmt_key_ev(ctrl_shift, ui.engine.HOST_KEY_RIGHT), other) == .Some(BtAction.FocusRight)
-    assert km_match_event(km_other, kmt_key_ev(ctrl_shift, ui.engine.HOST_KEY_UP), other) == .Some(BtAction.FocusUp)
-    assert km_match_event(km_other, kmt_key_ev(ctrl_shift, ui.engine.HOST_KEY_DOWN), other) == .Some(BtAction.FocusDown)
-    assert km_match_event(km_other, kmt_key_ev(ctrl_shift, ui.engine.HOST_KEY_PAGE_UP), other) == .Some(BtAction.JumpPrevPrompt)
+    let ctrl_alt: u32 = KMT_MOD_PRIMARY | KMT_MOD_OPT
+    assert km_match_event(km_other, kmt_key_ev(ctrl_alt, ui.engine.HOST_KEY_LEFT), other) == .Some(BtAction.FocusLeft)
+    assert km_match_event(km_other, kmt_key_ev(ctrl_alt, ui.engine.HOST_KEY_RIGHT), other) == .Some(BtAction.FocusRight)
+    assert km_match_event(km_other, kmt_key_ev(ctrl_alt, ui.engine.HOST_KEY_UP), other) == .Some(BtAction.FocusUp)
+    assert km_match_event(km_other, kmt_key_ev(ctrl_alt, ui.engine.HOST_KEY_DOWN), other) == .Some(BtAction.FocusDown)
+    assert km_match_event(km_other, kmt_key_ev(ctrl_shift, ui.engine.HOST_KEY_UP), other) == .Some(BtAction.JumpPrevPrompt)
+    assert km_match_event(km_other, kmt_key_ev(ctrl_shift, ui.engine.HOST_KEY_DOWN), other) == .Some(BtAction.JumpNextPrompt)
+    assert km_match_event(km_other, kmt_key_ev(ctrl_shift, ui.engine.HOST_KEY_LEFT), other) == .Some(BtAction.PrevTab)
+    assert km_match_event(km_other, kmt_key_ev(ctrl_shift, ui.engine.HOST_KEY_RIGHT), other) == .Some(BtAction.NextTab)
+    assert km_match_event(km_other, kmt_key_ev(ctrl_shift, ui.engine.HOST_KEY_PAGE_UP), other) == .Some(BtAction.MoveTabLeft)
 }
 
 test "km_to_macos_hotkey converts Carbon virtual key codes and requires a non-shift modifier" {
@@ -306,10 +311,10 @@ test "km_palette_entries_for lists every command and km_filter_palette matches m
     assert mac_entries[split_right[0u64]].action == BtAction.SplitRight
 
     let resize_cases: [(str, BtAction, str, str); 4] = [
-        ("resize pane left", .ResizeLeft, "⌃⌘←", "Ctrl+Shift+H"),
-        ("resize pane right", .ResizeRight, "⌃⌘→", "Ctrl+Shift+L"),
-        ("resize pane up", .ResizeUp, "⌃⌘↑", "Ctrl+Shift+I"),
-        ("resize pane down", .ResizeDown, "⌃⌘↓", "Ctrl+Shift+J"),
+        ("resize pane left", .ResizeLeft, "⌃⌘←", "Ctrl+Shift+Super+Left"),
+        ("resize pane right", .ResizeRight, "⌃⌘→", "Ctrl+Shift+Super+Right"),
+        ("resize pane up", .ResizeUp, "⌃⌘↑", "Ctrl+Shift+Super+Up"),
+        ("resize pane down", .ResizeDown, "⌃⌘↓", "Ctrl+Shift+Super+Down"),
     ]
     for (query, want_action, want_mac, want_other) in resize_cases {
         let mh = km_filter_palette(mac_entries.view_of(), query)
@@ -526,42 +531,43 @@ test "KM_CANONICAL_KEYS and BT_CLI_ACTIONS round-trip with parser aliases" {
     assert texts[0u64] == "..."
 }
 
-test "non-macOS default keymap adds split, tab, session, and search chords and ignores AltGr EV_TEXT" {
+test "non-macOS default keymap matches Ghostty defaults and ignores AltGr EV_TEXT" {
     let other: ui.terminal.HostPlatform = .Other
     let km: BtKeymap = km_default(other)
     let ctrl: u32 = KMT_MOD_PRIMARY
+    let alt: u32 = KMT_MOD_OPT
+    let shift: u32 = KMT_MOD_SHIFT
     let ctrl_alt: u32 = KMT_MOD_PRIMARY | KMT_MOD_OPT
     let ctrl_shift: u32 = KMT_MOD_PRIMARY | KMT_MOD_SHIFT
-    let ctrl_alt_shift: u32 = KMT_MOD_PRIMARY | KMT_MOD_OPT | KMT_MOD_SHIFT
+    let super_ctrl_shift: u32 = KMT_MOD_PRIMARY | KMT_MOD_SHIFT | KMT_MOD_CTRL_OTHER_SUPER
 
-    // Split focus, split creation, resize, and close/search replacements.
-    assert km_match_event(km, kmt_key_ev(ctrl_alt, 104i32), other) == .Some(BtAction.FocusLeft)
-    assert km_match_event(km, kmt_key_ev(ctrl_alt, 106i32), other) == .Some(BtAction.FocusDown)
-    assert km_match_event(km, kmt_key_ev(ctrl_alt, 107i32), other) == .Some(BtAction.FocusUp)
-    assert km_match_event(km, kmt_key_ev(ctrl_alt, 108i32), other) == .Some(BtAction.FocusRight)
-    assert km_match_event(km, kmt_key_ev(ctrl_alt_shift, 104i32), other) == .Some(BtAction.SplitRight)
-    assert km_match_event(km, kmt_key_ev(ctrl_alt_shift, 118i32), other) == .Some(BtAction.SplitDown)
-    assert km_match_event(km, kmt_key_ev(ctrl_shift, 104i32), other) == .Some(BtAction.ResizeLeft)
-    assert km_match_event(km, kmt_key_ev(ctrl_shift, 106i32), other) == .Some(BtAction.ResizeDown)
-    assert km_match_event(km, kmt_key_ev(ctrl_shift, 105i32), other) == .Some(BtAction.ResizeUp)
-    assert km_match_event(km, kmt_key_ev(ctrl_shift, 108i32), other) == .Some(BtAction.ResizeRight)
-    assert km_match_event(km, kmt_key_ev(ctrl_shift, 113i32), other) == .Some(BtAction.ClosePane)
-    assert km_match_event(km, kmt_key_ev(ctrl_shift, 102i32), other) == .Some(BtAction.OpenPalette)
-    assert km_match_event(km, kmt_key_ev(ctrl_alt, 115i32), other) == .Some(BtAction.OpenPalette)
-    assert km_match_event(km, kmt_key_ev(ctrl_alt, 102i32), other) == .Some(BtAction.OpenFind)
-    assert km_match_event(km, kmt_key_ev(ctrl_alt, 99i32), other) == .Some(BtAction.NewWindow)
-    assert km_match_event(km, kmt_key_ev(ctrl_alt_shift, 110i32), other) == .Some(BtAction.NewSession)
-    assert km_match_event(km, kmt_key_ev(ctrl_alt, 110i32), other) == .Some(BtAction.NextSession)
-    assert km_match_event(km, kmt_key_ev(ctrl_alt, 112i32), other) == .Some(BtAction.PrevSession)
-    assert km_match_event(km, kmt_key_ev(ctrl_alt, 114i32), other) == .Some(BtAction.RenameSession)
-    assert km_match_event(km, kmt_key_ev(ctrl_alt_shift, 114i32), other) == .Some(BtAction.RenameTab)
-    assert km_match_event(km, kmt_key_ev(ctrl_alt, 120i32), other) == .Some(BtAction.CloseSession)
-    assert km_match_event(km, kmt_key_ev(ctrl_alt, 111i32), other) == .Some(BtAction.ToggleOpacity)
-    assert km_match_event(km, kmt_key_ev(ctrl_alt, 97i32), other) == .Some(BtAction.NextAgent)
+    // Ghostty-standard split focus, creation, resize, zoom, tabs, window, search, and scroll bindings.
+    assert km_match_event(km, kmt_key_ev(ctrl_alt, ui.engine.HOST_KEY_LEFT), other) == .Some(BtAction.FocusLeft)
+    assert km_match_event(km, kmt_key_ev(ctrl_alt, ui.engine.HOST_KEY_DOWN), other) == .Some(BtAction.FocusDown)
+    assert km_match_event(km, kmt_key_ev(ctrl_alt, ui.engine.HOST_KEY_UP), other) == .Some(BtAction.FocusUp)
+    assert km_match_event(km, kmt_key_ev(ctrl_alt, ui.engine.HOST_KEY_RIGHT), other) == .Some(BtAction.FocusRight)
+    assert km_match_event(km, kmt_key_ev(ctrl_shift, 111i32), other) == .Some(BtAction.SplitRight)
+    assert km_match_event(km, kmt_key_ev(ctrl_shift, 101i32), other) == .Some(BtAction.SplitDown)
+    assert km_match_event(km, kmt_key_ev(super_ctrl_shift, ui.engine.HOST_KEY_LEFT), other) == .Some(BtAction.ResizeLeft)
+    assert km_match_event(km, kmt_key_ev(super_ctrl_shift, ui.engine.HOST_KEY_DOWN), other) == .Some(BtAction.ResizeDown)
+    assert km_match_event(km, kmt_key_ev(super_ctrl_shift, ui.engine.HOST_KEY_UP), other) == .Some(BtAction.ResizeUp)
+    assert km_match_event(km, kmt_key_ev(super_ctrl_shift, ui.engine.HOST_KEY_RIGHT), other) == .Some(BtAction.ResizeRight)
+    assert km_match_event(km, kmt_key_ev(ctrl_shift, ui.engine.HOST_KEY_ENTER), other) == .Some(BtAction.ToggleZoom)
+    assert km_match_event(km, kmt_key_ev(ctrl_shift, 119i32), other) == .Some(BtAction.ClosePane)
+    assert km_match_event(km, kmt_key_ev(ctrl_shift, 113i32), other) == .Some(BtAction.QuitApp)
+    assert km_match_event(km, kmt_key_ev(alt, ui.engine.HOST_KEY_F4), other) == .Some(BtAction.CloseWindow)
+    assert km_match_event(km, kmt_key_ev(ctrl_shift, 112i32), other) == .Some(BtAction.OpenPalette)
+    assert km_match_event(km, kmt_key_ev(ctrl_shift, 102i32), other) == .Some(BtAction.OpenFind)
+    assert km_match_event(km, kmt_key_ev(ctrl_shift, 110i32), other) == .Some(BtAction.NewWindow)
+    assert km_match_event(km, kmt_key_ev(ctrl, ui.engine.HOST_KEY_PAGE_UP), other) == .Some(BtAction.PrevTab)
+    assert km_match_event(km, kmt_key_ev(ctrl, ui.engine.HOST_KEY_PAGE_DOWN), other) == .Some(BtAction.NextTab)
+    assert km_match_event(km, kmt_key_ev(ctrl_shift, ui.engine.HOST_KEY_PAGE_UP), other) == .Some(BtAction.MoveTabLeft)
+    assert km_match_event(km, kmt_key_ev(ctrl_shift, ui.engine.HOST_KEY_PAGE_DOWN), other) == .Some(BtAction.MoveTabRight)
+    assert km_match_event(km, kmt_key_ev(shift, ui.engine.HOST_KEY_HOME), other) == .Some(BtAction.ScrollToTop)
+    assert km_match_event(km, kmt_key_ev(shift, ui.engine.HOST_KEY_END), other) == .Some(BtAction.ScrollToBottom)
     for i in 0u64..9u64 {
         let code: i32 = 49i32 + i.to_i32()
-        assert km_match_event(km, kmt_key_ev(ctrl_alt, code), other) == .Some(BtAction.SelectTab(i))
-        assert km_match_event(km, kmt_key_ev(ctrl, code), other) == .Some(BtAction.SelectSession(i))
+        assert km_match_event(km, kmt_key_ev(alt, code), other) == .Some(BtAction.SelectTab(i))
     }
 
     // AltGr characters arrive from the Windows/Linux UI host as EV_TEXT (mods stripped on Windows,

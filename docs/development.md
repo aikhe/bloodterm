@@ -1,6 +1,6 @@
 # Development
 
-Install Blood 0.0.26, then fetch the libraries once.
+Install Blood 0.0.28, then fetch the libraries once.
 
 ```powershell
 # Windows

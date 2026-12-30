@@ -197,7 +197,7 @@ priv struct BtLook {
     cursor_opacity: f32 = 1.0,
     cursor_thickness: f32 = 2.0,
     cursor_blink_interval: u64 = 530u64,
-    cursor_trail: BtCursorTrail = .None,
+    cursor_trail: BtCursorTrail = .Blood,
     /// Seconds until the end of the trail catches up.
     cursor_trail_duration: f32 = 0.4,
     /// Jumps of this many cells or fewer leave no trail.
@@ -210,19 +210,19 @@ priv struct BtLook {
     scrollbar: ui.terminal.ScrollbarMode = .Auto,
     split_gap: f32 = 0.0,
     /// Space around all splits.
-    window_padding_x: BtSides = BtSides { first: 0.0 },
-    window_padding_y: BtSides = BtSides { first: 0.0 },
+    window_padding_x: BtSides = BtSides { first: 4.0 },
+    window_padding_y: BtSides = BtSides { first: 4.0 },
     tab_bar: BtTabBar = .Always,
     tab_bar_position: BtBarSide = .Top,
     /// 0 picks the usual height.
     tab_bar_height: f32 = 32.0,
     /// Only for tabs on the left or right.
-    tab_bar_width: f32 = 200.0,
-    tab_bar_padding_x: BtSides = BtSides { first: 0.0 },
-    tab_bar_padding_y: BtSides = BtSides { first: 0.0 },
-    tab_padding: f32 = 10.0,
-    tab_gap: f32 = 0.0,
-    tab_radius: f32 = 0.0,
+    tab_bar_width: f32 = 140.0,
+    tab_bar_padding_x: BtSides = BtSides { first: 4.0 },
+    tab_bar_padding_y: BtSides = BtSides { first: 4.0 },
+    tab_padding: f32 = 8.0,
+    tab_gap: f32 = 4.0,
+    tab_radius: f32 = 4.0,
     tab_width: f32 = 200.0,
     /// Whether the tabs share the whole bar.
     tab_fill: bool = false,
@@ -241,7 +241,7 @@ priv struct BtLook {
     ui_font_style: BtUiFontStyle = .Inherit,
     ui_font_size: f32 = 12.0,
     /// Corners of the search and questions. What is smaller gets rounded less.
-    ui_radius: f32 = 4.0,
+    ui_radius: f32 = 8.0,
     /// Only shows with `colors.ui_border`.
     ui_border_width: f32 = 1.0,
     ui_shadow: bool = false,
@@ -258,14 +258,14 @@ priv struct BtLook {
     background_image_repeat: bool = false,
     window_fullscreen: bool = false,
     window_position: Option<(i32, i32)> = .None,
-    window_corners: desktop.WindowCorners = .Round,
+    window_corners: desktop.WindowCorners = .Small,
     background_blur: desktop.WindowBlur = .None,
 }
 
 @derive(Eq, Show)
 priv struct BtConfig {
     theme: str = "Blood",
-    title_bar: bool = true,
+    title_bar: bool = false,
     window_buttons: bool = true,
     font_family: str = "",
     font_family_bold: str = "",

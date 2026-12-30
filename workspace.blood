@@ -1,12 +1,12 @@
 Workspace {
     members: [".", "pkg/desktop", "pkg/pipe", "pkg/session", "apps/bmux", "apps/bmux-cli", "apps/launcher"]
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
     // `ui.terminal` can connect to a remote terminal over the internet. Bloodterm doesn't use that,
     // so none of it ends up in the program, but Blood still asks for the permissions.
     grants: [
-        Grant { via: ["ui.terminal", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["ui.terminal", "http", "schedule"], caps: [.Clock] }
-        Grant { via: ["ui.terminal", "http", "tls"], caps: [.Fs] }
-        Grant { via: ["ui.terminal", "http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["ui.terminal", "http"], source: .Git { url: "https://github.com/aikhe/blood.git", path: "pkg/http" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["ui.terminal", "http", "schedule"], source: .Git { url: "https://github.com/aikhe/blood.git", path: "pkg/schedule" }, caps: [.Clock] }
+        Grant { via: ["ui.terminal", "http", "tls"], source: .Git { url: "https://github.com/aikhe/blood.git", path: "pkg/tls" }, caps: [.Fs] }
+        Grant { via: ["ui.terminal", "http", "tls.io"], source: .Git { url: "https://github.com/aikhe/blood.git", path: "pkg/tls/io" }, caps: [.Fs, .Net] }
     ]
 }

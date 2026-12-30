@@ -13,9 +13,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  BLOOD_VERSION: "0.0.26"
-  # Commit SHA of anomalyco/blood tag v0.0.26 so installer scripts are pinned.
-  BLOOD_INSTALLER_REF: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+  BLOOD_VERSION: "0.0.28"
+  # Commit SHA of anomalyco/blood tag v0.0.28 so installer scripts are pinned.
+  BLOOD_INSTALLER_REF: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
   WGPU_NATIVE_VERSION: "v29.0.1.1"
   WGPU_NATIVE_SHA256: "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a"
 

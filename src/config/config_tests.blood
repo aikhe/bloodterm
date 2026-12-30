@@ -14,7 +14,7 @@ test "font_weight takes a name, a WezTerm name or a number" {
 test "cfg_default sets expected field defaults" {
     let cfg: BtConfig = cfg_default()
     assert cfg.theme == "Blood"
-    assert cfg.title_bar
+    assert !cfg.title_bar
     assert cfg.window_buttons
     assert cfg.font_family == ""
     assert cfg.font_size == 12.0
@@ -38,18 +38,26 @@ test "cfg_default sets expected field defaults" {
     assert cfg.bell_visual
     assert cfg.bell_haptic
     assert cfg.cursor_blink
+    assert cfg.look.cursor_trail is BtCursorTrail.Blood
+    assert cfg.look.window_corners is desktop.WindowCorners.Small
+    assert cfg.look.window_padding_x == BtSides { first: 4.0 }
+    assert cfg.look.window_padding_y == BtSides { first: 4.0 }
     assert cfg.look.tab_bar is BtTabBar.Always
     assert cfg.look.tab_width == 200.0
     assert cfg.look.tab_bar_height == 32.0
-    assert cfg.look.tab_bar_padding_x == BtSides { first: 0.0 }
-    assert cfg.look.tab_padding == 10.0
+    assert cfg.look.tab_bar_width == 140.0
+    assert cfg.look.tab_bar_padding_x == BtSides { first: 4.0 }
+    assert cfg.look.tab_bar_padding_y == BtSides { first: 4.0 }
+    assert cfg.look.tab_padding == 8.0
+    assert cfg.look.tab_gap == 4.0
+    assert cfg.look.tab_radius == 4.0
     assert cfg.look.tab_font_size == 12.0
     assert cfg.look.tab_close_button is BtCloseButton.Always
     assert cfg.look.bar == BtBar { left: [.Tabs, .NewTab], center: [], right: [.Sessions, .NewSession] }
     assert cfg.look.session_list is BtSessionList.All
     assert cfg.look.ui_font_size == 12.0
     assert cfg.look.ui_row_height == 24.0
-    assert cfg.look.ui_radius == 4.0
+    assert cfg.look.ui_radius == 8.0
     assert !cfg.look.ui_shadow
     assert cfg.look.search_width == 400.0
     assert cfg.look.ui_dim == 0.2

@@ -125,7 +125,7 @@ palette = [
 | `cursor_blink_interval` | `530` | Milliseconds it stays on, and then off. 100 to 5000. |
 | `cursor_opacity` | `1.0` | 0.1 to 1. |
 | `cursor_thickness` | `2` | Thickness of the bar and the underline, 0.5 to 12. |
-| `cursor_trail` | `"none"` | What follows the cursor when it jumps. `"smooth"` is a streak that catches up. `"blood"` smears, splashes and drips, and leaves stains that dry and fade, and the cursor itself is a drop of blood. |
+| `cursor_trail` | `"blood"` | What follows the cursor when it jumps. `"smooth"` is a streak that catches up. `"blood"` smears, splashes and drips, and leaves stains that dry and fade, and the cursor itself is a drop of blood. |
 | `cursor_trail_duration` | `0.4` | Seconds until the end of the trail catches up, 0.05 to 3. |
 | `cursor_trail_threshold` | `2` | Jumps of this many cells or fewer leave no trail, so typing stays clean. 0 to 500. |
 | `cursor_trail_blood` | `1.0` | How much blood a jump spills, 0.1 to 3. |
@@ -136,15 +136,15 @@ palette = [
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `title_bar` | `true` | Shows the Windows title bar above the tabs. Follows `tab_bar` (or `background`) on Windows 11; Windows 10 keeps its system title bar color. |
+| `title_bar` | `false` | Shows the Windows title bar above the tabs. Follows `tab_bar` (or `background`) on Windows 11; Windows 10 keeps its system title bar color. |
 | `window_buttons` | `true` | Shows the minimize, maximize and close buttons. `false` also hides the Windows title bar, whatever `title_bar` says, so the terminal reaches the top of the window unless the tabs are there. Windows only: on Linux the desktop decides. |
 | `window_columns`, `window_rows` | `100`, `30` | Size of a new window. |
 | `window_maximized` | `false` | Opens windows maximized. |
 | `window_fullscreen` | `false` | Opens windows in fullscreen. |
 | `window_position` | `[]` | `[x, y]` in screen pixels for the first window. |
-| `window_corners` | `"round"` | `"round"`, `"small"` or `"square"`. Windows 11 only. |
+| `window_corners` | `"small"` | `"round"`, `"small"` or `"square"`. Windows 11 only. |
 | `padding_x`, `padding_y` | `4`, `4` | Space around the text in each split, 0 to 64. At 0 the text touches the edge. |
-| `window_padding_x`, `window_padding_y` | `0` | Space around all splits together, 0 to 64. |
+| `window_padding_x`, `window_padding_y` | `4`, `4` | Space around all splits together, 0 to 64. |
 | `padding_balance` | `false` | Shares the space that is left over around the text evenly between the sides. |
 | `scrollbar` | `"auto"` | `"auto"` shows it while you scroll, `"always"` whenever there is history, `"never"` not at all. |
 
@@ -159,14 +159,14 @@ A list sets each side of a padding: `padding_x = [left, right]`, `padding_y = [t
 | `tab_bar` | `"always"` | `"always"` also shows a single tab. `"auto"` hides a single tab. `"never"` hides the bar. |
 | `tab_bar_position` | `"top"` | `"top"`, `"bottom"`, `"left"` or `"right"`. On the left and right, tabs are below each other. |
 | `tab_bar_height` | `32` | Height of the bar, up to 100. `0` picks the usual height. With the window buttons in it, it is at least 32. On the left and right, this is the height of each tab. |
-| `tab_bar_width` | `200` | Width of the bar on the left or right, 60 to 600. |
-| `tab_bar_padding_x`, `tab_bar_padding_y` | `0`, `0` | Space around the tabs in the bar, 0 to 64. A list sets each side. |
+| `tab_bar_width` | `140` | Width of the bar on the left or right, 60 to 600. |
+| `tab_bar_padding_x`, `tab_bar_padding_y` | `4`, `4` | Space around the tabs in the bar, 0 to 64. A list sets each side. |
 | `tab_title` | `"{title}"` | Text on a tab, from `{index}`, `{title}` and `{folder}`, such as `"{index}: {folder}"`. |
 | `tab_width` | `200` | The widest a tab gets, 60 to 1000. |
 | `tab_fill` | `false` | The tabs share the whole bar. |
-| `tab_padding` | `10` | Space beside the name inside a tab, 0 to 64. |
-| `tab_gap` | `0` | Space between tabs, 0 to 64. |
-| `tab_radius` | `0` | Rounds the corners of the open tab, 0 to 32. |
+| `tab_padding` | `8` | Space beside the name inside a tab, 0 to 64. |
+| `tab_gap` | `4` | Space between tabs, 0 to 64. |
+| `tab_radius` | `4` | Rounds the corners of the open tab, 0 to 32. |
 | `tab_font_size` | `12` | 8 to 32. |
 | `tab_close_button` | `"always"` | `"always"` or `"never"` (`true`/`false` also work). |
 | `bar_left` | `["tabs", "new_tab"]` | What is on the left of the bar, in order. |
@@ -193,7 +193,7 @@ These also style the find bar, the messages and the preview of a link. Their col
 | `ui_font_style` | `"match"` | `"match"` (uses `font_style`), `"regular"`, or `"italic"`. |
 | `ui_font_size` | `12` | 8 to 24. |
 | `ui_row_height` | `24` | Height of a row in the search, 20 to 64. The other rows and bars follow it. |
-| `ui_radius` | `4` | Rounds the corners, 0 to 32. |
+| `ui_radius` | `8` | Rounds the corners, 0 to 32. |
 | `ui_border_width` | `1` | 0 to 8. The border shows once `ui_border` has a color. |
 | `ui_shadow` | `false` | Shows a shadow around the search and questions. |
 | `ui_dim` | `0.2` | 0 to 0.9. How much they darken the window behind them. |
@@ -259,26 +259,28 @@ Settings > Keys changes shortcuts. The `[keys]` table does the same, and can add
 
 `bloodterm +list-keybinds` prints the shortcuts in use, ready to copy into the table (add `--default` for built-in shortcuts). `bloodterm +list-actions` prints every action name.
 
-Default shortcuts:
+Default shortcuts (Ghostty-compatible on Windows and Linux; standard `Cmd` equivalents on macOS):
 
 | Keys | Action |
 | --- | --- |
-| `Ctrl+,` | Open Settings |
-| `Ctrl+Shift+P`, `Ctrl+Shift+F`, `Ctrl+Alt+S` | Find tabs, sessions, Git projects, and commands |
-| `Ctrl+Shift+A`, `Ctrl+Alt+A` | Jump to a coding agent that needs attention |
-| `Ctrl+Shift+T`, `Ctrl+Shift+W`, `Ctrl+Shift+Q` | New tab, close split or tab |
-| `Ctrl+Tab`, `Alt+1`–`9`, `Ctrl+Alt+1`–`9` | Switch tabs |
-| `Ctrl+Alt+Shift+N`, `Ctrl+Alt+X` | `new_session`, `close_session` |
-| `Ctrl+Alt+N`, `Ctrl+Alt+P`, `Ctrl+1` to `Ctrl+9` | `next_session`, `previous_session`, `goto_session:1` to `goto_session:9` |
-| `Ctrl+Alt+R`, `Ctrl+Alt+Shift+R` | `rename_session`, `rename_tab` |
-| `Ctrl+Shift+O`/`E`, `Ctrl+Alt+Shift+H`/`V` | Split right, split down |
-| `Ctrl+Alt+H`/`J`/`K`/`L`, `Ctrl+Shift+arrows` | Move focus between splits |
-| `Ctrl+Shift+H`/`J`/`I`/`L` | Resize splits (left, down, up, right) |
-| `Ctrl+Alt+F` | Search scrollback output |
-| `Ctrl+Shift+N`, `Ctrl+Alt+C` | New window |
-| `Ctrl+Alt+O` | `toggle_background_opacity` (until the config changes or Bloodterm closes) |
+| `Ctrl+,`, `Ctrl+Shift+,` | Open Settings, reload config |
+| `Ctrl+Shift+P` | Command palette (tabs, sessions, Git projects, commands) |
+| `Ctrl+Shift+F` | Search scrollback output |
+| `Ctrl+Shift+A` | Jump to a coding agent that needs attention |
+| `Ctrl+Shift+T`, `Ctrl+Shift+W` | New tab, close split or tab |
+| `Ctrl+Shift+N`, `Alt+F4`, `Ctrl+Shift+Q` | New window, close window, quit |
+| `Ctrl+Tab`, `Ctrl+Shift+Tab`, `Ctrl+PageDown`/`PageUp`, `Ctrl+Shift+Left`/`Right`, `Alt+1`–`9` | Switch tabs |
+| `Ctrl+Shift+PageUp`, `Ctrl+Shift+PageDown` | Move tab left, move tab right |
+| `Ctrl+Shift+O`, `Ctrl+Shift+E` | Split right, split down |
+| `Ctrl+Alt+Arrows` | Move focus between splits |
+| `Super+Ctrl+Shift+Arrows` | Resize splits |
+| `Ctrl+Shift+Enter` | Toggle split zoom |
+| `Ctrl+Shift+C`/`V`, `Ctrl+Insert`/`Shift+Insert` | Copy, paste |
+| `Ctrl+=`/`+`, `Ctrl+-`, `Ctrl+0` | Increase, decrease, reset font size |
+| `Shift+PageUp`/`PageDown`, `Shift+Home`/`End` | Scroll page up/down, scroll to top/bottom |
+| `Ctrl+Shift+Up`/`Down`, `Ctrl+Shift+K` | Jump to previous/next prompt, clear screen |
 
-A few actions have no default shortcut until you give them one, such as `toggle_tab_bar`, `toggle_always_on_top`, `equalize_splits`, `move_tab:-1`/`move_tab:1`, and `quit`.
+A few actions have no default shortcut until you give them one, such as session shortcuts (`new_session`, `next_session`, `previous_session`, `goto_session:1`–`9`, `rename_session`, `close_session`), `rename_tab`, `toggle_background_opacity`, `toggle_tab_bar`, `toggle_always_on_top`, and `equalize_splits`.
 
 ## Layouts
 

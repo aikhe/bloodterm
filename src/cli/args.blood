@@ -5,7 +5,7 @@ namespace bloodterm
 
 priv const dm_DEFAULT_COLS: u64 = 100u64
 priv const dm_DEFAULT_ROWS: u64 = 30u64
-priv const dm_VERSION: str = "0.1.0"
+priv const dm_VERSION: str = "0.1.1"
 
 @derive(Eq, Show)
 priv enum DmMode {
