@@ -1,6 +1,6 @@
 # Releases
 
-The version in `src/cli/args.blood` (`dm_VERSION`) determines the tag and archive names. Tag `v0.1.0` produces archives such as `bloodterm-0.1.0-windows-x64.zip` and `bloodterm-0.1.0-linux-x64.tar.gz`. The workflow never publishes automatically.
+The version in `src/cli/args.blood` (`dm_VERSION`) determines the tag and release asset names. Tag `v0.1.0` produces Windows x64 (`setup.exe` and `.zip`) and Linux x64 / arm64 (`.tar.gz`, `.deb`, and `.AppImage`) packages with SHA-256 checksums. The workflow never publishes automatically.
 
 ## Prepare
 
@@ -37,7 +37,7 @@ blood test pkg/session/
 pwsh -NoProfile -ExecutionPolicy Bypass -File scripts\package.ps1
 ```
 
-On Linux x86-64:
+On Linux (x86-64 or ARM64):
 
 ```bash
 blood pkg fetch
@@ -45,7 +45,7 @@ blood check
 for suite in src/ pkg/desktop/ pkg/pipe/ apps/bmux/ pkg/session/; do
   blood test "$suite"
 done
-FETCH_WGPU=1 bash scripts/package-linux.sh
+FETCH_WGPU=1 BUILD_DEB=1 BUILD_APPIMAGE=1 FETCH_APPIMAGETOOL=1 bash scripts/package-linux.sh
 ```
 
 The native archive and `.sha256` checksum appear in `build/`. Only the draft job receives write permission through the built-in GitHub token.

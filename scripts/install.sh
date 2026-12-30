@@ -20,8 +20,16 @@ elif [ -f "$SCRIPT_DIR/package-linux.sh" ]; then
         echo "error: could not read dm_VERSION from src/cli/args.blood" >&2
         exit 1
     fi
+    case "$(uname -m)" in
+        x86_64|amd64) ARCH_SHORT="x64" ;;
+        aarch64|arm64) ARCH_SHORT="arm64" ;;
+        *)
+            echo "error: unsupported Linux architecture: $(uname -m)" >&2
+            exit 1
+            ;;
+    esac
     FETCH_WGPU="${FETCH_WGPU:-1}" VERSION="$VERSION" bash "$SCRIPT_DIR/package-linux.sh"
-    SRC_DIR="$ROOT_DIR/build/bloodterm-${VERSION}-linux-x64"
+    SRC_DIR="$ROOT_DIR/build/bloodterm-${VERSION}-linux-${ARCH_SHORT}"
 else
     echo "error: could not locate built bloodterm/bmux binaries next to install.sh" >&2
     exit 1
