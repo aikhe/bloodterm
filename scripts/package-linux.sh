@@ -40,7 +40,7 @@ case "$HOST_ARCH" in
         APPIMAGE_NAME_ARCH="arm64"
         WGPU_ARCH="aarch64"
         WGPU_SHA256="015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a"
-        APPIMAGETOOL_SHA256="f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f470ea644a0413e3ded39e9e3bdb"
+        APPIMAGETOOL_SHA256="f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158"
         ;;
     *)
         echo "error: unsupported Linux architecture: $HOST_ARCH (expected x86_64 or aarch64)" >&2
