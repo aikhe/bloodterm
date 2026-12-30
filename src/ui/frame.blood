@@ -208,6 +208,7 @@ priv fn bt_step_present_window(
     if !win.sh.is_open() {
         return
     }
+    if !offscreen { bt_step_trail(mut win, now_ns) }
     let active_pid: Option<session.PaneId> = session.ly_active_pane(win.model.ws)
     let any_pane_dirty: bool = false
     let active_pane_dirty: bool = false
@@ -274,6 +275,8 @@ priv fn bt_step_present_window(
             }
             j += 1u64
         }
+        if !offscreen { bt_sync_trail_cursor(mut win, now_ns) }
+        win.model.dirty = false
         kind = bt_win_step_host(mut win)
         if bt_sync_settings_scroll_model(win.scene, mut win.model) {
             let mode: ui.terminal.ScrollbarMode = win.model.cfg.look.scrollbar
@@ -441,6 +444,7 @@ priv fn bt_win_wait_ms(w: BtWin, now_ns: u64, cur_wait: u64) -> u64 {
         }
         wait = dm_clamp_deadline_ms(wait, now_ns, .Some(dl))
     }
+    wait = dm_clamp_deadline_ms(wait, now_ns, bt_trail_deadline_ns(w.model))
     let active_pid: Option<session.PaneId> = session.ly_active_pane(w.model.ws)
     let active_pane_dirty: bool = false
     let other_pane_dirty: bool = false

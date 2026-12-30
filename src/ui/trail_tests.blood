@@ -1,0 +1,159 @@
+/// The cursor trail and its blood, without a window or a GPU.
+namespace bloodterm
+
+priv fn trt_spot(x: f32, y: f32) -> BtTrailSpot {
+    BtTrailSpot { at: BlRect { x, y, w: 10.0, h: 20.0 }, cell_w: 10.0, cell_h: 20.0, is_solid: true, is_shown: true }
+}
+
+priv fn trt_area(poly: [BtTrailPt]) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0u64..poly.len() {
+        let a = poly[i]
+        let b = poly[(i + 1u64) % poly.len()]
+        sum += a.x * b.y - b.x * a.y
+    }
+    std.f32.abs(sum) * 0.5
+}
+
+test "the streak stretches toward the cursor and ends exactly on it" {
+    let corners = tr_corners_of(BlRect { x: 0.0, y: 0.0, w: 10.0, h: 20.0 })
+    let goal = BlRect { x: 400.0, y: 0.0, w: 10.0, h: 20.0 }
+    assert tr_step_corners(mut corners, goal, 0.016, 0.4)
+    assert corners[1].x > corners[0].x + 20.0
+    let steps: u64 = 0u64
+    while tr_step_corners(mut corners, goal, 0.016, 0.4) && steps < 200u64 { steps += 1u64 }
+    assert steps > 5u64 && steps < 60u64
+    assert corners == tr_corners_of(goal)
+}
+
+test "a frame that takes long moves the streak as far as several short ones" {
+    let goal = BlRect { x: 300.0, y: 200.0, w: 10.0, h: 20.0 }
+    assert std.f32.abs((1.0 - tr_ease(0.032, 0.4)) - (1.0 - tr_ease(0.016, 0.4)) * (1.0 - tr_ease(0.016, 0.4))) < 0.0001
+    let corners = tr_corners_of(BlRect { x: 0.0, y: 0.0, w: 10.0, h: 20.0 })
+    let _ = tr_step_corners(mut corners, goal, 100.0, 0.4)
+    assert corners == tr_corners_of(goal)
+}
+
+test "the streak leaves the cell of the cursor free" {
+    let square = tr_corners_of(BlRect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 })
+    let hole = BlRect { x: 40.0, y: 30.0, w: 10.0, h: 20.0 }
+    let area: f32 = 0.0
+    for part in tr_cut_out(square, hole) {
+        area += trt_area(part.view_of())
+        for p in part { assert !(p.x > 40.1 && p.x < 49.9 && p.y > 30.1 && p.y < 49.9) }
+    }
+    assert std.f32.abs(area - 9800.0) < 1.0
+    let away: f32 = 0.0
+    for part in tr_cut_out(square, BlRect { x: 500.0, y: 500.0, w: 10.0, h: 20.0 }) { away += trt_area(part.view_of()) }
+    assert std.f32.abs(away - 10000.0) < 1.0
+}
+
+test "typing leaves no trail and a jump does" {
+    let t = BtTrail {}
+    t.seen = .Some(trt_spot(0.0, 0.0))
+    tr_retarget(mut t, 2u64)
+    assert !t.is_moving && !tr_is_behind(t)
+    t.seen = .Some(trt_spot(20.0, 0.0))
+    assert tr_is_behind(t)
+    tr_retarget(mut t, 2u64)
+    assert !t.is_moving && !tr_is_behind(t)
+    t.seen = .Some(trt_spot(20.0, 60.0))
+    tr_retarget(mut t, 2u64)
+    assert t.is_moving && t.will_splash && t.dir.y > 0.99
+    // Typing on after the jump, while the trail still catches up, spills nothing more.
+    t.will_splash = false
+    t.seen = .Some(trt_spot(30.0, 60.0))
+    tr_retarget(mut t, 2u64)
+    assert t.is_moving && !t.will_splash && !tr_is_behind(t)
+    // A hidden cursor is nothing to follow.
+    t.seen = .None
+    assert !tr_is_behind(t)
+}
+
+test "the trail asks for frames only while it moves" {
+    let m = cht_model()
+    m.trail.goal = .Some(trt_spot(0.0, 0.0))
+    m.trail.seen = .Some(trt_spot(90.0, 0.0))
+    m.trail.seen_ns = 1_000_000_000u64
+    assert bt_trail_deadline_ns(m) is .None
+    m.cfg.look.cursor_trail = .Smooth
+    assert bt_trail_deadline_ns(m) == .Some(1_000_000_000u64 + TR_SETTLE_NS)
+    m.trail.seen = m.trail.goal
+    assert bt_trail_deadline_ns(m) is .None
+}
+
+test "blood runs down, then dries and goes away" {
+    let tune = BlTune { fade: 0.5 }
+    let f = bl_new(300.0, 300.0, 1.0, 1.0)
+    for i in 0u64..10u64 {
+        let x: f32 = 20.0 + i.to_f32() * 18.0
+        bl_smear(mut f, x, 50.0, x + 18.0, 50.0, 1100.0, 0.0, 5.0, 10.0, tune)
+        bl_advance(mut f, 0.016, tune)
+    }
+    bl_splash(mut f, 205.0, 50.0, 1.0, 0.0, 185.0, 5.0, 10.0, tune)
+    let drawn: bool = false
+    for _ in 0u64..12u64 {
+        bl_advance(mut f, 0.016, tune)
+        bl_paint(mut f, tune)
+    }
+    for i in 0u64..f.tiles.len() {
+        if !f.tiles[i].rgba.is_empty() {
+            assert f.tiles[i].rgba.len() == BL_TILE * BL_TILE * 4u64
+            drawn = true
+        }
+    }
+    assert drawn && bl_is_alive(f) && bl_is_flowing(f)
+    assert !f.tiles[0].rgba.is_empty()
+    let steps: u64 = 0u64
+    while bl_is_alive(f) && steps < 1500u64 {
+        bl_advance(mut f, 0.05, tune)
+        // As after an upload.
+        for i in 0u64..f.tiles.len() { f.tiles[i].is_dirty = false }
+        bl_paint(mut f, tune)
+        steps += 1u64
+    }
+    assert !bl_is_alive(f)
+    for i in 0u64..f.tiles.len() { f.tiles[i].is_dirty = false }
+    bl_paint(mut f, tune)
+    for i in 0u64..f.tiles.len() { assert f.tiles[i].rgba.is_empty() }
+}
+
+priv fn trt_alpha(f: BlFluid, x: u64, y: u64) -> u8 { f.tiles[0].rgba[(y * BL_TILE + x) * 4u64 + 3u64] }
+
+test "the cursor is a drop of blood that keeps its letter readable and then rests" {
+    let tune = BlTune {}
+    let f = bl_new(200.0, 200.0, 1.0, 1.0)
+    let cell = BlRect { x: 60.0, y: 60.0, w: 10.0, h: 20.0 }
+    bl_set_body(mut f, .Some(BlBody { at: cell, is_solid: true }))
+    bl_advance(mut f, 0.0, tune)
+    bl_splat_body(mut f)
+    bl_paint(mut f, tune)
+    // Opaque just past the cell, only shaded inside it, and nothing further away.
+    assert trt_alpha(f, 59u64, 70u64) > 150u8 && trt_alpha(f, 65u64, 70u64) < 120u8 && trt_alpha(f, 40u64, 70u64) == 0u8
+    assert bl_is_alive(f) && !bl_is_flowing(f) && !f.has_stains
+    // It wobbles after a move, for a moment.
+    bl_set_body(mut f, .Some(BlBody { at: BlRect { x: 70.0, ..cell }, is_solid: true }))
+    assert bl_is_flowing(f)
+    for _ in 0u64..80u64 {
+        bl_advance(mut f, 0.016, tune)
+        bl_splat_body(mut f)
+        bl_paint(mut f, tune)
+    }
+    assert !bl_is_flowing(f) && !f.has_stains && trt_alpha(f, 55u64, 70u64) == 0u8
+    // Blinking doesn't shake it.
+    bl_set_body(mut f, .None)
+    bl_set_body(mut f, .Some(BlBody { at: BlRect { x: 70.0, ..cell }, is_solid: true }))
+    assert !bl_is_flowing(f)
+}
+
+test "a trail of blood colors the cursor too" {
+    let cfg = cfg_default()
+    let plain = bt_effective_colors(cfg, BtColors {})
+    assert (plain.cursor is .None) && (plain.cursor_trail is .None)
+    cfg.look.cursor_trail = .Blood
+    cfg.colors.cursor = .Some(bt_hex(0x00FF00))
+    assert bt_effective_colors(cfg, BtColors {}).cursor == .Some(bt_hex(BT_BLOOD))
+    cfg.colors.cursor_trail = .Some(bt_hex(0x40FF80))
+    let green = bt_effective_colors(cfg, BtColors {})
+    assert green.cursor == .Some(bt_hex(0x40FF80)) && green.cursor_text == .Some(bt_hex(0x120304))
+}

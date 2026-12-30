@@ -36,7 +36,8 @@ Package {
         Batch { name: "cli_cmds", include: ["src/cli/cli_cmds.blood"] }
         Batch { name: "transport", include: ["src/runtime/transport.blood"] }
         Batch { name: "pane_edge", include: ["src/ui/pane_edge.blood"] }
-        Batch { name: "chrome", include: ["src/ui/chrome.blood"] }
+        Batch { name: "blood_fluid", include: ["src/ui/blood_fluid.blood"] }
+        Batch { name: "chrome", include: ["src/ui/chrome.blood", "src/ui/trail.blood"] }
         Batch { name: "bar", include: ["src/ui/bar.blood"] }
         Batch { name: "settings", include: ["src/config/settings.blood"] }
         Batch { name: "shortcuts", include: ["src/config/shortcuts.blood"] }

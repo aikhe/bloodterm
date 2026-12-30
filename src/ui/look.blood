@@ -16,9 +16,19 @@ priv fn bt_clone_theme(t: ui.terminal.Theme) -> ui.terminal.Theme {
     }
 }
 
-/// Combines the colors of the theme with `[colors]` overrides from `config.toml`.
+priv const BT_BLOOD: u32 = 0xB3080Du32
+
+/// Combines the colors of the theme with `[colors]` overrides from `config.toml`. With a trail of
+/// blood, the cursor is blood as well.
 priv fn bt_effective_colors(cfg: BtConfig, theme_colors: BtColors) -> BtColors {
-    bt_merge_colors(theme_colors, cfg.colors)
+    let colors: BtColors = bt_merge_colors(theme_colors, cfg.colors)
+    if cfg.look.cursor_trail is BtCursorTrail.Blood {
+        let blood: vt.Rgb = colors.cursor_trail ?? bt_hex(BT_BLOOD)
+        colors.cursor_trail = .Some(blood)
+        colors.cursor = .Some(blood)
+        colors.cursor_text = .Some(cfg.colors.cursor_text ?? bt_hex(if bt_srgb_is_dark(blood) { 0xFFF0ECu32 } else { 0x120304u32 }))
+    }
+    colors
 }
 
 /// The Blood theme with the colors of the chosen theme and `[colors]` over it. A light background gets the light window style.
