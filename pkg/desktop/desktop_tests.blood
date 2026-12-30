@@ -507,7 +507,8 @@ test "Host.Live returns Unsupported on Linux and Windows and still validates inp
             assert desktop.Host.font_file("Definitely-No-Such-Font-Family-XYZ", 400u32, false) is .None
             if !fams.is_empty() {
                 if desktop.Host.font_file(fams[0u64], 400u32, false) is .Some(fp) {
-                    assert fp.starts_with("/")
+                    // A file, or the PostScript name of a face inside one.
+                    assert fp.starts_with("/") || !fp.contains("/")
                 }
             }
         } else {
@@ -558,6 +559,43 @@ priv fn run_cmd(argv: Vec<str>) -> std.sys.Output needs { std.sys.Process } fail
     let cmd = std.sys.command(argv[0u64])
     for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
     std.sys.Process.run_status(cmd)?
+}
+
+/// Builds and runs a C test program that includes the source it tests.
+priv fn run_linux_c_tests(name: str, libs: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let td = std.r#test.TempDir.with_prefix(name)?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let bin: str = td.join("run")?
+    let argv: Vec<str> = [
+        "clang", "-std=c11", "-D_GNU_SOURCE", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+        "-Ipkg/desktop", "pkg/desktop/linux/$name.c", "-o", bin.clone(),
+    ]
+    for lib in libs { argv.push(lib.clone()) }
+    let built = run_cmd(argv)?
+    assert built.stderr == ""
+    assert built.status is std.sys.Exit.Code { code: 0 }
+    let dir: str = td.join("work")?
+    std.sys.Fs.create_dir(dir)?
+    let run_argv: Vec<str> = [bin]
+    if name == "desktop_linux_tests" { run_argv.push(dir) }
+    let ran = run_cmd(run_argv)?
+    assert ran.stderr == ""
+    assert ran.stdout.contains("$name=ok")
+    assert ran.status is std.sys.Exit.Code { code: 0 }
+}
+
+test "Linux notifications escape markup, never block the caller, and fall back only when the service is missing" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        run_linux_c_tests("desktop_linux_tests", ["-lpthread", "-ldl"])?
+    }
+}
+
+test "Linux font lookup resolves instances of variable fonts and faces of collections" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        run_linux_c_tests("font_linux_tests", ["-lfontconfig", "-lpthread"])?
+    }
 }
 
 test "Host.Live enforces headless macOS guards without UI access" {

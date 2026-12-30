@@ -77,8 +77,10 @@ float blood_ui_desktop_window_overhang(uint64_t window);
 
 /* Writes the installed fixed-width font families to `out`, separated by NUL. Returns the length. Windows only. */
 uint64_t blood_ui_desktop_font_families(uint8_t *out, uint64_t cap);
-/* Writes the path of the font file closest to `weight` (100 to 900). Returns 0 when the family is not
- * installed, has no real italic, or shares its file with other fonts. Windows only. */
+/* Writes what to load for the font closest to `weight` (100 to 900): the path of its file or, on Linux for
+ * a face that a path alone cannot name (an instance of a variable font, or a later face of a collection),
+ * its PostScript name. Returns 0 when the family is not installed, has no real italic, or (on Windows)
+ * shares its file with other fonts. Windows and Linux only. */
 uint64_t blood_ui_desktop_font_file(
     const uint8_t *family, uint64_t family_len, uint32_t weight, uint32_t italic, uint8_t *out, uint64_t cap
 );
