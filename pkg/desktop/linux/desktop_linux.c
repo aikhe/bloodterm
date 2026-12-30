@@ -5,6 +5,9 @@
  * - `notify`, `dismiss_notification`, `poll_notification_click`: D-Bus
  *   `org.freedesktop.Notifications` (`Notify`, `CloseNotification`, `ActionInvoked` click signal)
  *   via `libdbus-1.so.3`, with `notify-send` fallback when a graphical session is active.
+ * - Everything that talks to D-Bus runs on one worker thread behind a bounded queue, so a slow or
+ *   flooded service never blocks the caller. `BLOOD_DESKTOP_OK` means the request was queued. The
+ *   fallbacks run only when the service cannot have received the call, never after a timeout.
  * - Thread-safe result token table (`result_copy` / `result_free`).
  * - Windows-only window-chrome and WIC image-decoding symbols return unsupported / no-op.
  */
@@ -18,6 +21,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -26,10 +30,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/eventfd.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../desktop_abi.h"
@@ -256,6 +262,10 @@ static int spawn_detached_execvp(char *const argv[]) {
         }
         close_fds_except(err_fd);
         signal(SIGPIPE, SIG_DFL);
+        /* The worker thread blocks every signal, and a blocked mask survives exec. */
+        sigset_t none;
+        sigemptyset(&none);
+        (void)sigprocmask(SIG_SETMASK, &none, NULL);
         execvp(argv[0], argv);
         int32_t e = errno;
         ssize_t _ = write(err_fd, &e, sizeof(e));
@@ -307,7 +317,12 @@ static char *encode_file_uri(const char *path) {
  * Runtime-loaded libdbus-1.so.3 bridge (zero build-time or hard link dep)
  * --------------------------------------------------------------------------- */
 
-typedef struct { char opaque[128]; } RawDBusError;
+/* `DBusError` starts with these two public fields; the rest is private to libdbus. */
+typedef struct {
+    const char *name;
+    const char *message;
+    char opaque[112];
+} RawDBusError;
 typedef struct { char opaque[128]; } RawDBusIter;
 typedef uint32_t dbus_bool_t;
 
@@ -332,15 +347,16 @@ typedef struct {
     void (*error_init)(RawDBusError *);
     void (*error_free)(RawDBusError *);
     dbus_bool_t (*error_is_set)(const RawDBusError *);
-    void *(*bus_get)(int, RawDBusError *);
+    void *(*bus_get_private)(int, RawDBusError *);
     void (*set_exit_on_disconnect)(void *, dbus_bool_t);
     dbus_bool_t (*get_is_connected)(void *);
+    void (*conn_close)(void *);
     void (*conn_unref)(void *);
+    dbus_bool_t (*get_unix_fd)(void *, int *);
     void (*bus_add_match)(void *, const char *, RawDBusError *);
     void *(*send_with_reply_and_block)(void *, void *, int, RawDBusError *);
     dbus_bool_t (*read_write)(void *, int);
     void *(*pop_message)(void *);
-    void (*flush)(void *);
     void *(*new_method_call)(const char *, const char *, const char *, const char *);
     void (*msg_unref)(void *);
     int (*msg_get_type)(void *);
@@ -353,9 +369,10 @@ typedef struct {
     int (*iter_get_arg_type)(RawDBusIter *);
     void (*iter_get_basic)(RawDBusIter *, void *);
     dbus_bool_t (*iter_next)(RawDBusIter *);
+    void (*iter_recurse)(RawDBusIter *, RawDBusIter *);
 } DBusApi;
 
-static pthread_mutex_t g_dbus_mu = PTHREAD_MUTEX_INITIALIZER;
+/* Only the worker thread touches this. */
 static DBusApi g_dbus;
 
 #define LOAD_SYM(field, sym) \
@@ -368,16 +385,23 @@ static DBusApi g_dbus;
         } \
     } while (0)
 
-static bool dbus_ensure_locked(void) {
+static void dbus_drop_connection(void) {
+    if (g_dbus.conn != NULL) {
+        g_dbus.conn_close(g_dbus.conn);
+        g_dbus.conn_unref(g_dbus.conn);
+    }
+    g_dbus.conn = NULL;
+    g_dbus.match_added = false;
+    g_dbus.ok = false;
+}
+
+static bool dbus_ensure(void) {
     if (g_dbus.ok && g_dbus.conn != NULL) {
         if (g_dbus.get_is_connected(g_dbus.conn)) {
             return true;
         }
         /* The session bus went away: drop the dead connection and connect again below. */
-        g_dbus.conn_unref(g_dbus.conn);
-        g_dbus.conn = NULL;
-        g_dbus.match_added = false;
-        g_dbus.ok = false;
+        dbus_drop_connection();
     }
     if (!g_dbus.tried) {
         g_dbus.tried = true;
@@ -388,15 +412,16 @@ static bool dbus_ensure_locked(void) {
         LOAD_SYM(error_init, "dbus_error_init");
         LOAD_SYM(error_free, "dbus_error_free");
         LOAD_SYM(error_is_set, "dbus_error_is_set");
-        LOAD_SYM(bus_get, "dbus_bus_get");
+        LOAD_SYM(bus_get_private, "dbus_bus_get_private");
         LOAD_SYM(set_exit_on_disconnect, "dbus_connection_set_exit_on_disconnect");
         LOAD_SYM(get_is_connected, "dbus_connection_get_is_connected");
+        LOAD_SYM(conn_close, "dbus_connection_close");
         LOAD_SYM(conn_unref, "dbus_connection_unref");
+        LOAD_SYM(get_unix_fd, "dbus_connection_get_unix_fd");
         LOAD_SYM(bus_add_match, "dbus_bus_add_match");
         LOAD_SYM(send_with_reply_and_block, "dbus_connection_send_with_reply_and_block");
         LOAD_SYM(read_write, "dbus_connection_read_write");
         LOAD_SYM(pop_message, "dbus_connection_pop_message");
-        LOAD_SYM(flush, "dbus_connection_flush");
         LOAD_SYM(new_method_call, "dbus_message_new_method_call");
         LOAD_SYM(msg_unref, "dbus_message_unref");
         LOAD_SYM(msg_get_type, "dbus_message_get_type");
@@ -409,6 +434,13 @@ static bool dbus_ensure_locked(void) {
         LOAD_SYM(iter_get_arg_type, "dbus_message_iter_get_arg_type");
         LOAD_SYM(iter_get_basic, "dbus_message_iter_get_basic");
         LOAD_SYM(iter_next, "dbus_message_iter_next");
+        LOAD_SYM(iter_recurse, "dbus_message_iter_recurse");
+        /* libdbus before 1.7.4 is not thread-safe until asked; the UI thread uses it for accessibility. */
+        dbus_bool_t (*threads_init)(void) = NULL;
+        *(void **)(&threads_init) = dlsym(g_dbus.dl, "dbus_threads_init_default");
+        if (threads_init != NULL) {
+            (void)threads_init();
+        }
     }
     if (g_dbus.dl == NULL) {
         return false;
@@ -417,7 +449,8 @@ static bool dbus_ensure_locked(void) {
         RawDBusError err;
         memset(&err, 0, sizeof(err));
         g_dbus.error_init(&err);
-        g_dbus.conn = g_dbus.bus_get(RAW_DBUS_BUS_SESSION, &err);
+        /* Private, because draining signals from the shared connection would take other users' messages. */
+        g_dbus.conn = g_dbus.bus_get_private(RAW_DBUS_BUS_SESSION, &err);
         bool failed = g_dbus.error_is_set(&err) || g_dbus.conn == NULL;
         g_dbus.error_free(&err);
         if (failed) {
@@ -431,11 +464,62 @@ static bool dbus_ensure_locked(void) {
     return true;
 }
 
-static bool dbus_reveal_show_items(const char *uri) {
-    pthread_mutex_lock(&g_dbus_mu);
-    if (!dbus_ensure_locked()) {
-        pthread_mutex_unlock(&g_dbus_mu);
+typedef enum {
+    CALL_OK,
+    /* The service may have received the call, so repeating it another way could show it twice. */
+    CALL_FAILED,
+    /* The call reached nobody who could act on it. */
+    CALL_UNAVAILABLE,
+} CallResult;
+
+static bool dbus_error_means_unavailable(const char *name) {
+    static const char *const names[] = {
+        "org.freedesktop.DBus.Error.ServiceUnknown",
+        "org.freedesktop.DBus.Error.NameHasNoOwner",
+        "org.freedesktop.DBus.Error.UnknownMethod",
+        "org.freedesktop.DBus.Error.UnknownObject",
+        "org.freedesktop.DBus.Error.UnknownInterface",
+        "org.freedesktop.DBus.Error.AccessDenied",
+    };
+    static const char spawn[] = "org.freedesktop.DBus.Error.Spawn.";
+    if (name == NULL) {
         return false;
+    }
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (strcmp(name, names[i]) == 0) {
+            return true;
+        }
+    }
+    return strncmp(name, spawn, sizeof(spawn) - 1) == 0;
+}
+
+/* Sends `msg` and releases it. On `CALL_OK` the caller owns `*out_reply`. */
+static CallResult dbus_call(void *msg, int timeout_ms, void **out_reply) {
+    RawDBusError err;
+    memset(&err, 0, sizeof(err));
+    g_dbus.error_init(&err);
+    void *reply = g_dbus.send_with_reply_and_block(g_dbus.conn, msg, timeout_ms, &err);
+    CallResult result = CALL_OK;
+    if (reply == NULL || g_dbus.error_is_set(&err)) {
+        result = dbus_error_means_unavailable(err.name) ? CALL_UNAVAILABLE : CALL_FAILED;
+        if (reply != NULL) {
+            g_dbus.msg_unref(reply);
+            reply = NULL;
+        }
+    }
+    g_dbus.error_free(&err);
+    g_dbus.msg_unref(msg);
+    *out_reply = reply;
+    return result;
+}
+
+#define DBUS_CALL_TIMEOUT_MS 1500
+/* Longer, because the reply carries the id that a click, an update or a dismissal needs. */
+#define DBUS_NOTIFY_TIMEOUT_MS 5000
+
+static CallResult dbus_reveal_show_items(const char *uri) {
+    if (!dbus_ensure()) {
+        return CALL_UNAVAILABLE;
     }
     void *msg = g_dbus.new_method_call(
         "org.freedesktop.FileManager1",
@@ -444,8 +528,7 @@ static bool dbus_reveal_show_items(const char *uri) {
         "ShowItems"
     );
     if (msg == NULL) {
-        pthread_mutex_unlock(&g_dbus_mu);
-        return false;
+        return CALL_UNAVAILABLE;
     }
     RawDBusIter args, arr;
     g_dbus.iter_init_append(msg, &args);
@@ -455,18 +538,12 @@ static bool dbus_reveal_show_items(const char *uri) {
     const char *startup_id = "";
     g_dbus.iter_append_basic(&args, RAW_DBUS_TYPE_STRING, &startup_id);
 
-    RawDBusError err;
-    memset(&err, 0, sizeof(err));
-    g_dbus.error_init(&err);
-    void *reply = g_dbus.send_with_reply_and_block(g_dbus.conn, msg, 1500, &err);
-    bool ok = (reply != NULL && !g_dbus.error_is_set(&err));
+    void *reply = NULL;
+    CallResult result = dbus_call(msg, DBUS_CALL_TIMEOUT_MS, &reply);
     if (reply != NULL) {
         g_dbus.msg_unref(reply);
     }
-    g_dbus.error_free(&err);
-    g_dbus.msg_unref(msg);
-    pthread_mutex_unlock(&g_dbus_mu);
-    return ok;
+    return result;
 }
 
 /* ---------------------------------------------------------------------------
@@ -480,12 +557,15 @@ typedef struct {
     char *identifier;
 } NotifEntry;
 
+/* Only the worker thread touches the map. */
 static NotifEntry g_notif_map[NOTIF_MAP_CAP];
+/* Clicks go from the worker to the caller's poll. Never held across a D-Bus call. */
+static pthread_mutex_t g_click_mu = PTHREAD_MUTEX_INITIALIZER;
 static char *g_click_queue[BLOOD_DESKTOP_NOTIF_CLICK_CAP];
 static uint32_t g_click_head = 0;
 static uint32_t g_click_count = 0;
 
-static void notif_push_click_locked(const char *identifier) {
+static void notif_push_click(const char *identifier) {
     if (identifier == NULL || identifier[0] == '\0') {
         return;
     }
@@ -493,6 +573,7 @@ static void notif_push_click_locked(const char *identifier) {
     if (copy == NULL) {
         return;
     }
+    pthread_mutex_lock(&g_click_mu);
     if (g_click_count >= BLOOD_DESKTOP_NOTIF_CLICK_CAP) {
         free(g_click_queue[g_click_head]);
         g_click_queue[g_click_head] = NULL;
@@ -502,9 +583,10 @@ static void notif_push_click_locked(const char *identifier) {
     uint32_t tail = (g_click_head + g_click_count) % BLOOD_DESKTOP_NOTIF_CLICK_CAP;
     g_click_queue[tail] = copy;
     g_click_count++;
+    pthread_mutex_unlock(&g_click_mu);
 }
 
-static uint32_t notif_find_id_locked(const char *identifier) {
+static uint32_t notif_find_id(const char *identifier) {
     if (identifier == NULL) {
         return 0;
     }
@@ -517,7 +599,7 @@ static uint32_t notif_find_id_locked(const char *identifier) {
     return 0;
 }
 
-static void notif_record_locked(const char *identifier, uint32_t dbus_id) {
+static void notif_record(const char *identifier, uint32_t dbus_id) {
     if (identifier == NULL || identifier[0] == '\0' || dbus_id == 0) {
         return;
     }
@@ -539,7 +621,7 @@ static void notif_record_locked(const char *identifier, uint32_t dbus_id) {
     g_notif_map[free_slot].identifier = strdup(identifier);
 }
 
-static void notif_remove_by_dbus_id_locked(uint32_t dbus_id) {
+static void notif_remove_by_dbus_id(uint32_t dbus_id) {
     for (int i = 0; i < NOTIF_MAP_CAP; i++) {
         if (g_notif_map[i].dbus_id == dbus_id) {
             free(g_notif_map[i].identifier);
@@ -549,16 +631,14 @@ static void notif_remove_by_dbus_id_locked(uint32_t dbus_id) {
     }
 }
 
-static void notif_drain_dbus_signals_locked(void) {
-    if (!g_dbus.ok || g_dbus.conn == NULL || !g_dbus.match_added) {
+static void notif_drain_dbus_signals(void) {
+    if (!g_dbus.ok || g_dbus.conn == NULL) {
         return;
     }
     (void)g_dbus.read_write(g_dbus.conn, 0);
-    for (int iter = 0; iter < 64; iter++) {
-        void *msg = g_dbus.pop_message(g_dbus.conn);
-        if (msg == NULL) {
-            break;
-        }
+    /* Empty the queue: a message left in it would not make the socket readable again. */
+    void *msg;
+    while ((msg = g_dbus.pop_message(g_dbus.conn)) != NULL) {
         if (g_dbus.msg_get_type(msg) == RAW_DBUS_MESSAGE_TYPE_SIGNAL) {
             if (g_dbus.msg_is_signal(msg, "org.freedesktop.Notifications", "ActionInvoked")) {
                 RawDBusIter it;
@@ -567,7 +647,7 @@ static void notif_drain_dbus_signals_locked(void) {
                     g_dbus.iter_get_basic(&it, &nid);
                     for (int i = 0; i < NOTIF_MAP_CAP; i++) {
                         if (g_notif_map[i].dbus_id == nid && g_notif_map[i].identifier != NULL) {
-                            notif_push_click_locked(g_notif_map[i].identifier);
+                            notif_push_click(g_notif_map[i].identifier);
                             break;
                         }
                     }
@@ -577,11 +657,14 @@ static void notif_drain_dbus_signals_locked(void) {
                 if (g_dbus.iter_init(msg, &it) && g_dbus.iter_get_arg_type(&it) == RAW_DBUS_TYPE_UINT32) {
                     uint32_t nid = 0;
                     g_dbus.iter_get_basic(&it, &nid);
-                    notif_remove_by_dbus_id_locked(nid);
+                    notif_remove_by_dbus_id(nid);
                 }
             }
         }
         g_dbus.msg_unref(msg);
+    }
+    if (!g_dbus.get_is_connected(g_dbus.conn)) {
+        dbus_drop_connection();
     }
 }
 
@@ -589,6 +672,418 @@ static bool has_graphical_session(void) {
     const char *wl = getenv("WAYLAND_DISPLAY");
     const char *x11 = getenv("DISPLAY");
     return (wl != NULL && wl[0] != '\0') || (x11 != NULL && x11[0] != '\0');
+}
+
+/* `text` with the characters that start markup written as entities. With `for_notify_send`, backslashes are
+ * doubled too, because `notify-send` expands escapes such as `\074` (`<`) in the body. NULL when out of memory. */
+static char *escape_markup(const char *text, bool for_notify_send) {
+    size_t cap = 1;
+    for (const char *p = text; *p != '\0'; p++) {
+        cap += *p == '&' ? 5 : (*p == '<' || *p == '>') ? 4 : (*p == '\\' && for_notify_send) ? 2 : 1;
+    }
+    char *out = (char *)malloc(cap);
+    if (out == NULL) {
+        return NULL;
+    }
+    char *w = out;
+    for (const char *p = text; *p != '\0'; p++) {
+        const char *entity = *p == '&' ? "&amp;" : *p == '<' ? "&lt;" : *p == '>' ? "&gt;" : NULL;
+        if (entity != NULL) {
+            size_t n = strlen(entity);
+            memcpy(w, entity, n);
+            w += n;
+        } else {
+            if (*p == '\\' && for_notify_send) {
+                *w++ = '\\';
+            }
+            *w++ = *p;
+        }
+    }
+    *w = '\0';
+    return out;
+}
+
+static void *notif_method(const char *method) {
+    return g_dbus.new_method_call(
+        "org.freedesktop.Notifications",
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+        method
+    );
+}
+
+/* Whether the running notification service reads the body as markup. Asked every time, as the service
+ * can be replaced while the app runs. A service that does not answer is taken to read markup. */
+static bool notif_server_reads_markup(void) {
+    void *msg = notif_method("GetCapabilities");
+    if (msg == NULL) {
+        return true;
+    }
+    void *reply = NULL;
+    if (dbus_call(msg, DBUS_CALL_TIMEOUT_MS, &reply) != CALL_OK) {
+        return true;
+    }
+    bool found = true;
+    RawDBusIter it, item;
+    if (g_dbus.iter_init(reply, &it) && g_dbus.iter_get_arg_type(&it) == RAW_DBUS_TYPE_ARRAY) {
+        found = false;
+        g_dbus.iter_recurse(&it, &item);
+        while (!found && g_dbus.iter_get_arg_type(&item) == RAW_DBUS_TYPE_STRING) {
+            const char *cap = NULL;
+            g_dbus.iter_get_basic(&item, &cap);
+            found = cap != NULL && strcmp(cap, "body-markup") == 0;
+            (void)g_dbus.iter_next(&item);
+        }
+    }
+    g_dbus.msg_unref(reply);
+    return found;
+}
+
+static CallResult dbus_notify(const char *title, const char *body, const char *identifier) {
+    if (!dbus_ensure()) {
+        return CALL_UNAVAILABLE;
+    }
+    if (!g_dbus.match_added) {
+        RawDBusError merr;
+        memset(&merr, 0, sizeof(merr));
+        g_dbus.error_init(&merr);
+        g_dbus.bus_add_match(g_dbus.conn, "type='signal',interface='org.freedesktop.Notifications'", &merr);
+        g_dbus.match_added = !g_dbus.error_is_set(&merr);
+        g_dbus.error_free(&merr);
+    }
+
+    char *escaped = NULL;
+    if (strpbrk(body, "&<>") != NULL && notif_server_reads_markup()) {
+        escaped = escape_markup(body, false);
+        if (escaped == NULL) {
+            return CALL_FAILED;
+        }
+    }
+    void *msg = notif_method("Notify");
+    if (msg == NULL) {
+        free(escaped);
+        return CALL_UNAVAILABLE;
+    }
+    const char *body_arg = escaped != NULL ? escaped : body;
+    const char *app_name = "Bloodterm";
+    uint32_t replaces_id = notif_find_id(identifier);
+    const char *app_icon = "bloodterm";
+    int32_t expire_timeout = -1;
+
+    RawDBusIter args, actions, hints, entry, var;
+    g_dbus.iter_init_append(msg, &args);
+    g_dbus.iter_append_basic(&args, RAW_DBUS_TYPE_STRING, &app_name);
+    g_dbus.iter_append_basic(&args, RAW_DBUS_TYPE_UINT32, &replaces_id);
+    g_dbus.iter_append_basic(&args, RAW_DBUS_TYPE_STRING, &app_icon);
+    g_dbus.iter_append_basic(&args, RAW_DBUS_TYPE_STRING, &title);
+    g_dbus.iter_append_basic(&args, RAW_DBUS_TYPE_STRING, &body_arg);
+
+    g_dbus.iter_open_container(&args, RAW_DBUS_TYPE_ARRAY, "s", &actions);
+    if (identifier != NULL) {
+        const char *act_key = "default";
+        const char *act_lbl = "Open";
+        g_dbus.iter_append_basic(&actions, RAW_DBUS_TYPE_STRING, &act_key);
+        g_dbus.iter_append_basic(&actions, RAW_DBUS_TYPE_STRING, &act_lbl);
+    }
+    g_dbus.iter_close_container(&args, &actions);
+
+    g_dbus.iter_open_container(&args, RAW_DBUS_TYPE_ARRAY, "{sv}", &hints);
+    g_dbus.iter_open_container(&hints, RAW_DBUS_TYPE_DICT_ENTRY, NULL, &entry);
+    const char *hk = "desktop-entry";
+    const char *hv = "bloodterm";
+    g_dbus.iter_append_basic(&entry, RAW_DBUS_TYPE_STRING, &hk);
+    g_dbus.iter_open_container(&entry, RAW_DBUS_TYPE_VARIANT, "s", &var);
+    g_dbus.iter_append_basic(&var, RAW_DBUS_TYPE_STRING, &hv);
+    g_dbus.iter_close_container(&entry, &var);
+    g_dbus.iter_close_container(&hints, &entry);
+    g_dbus.iter_close_container(&args, &hints);
+
+    g_dbus.iter_append_basic(&args, RAW_DBUS_TYPE_INT32, &expire_timeout);
+
+    void *reply = NULL;
+    CallResult result = dbus_call(msg, DBUS_NOTIFY_TIMEOUT_MS, &reply);
+    free(escaped);
+    if (reply != NULL) {
+        RawDBusIter rit;
+        uint32_t out_id = 0;
+        if (g_dbus.iter_init(reply, &rit) && g_dbus.iter_get_arg_type(&rit) == RAW_DBUS_TYPE_UINT32) {
+            g_dbus.iter_get_basic(&rit, &out_id);
+        }
+        notif_record(identifier, out_id);
+        g_dbus.msg_unref(reply);
+    }
+    return result;
+}
+
+static void dbus_close_notification(const char *identifier) {
+    uint32_t nid = notif_find_id(identifier);
+    if (nid == 0) {
+        return;
+    }
+    notif_remove_by_dbus_id(nid);
+    if (!dbus_ensure()) {
+        return;
+    }
+    void *msg = notif_method("CloseNotification");
+    if (msg == NULL) {
+        return;
+    }
+    RawDBusIter args;
+    g_dbus.iter_init_append(msg, &args);
+    g_dbus.iter_append_basic(&args, RAW_DBUS_TYPE_UINT32, &nid);
+    void *reply = NULL;
+    (void)dbus_call(msg, DBUS_CALL_TIMEOUT_MS, &reply);
+    if (reply != NULL) {
+        g_dbus.msg_unref(reply);
+    }
+}
+
+/* ---------------------------------------------------------------------------
+ * Worker thread & bounded job queue
+ * --------------------------------------------------------------------------- */
+
+/* In the order the worker takes them. A dismissal can pass any waiting post, as queueing it already
+ * removed the older post with its identifier. */
+typedef enum { JOB_REVEAL, JOB_DISMISS, JOB_POST, JOB_KINDS } JobKind;
+
+typedef struct Job {
+    struct Job *next;
+    JobKind kind;
+    char *identifier; /* Post (may be NULL) and dismiss. */
+    char *text;       /* Title of a post, or path to reveal. */
+    char *body;       /* Post. */
+} Job;
+
+typedef struct {
+    Job *head;
+    uint32_t len;
+} JobList;
+
+static const uint32_t JOB_CAPS[JOB_KINDS] = {[JOB_REVEAL] = 8, [JOB_DISMISS] = 64, [JOB_POST] = 32};
+
+/* Posts go out at most NOTIF_BURST at once, then one every NOTIF_INTERVAL_MS. */
+#define NOTIF_BURST 5
+#define NOTIF_INTERVAL_MS 250
+
+/* Guards everything below. Never held across a D-Bus call or a process launch. */
+static pthread_mutex_t g_job_mu = PTHREAD_MUTEX_INITIALIZER;
+static JobList g_jobs[JOB_KINDS];
+static bool g_worker_running = false;
+static int g_wake_fd = -1;
+/* When the post allowance is full again. Each post moves it one interval later. */
+static int64_t g_post_full_at_ms = 0;
+
+static int64_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void job_free(Job *job) {
+    if (job == NULL) {
+        return;
+    }
+    free(job->identifier);
+    free(job->text);
+    free(job->body);
+    free(job);
+}
+
+/* Takes ownership of the strings, also on failure. */
+static Job *job_new(JobKind kind, char *identifier, char *text, char *body) {
+    Job *job = (Job *)calloc(1, sizeof(Job));
+    if (job == NULL) {
+        free(identifier);
+        free(text);
+        free(body);
+        return NULL;
+    }
+    job->kind = kind;
+    job->identifier = identifier;
+    job->text = text;
+    job->body = body;
+    return job;
+}
+
+static Job *list_pop(JobList *list) {
+    Job *job = list->head;
+    if (job != NULL) {
+        list->head = job->next;
+        list->len--;
+        job->next = NULL;
+    }
+    return job;
+}
+
+/* The link that points at the job for `identifier`, or at the end of the list. */
+static Job **list_find(JobList *list, const char *identifier) {
+    Job **at = &list->head;
+    while (*at != NULL
+           && (identifier == NULL || (*at)->identifier == NULL || strcmp((*at)->identifier, identifier) != 0)) {
+        at = &(*at)->next;
+    }
+    return at;
+}
+
+/* Adds `job`, taking the place of a waiting one with the same kind and identifier. When the list is
+ * full, the oldest job makes room. */
+static void jobs_push_locked(Job *job) {
+    if (job->kind == JOB_DISMISS) {
+        Job **post = list_find(&g_jobs[JOB_POST], job->identifier);
+        if (*post != NULL) {
+            Job *stale = *post;
+            *post = stale->next;
+            g_jobs[JOB_POST].len--;
+            job_free(stale);
+        }
+    }
+    JobList *list = &g_jobs[job->kind];
+    Job **at = list_find(list, job->identifier);
+    if (*at != NULL) {
+        Job *old = *at;
+        job->next = old->next;
+        *at = job;
+        job_free(old);
+        return;
+    }
+    *at = job;
+    if (++list->len > JOB_CAPS[job->kind]) {
+        job_free(list_pop(list));
+    }
+}
+
+/* The next job to run now, or NULL with how long to wait for one (-1: until woken). */
+static Job *jobs_take_locked(int64_t now, int *wait_ms) {
+    *wait_ms = -1;
+    for (int kind = 0; kind < JOB_KINDS; kind++) {
+        if (g_jobs[kind].head == NULL) {
+            continue;
+        }
+        if (kind == JOB_POST) {
+            int64_t full_at = g_post_full_at_ms > now ? g_post_full_at_ms : now;
+            int64_t early = full_at - now - (int64_t)(NOTIF_BURST - 1) * NOTIF_INTERVAL_MS;
+            if (early > 0) {
+                *wait_ms = (int)early;
+                return NULL;
+            }
+            g_post_full_at_ms = full_at + NOTIF_INTERVAL_MS;
+        }
+        return list_pop(&g_jobs[kind]);
+    }
+    return NULL;
+}
+
+static void run_reveal(char *path) {
+    char *uri = encode_file_uri(path);
+    CallResult result = uri != NULL ? dbus_reveal_show_items(uri) : CALL_UNAVAILABLE;
+    free(uri);
+    if (result != CALL_UNAVAILABLE) {
+        return;
+    }
+    /* Fallback: open the containing directory via xdg-open. */
+    char *slash = strrchr(path, '/');
+    if (slash != NULL) {
+        slash[slash == path ? 1 : 0] = '\0';
+    }
+    char *argv[] = {"xdg-open", path, NULL};
+    (void)spawn_detached_execvp(argv);
+}
+
+static void run_post(const Job *job) {
+    if (dbus_notify(job->text, job->body, job->identifier) != CALL_UNAVAILABLE || !has_graphical_session()) {
+        return;
+    }
+    char *body = escape_markup(job->body, true);
+    if (body != NULL) {
+        char *argv[] = {"notify-send", "-a", "Bloodterm", "-i", "bloodterm", "--", job->text, body, NULL};
+        (void)spawn_detached_execvp(argv);
+        free(body);
+    }
+}
+
+static void *worker_main(void *arg) {
+    (void)arg;
+    for (;;) {
+        int wait_ms = -1;
+        pthread_mutex_lock(&g_job_mu);
+        Job *job = jobs_take_locked(now_ms(), &wait_ms);
+        pthread_mutex_unlock(&g_job_mu);
+
+        if (job != NULL) {
+            switch (job->kind) {
+                case JOB_REVEAL: run_reveal(job->text); break;
+                case JOB_DISMISS: dbus_close_notification(job->identifier); break;
+                default: run_post(job); break;
+            }
+            job_free(job);
+            /* A call reads signals off the socket while it waits for its reply. */
+            notif_drain_dbus_signals();
+            continue;
+        }
+
+        struct pollfd fds[2] = {{.fd = g_wake_fd, .events = POLLIN}, {.fd = -1, .events = POLLIN}};
+        int bus_fd = -1;
+        if (g_dbus.ok && g_dbus.conn != NULL && g_dbus.get_unix_fd(g_dbus.conn, &bus_fd)) {
+            fds[1].fd = bus_fd;
+        }
+        if (poll(fds, 2, wait_ms) <= 0) {
+            continue;
+        }
+        if (fds[0].revents != 0) {
+            uint64_t count;
+            ssize_t _ = read(g_wake_fd, &count, sizeof(count));
+            (void)_;
+        }
+        if (fds[1].revents != 0) {
+            notif_drain_dbus_signals();
+        }
+    }
+    return NULL;
+}
+
+static bool worker_ensure_locked(void) {
+    if (g_worker_running) {
+        return true;
+    }
+    if (g_wake_fd < 0) {
+        g_wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        if (g_wake_fd < 0) {
+            return false;
+        }
+    }
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) {
+        return false;
+    }
+    (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    /* Signals belong to the app's own threads. */
+    sigset_t all, old;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &old);
+    pthread_t thread;
+    g_worker_running = pthread_create(&thread, &attr, worker_main, NULL) == 0;
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    pthread_attr_destroy(&attr);
+    return g_worker_running;
+}
+
+/* Hands `job` to the worker. Takes ownership of it, also on failure. */
+static int32_t worker_submit(Job *job) {
+    if (job == NULL) {
+        return BLOOD_DESKTOP_ERR_FAILED;
+    }
+    pthread_mutex_lock(&g_job_mu);
+    if (!worker_ensure_locked()) {
+        pthread_mutex_unlock(&g_job_mu);
+        job_free(job);
+        return BLOOD_DESKTOP_ERR_FAILED;
+    }
+    jobs_push_locked(job);
+    pthread_mutex_unlock(&g_job_mu);
+    uint64_t one = 1;
+    ssize_t _ = write(g_wake_fd, &one, sizeof(one));
+    (void)_;
+    return BLOOD_DESKTOP_OK;
 }
 
 /* ---------------------------------------------------------------------------
@@ -652,29 +1147,7 @@ int32_t blood_ui_desktop_reveal_file(const uint8_t *path, uint64_t path_len) {
         return rc;
     }
 
-    char *uri = encode_file_uri(s);
-    if (uri != NULL) {
-        bool shown = dbus_reveal_show_items(uri);
-        free(uri);
-        if (shown) {
-            free(s);
-            return BLOOD_DESKTOP_OK;
-        }
-    }
-
-    /* Fallback: open the containing directory via xdg-open. */
-    char *slash = strrchr(s, '/');
-    if (slash != NULL) {
-        if (slash == s) {
-            s[1] = '\0';
-        } else {
-            *slash = '\0';
-        }
-    }
-    char *argv[] = {"xdg-open", s, NULL};
-    int32_t rc = spawn_detached_execvp(argv);
-    free(s);
-    return rc;
+    return worker_submit(job_new(JOB_REVEAL, NULL, s, NULL));
 }
 
 int32_t blood_ui_desktop_notify(
@@ -702,117 +1175,22 @@ int32_t blood_ui_desktop_notify(
         return BLOOD_DESKTOP_ERR_INVALID_ARG;
     }
 
-    char *full_body = NULL;
-    if (sub_s != NULL && sub_s[0] != '\0') {
-        size_t sl = strlen(sub_s);
-        size_t bl = strlen(body_s);
-        full_body = (char *)malloc(sl + (bl > 0 ? 1 : 0) + bl + 1);
-        if (full_body != NULL) {
-            memcpy(full_body, sub_s, sl);
-            if (bl > 0) {
-                full_body[sl] = '\n';
-                memcpy(full_body + sl + 1, body_s, bl + 1);
-            } else {
-                full_body[sl] = '\0';
-            }
+    /* The service has no subtitle, so it becomes the first line of the body. */
+    if (sub_s != NULL) {
+        char *full_body = NULL;
+        if (asprintf(&full_body, "%s%s%s", sub_s, body_s[0] != '\0' ? "\n" : "", body_s) < 0) {
+            full_body = NULL;
         }
-    }
-    const char *body_arg = full_body != NULL ? full_body : body_s;
-
-    bool sent = false;
-    pthread_mutex_lock(&g_dbus_mu);
-    if (dbus_ensure_locked()) {
-        if (!g_dbus.match_added) {
-            RawDBusError merr;
-            memset(&merr, 0, sizeof(merr));
-            g_dbus.error_init(&merr);
-            g_dbus.bus_add_match(
-                g_dbus.conn,
-                "type='signal',interface='org.freedesktop.Notifications'",
-                &merr
-            );
-            g_dbus.error_free(&merr);
-            g_dbus.match_added = true;
+        free(sub_s);
+        free(body_s);
+        if (full_body == NULL) {
+            free(title_s);
+            free(id_s);
+            return BLOOD_DESKTOP_ERR_FAILED;
         }
-        void *msg = g_dbus.new_method_call(
-            "org.freedesktop.Notifications",
-            "/org/freedesktop/Notifications",
-            "org.freedesktop.Notifications",
-            "Notify"
-        );
-        if (msg != NULL) {
-            const char *app_name = "Bloodterm";
-            uint32_t replaces_id = id_s != NULL ? notif_find_id_locked(id_s) : 0u;
-            const char *app_icon = "bloodterm";
-            const char *summary = title_s;
-            int32_t expire_timeout = -1;
-
-            RawDBusIter args, actions, hints, entry, var;
-            g_dbus.iter_init_append(msg, &args);
-            g_dbus.iter_append_basic(&args, RAW_DBUS_TYPE_STRING, &app_name);
-            g_dbus.iter_append_basic(&args, RAW_DBUS_TYPE_UINT32, &replaces_id);
-            g_dbus.iter_append_basic(&args, RAW_DBUS_TYPE_STRING, &app_icon);
-            g_dbus.iter_append_basic(&args, RAW_DBUS_TYPE_STRING, &summary);
-            g_dbus.iter_append_basic(&args, RAW_DBUS_TYPE_STRING, &body_arg);
-
-            g_dbus.iter_open_container(&args, RAW_DBUS_TYPE_ARRAY, "s", &actions);
-            if (id_s != NULL) {
-                const char *act_key = "default";
-                const char *act_lbl = "Open";
-                g_dbus.iter_append_basic(&actions, RAW_DBUS_TYPE_STRING, &act_key);
-                g_dbus.iter_append_basic(&actions, RAW_DBUS_TYPE_STRING, &act_lbl);
-            }
-            g_dbus.iter_close_container(&args, &actions);
-
-            g_dbus.iter_open_container(&args, RAW_DBUS_TYPE_ARRAY, "{sv}", &hints);
-            g_dbus.iter_open_container(&hints, RAW_DBUS_TYPE_DICT_ENTRY, NULL, &entry);
-            const char *hk = "desktop-entry";
-            const char *hv = "bloodterm";
-            g_dbus.iter_append_basic(&entry, RAW_DBUS_TYPE_STRING, &hk);
-            g_dbus.iter_open_container(&entry, RAW_DBUS_TYPE_VARIANT, "s", &var);
-            g_dbus.iter_append_basic(&var, RAW_DBUS_TYPE_STRING, &hv);
-            g_dbus.iter_close_container(&entry, &var);
-            g_dbus.iter_close_container(&hints, &entry);
-            g_dbus.iter_close_container(&args, &hints);
-
-            g_dbus.iter_append_basic(&args, RAW_DBUS_TYPE_INT32, &expire_timeout);
-
-            RawDBusError err;
-            memset(&err, 0, sizeof(err));
-            g_dbus.error_init(&err);
-            void *reply = g_dbus.send_with_reply_and_block(g_dbus.conn, msg, 1500, &err);
-            if (reply != NULL && !g_dbus.error_is_set(&err)) {
-                RawDBusIter rit;
-                uint32_t out_id = 0;
-                if (g_dbus.iter_init(reply, &rit) && g_dbus.iter_get_arg_type(&rit) == RAW_DBUS_TYPE_UINT32) {
-                    g_dbus.iter_get_basic(&rit, &out_id);
-                }
-                if (id_s != NULL && out_id != 0) {
-                    notif_record_locked(id_s, out_id);
-                }
-                sent = true;
-            }
-            if (reply != NULL) {
-                g_dbus.msg_unref(reply);
-            }
-            g_dbus.error_free(&err);
-            g_dbus.msg_unref(msg);
-        }
+        body_s = full_body;
     }
-    pthread_mutex_unlock(&g_dbus_mu);
-
-    int32_t rc = sent ? BLOOD_DESKTOP_OK : BLOOD_DESKTOP_ERR_FAILED;
-    if (!sent && has_graphical_session()) {
-        char *argv[] = {"notify-send", "-a", "Bloodterm", "-i", "bloodterm", "--", title_s, (char *)body_arg, NULL};
-        rc = spawn_detached_execvp(argv);
-    }
-
-    free(full_body);
-    free(title_s);
-    free(body_s);
-    free(sub_s);
-    free(id_s);
-    return rc;
+    return worker_submit(job_new(JOB_POST, id_s, title_s, body_s));
 }
 
 int32_t blood_ui_desktop_dismiss_notification(const uint8_t *identifier, uint64_t identifier_len) {
@@ -821,37 +1199,7 @@ int32_t blood_ui_desktop_dismiss_notification(const uint8_t *identifier, uint64_
         return BLOOD_DESKTOP_ERR_INVALID_ARG;
     }
 
-    pthread_mutex_lock(&g_dbus_mu);
-    uint32_t nid = notif_find_id_locked(id_s);
-    if (nid != 0) {
-        notif_remove_by_dbus_id_locked(nid);
-        if (dbus_ensure_locked()) {
-            void *msg = g_dbus.new_method_call(
-                "org.freedesktop.Notifications",
-                "/org/freedesktop/Notifications",
-                "org.freedesktop.Notifications",
-                "CloseNotification"
-            );
-            if (msg != NULL) {
-                RawDBusIter args;
-                g_dbus.iter_init_append(msg, &args);
-                g_dbus.iter_append_basic(&args, RAW_DBUS_TYPE_UINT32, &nid);
-                RawDBusError err;
-                memset(&err, 0, sizeof(err));
-                g_dbus.error_init(&err);
-                void *reply = g_dbus.send_with_reply_and_block(g_dbus.conn, msg, 1000, &err);
-                if (reply != NULL) {
-                    g_dbus.msg_unref(reply);
-                }
-                g_dbus.error_free(&err);
-                g_dbus.msg_unref(msg);
-            }
-        }
-    }
-    pthread_mutex_unlock(&g_dbus_mu);
-
-    free(id_s);
-    return BLOOD_DESKTOP_OK;
+    return worker_submit(job_new(JOB_DISMISS, id_s, NULL, NULL));
 }
 
 int32_t blood_ui_desktop_poll_notification_click(uint64_t *out_token, uint64_t *out_len) {
@@ -862,15 +1210,14 @@ int32_t blood_ui_desktop_poll_notification_click(uint64_t *out_token, uint64_t *
     *out_len = 0;
 
     char *clicked = NULL;
-    pthread_mutex_lock(&g_dbus_mu);
-    notif_drain_dbus_signals_locked();
+    pthread_mutex_lock(&g_click_mu);
     if (g_click_count > 0) {
         clicked = g_click_queue[g_click_head];
         g_click_queue[g_click_head] = NULL;
         g_click_head = (g_click_head + 1u) % BLOOD_DESKTOP_NOTIF_CLICK_CAP;
         g_click_count--;
     }
-    pthread_mutex_unlock(&g_dbus_mu);
+    pthread_mutex_unlock(&g_click_mu);
 
     if (clicked == NULL) {
         return BLOOD_DESKTOP_OK;

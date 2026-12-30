@@ -3,10 +3,12 @@
  * Implements:
  * - `blood_ui_desktop_font_families`: enumerates installed fixed-width (`FC_SPACING >= FC_DUAL`)
  *   families, sorted case-insensitively and deduplicated, separated by NUL bytes (no trailing NUL).
- * - `blood_ui_desktop_font_file`: resolves the single-face (`FC_INDEX == 0`) font file path for
- *   an exact installed family at the requested CSS weight (100..900) and italic flag. Rejects
- *   substitutes (different family), synthesized italics (roman returned for italic request), and
- *   non-zero collection indices because `pkg/ui/linux/text_linux.c` loads file paths at index 0.
+ * - `blood_ui_desktop_font_file`: resolves what to load for an exact installed family at the
+ *   requested CSS weight (100..900) and italic flag. Rejects substitutes (different family) and
+ *   synthesized italics (roman returned for italic request). The renderer opens a path at face
+ *   index 0 only, so a face with another `FC_INDEX` (a named instance of a variable font, held in
+ *   the upper 16 bits, or a later face of a collection) is returned as its PostScript name, which
+ *   the renderer resolves to the same file and index.
  */
 
 #ifndef _GNU_SOURCE
@@ -144,6 +146,65 @@ uint64_t blood_ui_desktop_font_families(uint8_t *out, uint64_t cap) {
     return written;
 }
 
+static bool pattern_has_string_ci(FcPattern *p, const char *object, const char *want) {
+    FcChar8 *got = NULL;
+    for (int i = 0; FcPatternGetString(p, object, i, &got) == FcResultMatch; i++) {
+        if (got != NULL && strcasecmp((const char *)got, want) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool family_is_installed(const char *name) {
+    FcPattern *pat = FcPatternCreate();
+    FcObjectSet *os = FcObjectSetBuild(FC_FAMILY, (char *)NULL);
+    bool found = true;
+    if (pat != NULL && os != NULL && FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)name)) {
+        FcFontSet *fs = FcFontList(NULL, pat, os);
+        if (fs != NULL) {
+            found = fs->nfont > 0;
+            FcFontSetDestroy(fs);
+        }
+    }
+    if (os != NULL) FcObjectSetDestroy(os);
+    if (pat != NULL) FcPatternDestroy(pat);
+    return found;
+}
+
+/* The PostScript name of `face`, or NULL when the renderer would load another face by it. It tries a
+ * name as a family first, then matches FC_POSTSCRIPT_NAME among the non-variable faces. Borrowed from `face`. */
+static const char *loadable_postscript_name(FcPattern *face) {
+    FcChar8 *ps = NULL;
+    if (FcPatternGetString(face, FC_POSTSCRIPT_NAME, 0, &ps) != FcResultMatch || ps == NULL || ps[0] == '\0'
+        || strchr((const char *)ps, '/') != NULL || family_is_installed((const char *)ps)) {
+        return NULL;
+    }
+    FcPattern *pat = FcPatternCreate();
+    if (pat == NULL) {
+        return NULL;
+    }
+    FcPatternAddString(pat, FC_POSTSCRIPT_NAME, ps);
+    FcPatternAddBool(pat, FC_VARIABLE, FcFalse);
+    FcDefaultSubstitute(pat);
+    FcResult res = FcResultNoMatch;
+    FcPattern *got = FcFontMatch(NULL, pat, &res);
+    bool same = false;
+    if (got != NULL && res == FcResultMatch) {
+        FcChar8 *want_file = NULL, *got_file = NULL;
+        int want_index = 0, got_index = 0;
+        same = FcPatternGetString(face, FC_FILE, 0, &want_file) == FcResultMatch
+            && FcPatternGetString(got, FC_FILE, 0, &got_file) == FcResultMatch
+            && FcPatternGetInteger(face, FC_INDEX, 0, &want_index) == FcResultMatch
+            && FcPatternGetInteger(got, FC_INDEX, 0, &got_index) == FcResultMatch
+            && want_index == got_index
+            && strcmp((const char *)want_file, (const char *)got_file) == 0;
+    }
+    if (got != NULL) FcPatternDestroy(got);
+    FcPatternDestroy(pat);
+    return same ? (const char *)ps : NULL;
+}
+
 uint64_t blood_ui_desktop_font_file(
     const uint8_t *family,
     uint64_t family_len,
@@ -178,6 +239,8 @@ uint64_t blood_ui_desktop_font_file(
     FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)fam_buf);
     FcPatternAddInteger(pat, FC_WEIGHT, css_weight_to_fc(weight));
     FcPatternAddInteger(pat, FC_SLANT, italic != 0 ? FC_SLANT_ITALIC : FC_SLANT_ROMAN);
+    /* Prefer static faces and named instances to a variable font's whole weight range. */
+    FcPatternAddBool(pat, FC_VARIABLE, FcFalse);
     FcConfigSubstitute(NULL, pat, FcMatchPattern);
     FcDefaultSubstitute(pat);
 
@@ -187,37 +250,31 @@ uint64_t blood_ui_desktop_font_file(
 
     if (match != NULL && res == FcResultMatch) {
         /* Verify the matched face belongs to the requested family (unless generic "monospace"). */
-        bool fam_ok = (strcasecmp(fam_buf, "monospace") == 0);
-        if (!fam_ok) {
-            for (int idx = 0; ; idx++) {
-                FcChar8 *mfam = NULL;
-                if (FcPatternGetString(match, FC_FAMILY, idx, &mfam) != FcResultMatch || mfam == NULL) {
-                    break;
-                }
-                if (strcasecmp((const char *)mfam, fam_buf) == 0) {
-                    fam_ok = true;
-                    break;
-                }
-            }
-        }
+        bool fam_ok = strcasecmp(fam_buf, "monospace") == 0 || pattern_has_string_ci(match, FC_FAMILY, fam_buf);
 
         int slant = FC_SLANT_ROMAN;
         (void)FcPatternGetInteger(match, FC_SLANT, 0, &slant);
-        bool slant_ok = (italic == 0) || (slant >= FC_SLANT_ITALIC);
+        /* Fontconfig's stock rules report an upright face as oblique when they slant it with a matrix,
+         * which the renderer does not apply. */
+        FcMatrix *matrix = NULL;
+        bool slant_ok = (italic == 0)
+            || (slant >= FC_SLANT_ITALIC && FcPatternGetMatrix(match, FC_MATRIX, 0, &matrix) != FcResultMatch);
 
         int face_index = 0;
         (void)FcPatternGetInteger(match, FC_INDEX, 0, &face_index);
-        /* Only face index 0 can be loaded directly by path via FT_New_Face(..., 0, ...). */
-        bool index_ok = (face_index == 0);
 
-        if (fam_ok && slant_ok && index_ok) {
+        if (fam_ok && slant_ok) {
             FcChar8 *file = NULL;
-            if (FcPatternGetString(match, FC_FILE, 0, &file) == FcResultMatch && file != NULL && file[0] == '/') {
-                size_t flen = strlen((const char *)file);
-                if (flen > 0 && (uint64_t)flen <= cap) {
-                    memcpy(out, file, flen);
-                    out_len = (uint64_t)flen;
-                }
+            const char *spec = NULL;
+            if (face_index != 0) {
+                spec = loadable_postscript_name(match);
+            } else if (FcPatternGetString(match, FC_FILE, 0, &file) == FcResultMatch && file != NULL && file[0] == '/') {
+                spec = (const char *)file;
+            }
+            size_t len = spec != NULL ? strlen(spec) : 0;
+            if (len > 0 && (uint64_t)len <= cap) {
+                memcpy(out, spec, len);
+                out_len = (uint64_t)len;
             }
         }
     }

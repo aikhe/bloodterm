@@ -150,8 +150,9 @@ pub service Host {
     fn window_overhang(window: u64) -> f32
     /// Lists the installed fixed-width font families. Empty where only the names in the config are known.
     fn font_families() -> Vec<str>
-    /// Returns the file of the installed font closest to `weight` (100 to 900), or `.None` when the
-    /// family is missing or has no real italic. Only Windows supports it.
+    /// Returns what to load for the installed font closest to `weight` (100 to 900), or `.None` when the
+    /// family is missing or has no real italic. It is the path of the font file or, on Linux for an instance
+    /// of a variable font or a later face of a collection, a PostScript name. Only Windows and Linux support it.
     fn font_file(family: str, weight: u32, italic: bool) -> Option<str>
     /// Decodes a PNG or JPEG file to RGBA8, scaled down to at most `max_w` x `max_h` (or covering it
     /// when `cover` is true). Only Windows supports it.
