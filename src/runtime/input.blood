@@ -517,6 +517,62 @@ priv fn bt_handle_settings_event(
     BtInputEffect {}
 }
 
+/// Reports whether an `Enter` keystroke at `now_ns` may accept `kind`.
+/// Unsolicited OSC 52 clipboard prompts require the prompt to have been presented AND an arming
+/// delay with no typing activity to elapse before keyboard confirmation is accepted.
+priv fn bt_confirm_enter_ready(kind: BtConfirmKind, question_shown: bool, confirm_ready_ns: u64, now_ns: u64) -> bool {
+    if !question_shown {
+        return false
+    }
+    if kind is BtConfirmKind.ClipboardWrite {
+        return confirm_ready_ns > 0u64 && now_ns >= confirm_ready_ns
+    }
+    true
+}
+
+/// Extends the arming deadline on an unsolicited OSC 52 clipboard prompt when the user is typing.
+priv fn bt_delay_clipboard_confirm(mut win: BtWin, now_ns: u64) {
+    let next_ready: u64 = now_ns.saturating_add(bt_CLIPBOARD_CONFIRM_DELAY_NS)
+    if next_ready > win.confirm_ready_ns {
+        win.confirm_ready_ns = next_ready
+    }
+}
+
+/// Scales an `EV_SCROLL` vertical delta (`ev.b`, in 1/16 pt) by `scroll_speed`, preserving the
+/// fractional remainder across events so slow touchpad/wheel scrolling does not truncate to zero.
+priv fn bt_scale_scroll_delta(raw_b: i32, mods: u32, scroll_speed: f32, mut accum: f32) -> i32 {
+    let precise: bool = ui.engine.wheel_precise(mods)
+    let phase: ui.ScrollPhase = if precise { ui.engine.wheel_phase(mods) } else { ui.ScrollPhase.None }
+    if (precise && (phase is ui.ScrollPhase.Began)) || !std.f32.is_finite(accum) {
+        accum = 0.0
+    }
+    let scaled_b: i32 = if raw_b == 0i32 {
+        0i32
+    } else {
+        let speed: f32 = if std.f32.is_finite(scroll_speed) && scroll_speed > 0.0 { scroll_speed } else { 1.0 }
+        let total: f32 = accum + raw_b.to_f32() * speed
+        let limit: f32 = 2_147_483_520.0
+        if !std.f32.is_finite(total) {
+            accum = 0.0
+            0i32
+        } else if total >= limit {
+            accum = 0.0
+            limit.to_i32()
+        } else if total <= -limit {
+            accum = 0.0
+            (-limit).to_i32()
+        } else {
+            let whole: f32 = std.f32.trunc(total)
+            accum = total - whole
+            whole.to_i32()
+        }
+    }
+    if precise && ((phase is ui.ScrollPhase.Ended) || (phase is ui.ScrollPhase.Cancelled)) {
+        accum = 0.0
+    }
+    scaled_b
+}
+
 priv fn bt_handle_overlay_event(
     mut app: BtApp,
     win_id: u64,
@@ -653,23 +709,39 @@ priv fn bt_handle_overlay_event(
             } else if no_chord && ev.a == ui.engine.HOST_KEY_SPACE {
                 bt_overlay_append(mut app.wins[wi], " ")
             }
-        } else if app.wins[wi].model.overlay is BtOverlay.Confirm { .. } {
+        } else if app.wins[wi].model.overlay is BtOverlay.Confirm { kind, .. } {
             if ev.a == ui.engine.HOST_KEY_ESCAPE {
                 bt_handle_msg(mut app, win_id, BtMsg.ConfirmCancel, mux, now_ns)
-            } else if ev.a == ui.engine.HOST_KEY_ENTER && (ev.mods & ui.engine.MOD_REPEAT) == 0u32 && app.wins[wi].question_shown {
-                bt_handle_msg(mut app, win_id, BtMsg.ConfirmAccept, mux, now_ns)
+            } else if ev.a == ui.engine.HOST_KEY_ENTER {
+                if (ev.mods & ui.engine.MOD_REPEAT) == 0u32
+                    && bt_confirm_enter_ready(kind, app.wins[wi].question_shown, app.wins[wi].confirm_ready_ns, now_ns)
+                {
+                    bt_handle_msg(mut app, win_id, BtMsg.ConfirmAccept, mux, now_ns)
+                }
+            } else if kind is BtConfirmKind.ClipboardWrite {
+                bt_delay_clipboard_confirm(mut app.wins[wi], now_ns)
             }
         }
         return
     }
-    if ev.kind == ui.engine.EV_TEXT && bt_overlay_takes_text(app.wins[wi].model.overlay) {
-        if bt_text_event_char(ev, app.platform) is .Some(ch) {
-            bt_overlay_append(mut app.wins[wi], ch)
+    if ev.kind == ui.engine.EV_TEXT {
+        if bt_overlay_takes_text(app.wins[wi].model.overlay) {
+            if bt_text_event_char(ev, app.platform) is .Some(ch) {
+                bt_overlay_append(mut app.wins[wi], ch)
+            }
+        } else if app.wins[wi].model.overlay is BtOverlay.Confirm { kind: BtConfirmKind.ClipboardWrite, .. } {
+            if bt_text_event_char(ev, app.platform) is .Some(_) {
+                bt_delay_clipboard_confirm(mut app.wins[wi], now_ns)
+            }
         }
         return
     }
-    if ev.kind == ui.engine.EV_COMMIT && bt_overlay_takes_text(app.wins[wi].model.overlay) && ime_text.len() > 0u64 {
-        bt_overlay_append(mut app.wins[wi], ime_text)
+    if ev.kind == ui.engine.EV_COMMIT && ime_text.len() > 0u64 {
+        if bt_overlay_takes_text(app.wins[wi].model.overlay) {
+            bt_overlay_append(mut app.wins[wi], ime_text)
+        } else if app.wins[wi].model.overlay is BtOverlay.Confirm { kind: BtConfirmKind.ClipboardWrite, .. } {
+            bt_delay_clipboard_confirm(mut app.wins[wi], now_ns)
+        }
     }
 }
 
@@ -705,31 +777,69 @@ priv fn bt_handle_click(
     now_ns: u64,
 ) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Poll, std.sys.Clock } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
-    if !(app.wins[wi].model.overlay is BtOverlay.None) || bt_shows_settings(app.wins[wi].model) { return }
+    if !(app.wins[wi].model.overlay is BtOverlay.None) || bt_shows_settings(app.wins[wi].model) {
+        if !click.down {
+            if click.right { app.wins[wi].right_press_pane = .None } else { app.wins[wi].middle_press_pane = .None }
+        }
+        return
+    }
     let (x, y): (f32, f32) = (click.x, click.y)
+    let mods: vt.KeyMods = ui.terminal.mods_from_host_for(host_mods | app.wins[wi].tracker.tracked_mods, app.platform)
+    let button: vt.MouseButton = if click.right { .Right } else { .Middle }
+    if !click.down {
+        let captured: Option<session.PaneId> = if click.right {
+            let prev: Option<session.PaneId> = app.wins[wi].right_press_pane
+            app.wins[wi].right_press_pane = .None
+            prev
+        } else {
+            let prev: Option<session.PaneId> = app.wins[wi].middle_press_pane
+            app.wins[wi].middle_press_pane = .None
+            prev
+        }
+        if captured is .Some(pid) {
+            let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) else { return }
+            let rect: session.LyRect = bt_pane_rect_for(app.wins[wi].model, pid)
+            let (x_pt, y_pt): (f32, f32) = (x - rect.x, y - rect.y)
+            let size: vt.GridSize = app.wins[wi].model.panes[pi].state.term.size()
+            let (col, row) = app.wins[wi].model.panes[pi].state.metrics.hit_cell(x_pt, y_pt, size)
+            bt_send_pane_input(mut app, win_id, pid, .PointerUp { button, col, row, x_pt, y_pt, mods }, mux, now_ns)
+            return
+        }
+    }
     let rects: session.LyLayoutResult = session.ly_compute_rects(app.wins[wi].model.ws, bt_ws_bounds(app.wins[wi].model), bt_split_space(app.cfg))
-    let .Some(hit) = bt_hit_pane(rects.panes.view_of(), x, y) else { return }
+    let .Some(hit) = bt_hit_pane(rects.panes.view_of(), x, y) else {
+        if click.down {
+            if click.right { app.wins[wi].right_press_pane = .None } else { app.wins[wi].middle_press_pane = .None }
+        }
+        return
+    }
     if click.down && session.ly_active_pane(app.wins[wi].model.ws) != .Some(hit.pane) && session.ly_focus_pane(mut app.wins[wi].model.ws, hit.pane) {
         bt_mx_send_focus_pane(mut app, win_id)
         bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
     }
     if session.ly_active_pane(app.wins[wi].model.ws) != .Some(hit.pane) { return }
     let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), hit.pane) else { return }
-    let mods: vt.KeyMods = ui.terminal.mods_from_host_for(host_mods, app.platform)
     let (x_pt, y_pt): (f32, f32) = (x - hit.rect.x, y - hit.rect.y)
     let size: vt.GridSize = app.wins[wi].model.panes[pi].state.term.size()
     let (col, row) = app.wins[wi].model.panes[pi].state.metrics.hit_cell(x_pt, y_pt, size)
     if !(app.wins[wi].model.panes[pi].state.term.modes().mouse_tracking is vt.MouseTracking.None) && !mods.shift {
-        let button: vt.MouseButton = if click.right { .Right } else { .Middle }
+        if click.down {
+            if click.right {
+                app.wins[wi].right_press_pane = .Some(hit.pane)
+            } else {
+                app.wins[wi].middle_press_pane = .Some(hit.pane)
+            }
+        }
         let input: ui.terminal.PaneInput = if click.down {
             .PointerDown { button, col, row, x_pt, y_pt, clicks: .Single, mods }
         } else {
             .PointerUp { button, col, row, x_pt, y_pt, mods }
         }
-        bt_send_focused_input(mut app, win_id, input, mux, now_ns)
+        bt_send_pane_input(mut app, win_id, hit.pane, input, mux, now_ns)
         return
     }
     if !click.down { return }
+    if click.right { app.wins[wi].right_press_pane = .None } else { app.wins[wi].middle_press_pane = .None }
     let selected: bool = app.wins[wi].model.panes[pi].state.selection is .Some(_)
     let copies: bool = match if click.right { app.cfg.right_click } else { app.cfg.middle_click } {
         .None => return,
@@ -856,6 +966,8 @@ priv fn bt_handle_host_event(
         app.wins[wi].model.is_focused = false
         app.wins[wi].ime_has_state = false
         app.wins[wi].tracker = ui.terminal.InputTracker.new()
+        app.wins[wi].scroll_scale_accum = 0.0
+        app.wins[wi].scroll_scale_pane = .None
         bt_clear_win_pointer_state(mut app.wins[wi])
         if was_dragging {
             if app.wins[wi].model.frame != 0u64 {
@@ -1105,12 +1217,19 @@ priv fn bt_handle_host_event(
         app.wins[wi].has_ptr = true
         app.wins[wi].pointer_x = px
         app.wins[wi].pointer_y = py
+        let drag_pid: Option<session.PaneId> = if app.wins[wi].pane_drag_active {
+            session.ly_active_pane(app.wins[wi].model.ws)
+        } else if app.wins[wi].right_press_pane is .Some(pid) {
+            .Some(pid)
+        } else {
+            app.wins[wi].middle_press_pane
+        }
+        if drag_pid is .Some(pid) {
+            let rect: session.LyRect = bt_pane_rect_for(app.wins[wi].model, pid)
+            let shifted: ui.engine.HostEvent = bt_shift_ev_xy(ev, rect.x, rect.y)
+            return bt_forward_ev_to_pane(mut app, win_id, pid, shifted, px - rect.x, py - rect.y, ime_text, mux, now_ns)
+        }
         if app.wins[wi].pane_drag_active {
-            if session.ly_active_pane(app.wins[wi].model.ws) is .Some(pid) {
-                let rect: session.LyRect = bt_pane_rect_for(app.wins[wi].model, pid)
-                let shifted: ui.engine.HostEvent = bt_shift_ev_xy(ev, rect.x, rect.y)
-                return bt_forward_ev_to_pane(mut app, win_id, pid, shifted, px - rect.x, py - rect.y, ime_text, mux, now_ns)
-            }
             return BtInputEffect {}
         }
         let in_bar: bool = bt_in_bar(app.wins[wi].model, px, py)
@@ -1180,27 +1299,38 @@ priv fn bt_handle_host_event(
     if ev.kind == ui.engine.EV_SCROLL {
         let px: f32 = app.wins[wi].pointer_x
         let py: f32 = app.wins[wi].pointer_y
-        if !app.wins[wi].has_ptr || !bt_in_bar(app.wins[wi].model, px, py) {
-            let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
-            let res: session.LyLayoutResult = session.ly_compute_rects(app.wins[wi].model.ws, bounds, bt_split_space(app.cfg))
-            let target_opt: Option<session.LyPaneRect> = if app.wins[wi].has_ptr {
-                match bt_hit_pane(res.panes.view_of(), px, py) {
-                    .Some(pr) => .Some(pr),
-                    .None => match session.ly_active_pane(app.wins[wi].model.ws) {
-                        .Some(pid) => .Some(session.LyPaneRect { pane: pid, rect: bt_pane_rect_for(app.wins[wi].model, pid) }),
-                        .None => .None,
-                    },
-                }
-            } else {
-                match session.ly_active_pane(app.wins[wi].model.ws) {
+        if app.wins[wi].has_ptr && bt_in_bar(app.wins[wi].model, px, py) {
+            if bt_scene_input(mut app.wins[wi], ev, px, py) {
+                app.wins[wi].model.dirty = true
+                bt_drain_win_msgs(mut app, win_id, mux, now_ns)
+                return vis_only
+            }
+            return BtInputEffect {}
+        }
+        let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
+        let res: session.LyLayoutResult = session.ly_compute_rects(app.wins[wi].model.ws, bounds, bt_split_space(app.cfg))
+        let target_opt: Option<session.LyPaneRect> = if app.wins[wi].has_ptr {
+            match bt_hit_pane(res.panes.view_of(), px, py) {
+                .Some(pr) => .Some(pr),
+                .None => match session.ly_active_pane(app.wins[wi].model.ws) {
                     .Some(pid) => .Some(session.LyPaneRect { pane: pid, rect: bt_pane_rect_for(app.wins[wi].model, pid) }),
                     .None => .None,
-                }
+                },
             }
-            if target_opt is .Some(pr) {
-                let scaled: ui.engine.HostEvent = ui.engine.HostEvent { b: (ev.b.to_f32() * app.cfg.scroll_speed).to_i32(), ..ev }
-                return bt_forward_ev_to_pane(mut app, win_id, pr.pane, scaled, px - pr.rect.x, py - pr.rect.y, ime_text, mux, now_ns)
+        } else {
+            match session.ly_active_pane(app.wins[wi].model.ws) {
+                .Some(pid) => .Some(session.LyPaneRect { pane: pid, rect: bt_pane_rect_for(app.wins[wi].model, pid) }),
+                .None => .None,
             }
+        }
+        if target_opt is .Some(pr) {
+            if app.wins[wi].scroll_scale_pane != .Some(pr.pane) {
+                app.wins[wi].scroll_scale_pane = .Some(pr.pane)
+                app.wins[wi].scroll_scale_accum = 0.0
+            }
+            let scaled_b: i32 = bt_scale_scroll_delta(ev.b, ev.mods, app.cfg.scroll_speed, mut app.wins[wi].scroll_scale_accum)
+            let scaled: ui.engine.HostEvent = ui.engine.HostEvent { b: scaled_b, ..ev }
+            return bt_forward_ev_to_pane(mut app, win_id, pr.pane, scaled, px - pr.rect.x, py - pr.rect.y, ime_text, mux, now_ns)
         }
         return BtInputEffect {}
     }

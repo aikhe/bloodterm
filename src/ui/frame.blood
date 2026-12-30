@@ -81,12 +81,13 @@ priv fn bt_sync_cursor_and_ime(mut win: BtWin, update_ime: bool) needs { ui.Wind
             want_cursor = ui.PointerCursor.ResizeNS
         }
     } else if (win.model.overlay is BtOverlay.None) && !bt_shows_settings(win.model) {
-        if !win.pane_drag_active && win.has_ptr && bt_in_bar(win.model, win.pointer_x, win.pointer_y) {
+        let pane_dragging: bool = win.pane_drag_active || (win.right_press_pane is .Some(_)) || (win.middle_press_pane is .Some(_))
+        if !pane_dragging && win.has_ptr && bt_in_bar(win.model, win.pointer_x, win.pointer_y) {
             want_cursor = ui.PointerCursor.Default
         } else {
             let bounds: session.LyRect = bt_ws_bounds(win.model)
             let res: session.LyLayoutResult = session.ly_compute_rects(win.model.ws, bounds, bt_split_space(win.model.cfg))
-            let hit_div: Option<session.LyDivider> = if !win.pane_drag_active && win.has_ptr {
+            let hit_div: Option<session.LyDivider> = if !pane_dragging && win.has_ptr {
                 bt_hit_divider(res.dividers.view_of(), win.pointer_x, win.pointer_y)
             } else {
                 .None
@@ -197,6 +198,32 @@ priv fn bt_sync_settings_scroll_model(scene: ui.Scene<BtMsg>, mut m: BtWinModel)
 priv fn bt_win_step_host(mut win: BtWin) -> ui.engine.FrameKind needs { ui.WindowHost } {
     win.scene.invalidate()
     win.scene.step_host_with(win.model, mut win.sh, bt_draw_window)
+}
+
+/// Records when a Confirm overlay is first presented on screen and arms the acceptance delay
+/// for unsolicited OSC 52 clipboard prompts.
+priv fn bt_sync_confirm_shown_on_present(
+    overlay: BtOverlay,
+    pres_end_ns: u64,
+    mut question_shown: bool,
+    mut confirm_ready_ns: u64,
+) {
+    if overlay is BtOverlay.Confirm { kind, .. } {
+        if !question_shown {
+            question_shown = true
+            if kind is BtConfirmKind.ClipboardWrite {
+                let min_ready: u64 = pres_end_ns.saturating_add(bt_CLIPBOARD_CONFIRM_DELAY_NS)
+                if min_ready > confirm_ready_ns {
+                    confirm_ready_ns = min_ready
+                }
+            } else {
+                confirm_ready_ns = 0u64
+            }
+        }
+    } else {
+        question_shown = false
+        confirm_ready_ns = 0u64
+    }
 }
 
 priv fn bt_step_present_window(
@@ -310,7 +337,7 @@ priv fn bt_step_present_window(
         win.has_presented = true
         win.echo_wait = bt_echo_wait_on_present(win.echo_wait, pres_end_ns)
         if !offscreen && !win.sh.has_pending_submit() {
-            win.question_shown = win.model.overlay is BtOverlay.Confirm { .. }
+            bt_sync_confirm_shown_on_present(win.model.overlay, pres_end_ns, mut win.question_shown, mut win.confirm_ready_ns)
             let k: u64 = 0u64
             while k < win.model.panes.len() {
                 if bt_pane_in_active_tab(win.model.ws, win.model.panes[k].id) {

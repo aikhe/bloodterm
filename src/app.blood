@@ -213,6 +213,8 @@ priv struct BtWinMux {
     pending_ops: Vec<BtMxPendingOp> = [],
 }
 
+priv const bt_CLIPBOARD_CONFIRM_DELAY_NS: u64 = 500_000_000u64
+
 priv struct BtWin {
     sh: ui.Window,
     scene: ui.Scene<BtMsg>,
@@ -247,6 +249,10 @@ priv struct BtWin {
     drag_container_span: f32 = 0.0,
     bar_press_active: bool = false,
     pane_drag_active: bool = false,
+    right_press_pane: Option<session.PaneId> = .None,
+    middle_press_pane: Option<session.PaneId> = .None,
+    scroll_scale_accum: f32 = 0.0,
+    scroll_scale_pane: Option<session.PaneId> = .None,
     last_ptr_in_bar: bool = false,
     has_ptr: bool = false,
     pointer_x: f32 = 0.0,
@@ -261,6 +267,8 @@ priv struct BtWin {
     pending_clipboard: str = "",
     /// Whether the open question was on screen, so an early Enter can't answer it unseen.
     question_shown: bool = false,
+    /// Earliest monotonic timestamp at which keyboard `Enter` may confirm an unsolicited prompt.
+    confirm_ready_ns: u64 = 0u64,
     visible: bool = false,
     pending_show: bool = false,
     first_frame: bool = true,
@@ -436,14 +444,18 @@ priv fn bt_any_win_confirming_quit(wins: [BtWin]) -> bool {
 }
 
 priv fn bt_clear_pending_clipboard_if_overlay(mut app: BtApp, wi: u64) {
-    if app.wins[wi].model.overlay is BtOverlay.Confirm { .. } { app.wins[wi].pending_clipboard = "" }
+    if app.wins[wi].model.overlay is BtOverlay.Confirm { .. } {
+        app.wins[wi].pending_clipboard = ""
+        app.wins[wi].question_shown = false
+        app.wins[wi].confirm_ready_ns = 0u64
+    }
 }
 
 priv fn bt_clear_win_pointer_state(mut win: BtWin) needs { ui.WindowHost } {
     win.dragging = false
     win.drag_split = .None
     win.bar_press_active = false
-    if win.pane_drag_active {
+    if win.pane_drag_active || (win.right_press_pane is .Some(_)) || (win.middle_press_pane is .Some(_)) {
         let pi: u64 = 0u64
         while pi < win.model.panes.len() {
             win.model.panes[pi].state.drag = ui.terminal.DragState.None
@@ -451,6 +463,8 @@ priv fn bt_clear_win_pointer_state(mut win: BtWin) needs { ui.WindowHost } {
         }
     }
     win.pane_drag_active = false
+    win.right_press_pane = .None
+    win.middle_press_pane = .None
     win.last_ptr_in_bar = false
     win.settings_scroll_grab_pt = 0.0
     win.model.settings_scroll_hovered = false
