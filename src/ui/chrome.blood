@@ -141,6 +141,7 @@ priv enum BtMsg {
     StepUnfocusedOpacity(i32),
     ToggleGlass,
     ToggleTitleBar,
+    ToggleWindowButtons,
     ToggleCursorBlink,
     StepScrollback(i32),
     ToggleShellIntegration,
@@ -335,14 +336,22 @@ priv fn bt_has_bg_image(m: BtWinModel) -> bool {
     !m.bg_image.is_none() && m.bg_image_w > 0u32 && m.bg_image_h > 0u32
 }
 
-/// Reports whether the tabs take the place of the title bar.
+/// Reports whether the window goes without the Windows title bar. That bar can't be shown without its
+/// buttons, so `window_buttons = false` hides it too.
 priv fn bt_owns_title_bar(m: BtWinModel) -> bool {
-    m.frame != 0u64 && !m.cfg.title_bar
+    m.frame != 0u64 && (!m.cfg.title_bar || !m.cfg.window_buttons)
 }
 
-/// Draws full-height Windows 11-style caption buttons matching the bar height whenever the app owns the title bar.
+/// Reports whether nothing is left to show at the top: no tabs there, and no window buttons.
+priv fn bt_top_bar_is_empty(m: BtWinModel) -> bool {
+    bt_hides_bar(m)
+        || (bt_owns_title_bar(m) && !m.cfg.window_buttons && !((m.cfg.look.tab_bar_position is BtBarSide.Top) && bt_shows_tabs(m)))
+}
+
+/// Draws full-height Windows 11-style caption buttons matching the bar height when the app owns the title bar,
+/// unless `window_buttons` is off.
 priv fn bt_draws_window_buttons(m: BtWinModel) -> bool {
-    bt_owns_title_bar(m) && !bt_hides_bar(m)
+    bt_owns_title_bar(m) && m.cfg.window_buttons && !bt_hides_bar(m)
 }
 
 priv fn bt_settings_page(m: BtWinModel) -> Option<BtSettingsTab> {
@@ -383,7 +392,11 @@ priv fn bt_title_bar_height(look: BtLook) -> f32 {
 
 /// Returns the logical height in points of the top titlebar / tab bar for `m`.
 priv fn bt_chrome_bar_height(m: BtWinModel) -> f32 {
-    if bt_owns_title_bar(m) { return bt_title_bar_height(m.cfg.look) + m.overhang }
+    if bt_owns_title_bar(m) {
+        // The part hidden above a maximized window's screen always stays free.
+        if m.cfg.window_buttons { return bt_title_bar_height(m.cfg.look) + m.overhang }
+        return m.overhang + (if bt_top_bar_is_empty(m) { 0.0 } else { bt_tab_bar_height(m) })
+    }
     let on_top: bool = m.cfg.look.tab_bar_position is BtBarSide.Top
     if on_top && bt_shows_tabs(m) { return bt_tab_bar_height(m) }
     if m.top_inset <= 0.0 || m.is_quick { return 0.0 }
@@ -962,7 +975,7 @@ priv fn ch_backdrop(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>, msg: B
     let shade = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0x000000, dim)) })
     v.col("shade", ui.Box.fill()) { mut v =>
         v.decorative()
-        if bt_owns_title_bar(m) && !bt_draws_window_buttons(m) {
+        if bt_owns_title_bar(m) && m.cfg.window_buttons && !bt_draws_window_buttons(m) {
             // Windows mixes colors behind its own buttons without gamma, where the same black comes out darker.
             let bar: f32 = ch_light(ch_bg(pal, 1.0))
             let same: f32 = if bar < 0.0001 { dim } else { 1.0 - ch_screen(bar * (1.0 - dim)) / ch_screen(bar) }
@@ -1102,10 +1115,10 @@ priv fn ch_tab_close_button(
 }
 
 /// The bar doubles as the title bar when Windows' own is hidden: tabs, then empty space that moves the
-/// window, then the native window buttons.
+/// window, then the window buttons unless they are off.
 priv fn bt_draw_tab_bar(m: BtWinModel, pal: ChPalette, bar_h: f32, mut v: ui.View<BtMsg>) {
     let paint_bar: bool = !bt_has_bg_image(m) || (m.colors.tab_bar is .Some(_))
-    if bt_hides_bar(m) {
+    if bt_top_bar_is_empty(m) {
         let hide_bg: Option<ui.Color> = if paint_bar { .Some(ch_bg(pal, bt_effective_bg_alpha(m.cfg))) } else { .None }
         v.rect("bt_bar", ui.Box { h: .Fixed { pt: bar_h }, style: v.style(ui.Style { bg: hide_bg }) })
         v.decorative()
@@ -1113,7 +1126,7 @@ priv fn bt_draw_tab_bar(m: BtWinModel, pal: ChPalette, bar_h: f32, mut v: ui.Vie
     }
     let owns: bool = bt_owns_title_bar(m)
     let own_buttons: bool = bt_draws_window_buttons(m)
-    let native: bool = owns && !own_buttons
+    let native: bool = owns && m.cfg.window_buttons && !own_buttons
     let space: ui.Insets = bt_bar_padding(m.cfg)
     let right_w: f32 = if own_buttons { CH_OWN_BUTTONS_W_PT } else if native { CH_NATIVE_BUTTONS_W_PT } else { space.right }
     let main_right_pad: f32 = if own_buttons { space.right } else { 0.0 }
@@ -2153,7 +2166,11 @@ priv fn bt_settings_look(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
     if m.platform is ui.terminal.HostPlatform.MacOs { ch_set_toggle(mut v, "glass", pal, "Glass blur", m.cfg.glass, .ToggleGlass) }
     if m.frame != 0u64 {
         ch_set_picks(m, pal, [.Blur, .Corners], mut v)
-        ch_set_toggle(mut v, "title_bar", pal, "Windows title bar", m.cfg.title_bar, .ToggleTitleBar)
+        ch_set_toggle(mut v, "window_buttons", pal, "Window buttons", m.cfg.window_buttons, .ToggleWindowButtons)
+        // Without the buttons there is no title bar to turn on.
+        if m.cfg.window_buttons {
+            ch_set_toggle(mut v, "title_bar", pal, "Windows title bar", m.cfg.title_bar, .ToggleTitleBar)
+        }
     }
     v.spacer("cursor_gap", .Fill, .Fixed { pt: 16.0 })
     ch_set_heading(mut v, "cursor", pal, "Cursor")

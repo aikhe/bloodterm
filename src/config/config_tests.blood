@@ -15,6 +15,7 @@ test "cfg_default sets expected field defaults" {
     let cfg: BtConfig = cfg_default()
     assert cfg.theme == "Blood"
     assert cfg.title_bar
+    assert cfg.window_buttons
     assert cfg.font_family == ""
     assert cfg.font_size == 12.0
     assert cfg.line_height == 1.0
@@ -58,7 +59,7 @@ test "cfg_default sets expected field defaults" {
 }
 
 test "cfg_parse_toml parses valid config including int-for-float, enums, features, and keys" {
-    let src: str = "title_bar = true\nfont_family = \"JetBrains Mono\"\nfont_size = 14\nline_height = 1.25\ncell_width = 0.95\nfont_features = [\"-calt\", \"ss01\"]\npadding_x = 8\npadding_y = 6.5\nbackground_opacity = 0.1\nglass = true\nunfocused_split_opacity = 1\noption_as_alt = \"Left\"\nscrollback_lines = 50000\nshell = \"cmd.exe\"\nprojects = \"~/code\"\nshell_integration = false\nconfirm_close = false\npersist_sessions = false\ncopy_on_select = true\nclipboard_write = \"Ask\"\nbell_visual = false\nbell_haptic = false\ncursor_blink = false\nprompt_marks = true\nquick_terminal_hotkey = \"ctrl+grave\"\n\n[keys]\n\"shift+enter\" = \"text:\\\\x1b\\\\r\"\nf1 = \"toggle_fullscreen\"\n"
+    let src: str = "title_bar = true\nwindow_buttons = false\nfont_family = \"JetBrains Mono\"\nfont_size = 14\nline_height = 1.25\ncell_width = 0.95\nfont_features = [\"-calt\", \"ss01\"]\npadding_x = 8\npadding_y = 6.5\nbackground_opacity = 0.1\nglass = true\nunfocused_split_opacity = 1\noption_as_alt = \"Left\"\nscrollback_lines = 50000\nshell = \"cmd.exe\"\nprojects = \"~/code\"\nshell_integration = false\nconfirm_close = false\npersist_sessions = false\ncopy_on_select = true\nclipboard_write = \"Ask\"\nbell_visual = false\nbell_haptic = false\ncursor_blink = false\nprompt_marks = true\nquick_terminal_hotkey = \"ctrl+grave\"\n\n[keys]\n\"shift+enter\" = \"text:\\\\x1b\\\\r\"\nf1 = \"toggle_fullscreen\"\n"
     match cfg_parse_toml(src) {
         .Ok(load) => {
             assert load.warnings.len() == 0u64
@@ -81,6 +82,7 @@ test "cfg_parse_toml parses valid config including int-for-float, enums, feature
             assert load.config.projects == ["~/code"]
             assert !load.config.persist_sessions
             assert load.config.title_bar
+            assert !load.config.window_buttons
             assert load.config.copy_on_select
             assert load.config.clipboard_write == BtClipboardPolicy.Ask
             assert !load.config.bell_visual

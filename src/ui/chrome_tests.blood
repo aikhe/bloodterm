@@ -466,6 +466,53 @@ test "chrome draws full-height window buttons whenever it owns the title bar" {
     assert !bt_draws_window_buttons(m)
 }
 
+test "chrome window_buttons = false gives the top of the window to the terminal" {
+    let m = cht_model()
+    m.frame = 1u64
+    m.cfg.window_buttons = false
+    m.cfg.look.tab_bar_height = 24.0
+
+    // Also with `title_bar = true`, for every side but the top.
+    for with_title_bar in [true, false] {
+        m.cfg.title_bar = with_title_bar
+        assert bt_owns_title_bar(m) && !bt_draws_window_buttons(m)
+        for side in [BtBarSide.Bottom, BtBarSide.Left, BtBarSide.Right] {
+            m.cfg.look.tab_bar_position = side
+            assert bt_chrome_bar_height(m) == 0.0 && bt_ws_bounds(m).y == 0.0
+            let (_, seen) = cht_render_a11y(m)
+            assert seen.contains("New Tab") && !seen.contains("Minimize") && !seen.contains("Maximize")
+        }
+    }
+
+    // Maximized, only the part above the screen stays free.
+    m.cfg.look.tab_bar_position = .Bottom
+    m.overhang = 8.0
+    assert bt_chrome_bar_height(m) == 8.0
+    m.overhang = 0.0
+
+    // Tabs at the top keep their own height, reach the right edge and leave space to move the window.
+    m.cfg.look.tab_bar_position = .Top
+    assert bt_chrome_bar_height(m) == 24.0
+    let scene = ui.Scene.open<BtMsg>(1024u64, m.win_w, m.win_h)
+    defer scene.close()
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
+    let .Some(free) = scene.rect_of(bt_drag_area_id()) else { assert false; return }
+    assert free.w >= CH_DRAG_MIN_W_PT
+    let (_, top) = cht_render_a11y(m)
+    assert top.contains("New Tab") && !top.contains("Minimize")
+
+    // A single tab hidden by `tab_bar = "auto"` leaves nothing at the top.
+    m.cfg.look.tab_bar = .Auto
+    assert bt_chrome_bar_height(m) == 0.0
+    let _ = session.ly_new_tab(mut m.ws)
+    assert bt_chrome_bar_height(m) == 24.0
+
+    // Other systems draw their own title bar, so nothing changes there.
+    m.frame = 0u64
+    assert !bt_owns_title_bar(m)
+}
+
 test "chrome bar buttons expose accessible labels and long paths/errors keep trailing context across all settings tabs" {
     let long_seg = std.text.with_capacity(320u64)
     for _ in 0..32 { long_seg.push("/directory") }
