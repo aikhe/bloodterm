@@ -249,6 +249,7 @@ priv struct BtLook {
 priv struct BtConfig {
     theme: str = "Blood",
     title_bar: bool = true,
+    window_buttons: bool = true,
     font_family: str = "",
     font_family_bold: str = "",
     font_family_italic: str = "",
@@ -1043,6 +1044,9 @@ priv fn cfg_apply_toml_entry(mut cfg: BtConfig, mut warnings: Vec<str>, key: str
         "title_bar" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
             cfg.title_bar = v
         },
+        "window_buttons" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
+            cfg.window_buttons = v
+        },
         "confirm_close" => if cfg_parse_toml_bool(val, key, mut warnings) is .Some(v) {
             cfg.confirm_close = v
         },
@@ -1825,6 +1829,7 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
     let BtConfig {
         theme,
         title_bar,
+        window_buttons,
         font_family,
         font_family_bold,
         font_family_italic,
@@ -1877,6 +1882,7 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
     let BtConfig {
         theme: d_theme,
         title_bar: d_title_bar,
+        window_buttons: d_window_buttons,
         font_family: d_font_family,
         font_family_bold: d_font_family_bold,
         font_family_italic: d_font_family_italic,
@@ -1932,6 +1938,9 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
     }
     if include_defaults || title_bar != d_title_bar {
         cfg_push_kv_bool(mut out, "title_bar", title_bar)
+    }
+    if include_defaults || window_buttons != d_window_buttons {
+        cfg_push_kv_bool(mut out, "window_buttons", window_buttons)
     }
     if include_defaults || font_family != d_font_family {
         cfg_push_kv_str(mut out, "font_family", font_family)
