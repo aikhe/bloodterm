@@ -433,7 +433,7 @@ priv fn bt_close_all(mut app: BtApp, mux: view BtMux) needs { ui.WindowHost, pip
         match app.inline_locals.try_remove(app.inline_locals.len() - 1u64) {
             .Some(slot) => {
                 let BtInlineLocal { local, .. } = move slot
-                let _ = ui.terminal.LocalSession.kill_and_close(move local)
+                dm_close_local(move local)
             }
             .None => {}
         }

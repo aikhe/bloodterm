@@ -242,7 +242,7 @@ priv fn bt_consume_app(move app: BtApp) needs { ui.WindowHost, pty.PtySys, std.o
     }
     for slot in move inline_locals {
         let BtInlineLocal { local, .. } = move slot
-        let _ = ui.terminal.LocalSession.kill_and_close(move local)
+        dm_close_local(move local)
     }
 }
 

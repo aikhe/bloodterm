@@ -248,6 +248,7 @@ priv struct BtMuxSlot {
     closed_sent: bool,
     last_pw: bool,
     last_pw_check_ns: u64,
+    exit_drain: session.ExitDrain,
 }
 
 /// Allocates heap-boxed shared state for the multiplexed PTY worker (single-element `Vec`
@@ -406,11 +407,35 @@ priv fn bt_mux_find_slot(slots: Vec<BtMuxSlot>, mux_id: u64) -> Option<u64> {
     .None
 }
 
+/// Hands a shell to `bt_mux_close_next`. Returns `false` if it had to be closed right here instead.
+priv fn bt_mux_queue_close(
+    closing: view std.sync.Channel<ui.terminal.LocalSession>,
+    move local: ui.terminal.LocalSession,
+) -> bool needs { pty.PtySys, std.os.Libc } {
+    match closing.try_send(move local) {
+        .Ok(_) => true,
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            dm_close_local(move item)
+            false
+        }
+    }
+}
+
+/// Closes one queued shell. Runs as its own task, since a shell can take seconds to go.
+priv fn bt_mux_close_next(closing: view std.sync.Channel<ui.terminal.LocalSession>) needs { pty.PtySys, std.os.Libc } {
+    match closing.try_recv() {
+        .Ok(local) => dm_close_local(move local),
+        .Err(_) => {}
+    }
+}
+
+/// Removes a pane's shell, returning `true` when one was queued for `bt_mux_close_next`.
 priv fn bt_mux_remove_slot(
     mut slots: Vec<BtMuxSlot>,
     mut poller: std.sys.Poller,
+    closing: view std.sync.Channel<ui.terminal.LocalSession>,
     mux_id: u64,
-) needs { pty.PtySys, std.sys.Poll, std.os.Libc } {
+) -> bool needs { pty.PtySys, std.sys.Poll, std.os.Libc } {
     if bt_mux_find_slot(slots, mux_id) is .Some(idx) {
         match slots.try_remove(idx) {
             .Some(slot) => {
@@ -418,11 +443,12 @@ priv fn bt_mux_remove_slot(
                 if fd >= 0i32 && reg_state != 0u8 {
                     let _ = dm_deregister_pty_watch(mut poller, fd)
                 }
-                let _ = ui.terminal.LocalSession.kill_and_close(move local)
+                return bt_mux_queue_close(closing, move local)
             }
             .None => {}
         }
     }
+    false
 }
 
 priv fn bt_mux_queue_tx_bytes(
@@ -612,6 +638,18 @@ priv fn bt_mux_push_event(mut out: Vec<BtMuxEvent>, move ev: BtMuxEvent) {
     }
 }
 
+/// Lets go of the tasks that have finished closing a shell.
+priv fn bt_mux_join_finished(mut closers: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { std.tasks.Tasks } {
+    let i: u64 = 0u64
+    while i < closers.len() {
+        if !closers[i].is_finished() {
+            i += 1u64
+            continue
+        }
+        if closers.try_remove(i) is .Some(t) { std.tasks.Task.join_ok(move t) }
+    }
+}
+
 /// Entry point for the single-thread multiplexed PTY worker.
 ///
 /// Mirrors `dm_local_worker`'s inline-fork guard so running on the UI thread leaves `poller_init`
@@ -619,7 +657,7 @@ priv fn bt_mux_push_event(mut out: Vec<BtMuxEvent>, move ev: BtMuxEvent) {
 priv fn bt_mux_worker_main(
     parent_tid: u64,
     move shared: std.sync.Shared<std.sync.Mutex<Vec<BtMuxShared>>>,
-) needs { pty.PtySys, DmHostPostSys, std.sys.Poll, std.os.Libc, std.Log, std.sys.Clock } {
+) needs { pty.PtySys, DmHostPostSys, std.sys.Poll, std.os.Libc, std.Log, std.sys.Clock, std.tasks.Tasks } {
     if std.perf.thread_id() == parent_tid {
         std.sync.Shared.with_mutex<Vec<BtMuxShared>, ()>(shared, |mut stb: Vec<BtMuxShared>| {
             stb[0u64].inline_fallback = true
@@ -642,276 +680,308 @@ priv fn bt_mux_worker_main(
     let batch_rx_bytes: Vec<(u64, u64)> = Vec.new<(u64, u64)>()
     let hosts_to_wake: Vec<u64> = Vec.new<u64>()
     let reported_poll_err: bool = false
-    loop {
-        let step_opt: Option<Vec<BtMuxCmd>> = std.sync.Shared.with_mutex<Vec<BtMuxShared>, Option<Vec<BtMuxCmd>>>(shared, |mut stb: Vec<BtMuxShared>| -> Option<Vec<BtMuxCmd>> {
-            if stb[0u64].shutdown {
-                .None
-            } else {
-                let taken: Vec<BtMuxCmd> = std.mem.replace(mut stb[0u64].cmds, Vec.new<BtMuxCmd>())
-                queued_snap.clear()
-                for pair in stb[0u64].queued_rx_bytes {
-                    queued_snap.push(pair)
-                }
-                .Some(move taken)
-            }
-        })
-        let .Some(cmds) = move step_opt else {
-            break
-        }
-        for cmd in move cmds {
-            match move cmd {
-                .Add { mux_id, local } => {
-                    bt_mux_remove_slot(mut slots, mut poller, mux_id)
-                    let pty_fd: i32 = match local.wait_handle().as_raw_fd() {
-                        .Some(fd) => fd,
-                        .None => -1i32,
+    let closing: std.sync.Channel<ui.terminal.LocalSession> = std.sync.Channel.new<ui.terminal.LocalSession>(0u64)
+    scope {
+        let closers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new<std.tasks.Task<(), std.tasks.NoError>>()
+        loop {
+            let step_opt: Option<Vec<BtMuxCmd>> = std.sync.Shared.with_mutex<Vec<BtMuxShared>, Option<Vec<BtMuxCmd>>>(shared, |mut stb: Vec<BtMuxShared>| -> Option<Vec<BtMuxCmd>> {
+                if stb[0u64].shutdown {
+                    .None
+                } else {
+                    let taken: Vec<BtMuxCmd> = std.mem.replace(mut stb[0u64].cmds, Vec.new<BtMuxCmd>())
+                    queued_snap.clear()
+                    for pair in stb[0u64].queued_rx_bytes {
+                        queued_snap.push(pair)
                     }
-                    slots.push(BtMuxSlot {
-                        mux_id,
-                        local: move local,
-                        tx_buf: std.bytes.Bytes.new(),
-                        tx_off: 0u64,
-                        fd: pty_fd,
-                        reg_state: 0u8,
-                        draining: false,
-                        closed_sent: false,
-                        last_pw: false,
-                        last_pw_check_ns: 0u64,
-                    })
-                }
-                .Remove { mux_id } => {
-                    bt_mux_remove_slot(mut slots, mut poller, mux_id)
-                }
-                .Send { mux_id, bytes } => {
-                    if bytes.len() > 0u64 {
-                        if bt_mux_find_slot(slots, mux_id) is .Some(idx) {
-                            if !slots[idx].draining {
-                                bt_mux_send_tx_slot(mut slots[idx], bytes.view_of())
-                            }
-                        }
-                    }
-                }
-                .Resize { mux_id, size, pixels } => {
-                    if bt_mux_find_slot(slots, mux_id) is .Some(idx) {
-                        if !slots[idx].draining {
-                            try {
-                                slots[idx].local.resize(size, pixels)?
-                            } catch {
-                                err => dm_report_io("PTY resize failed", err)
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let hit_read_cap: bool = false
-        let need_reap_poll: bool = false
-        let now_ns: u64 = if slots.len() > 0u64 { std.sys.Clock.now() } else { 0u64 }
-        batch_rx_bytes.clear()
-        let i: u64 = 0u64
-        while i < slots.len() {
-            let slot_id: u64 = slots[i].mux_id
-            let removed: bool = false
-            if !slots[i].draining {
-                if slots[i].tx_off < slots[i].tx_buf.len() || slots[i].local.has_pending_tx() {
-                    bt_mux_flush_tx_slot(mut slots[i])
-                }
-                let cur_queued: u64 = bt_mux_get_queued(queued_snap, slot_id)
-                if cur_queued < bt_MUX_MAX_RX_PER_PANE {
-                    rx_buf.clear()
-                    let reads: u64 = 0u64
-                    let saw_more: bool = false
-                    while reads < dm_POSIX_RETRY_READS && rx_buf.len() < bt_MUX_READ_CAP && cur_queued < bt_MUX_MAX_RX_PER_PANE {
-                        let status: ui.terminal.PollRead = try {
-                            slots[i].local.poll_read(mut rx_buf)?
-                        } catch {
-                            err => {
-                                dm_report_io("PTY read failed", err)
-                                ui.terminal.PollRead.Eof
-                            }
-                        }
-                        match status {
-                            .Ready(n) => {
-                                reads += 1u64
-                                cur_queued += n
-                                if reads >= dm_POSIX_RETRY_READS || rx_buf.len() >= bt_MUX_READ_CAP {
-                                    saw_more = true
-                                }
-                            }
-                            .Pending => {
-                                break
-                            }
-                            .Eof => {
-                                slots[i].draining = true
-                                dm_shrink_tx_out(mut slots[i].tx_buf, mut slots[i].tx_off)
-                                let sfd: i32 = slots[i].fd
-                                let reg: u8 = slots[i].reg_state
-                                if sfd >= 0i32 && reg != 0u8 {
-                                    let tok: std.sys.Token = std.sys.Token { raw: bt_MUX_PANE_TOKEN_BASE + slot_id }
-                                    let _ = dm_sync_pty_watch_token(mut poller, sfd, tok, 0u8, mut reg)
-                                    slots[i].reg_state = reg
-                                }
-                                break
-                            }
-                        }
-                    }
-                    if rx_buf.len() > 0u64 {
-                        let got: u64 = rx_buf.len()
-                        bt_mux_push_output_slice(mut out_events, slot_id, rx_buf.view_of())
-                        bt_mux_add_queued(mut batch_rx_bytes, slot_id, got)
-                        bt_mux_add_queued(mut queued_snap, slot_id, got)
-                        if rx_buf.cap() > bt_MUX_READ_CAP * 4u64 {
-                            rx_buf = std.bytes.Bytes.with_capacity(bt_MUX_READ_CAP)
-                        } else {
-                            rx_buf.clear()
-                        }
-                    }
-                    if saw_more && !slots[i].draining && cur_queued < bt_MUX_MAX_RX_PER_PANE {
-                        hit_read_cap = true
-                    }
-                }
-                if !slots[i].draining {
-                    let last_pw_ns: u64 = slots[i].last_pw_check_ns
-                    if last_pw_ns == 0u64 || now_ns < last_pw_ns || dm_elapsed_ns(last_pw_ns, now_ns) >= dm_LINE_MODE_CHECK_INTERVAL_NS {
-                        slots[i].last_pw_check_ns = now_ns
-                        let pw: bool = slots[i].local.line_mode().is_password_prompt()
-                        if pw != slots[i].last_pw {
-                            slots[i].last_pw = pw
-                            out_events.push(BtMuxEvent.Password { mux_id: slot_id, enabled: pw })
-                        }
-                    }
-                }
-            }
-            if slots[i].draining {
-                match slots[i].local.try_wait() {
-                    .Some(st) => {
-                        let status: str = dm_format_exit_status(st)
-                        out_events.push(BtMuxEvent.Exited { mux_id: slot_id, exit_status: st, status: move status })
-                        match slots.try_remove(i) {
-                            .Some(slot) => {
-                                let BtMuxSlot { local, fd, reg_state, .. } = move slot
-                                if fd >= 0i32 && reg_state != 0u8 {
-                                    let _ = dm_deregister_pty_watch(mut poller, fd)
-                                }
-                                let _ = ui.terminal.LocalSession.close(move local)
-                            }
-                            .None => {}
-                        }
-                        removed = true
-                    }
-                    .None => {
-                        need_reap_poll = true
-                        if !slots[i].closed_sent {
-                            out_events.push(BtMuxEvent.StreamClosed { mux_id: slot_id })
-                            slots[i].closed_sent = true
-                        }
-                    }
-                }
-            }
-            if !removed {
-                i += 1u64
-            }
-        }
-        if out_events.len() > 0u64 {
-            hosts_to_wake.clear()
-            let should_wake: bool = false
-            std.sync.Shared.with_mutex<Vec<BtMuxShared>, ()>(shared, |mut stb: Vec<BtMuxShared>| {
-                let pending: Vec<BtMuxEvent> = std.mem.replace(mut out_events, Vec.new<BtMuxEvent>())
-                for ev in move pending {
-                    bt_mux_push_event(mut stb[0u64].events, move ev)
-                }
-                for pair in batch_rx_bytes {
-                    bt_mux_add_queued(mut stb[0u64].queued_rx_bytes, pair.0, pair.1)
-                }
-                queued_snap.clear()
-                for pair in stb[0u64].queued_rx_bytes {
-                    queued_snap.push(pair)
-                }
-                if !stb[0u64].wake_posted && stb[0u64].host_handles.len() > 0u64 {
-                    stb[0u64].wake_posted = true
-                    should_wake = true
-                    for h in stb[0u64].host_handles {
-                        hosts_to_wake.push(h)
-                    }
+                    .Some(move taken)
                 }
             })
-            if should_wake {
-                let any_woke: bool = false
-                for h in hosts_to_wake {
-                    if dm_wake_ui(h) {
-                        any_woke = true
+            let .Some(cmds) = move step_opt else {
+                break
+            }
+            for cmd in move cmds {
+                match move cmd {
+                    .Add { mux_id, local } => {
+                        if bt_mux_remove_slot(mut slots, mut poller, closing, mux_id) {
+                            closers.push(fork { bt_mux_close_next(closing) })
+                        }
+                        let pty_fd: i32 = match local.wait_handle().as_raw_fd() {
+                            .Some(fd) => fd,
+                            .None => -1i32,
+                        }
+                        slots.push(BtMuxSlot {
+                            mux_id,
+                            local: move local,
+                            tx_buf: std.bytes.Bytes.new(),
+                            tx_off: 0u64,
+                            fd: pty_fd,
+                            reg_state: 0u8,
+                            draining: false,
+                            closed_sent: false,
+                            last_pw: false,
+                            last_pw_check_ns: 0u64,
+                            exit_drain: session.ExitDrain.new(),
+                        })
+                    }
+                    .Remove { mux_id } => {
+                        if bt_mux_remove_slot(mut slots, mut poller, closing, mux_id) {
+                            closers.push(fork { bt_mux_close_next(closing) })
+                        }
+                    }
+                    .Send { mux_id, bytes } => {
+                        if bytes.len() > 0u64 {
+                            if bt_mux_find_slot(slots, mux_id) is .Some(idx) {
+                                if !slots[idx].draining {
+                                    bt_mux_send_tx_slot(mut slots[idx], bytes.view_of())
+                                }
+                            }
+                        }
+                    }
+                    .Resize { mux_id, size, pixels } => {
+                        if bt_mux_find_slot(slots, mux_id) is .Some(idx) {
+                            if !slots[idx].draining {
+                                try {
+                                    slots[idx].local.resize(size, pixels)?
+                                } catch {
+                                    err => dm_report_io("PTY resize failed", err)
+                                }
+                            }
+                        }
                     }
                 }
-                if !any_woke {
-                    std.sync.Shared.with_mutex<Vec<BtMuxShared>, ()>(shared, |mut stb: Vec<BtMuxShared>| {
-                        stb[0u64].wake_posted = false
-                    })
+            }
+            bt_mux_join_finished(mut closers)
+            let hit_read_cap: bool = false
+            let need_reap_poll: bool = false
+            let now_ns: u64 = if slots.len() > 0u64 { std.sys.Clock.now() } else { 0u64 }
+            batch_rx_bytes.clear()
+            let i: u64 = 0u64
+            while i < slots.len() {
+                let slot_id: u64 = slots[i].mux_id
+                let removed: bool = false
+                if !slots[i].draining {
+                    // Asked before reading, so output printed right before the exit is read after it is seen.
+                    if slots[i].exit_drain.is_check_due(now_ns) {
+                        let exited: bool = slots[i].local.try_wait() is .Some(_)
+                        slots[i].exit_drain.note_check(now_ns, exited)
+                    }
+                    if slots[i].tx_off < slots[i].tx_buf.len() || slots[i].local.has_pending_tx() {
+                        bt_mux_flush_tx_slot(mut slots[i])
+                    }
+                    let cur_queued: u64 = bt_mux_get_queued(queued_snap, slot_id)
+                    if cur_queued < bt_MUX_MAX_RX_PER_PANE {
+                        rx_buf.clear()
+                        let reads: u64 = 0u64
+                        let saw_more: bool = false
+                        let ran_dry: bool = false
+                        while reads < dm_POSIX_RETRY_READS && rx_buf.len() < bt_MUX_READ_CAP && cur_queued < bt_MUX_MAX_RX_PER_PANE {
+                            let status: ui.terminal.PollRead = try {
+                                slots[i].local.poll_read(mut rx_buf)?
+                            } catch {
+                                err => {
+                                    dm_report_io("PTY read failed", err)
+                                    ui.terminal.PollRead.Eof
+                                }
+                            }
+                            match status {
+                                .Ready(n) => {
+                                    reads += 1u64
+                                    cur_queued += n
+                                    if reads >= dm_POSIX_RETRY_READS || rx_buf.len() >= bt_MUX_READ_CAP {
+                                        saw_more = true
+                                    }
+                                }
+                                .Pending => {
+                                    ran_dry = true
+                                    break
+                                }
+                                .Eof => {
+                                    slots[i].draining = true
+                                    break
+                                }
+                            }
+                        }
+                        if slots[i].exit_drain.note_read(now_ns, rx_buf.len(), ran_dry) {
+                            slots[i].draining = true
+                        }
+                        if slots[i].draining {
+                            dm_shrink_tx_out(mut slots[i].tx_buf, mut slots[i].tx_off)
+                            let sfd: i32 = slots[i].fd
+                            let reg: u8 = slots[i].reg_state
+                            if sfd >= 0i32 && reg != 0u8 {
+                                let tok: std.sys.Token = std.sys.Token { raw: bt_MUX_PANE_TOKEN_BASE + slot_id }
+                                let _ = dm_sync_pty_watch_token(mut poller, sfd, tok, 0u8, mut reg)
+                                slots[i].reg_state = reg
+                            }
+                        }
+                        if rx_buf.len() > 0u64 {
+                            let got: u64 = rx_buf.len()
+                            bt_mux_push_output_slice(mut out_events, slot_id, rx_buf.view_of())
+                            bt_mux_add_queued(mut batch_rx_bytes, slot_id, got)
+                            bt_mux_add_queued(mut queued_snap, slot_id, got)
+                            if rx_buf.cap() > bt_MUX_READ_CAP * 4u64 {
+                                rx_buf = std.bytes.Bytes.with_capacity(bt_MUX_READ_CAP)
+                            } else {
+                                rx_buf.clear()
+                            }
+                        }
+                        if saw_more && !slots[i].draining && cur_queued < bt_MUX_MAX_RX_PER_PANE {
+                            hit_read_cap = true
+                        }
+                    }
+                    if !slots[i].draining {
+                        let last_pw_ns: u64 = slots[i].last_pw_check_ns
+                        if last_pw_ns == 0u64 || now_ns < last_pw_ns || dm_elapsed_ns(last_pw_ns, now_ns) >= dm_LINE_MODE_CHECK_INTERVAL_NS {
+                            slots[i].last_pw_check_ns = now_ns
+                            let pw: bool = slots[i].local.line_mode().is_password_prompt()
+                            if pw != slots[i].last_pw {
+                                slots[i].last_pw = pw
+                                out_events.push(BtMuxEvent.Password { mux_id: slot_id, enabled: pw })
+                            }
+                        }
+                    }
+                }
+                if slots[i].draining {
+                    match slots[i].local.try_wait() {
+                        .Some(st) => {
+                            let status: str = dm_format_exit_status(st)
+                            out_events.push(BtMuxEvent.Exited { mux_id: slot_id, exit_status: st, status: move status })
+                            match slots.try_remove(i) {
+                                .Some(slot) => {
+                                    let BtMuxSlot { local, fd, reg_state, .. } = move slot
+                                    if fd >= 0i32 && reg_state != 0u8 {
+                                        let _ = dm_deregister_pty_watch(mut poller, fd)
+                                    }
+                                    let _ = ui.terminal.LocalSession.close(move local)
+                                }
+                                .None => {}
+                            }
+                            removed = true
+                        }
+                        .None => {
+                            need_reap_poll = true
+                            if !slots[i].closed_sent {
+                                out_events.push(BtMuxEvent.StreamClosed { mux_id: slot_id })
+                                slots[i].closed_sent = true
+                            }
+                        }
+                    }
+                }
+                if !removed {
+                    if !slots[i].draining && slots[i].exit_drain.is_exiting() {
+                        need_reap_poll = true
+                    }
+                    i += 1u64
                 }
             }
-        }
-        let need_short_poll: bool = false
-        let watch_has_unwanted: bool = false
-        let wi: u64 = 0u64
-        while wi < slots.len() {
-            let slot_id: u64 = slots[wi].mux_id
-            let slot_fd: i32 = slots[wi].fd
-            let is_draining: bool = slots[wi].draining
-            let want: u8 = if is_draining {
-                0u8
-            } else {
-                let read_paused: bool = bt_mux_get_queued(queued_snap, slot_id) >= bt_MUX_MAX_RX_PER_PANE
-                let has_tx: bool = slots[wi].local.has_pending_tx() || slots[wi].tx_off < slots[wi].tx_buf.len()
-                if read_paused {
-                    if has_tx { 3u8 } else { 0u8 }
-                } else if has_tx {
-                    2u8
+            if out_events.len() > 0u64 {
+                hosts_to_wake.clear()
+                let should_wake: bool = false
+                std.sync.Shared.with_mutex<Vec<BtMuxShared>, ()>(shared, |mut stb: Vec<BtMuxShared>| {
+                    let pending: Vec<BtMuxEvent> = std.mem.replace(mut out_events, Vec.new<BtMuxEvent>())
+                    for ev in move pending {
+                        bt_mux_push_event(mut stb[0u64].events, move ev)
+                    }
+                    for pair in batch_rx_bytes {
+                        bt_mux_add_queued(mut stb[0u64].queued_rx_bytes, pair.0, pair.1)
+                    }
+                    queued_snap.clear()
+                    for pair in stb[0u64].queued_rx_bytes {
+                        queued_snap.push(pair)
+                    }
+                    if !stb[0u64].wake_posted && stb[0u64].host_handles.len() > 0u64 {
+                        stb[0u64].wake_posted = true
+                        should_wake = true
+                        for h in stb[0u64].host_handles {
+                            hosts_to_wake.push(h)
+                        }
+                    }
+                })
+                if should_wake {
+                    let any_woke: bool = false
+                    for h in hosts_to_wake {
+                        if dm_wake_ui(h) {
+                            any_woke = true
+                        }
+                    }
+                    if !any_woke {
+                        std.sync.Shared.with_mutex<Vec<BtMuxShared>, ()>(shared, |mut stb: Vec<BtMuxShared>| {
+                            stb[0u64].wake_posted = false
+                        })
+                    }
+                }
+            }
+            let need_short_poll: bool = false
+            let watch_has_unwanted: bool = false
+            let wi: u64 = 0u64
+            while wi < slots.len() {
+                let slot_id: u64 = slots[wi].mux_id
+                let slot_fd: i32 = slots[wi].fd
+                let is_draining: bool = slots[wi].draining
+                let want: u8 = if is_draining {
+                    0u8
                 } else {
-                    1u8
-                }
-            }
-            if slot_fd < 0i32 {
-                if !is_draining {
-                    need_short_poll = true
-                }
-            } else {
-                let reg: u8 = slots[wi].reg_state
-                let tok: std.sys.Token = std.sys.Token { raw: bt_MUX_PANE_TOKEN_BASE + slot_id }
-                let ok: bool = dm_sync_pty_watch_token(mut poller, slot_fd, tok, want, mut reg)
-                slots[wi].reg_state = reg
-                if !ok {
-                    need_short_poll = true
-                    if dm_watch_has_unwanted(reg, want) {
-                        watch_has_unwanted = true
+                    let read_paused: bool = bt_mux_get_queued(queued_snap, slot_id) >= bt_MUX_MAX_RX_PER_PANE
+                    let has_tx: bool = slots[wi].local.has_pending_tx() || slots[wi].tx_off < slots[wi].tx_buf.len()
+                    if read_paused {
+                        if has_tx { 3u8 } else { 0u8 }
+                    } else if has_tx {
+                        2u8
+                    } else {
+                        1u8
                     }
                 }
+                if slot_fd < 0i32 {
+                    if !is_draining {
+                        need_short_poll = true
+                    }
+                } else {
+                    let reg: u8 = slots[wi].reg_state
+                    let tok: std.sys.Token = std.sys.Token { raw: bt_MUX_PANE_TOKEN_BASE + slot_id }
+                    let ok: bool = dm_sync_pty_watch_token(mut poller, slot_fd, tok, want, mut reg)
+                    slots[wi].reg_state = reg
+                    if !ok {
+                        need_short_poll = true
+                        if dm_watch_has_unwanted(reg, want) {
+                            watch_has_unwanted = true
+                        }
+                    }
+                }
+                wi += 1u64
             }
-            wi += 1u64
+            if hit_read_cap {
+                continue
+            }
+            let timeout_ns: Option<u64> = if need_short_poll {
+                .Some(bt_MUX_SHORT_POLL_NS)
+            } else if need_reap_poll {
+                .Some(dm_EXIT_REAP_POLL_NS)
+            } else if slots.len() > 0u64 {
+                .Some(dm_LINE_MODE_CHECK_INTERVAL_NS)
+            } else {
+                .None
+            }
+            if watch_has_unwanted {
+                dm_sleep_backoff_ms((bt_MUX_SHORT_POLL_NS + 999_999u64) / 1_000_000u64)
+            } else if !dm_poll_wait(mut poller, mut poll_events, timeout_ns, mut reported_poll_err) {
+                dm_sleep_backoff_ms(20u64)
+            }
         }
-        if hit_read_cap {
-            continue
+        for slot in move slots {
+            let BtMuxSlot { local, fd, reg_state, .. } = move slot
+            if fd >= 0i32 && reg_state != 0u8 {
+                let _ = dm_deregister_pty_watch(mut poller, fd)
+            }
+            if bt_mux_queue_close(closing, move local) {
+                closers.push(fork { bt_mux_close_next(closing) })
+            }
         }
-        let timeout_ns: Option<u64> = if need_short_poll {
-            .Some(bt_MUX_SHORT_POLL_NS)
-        } else if need_reap_poll {
-            .Some(dm_EXIT_REAP_POLL_NS)
-        } else if slots.len() > 0u64 {
-            .Some(dm_LINE_MODE_CHECK_INTERVAL_NS)
-        } else {
-            .None
-        }
-        if watch_has_unwanted {
-            dm_sleep_backoff_ms((bt_MUX_SHORT_POLL_NS + 999_999u64) / 1_000_000u64)
-        } else if !dm_poll_wait(mut poller, mut poll_events, timeout_ns, mut reported_poll_err) {
-            dm_sleep_backoff_ms(20u64)
+        // Side by side, so quitting takes one grace period at most and not one for each shell.
+        for t in move closers {
+            std.tasks.Task.join_ok(move t)
         }
     }
-    for slot in move slots {
-        let BtMuxSlot { local, fd, reg_state, .. } = move slot
-        if fd >= 0i32 && reg_state != 0u8 {
-            let _ = dm_deregister_pty_watch(mut poller, fd)
-        }
-        let _ = ui.terminal.LocalSession.kill_and_close(move local)
-    }
+    std.sync.Channel.close_drain(move closing) { move local => dm_close_local(move local) }
     dm_close_poller(mut poller)
     bt_mux_release_shared(move shared)
 }

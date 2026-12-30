@@ -205,7 +205,7 @@ priv fn bt_remove_pty(mut app: BtApp, mux_id: u64, mux: view BtMux) needs { pty.
         match app.inline_locals.try_remove(idx) {
             .Some(slot) => {
                 let BtInlineLocal { local, .. } = move slot
-                let _ = ui.terminal.LocalSession.kill_and_close(move local)
+                dm_close_local(move local)
             }
             .None => {}
         }

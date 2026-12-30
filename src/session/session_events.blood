@@ -16,8 +16,14 @@ priv fn bt_poll_inline_locals(
             if app.inline_locals[i].tx_off < app.inline_locals[i].tx_buf.len() || app.inline_locals[i].local.has_pending_tx() {
                 bt_inline_flush_tx(mut app.inline_locals[i])
             }
+            // Asked before reading, so output printed right before the exit is read after it is seen.
+            if app.inline_locals[i].exit_drain.is_check_due(now_ns) {
+                let exited: bool = app.inline_locals[i].local.try_wait() is .Some(_)
+                app.inline_locals[i].exit_drain.note_check(now_ns, exited)
+            }
             app.rx_buf.clear()
             let reads: u64 = 0u64
+            let ran_dry: bool = false
             while reads < dm_POSIX_RETRY_READS && app.rx_buf.len() < dm_LOCAL_RX_CAP {
                 let status: ui.terminal.PollRead = try {
                     app.inline_locals[i].local.poll_read(mut app.rx_buf)?
@@ -29,14 +35,22 @@ priv fn bt_poll_inline_locals(
                 }
                 match status {
                     .Ready(_) => { reads += 1u64 }
-                    .Pending => { break }
+                    .Pending => {
+                        ran_dry = true
+                        break
+                    }
                     .Eof => {
                         app.inline_locals[i].draining = true
-                        app.inline_locals[i].local.clear_tx()
-                        dm_shrink_tx_out(mut app.inline_locals[i].tx_buf, mut app.inline_locals[i].tx_off)
                         break
                     }
                 }
+            }
+            if app.inline_locals[i].exit_drain.note_read(now_ns, app.rx_buf.len(), ran_dry) {
+                app.inline_locals[i].draining = true
+            }
+            if app.inline_locals[i].draining {
+                app.inline_locals[i].local.clear_tx()
+                dm_shrink_tx_out(mut app.inline_locals[i].tx_buf, mut app.inline_locals[i].tx_off)
             }
             if app.rx_buf.len() > 0u64 {
                 bt_mux_push_output_slice(mut out, slot_id, app.rx_buf.view_of())

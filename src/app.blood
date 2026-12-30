@@ -193,6 +193,7 @@ priv struct BtInlineLocal {
     closed_sent: bool = false,
     last_pw: bool = false,
     last_pw_check_ns: u64 = 0u64,
+    exit_drain: session.ExitDrain = session.ExitDrain.new(),
 }
 
 priv struct BtWinMux {

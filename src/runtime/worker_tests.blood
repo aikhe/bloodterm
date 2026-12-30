@@ -1,0 +1,96 @@
+/// Tests for how the PTY worker and the inline fallback end real shells.
+namespace bloodterm
+
+priv fn wkt_shell(args: [str]) -> ui.terminal.LocalSession needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    ui.terminal.LocalSession.spawn("/bin/bash", args, "/", vt.GridSize.new(24u64, 80u64))?
+}
+
+priv fn wkt_wait_file(path: str, needle: str, timeout_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let deadline: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        let text: str = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+        if text.contains(needle) { return true }
+        if std.sys.Clock.now() >= deadline { return false }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+}
+
+/// Collects output of `mux_id` until it exits, returning the exit code.
+priv fn wkt_wait_exit(
+    shared: view std.sync.Shared<std.sync.Mutex<Vec<BtMuxShared>>>,
+    waker: std.sys.Waker,
+    mux_id: u64,
+    mut seen: std.bytes.Bytes,
+    timeout_ms: u64,
+) -> Option<u32> needs { std.sys.Clock } {
+    let deadline: u64 = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        for ev in bt_mux_drain_events(shared, waker) {
+            match ev {
+                .Output { mux_id: id, bytes } => { if id == mux_id { seen.push_bytes(bytes.view_of()) } }
+                .Exited { mux_id: id, exit_status, .. } => { if id == mux_id { return exit_status.code() } }
+                .Password { .. } | .StreamClosed { .. } => {}
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+    .None
+}
+
+test "PTY worker: shells save history on close, stubborn ones block nobody, background jobs keep no pane open" {
+    if std.os.target_os() >= 2u8 { return }
+    provide {
+        std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Poll.Live, std.os.Libc,
+        std.Log.Null, pty.PtySys, DmHostPostSys, std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.new()?
+        defer { try { std.r#test.TempDir.close(move dir)? } catch { _ => {} } }
+        let hist: str = dir.join("history")?
+        let quit_hist: str = dir.join("quit-history")?
+        let hup: str = dir.join("hup")?
+        let poller: std.sys.Poller = std.sys.Poll.open()?
+        let waker: std.sys.Waker = poller.waker(bt_MUX_WAKER_TOKEN)?
+        defer std.sys.Waker.release(move waker)
+        let shared: std.sync.Shared<std.sync.Mutex<Vec<BtMuxShared>>> = bt_mux_new_shared(move poller, 0u64)
+        defer bt_mux_release_shared(move shared)
+        scope {
+            let worker = fork { bt_mux_worker_main(0u64, shared.share()) }
+            defer {
+                bt_mux_signal_shutdown(shared, waker)
+                std.tasks.Task.join_ok(move worker)
+            }
+            // Closing a shell.
+            let rc: [str] = ["--norc", "--noprofile", "-i"]
+            bt_mux_push_cmd(shared, waker, .Add { mux_id: 1u64, local: wkt_shell(rc)? })
+            bt_mux_push_cmd(shared, waker, .Send { mux_id: 1u64, bytes: std.bytes.Bytes.from_vec(std.bytes.of_str("HISTFILE='${hist}'\necho remember >'${hup}'\n")) })
+            assert wkt_wait_file(hup, "remember", 5000u64)
+            std.sys.Clock.sleep(std.time.millis(100i64))
+            bt_mux_push_cmd(shared, waker, .Remove { mux_id: 1u64 })
+            assert wkt_wait_file(hist, "echo remember", 1500u64)
+
+            // One that ignores the hangup is closing while the next one runs and exits.
+            let script: str = "trap 'echo got >>\"${hup}\"' HUP; echo up >>\"${hup}\"; while :; do echo alive >>\"${hup}\"; sleep 0.05; done"
+            bt_mux_push_cmd(shared, waker, .Add { mux_id: 2u64, local: wkt_shell(["-c", script])? })
+            assert wkt_wait_file(hup, "alive", 5000u64)
+            let start: u64 = std.sys.Clock.now()
+            bt_mux_push_cmd(shared, waker, .Remove { mux_id: 2u64 })
+            let seen: std.bytes.Bytes = std.bytes.Bytes.new()
+            bt_mux_push_cmd(shared, waker, .Add { mux_id: 3u64, local: wkt_shell(["-c", "sleep 8 & echo last-words; exit 3"])? })
+            assert wkt_wait_exit(shared, waker, 3u64, mut seen, 4000u64) == .Some(3u32)
+            assert std.sys.Clock.now() - start < 1_900_000_000u64
+            assert seen.into_str_lossy().contains("last-words")
+            assert wkt_wait_file(hup, "got", 1500u64)
+
+            // Quitting the app.
+            bt_mux_push_cmd(shared, waker, .Add { mux_id: 4u64, local: wkt_shell(rc)? })
+            bt_mux_push_cmd(shared, waker, .Send { mux_id: 4u64, bytes: std.bytes.Bytes.from_vec(std.bytes.of_str("HISTFILE='${quit_hist}'\necho quitting >>'${hup}'\n")) })
+            assert wkt_wait_file(hup, "quitting", 5000u64)
+            std.sys.Clock.sleep(std.time.millis(100i64))
+        }
+        assert std.sys.Fs.read_text(quit_hist)?.contains("echo quitting")
+        // The stubborn shell was killed before the worker returned.
+        let before: str = std.sys.Fs.read_text(hup)?
+        std.sys.Clock.sleep(std.time.millis(200i64))
+        assert std.sys.Fs.read_text(hup)? == before
+    }
+}
