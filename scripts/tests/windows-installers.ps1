@@ -54,6 +54,8 @@ try {
     "ok: scripts parse"
 
     # Scripts called from here see this drive instead of the real HKCU:.
+    # With -File this scope already has the built-in drive, so take that away first. It only affects this process.
+    Remove-PSDrive HKCU -Scope Script -ErrorAction SilentlyContinue
     New-PSDrive -Name HKCU -PSProvider Registry -Root "HKEY_CURRENT_USER\$scratchKey" -Scope Script | Out-Null
     New-Item "HKCU:\Canary" | Out-Null
     $canary = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("$scratchKey\Canary")
