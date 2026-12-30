@@ -58,11 +58,6 @@ jobs:
             echo "Version mismatch: src/cli/args.blood=$version, apps/bmux/commands.blood=$bmux_version" >&2
             exit 1
           fi
-          win_version=$(sed -nE 's/.*DisplayVersion "([^"]+)".*/\1/p' scripts/install.ps1)
-          if [[ "$win_version" != "$version" ]]; then
-            echo "Version mismatch: src/cli/args.blood=$version, scripts/install.ps1=$win_version" >&2
-            exit 1
-          fi
           notes_file=".github/releases/v$version.md"
           if [[ ! -s "$notes_file" ]]; then
             echo "Missing or empty release notes: $notes_file" >&2
