@@ -10,7 +10,8 @@
 #   BLOOD_CC           C compiler (Clang 19+ required for pkg/ui's #embed shaders)
 #   BLOOD_CPU          Target CPU microarchitecture (default: `generic` for broad compatibility)
 #   WGPU_NATIVE_DIR    Directory containing `include/webgpu/webgpu.h` and `lib/libwgpu_native.so`
-#                      (auto-detected in /usr/local or downloaded if missing when FETCH_WGPU=1)
+#                      (auto-detected in /usr/local or downloaded if missing when FETCH_WGPU=1).
+#                      Must be wgpu-native v29; other versions found on the system are skipped.
 #   FETCH_WGPU         Set to 1 to download pinned wgpu-native v29.0.1.1 into build/.wgpu-native
 #   BUILD_BMUX         Set to 1 (default) to also build standalone bmux tarball; 0 to skip bmux
 #   BUILD_DEB          Set to 1 to also build a .deb package via dpkg-deb
@@ -18,6 +19,8 @@
 #   APPIMAGETOOL       Path to appimagetool executable (or auto-downloaded when FETCH_APPIMAGETOOL=1)
 #   FETCH_APPIMAGETOOL Set to 1 to download pinned appimagetool 1.9.1 into build/.appimagetool
 #   DEV_BUILD          Set to 1 for faster unstripped `--dev` builds
+#   OUT_DIR            Folder to package from, replaced on each run (default: build/bloodterm-<ver>-linux-<arch>).
+#                      The archive always goes to build/. Refused if it holds anything but an earlier package.
 
 set -euo pipefail
 
@@ -70,6 +73,36 @@ WGPU_ZIP_URL="https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_VER
 APPIMAGETOOL_VERSION="1.9.1"
 APPIMAGETOOL_URL="https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-${APPIMAGE_ARCH}.AppImage"
 
+# OUT_DIR is deleted below, so only accept a folder that can't hold anything else.
+check_out_dir() {
+    local entry entry_found=""
+    OUT_DIR="$(realpath -m -- "$OUT_DIR")"
+    case "$(realpath -m -- "$ROOT_DIR")/" in
+        "${OUT_DIR%/}"/*) refuse_out_dir "it contains this repository" ;;
+    esac
+    case "$(realpath -m -- "$HOME")/" in
+        "${OUT_DIR%/}"/*) refuse_out_dir "it contains your home folder" ;;
+    esac
+    [ -e "$OUT_DIR" ] || return 0
+    [ -d "$OUT_DIR" ] || refuse_out_dir "it is not a folder"
+    while IFS= read -r -d '' entry; do
+        entry_found=1
+        case "${entry##*/}" in
+            bloodterm | bmux | lib | licenses | LICENSE | bloodterm.desktop | bloodterm.svg | install.sh | uninstall.sh) ;;
+            *) refuse_out_dir "it holds ${entry##*/}, which is not from an earlier package" ;;
+        esac
+    done < <(find "$OUT_DIR" -mindepth 1 -maxdepth 1 -print0)
+    # Every package has licenses/, even one whose build failed. A folder with just a lib/ is something else.
+    [ -z "$entry_found" ] || [ -d "$OUT_DIR/licenses" ] || refuse_out_dir "it is not an earlier package"
+}
+
+refuse_out_dir() {
+    echo "error: refusing to replace OUT_DIR=$OUT_DIR: $1" >&2
+    exit 1
+}
+
+check_out_dir
+
 find_clang19() {
     if [ -n "${BLOOD_CC:-}" ] && command -v "$BLOOD_CC" >/dev/null 2>&1; then
         printf '%s' "$BLOOD_CC"
@@ -94,11 +127,46 @@ if [ -z "$REAL_CC" ]; then
     exit 1
 fi
 
+# Succeeds when the library in $1 is the major version the bindings are written for.
+# Asks the library itself, as neither its name nor its headers say. The top byte is the major version.
+check_wgpu_version() {
+    local probe found
+    probe="$(mktemp -d)"
+    if "$REAL_CC" -x c - -x none "$1/lib/libwgpu_native.so" -Wl,-rpath,"$1/lib" -o "$probe/version" 2>/dev/null <<'EOF'
+#include <stdint.h>
+#include <stdio.h>
+uint32_t wgpuGetVersion(void);
+int main(void) {
+    uint32_t v = wgpuGetVersion();
+    printf("v%u.%u.%u.%u", v >> 24, v >> 16 & 255, v >> 8 & 255, v & 255);
+    return 0;
+}
+EOF
+    then
+        found="$("$probe/version" 2>/dev/null)" || found="unknown version"
+    else
+        found="unknown version"
+    fi
+    rm -rf "$probe"
+    case "$found" in
+        "${WGPU_VERSION%%.*}".*) ;;
+        *)
+            echo "warning: skipping wgpu-native in $1: found $found, need ${WGPU_VERSION%%.*}" >&2
+            return 1
+            ;;
+    esac
+}
+
+if [ -n "${WGPU_NATIVE_DIR:-}" ] && [ -f "$WGPU_NATIVE_DIR/lib/libwgpu_native.so" ] && ! check_wgpu_version "$WGPU_NATIVE_DIR"; then
+    echo "error: WGPU_NATIVE_DIR must hold wgpu-native ${WGPU_VERSION%%.*}" >&2
+    exit 1
+fi
+
 locate_wgpu() {
     local d
     for d in "${WGPU_NATIVE_DIR:-}" "$ROOT_DIR/build/.wgpu-native-${WGPU_ARCH}" "$ROOT_DIR/build/.wgpu-native" "/usr/local" "/usr"; do
         [ -n "$d" ] || continue
-        if [ -f "$d/include/webgpu/webgpu.h" ] && [ -f "$d/lib/libwgpu_native.so" ]; then
+        if [ -f "$d/include/webgpu/webgpu.h" ] && [ -f "$d/lib/libwgpu_native.so" ] && check_wgpu_version "$d"; then
             printf '%s' "$d"
             return 0
         fi
@@ -211,7 +279,8 @@ cp "$ROOT_DIR/licenses/BLOOD.md" "$OUT_DIR/licenses/BLOOD.md"
 cp "$ROOT_DIR/licenses/WGPU.md" "$OUT_DIR/licenses/WGPU.md"
 
 rm -f "$ARCHIVE" "$ARCHIVE.sha256"
-tar -C "$ROOT_DIR/build" -czf "$ARCHIVE" "$(basename -- "$OUT_DIR")"
+mkdir -p "$ROOT_DIR/build"
+tar -C "$(dirname -- "$OUT_DIR")" -czf "$ARCHIVE" -- "$(basename -- "$OUT_DIR")"
 (
     cd "$ROOT_DIR/build"
     sha256sum "$(basename -- "$ARCHIVE")" > "$(basename -- "$ARCHIVE").sha256"

@@ -90,6 +90,8 @@ if (Test-Path -LiteralPath $InstallDir) {
         $cwd.StartsWith($dirNorm + "\", [StringComparison]::OrdinalIgnoreCase)) {
         Set-Location $env:TEMP
     }
+    # Windows also keeps the folder this process started in from being deleted.
+    [Environment]::CurrentDirectory = $env:TEMP
 
     # Only what the installer put there, in case the folder holds anything else.
     $programs = "^(bloodterm\.exe|bloodterm\.com|bmux\.exe|OpenConsole\.exe|conpty\.dll)(\.new|\.old-[0-9a-f]{32})?$"
@@ -98,9 +100,17 @@ if (Test-Path -LiteralPath $InstallDir) {
         Where-Object { $_.Name -match $programs -or $_.Name -match $others } |
         Remove-Item -Force -ErrorAction SilentlyContinue
     $licenses = Join-Path $InstallDir "licenses"
-    foreach ($name in "README.md", "BLOOD.md", "CONPTY.md", "NOTICE.md", "UNICODE-LICENSE.txt", "blood-LICENSE.txt", "blood-THIRD-PARTY-NOTICES.md", "microsoft-terminal-LICENSE.txt") {
+    # The files of versions that did not write a list, then those on the list.
+    $licenseNames = @("README.md", "BLOOD.md", "CONPTY.md", "WGPU.md", "NOTICE.md", "UNICODE-LICENSE.txt", "blood-LICENSE.txt", "blood-THIRD-PARTY-NOTICES.md", "microsoft-terminal-LICENSE.txt")
+    $licenseList = Join-Path $InstallDir "installed-licenses.txt"
+    if (Test-Path -LiteralPath $licenseList) {
+        # Plain file names only, so a changed list can't reach outside licenses\.
+        $licenseNames += [IO.File]::ReadAllLines($licenseList) | Where-Object { $_ -match '^[^\\/:*?"<>|]+$' -and $_ -notin ".", ".." }
+    }
+    foreach ($name in $licenseNames) {
         Remove-Item -LiteralPath (Join-Path $licenses $name) -Force -ErrorAction SilentlyContinue
     }
+    Remove-Item -LiteralPath $licenseList -Force -ErrorAction SilentlyContinue
     foreach ($dir in $licenses, $InstallDir) {
         if ((Test-Path -LiteralPath $dir) -and -not (Get-ChildItem -LiteralPath $dir -Force)) {
             Remove-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
