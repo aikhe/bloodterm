@@ -17,6 +17,7 @@ env:
   # Commit SHA of anomalyco/blood tag v0.0.26 so installer scripts are pinned.
   BLOOD_INSTALLER_REF: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
   WGPU_NATIVE_VERSION: "v29.0.1.1"
+  WGPU_NATIVE_SHA256: "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a"
 
 jobs:
   windows:
@@ -136,7 +137,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/wgpu-native/${{ env.WGPU_NATIVE_VERSION }}
-          key: wgpu-native-linux-x64-${{ env.WGPU_NATIVE_VERSION }}-v1
+          key: wgpu-native-linux-x64-${{ env.WGPU_NATIVE_VERSION }}-v2
 
       - name: Install wgpu-native ${{ env.WGPU_NATIVE_VERSION }}
         shell: bash
@@ -146,6 +147,7 @@ jobs:
           if [ ! -f "$wgpu_dir/lib/libwgpu_native.so" ]; then
             mkdir -p "$wgpu_dir"
             curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_NATIVE_VERSION}/wgpu-linux-x86_64-release.zip" -o "$RUNNER_TEMP/wgpu.zip"
+            echo "${WGPU_NATIVE_SHA256}  $RUNNER_TEMP/wgpu.zip" | sha256sum -c -
             unzip -qo "$RUNNER_TEMP/wgpu.zip" -d "$wgpu_dir"
             rm -f "$RUNNER_TEMP/wgpu.zip"
           fi

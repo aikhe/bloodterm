@@ -333,6 +333,9 @@ typedef struct {
     void (*error_free)(RawDBusError *);
     dbus_bool_t (*error_is_set)(const RawDBusError *);
     void *(*bus_get)(int, RawDBusError *);
+    void (*set_exit_on_disconnect)(void *, dbus_bool_t);
+    dbus_bool_t (*get_is_connected)(void *);
+    void (*conn_unref)(void *);
     void (*bus_add_match)(void *, const char *, RawDBusError *);
     void *(*send_with_reply_and_block)(void *, void *, int, RawDBusError *);
     dbus_bool_t (*read_write)(void *, int);
@@ -367,7 +370,14 @@ static DBusApi g_dbus;
 
 static bool dbus_ensure_locked(void) {
     if (g_dbus.ok && g_dbus.conn != NULL) {
-        return true;
+        if (g_dbus.get_is_connected(g_dbus.conn)) {
+            return true;
+        }
+        /* The session bus went away: drop the dead connection and connect again below. */
+        g_dbus.conn_unref(g_dbus.conn);
+        g_dbus.conn = NULL;
+        g_dbus.match_added = false;
+        g_dbus.ok = false;
     }
     if (!g_dbus.tried) {
         g_dbus.tried = true;
@@ -379,6 +389,9 @@ static bool dbus_ensure_locked(void) {
         LOAD_SYM(error_free, "dbus_error_free");
         LOAD_SYM(error_is_set, "dbus_error_is_set");
         LOAD_SYM(bus_get, "dbus_bus_get");
+        LOAD_SYM(set_exit_on_disconnect, "dbus_connection_set_exit_on_disconnect");
+        LOAD_SYM(get_is_connected, "dbus_connection_get_is_connected");
+        LOAD_SYM(conn_unref, "dbus_connection_unref");
         LOAD_SYM(bus_add_match, "dbus_bus_add_match");
         LOAD_SYM(send_with_reply_and_block, "dbus_connection_send_with_reply_and_block");
         LOAD_SYM(read_write, "dbus_connection_read_write");
@@ -411,6 +424,8 @@ static bool dbus_ensure_locked(void) {
             g_dbus.conn = NULL;
             return false;
         }
+        /* By default libdbus ends the whole process when the session bus goes away. */
+        g_dbus.set_exit_on_disconnect(g_dbus.conn, 0u);
     }
     g_dbus.ok = true;
     return true;

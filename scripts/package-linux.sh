@@ -20,6 +20,7 @@ export BLOOD_CPU="${BLOOD_CPU:-generic}"
 OUT_DIR="${OUT_DIR:-$ROOT_DIR/build/Bloodterm-linux-x64}"
 ARCHIVE="$ROOT_DIR/build/Bloodterm-linux-x64.tar.gz"
 WGPU_VERSION="v29.0.1.1"
+WGPU_SHA256="95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a"
 WGPU_ZIP_URL="https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_VERSION}/wgpu-linux-x86_64-release.zip"
 
 find_clang19() {
@@ -65,6 +66,7 @@ if [ -z "$WGPU_DIR" ] && [ "${FETCH_WGPU:-0}" = "1" ]; then
     tmp_zip="$ROOT_DIR/build/wgpu-linux-x86_64-release.zip"
     echo "Downloading wgpu-native ${WGPU_VERSION}..."
     curl -fsSL "$WGPU_ZIP_URL" -o "$tmp_zip"
+    echo "$WGPU_SHA256  $tmp_zip" | sha256sum -c -
     unzip -qo "$tmp_zip" -d "$WGPU_DIR"
     rm -f "$tmp_zip"
 fi

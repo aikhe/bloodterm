@@ -1585,11 +1585,11 @@ priv fn mx_poll_clients(
     did_work
 }
 
-priv fn mx_poll_one_pane_read(mut host: MxHost, pidx: u64, now_ns: u64) -> bool needs { pipe.Sys, pty.PtySys, std.os.Libc } {
+/// Reports whether the host may read more output from a pane now, or must wait for its client.
+priv fn mx_can_read_pane(host: MxHost, pidx: u64) -> bool {
     let pid: u64 = host.panes[pidx].id
     let sid: u64 = mx_pane_session_id(host.store, pid) ?? 0u64
-    let owner: Option<u64> = ss_attached_client(host.store.panes, pid)
-    let (attached, client_pending, client_cap): (bool, u64, u64) = match owner {
+    let (attached, client_pending, client_cap): (bool, u64, u64) = match ss_attached_client(host.store.panes, pid) {
         .Some(cid) => match mx_find_client_idx(host.clients, cid) {
             .Some(cidx) => (true, host.clients[cidx].pipe.conn.pending_len(), host.clients[cidx].pipe.conn.write_cap()),
             .None => (false, 0u64, host.cfg.client_write_cap),
@@ -1598,15 +1598,25 @@ priv fn mx_poll_one_pane_read(mut host: MxHost, pidx: u64, now_ns: u64) -> bool 
     }
     let snap_blocking: bool = host.panes[pidx].snap_pending
         || (sid != 0u64 && mx_session_has_pending_snapshot(host, sid))
-
-    if !sh_can_read_shell(
+    sh_can_read_shell(
         attached,
         snap_blocking,
         sh_rt_held_len(host.panes[pidx]),
         host.cfg.held_output_cap,
         client_pending,
         client_cap,
-    ) {
+    )
+}
+
+priv fn mx_poll_one_pane_read(mut host: MxHost, pidx: u64, now_ns: u64) -> bool needs { pipe.Sys, pty.PtySys, std.os.Libc } {
+    let pid: u64 = host.panes[pidx].id
+    let sid: u64 = mx_pane_session_id(host.store, pid) ?? 0u64
+    let owner: Option<u64> = ss_attached_client(host.store.panes, pid)
+    let attached: bool = if owner is .Some(cid) { mx_find_client_idx(host.clients, cid) is .Some(_) } else { false }
+    let snap_blocking: bool = host.panes[pidx].snap_pending
+        || (sid != 0u64 && mx_session_has_pending_snapshot(host, sid))
+
+    if !mx_can_read_pane(host, pidx) {
         return false
     }
 
@@ -1936,7 +1946,8 @@ priv fn mx_run_host_stoppable(
         if std.os.target() is .Linux {
             let pi: u64 = 0u64
             while pi < host.panes.len() {
-                if !host.panes[pi].draining {
+                // A paused pane stays readable, so waiting on it would return at once and spin.
+                if !host.panes[pi].draining && mx_can_read_pane(host, pi) {
                     if host.panes[pi].pty is .Some(ref_pty) {
                         if ref_pty.raw_fd() is .Some(pfd) {
                             wait_set.add_read_fd(pfd)

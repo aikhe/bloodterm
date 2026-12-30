@@ -374,4 +374,4 @@ background_blur = "acrylic"
 ## Platform notes
 
 - `glass`, `option_as_alt`, `bell_haptic`, and `quick_terminal_hotkey` only apply on macOS.
-- `title_bar`, `window_corners`, `window_border`, `background_blur`, and `background_image` currently apply on Windows only.
+- `title_bar`, `window_buttons`, `window_corners`, `window_border`, `background_blur`, and `background_image` currently apply on Windows only.
