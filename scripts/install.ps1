@@ -167,6 +167,7 @@ function Write-BloodtermGuiExe {
 }
 
 # Swaps a staged .new file into place by moving any running target aside first.
+# If the swap fails, the old file goes back.
 function Complete-BloodtermStagedFile {
     param(
         [string]$StagedPath,
@@ -183,7 +184,20 @@ function Complete-BloodtermStagedFile {
         Rename-Item -LiteralPath $Destination $oldName
         $oldPath = Join-Path (Split-Path $Destination) $oldName
     }
-    Rename-Item -LiteralPath $StagedPath (Split-Path $Destination -Leaf)
+    try {
+        Rename-Item -LiteralPath $StagedPath (Split-Path $Destination -Leaf)
+    } catch {
+        $reason = $_.Exception.Message
+        if ($oldPath) {
+            try {
+                Rename-Item -LiteralPath $oldPath (Split-Path $Destination -Leaf)
+            } catch {
+                throw "Could not update ${Destination}: $reason The previous version is still at $oldPath."
+            }
+        }
+        Remove-Item -LiteralPath $StagedPath -Force -ErrorAction SilentlyContinue
+        throw "Could not update ${Destination}: $reason"
+    }
     if ($oldPath) { Remove-Item -LiteralPath $oldPath -Force -ErrorAction SilentlyContinue }
     return $true
 }
@@ -276,6 +290,31 @@ function Copy-BloodtermLicenses {
     }
 }
 
+# Records which files install.ps1 put in licenses\, so uninstall.ps1 can remove them whatever their names are.
+# Keeps the names an earlier version recorded, as its files may still be there.
+function Write-BloodtermLicenseList {
+    param(
+        [string]$SourceRoot,
+        [string]$DestDir
+    )
+    $list = Join-Path $DestDir "installed-licenses.txt"
+    $names = @(Get-ChildItem -LiteralPath (Join-Path $SourceRoot "licenses") -File -ErrorAction SilentlyContinue | ForEach-Object Name)
+    if (Test-Path -LiteralPath $list) { $names += [IO.File]::ReadAllLines($list) }
+    [IO.File]::WriteAllLines($list, [string[]]@($names | Where-Object { $_ } | Sort-Object -Unique))
+}
+
+# Returns the version the installed app reports, or $null if it can't tell.
+function Get-BloodtermVersion {
+    param([string]$Dir)
+    # bloodterm.com waits for the app and passes its output on.
+    $program = "bloodterm.com", "bloodterm.exe" | ForEach-Object { Join-Path $Dir $_ } |
+        Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if (-not $program) { return $null }
+    try { $output = (& $program --version | Out-String).Trim() } catch { return $null }
+    if ($output -match "^bloodterm (\d\S*)$") { return $Matches[1] }
+    return $null
+}
+
 # Returns the first 8 lowercase hex characters of a byte array's SHA-256 hash.
 function Get-BloodtermBytesHash8 {
     param([byte[]]$Bytes)
@@ -360,6 +399,7 @@ if ($MyInvocation.InvocationName -ne '.') {
     # Put license files and the uninstaller in the installed folder.
     $licenseRoot = if (Test-Path -LiteralPath (Join-Path $exeDir "LICENSE")) { $exeDir } else { $root }
     Copy-BloodtermLicenses -SourceRoot $licenseRoot -DestDir $InstallDir
+    Write-BloodtermLicenseList -SourceRoot $licenseRoot -DestDir $InstallDir
     $uninstallerSrc = Join-Path $PSScriptRoot "uninstall.ps1"
     $installedUninstaller = Join-Path $InstallDir "uninstall.ps1"
     if (Test-Path -LiteralPath $uninstallerSrc) {
@@ -410,7 +450,12 @@ if ($MyInvocation.InvocationName -ne '.') {
         Get-ChildItem -LiteralPath $InstallDir -Recurse -File -ErrorAction SilentlyContinue | Where-Object Name -notmatch "\.old-" | ForEach-Object { $sizeBytes += $_.Length }
         $sizeKb = [int][Math]::Ceiling($sizeBytes / 1024.0)
         Set-ItemProperty $uninstallReg DisplayName "Bloodterm"
-        Set-ItemProperty $uninstallReg DisplayVersion "0.1.0"
+        $version = Get-BloodtermVersion -Dir $InstallDir
+        if ($version) {
+            Set-ItemProperty $uninstallReg DisplayVersion $version
+        } else {
+            Write-Warning "Could not read the version of Bloodterm, so Windows will not show one in Installed apps."
+        }
         Set-ItemProperty $uninstallReg Publisher "Bloodterm"
         Set-ItemProperty $uninstallReg DisplayIcon "$target,0"
         Set-ItemProperty $uninstallReg InstallLocation $InstallDir

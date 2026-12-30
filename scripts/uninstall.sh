@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Removes user-installed Bloodterm binary, desktop entry, and icon.
-# Pass `--with-bmux` to also remove standalone bmux; pass `--purge` to also remove config/cache files.
+# Commands that are not links into the Bloodterm folder are left alone.
+# Pass `--with-bmux` to also remove bmux config when combined with `--purge`;
+# pass `--purge` to also remove configuration and cache files.
 
 set -euo pipefail
 
@@ -25,18 +27,47 @@ DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
 APP_DIR="$DATA_HOME/bloodterm"
-BIN_DIR="${BLOODTERM_BIN_DIR:-$HOME/.local/bin}"
 APPS_DIR="$DATA_HOME/applications"
 ICON_PATH="$DATA_HOME/icons/hicolor/scalable/apps/bloodterm.svg"
 
-rm -f "$BIN_DIR/bloodterm" "$APPS_DIR/bloodterm.desktop" "$ICON_PATH"
-if [ "$REMOVE_BMUX" -eq 1 ]; then
-    rm -f "$BIN_DIR/bmux"
-elif [ -L "$BIN_DIR/bmux" ]; then
-    case "$(readlink "$BIN_DIR/bmux")" in
-        "$APP_DIR"/*) rm -f "$BIN_DIR/bmux" ;;
+# Succeeds when $1 is a symlink that points straight into $APP_DIR, so it is ours to replace or remove.
+is_our_link() {
+    local target
+    [ -L "$1" ] || return 1
+    target="$(readlink -- "$1")"
+    case "$target" in
+        /*) ;;
+        *) target="$(dirname -- "$1")/$target" ;;
     esac
+    [ "$(readlink -m -- "$(dirname -- "$target")")" = "$(readlink -m -- "$APP_DIR")" ]
+}
+
+# Look in the folder install.sh recorded, and in the default one for installs older than the record.
+BIN_DIRS=("$HOME/.local/bin")
+if [ -n "${BLOODTERM_BIN_DIR:-}" ]; then
+    BIN_DIRS+=("$BLOODTERM_BIN_DIR")
 fi
+if [ -f "$APP_DIR/bin-dir" ]; then
+    BIN_DIRS+=("$(cat -- "$APP_DIR/bin-dir")")
+fi
+
+SEEN_DIRS=""
+for dir in "${BIN_DIRS[@]}"; do
+    canon="$(readlink -m -- "$dir")"
+    case "$SEEN_DIRS" in
+        *"|$canon|"*) continue ;;
+    esac
+    SEEN_DIRS="${SEEN_DIRS}|$canon|"
+    for name in bloodterm bmux; do
+        if is_our_link "$dir/$name"; then
+            rm -f -- "$dir/$name"
+        elif [ -e "$dir/$name" ] || [ -L "$dir/$name" ]; then
+            echo "Kept $dir/$name: it was not installed by Bloodterm."
+        fi
+    done
+done
+
+rm -f "$APPS_DIR/bloodterm.desktop" "$ICON_PATH"
 rm -rf "$APP_DIR"
 
 if [ "$PURGE" -eq 1 ]; then
