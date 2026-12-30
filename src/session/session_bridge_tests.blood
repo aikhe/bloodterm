@@ -24,7 +24,11 @@ priv fn sbt_unique_pipe(tag: str) -> str needs { std.sys.Process } {
     let pid: u64 = std.sys.Process.pid().to_u64()
     let seq: u64 = std.sync.next_unique_id()
     let t: u64 = std.perf.now_ns() & 0xFFFF_FFFFu64
-    "\\\\.\\pipe\\bt-sb-test-${tag}-${pid}-${seq}-${t}"
+    if std.os.target_os() == 0u8 {
+        "/tmp/bt-sb-${tag}-${pid}-${seq}-${t}.sock"
+    } else {
+        "\\\\.\\pipe\\bt-sb-test-${tag}-${pid}-${seq}-${t}"
+    }
 }
 
 priv fn sbt_accept_within(mut s: pipe.Server, timeout_ms: u64) -> pipe.Conn needs { pipe.Sys } fails { pipe.Error } {
@@ -86,7 +90,7 @@ test "sc_filter_snapshot_actions drops all side effects and keeps title and cwd"
 }
 
 test "mx e2e side effects suppressed during Snapshot and fire normally on first Output" {
-    if std.os.target_os() != 2u8 { return }
+    if std.os.target_os() != 2u8 && std.os.target_os() != 0u8 { return }
     provide {
         pipe.Sys,
         std.sys.SystemProcess,

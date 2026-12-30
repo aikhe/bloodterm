@@ -6,3 +6,4 @@ Bloodterm started from `apps/bterm` in [Blood](https://github.com/anomalyco/bloo
 
 - **[BLOOD.md](BLOOD.md):** Blood (MIT, Copyright (c) 2026 Anomaly) and all third-party & Unicode notices included with Blood.
 - **[CONPTY.md](CONPTY.md):** Microsoft Windows Console (`conpty.dll` and `OpenConsole.exe`, bundled from Microsoft's [NuGet package](https://www.nuget.org/packages/Microsoft.Windows.Console.ConPTY); MIT, Copyright (c) Microsoft Corporation).
+- **[WGPU.md](WGPU.md):** `wgpu-native` (`libwgpu_native.so`, bundled in Linux releases from [gfx-rs/wgpu-native](https://github.com/gfx-rs/wgpu-native); dual-licensed MIT OR Apache-2.0).

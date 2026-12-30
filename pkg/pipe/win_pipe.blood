@@ -967,6 +967,8 @@ priv fn win_server_listen(name: str) -> Server needs { Sys } fails { Error } {
         accept_in_flight: in_flight,
         accept_ready: ready,
         write_cap: DEFAULT_WRITE_CAP,
+        unix_fd: -1i32,
+        unix_lock_fd: -1i32,
     }
 }
 
@@ -1193,6 +1195,7 @@ priv fn win_conn_from_handle(
         write_queue_off: 0u64,
         write_cap: if write_cap == 0u64 { DEFAULT_WRITE_CAP } else { write_cap },
         write_closed: false,
+        unix_fd: -1i32,
     }
     win_conn_arm_read(mut c)
     c

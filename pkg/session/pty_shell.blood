@@ -320,6 +320,12 @@ pub fn PtyShell.try_wait(mut shell: PtyShell) -> Option<pty.ExitStatus> needs { 
     shell.handle.try_wait()
 }
 
+/// Returns the underlying POSIX PTY master fd while open (`None` on Windows or after EOF).
+pub fn PtyShell.raw_fd(shell: PtyShell) -> Option<i32> {
+    if shell.eof { return .None }
+    shell.handle.wait_handle().as_raw_fd()
+}
+
 /// Queries the PTY slave line-discipline canonical + echo mode (`Unknown` after EOF or on Windows).
 pub fn PtyShell.line_mode(shell: PtyShell) -> pty.LineMode needs { pty.PtySys } {
     if shell.eof { return pty.LineMode.Unknown }

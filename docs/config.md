@@ -1,6 +1,6 @@
 # Settings
 
-Settings live in `%APPDATA%\bloodterm\config.toml`, which reloads when you save it. `Ctrl+,` changes the common ones without the file. A misspelled name or bad value shows a message and keeps the default.
+Settings live in `%APPDATA%\bloodterm\config.toml` on Windows or `$XDG_CONFIG_HOME/bloodterm/config.toml` (`~/.config/bloodterm/config.toml`) on Linux, and reload when you save the file. `Ctrl+,` changes the common ones without editing the file. A misspelled name or bad value shows a message and keeps the default.
 
 Plain settings go above tables such as `[colors]`. You can also pass `--config <path>`, `--dir <path>`, `--cmd <command>`, or `--version` when launching `bloodterm`.
 
@@ -36,7 +36,7 @@ bloodterm +list-actions           # list all action names for [keys]
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `font_family` | `""` | Any installed fixed-width font. Settings > Text or `bloodterm +list-fonts` lists them (add `--family <name>` to filter). Empty tries JetBrains Mono, its Nerd Font version, Cascadia Mono, then Consolas. |
+| `font_family` | `""` | Any installed fixed-width font. Settings > Text or `bloodterm +list-fonts` lists them (add `--family <name>` to filter). Empty tries JetBrains Mono, its Nerd Font version, then platform fallbacks (Cascadia Mono / Consolas on Windows; DejaVu Sans Mono / Liberation Mono / Ubuntu Mono / `monospace` on Linux). |
 | `font_family_bold`, `font_family_italic`, `font_family_bold_italic` | `""` | A different font for one style. |
 | `font_weight` | `"regular"` | `"thin"` to `"black"`, or `100` to `900`. |
 | `font_style` | `"regular"` | `"regular"` (or `"normal"`) or `"italic"`. |
@@ -218,12 +218,12 @@ Apps that use the mouse, such as Neovim, get the clicks instead. Hold `Shift` to
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `shell` | `""` | A path, program on `PATH`, or command list, such as `"cmd.exe"`, `"pwsh"`, or `["pwsh", "-NoLogo"]`. Empty means Windows PowerShell. |
+| `shell` | `""` | A path, program on `PATH`, or command list, such as `"pwsh"`, `["pwsh", "-NoLogo"]`, `"zsh"`, or `"fish"`. Empty means Windows PowerShell on Windows or `$SHELL` (`/bin/sh` fallback) on Linux. |
 | `start_folder` | `""` | The folder new shells open in, such as `"~/code"`. |
 | `inherit_folder` | `true` | Opens new tabs and splits in the current folder instead of `start_folder`. |
 | `exit_behavior` | `"close_on_clean_exit"` | What happens when a shell ends. `"close"` always closes the split, and `"hold"` always keeps it. |
 | `scrollback_lines` | `10000` | Lines of history for each new shell. |
-| `shell_integration` | `true` | Tracks the current folder and jumps between prompts in PowerShell. |
+| `shell_integration` | `true` | Tracks the current folder and jumps between prompts in PowerShell (Windows) and `bash`/`zsh`/`fish` (Linux). |
 | `projects` | `""` | A folder (or list of folders, such as `["~/code", "~/work"]`) with your Git projects, to find them with `Ctrl+Shift+P`. |
 
 The `[env]` table sets environment variables for new shells.
@@ -371,6 +371,7 @@ background_opacity = 0.9
 background_blur = "acrylic"
 ```
 
-## Not on Windows yet
+## Platform notes
 
-`glass`, `option_as_alt`, `bell_haptic` and `quick_terminal_hotkey` only work on macOS.
+- `glass`, `option_as_alt`, `bell_haptic`, and `quick_terminal_hotkey` only apply on macOS.
+- `title_bar`, `window_buttons`, `window_corners`, `window_border`, `background_blur`, and `background_image` currently apply on Windows only.

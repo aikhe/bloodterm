@@ -56,6 +56,37 @@ priv fn sh_is_bmux_env_key(key: str) -> bool {
     key.len() >= 5u64 && std.text.eq_ignore_ascii_case(key[0u64..5u64], "BMUX_")
 }
 
+/// Returns `true` when `key` is an internal Bloodterm shell-integration staging variable.
+priv fn sh_is_shell_hook_env_key(key: str) -> bool {
+    std.text.eq_ignore_ascii_case(key, "BLOODTERM_PS_HOOK")
+        || std.text.eq_ignore_ascii_case(key, "BLOODTERM_BASH_HOOK")
+        || std.text.eq_ignore_ascii_case(key, "BLOODTERM_LOGIN")
+        || std.text.eq_ignore_ascii_case(key, "BLOODTERM_ORIG_ZDOTDIR")
+}
+
+priv fn sh_strip_trailing_slashes(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 1u64 && s.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn sh_colon_list_contains(list: str, item: str) -> bool {
+    let n: u64 = list.len()
+    let start: u64 = 0u64
+    loop {
+        let sep: u64 = std.text.find_byte_in(list, start, n, ':')
+        if list[start..sep].clone() == item {
+            return true
+        }
+        if sep >= n {
+            return false
+        }
+        start = sep + 1u64
+    }
+}
+
 /// Joins `base` and `rel` with `sep`, stripping trailing path separators from `base`.
 pub fn join_rel(base: str, rel: str, sep: u8) -> str {
     let end: u64 = base.len()
@@ -512,6 +543,11 @@ pub fn shell_integration_root_for(is_windows: bool, is_macos: bool) -> Option<st
         }
         return .None
     }
+    if !is_macos {
+        if std.sys.Env.var_non_empty("XDG_CACHE_HOME") is .Some(xdg_cache) && xdg_cache.starts_with("/") {
+            return .Some(join_rel(xdg_cache, "bloodterm/shell-integration", '/'))
+        }
+    }
     if std.sys.Env.var("HOME") is .Some(home) && home.len() > 0u64 {
         if is_macos {
             return .Some(std.text.concat(home, "/Library/Caches/bloodterm/shell-integration"))
@@ -523,6 +559,350 @@ pub fn shell_integration_root_for(is_windows: bool, is_macos: bool) -> Option<st
 
 priv fn shell_integration_root() -> Option<str> needs { std.sys.Env } {
     shell_integration_root_for(std.os.target() is .Windows, std.os.target_os() == 1u8)
+}
+
+priv fn zsh_integration_script() -> str {
+    r##"# Blood terminal shell integration (Zsh)
+[[ -n "${__BLOOD_TERM_INTEGRATION:-}" ]] && return 0
+__BLOOD_TERM_INTEGRATION=1
+__blood_term_cmd_ran=0
+
+__blood_term_urlencode() {
+    emulate -L zsh
+    setopt no_multibyte
+    local s="$1" i=1 len=${#1} ch hex out=""
+    while (( i <= len )); do
+        ch="${s[$i]}"
+        case "$ch" in
+            [a-zA-Z0-9./_~:-]) out+="$ch" ;;
+            *) printf -v hex '%%%02X' "'$ch"; out+="$hex" ;;
+        esac
+        (( i++ ))
+    done
+    printf '%s' "$out"
+}
+
+__blood_term_precmd() {
+    local bt_status=$?
+    if (( __blood_term_cmd_ran )); then
+        printf '\033]133;D;%d\007' "$bt_status"
+        __blood_term_cmd_ran=0
+    fi
+    local bt_host="${HOST:-localhost}"
+    local bt_pwd
+    bt_pwd="$(__blood_term_urlencode "$PWD")"
+    printf '\033]7;file://%s%s\007' "$bt_host" "$bt_pwd"
+    printf '\033]133;A\007'
+    case "$PROMPT" in
+        *'133;B'*) ;;
+        *) PROMPT="${PROMPT}%{"$'\033]133;B\007'"%}" ;;
+    esac
+}
+
+__blood_term_preexec() {
+    __blood_term_cmd_ran=1
+    printf '\033]133;C\007'
+}
+
+autoload -Uz add-zsh-hook
+add-zsh-hook precmd __blood_term_precmd
+add-zsh-hook preexec __blood_term_preexec
+"##
+}
+
+priv fn bash_integration_script() -> str {
+    r##"# Blood terminal shell integration (Bash)
+[ -n "${__BLOOD_TERM_INTEGRATION:-}" ] && return 0
+__BLOOD_TERM_INTEGRATION=1
+__blood_term_in_cmd=0
+__blood_term_ready=0
+__blood_term_in_preexec=0
+__blood_term_prev_debug=""
+
+__blood_term_ret() {
+    return "$1"
+}
+
+__blood_term_urlencode() {
+    local LC_ALL=C
+    local s="$1" len i __bt_c __bt_b __bt_hex out=""
+    len=${#s}
+    for (( i = 0; i < len; i++ )); do
+        __bt_c="${s:i:1}"
+        case "$__bt_c" in
+            [a-zA-Z0-9./_~:-]) out+="$__bt_c" ;;
+            *)
+                printf -v __bt_b '%d' "'$__bt_c"
+                if (( __bt_b < 0 )); then __bt_b=$(( __bt_b + 256 )); fi
+                printf -v __bt_hex '%%%02X' "$__bt_b"
+                out+="$__bt_hex"
+                ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
+__blood_term_precmd() {
+    local __bt_st=$?
+    __blood_term_in_preexec=1
+    unset __bt_ps
+    __blood_term_ready=0
+    if [ "${__blood_term_in_cmd:-0}" -eq 1 ]; then
+        printf '\033]133;D;%d\007' "$__bt_st"
+        __blood_term_in_cmd=0
+    fi
+    local bt_host="${HOSTNAME:-localhost}"
+    local bt_pwd
+    bt_pwd="$(__blood_term_urlencode "$PWD")"
+    printf '\033]7;file://%s%s\007' "$bt_host" "$bt_pwd"
+    printf '\033]133;A\007'
+    case "${PS1:-}" in
+        *'133;B'*) ;;
+        *) PS1="${PS1:-}\[\033]133;B\007\]" ;;
+    esac
+    __blood_term_in_preexec=0
+    return "$__bt_st"
+}
+
+__blood_term_arm() {
+    local __bt_st=$?
+    __blood_term_in_preexec=1
+    __blood_term_ready=1
+    __blood_term_in_preexec=0
+    return "$__bt_st"
+}
+
+__blood_term_record_prev() {
+    local __bt_raw="$1"
+    local __bt_cur=""
+    __blood_term_in_preexec=1
+    if [ -n "$__bt_raw" ]; then
+        __bt_extract_trap() {
+            if [ "${1:-}" = "--" ]; then
+                __bt_cur="${2:-}"
+            else
+                __bt_cur="${1:-}"
+            fi
+        }
+        eval "__bt_extract_trap ${__bt_raw#trap }"
+        unset -f __bt_extract_trap
+    fi
+    case "$__bt_cur" in
+        __blood_term_preexec) __blood_term_need_trap=0 ;;
+        "") __blood_term_prev_debug=""; __blood_term_need_trap=1 ;;
+        *) __blood_term_prev_debug="$__bt_cur"; __blood_term_need_trap=1 ;;
+    esac
+    __blood_term_in_preexec=0
+}
+
+__blood_term_run_prev() {
+    local __bt_r="$1"
+    __blood_term_ret "$__bt_r"
+    eval -- "$__blood_term_prev_debug"
+}
+
+__blood_term_preexec() {
+    local __bt_st=$?
+    local __bt_rc=0
+    if [ "${__blood_term_in_preexec:-0}" -eq 1 ]; then
+        return 0
+    fi
+    case "${BASH_COMMAND:-}" in
+        __blood_term_precmd|__blood_term_precmd\ *|__blood_term_arm|__blood_term_arm\ *|__blood_term_ret\ *|__blood_term_record_prev\ *|__blood_term_trap_sync=*|__bt_ps=*|__bt_rt=*|unset\ __bt_rt|unset\ __blood_term_need_trap|'trap '\''__blood_term_preexec'\'' DEBUG'|'['\ '"${__blood_term_trap_sync:-0}"'*|'['\ '"${__blood_term_need_trap:-0}"'*) return 0 ;;
+    esac
+    __blood_term_in_preexec=1
+    if [ -n "${__blood_term_prev_debug:-}" ]; then
+        __blood_term_run_prev "$__bt_st"
+        __bt_rc=$?
+    fi
+    if [ "${__blood_term_ready:-0}" -eq 1 ] && [ "${__blood_term_in_cmd:-0}" -eq 0 ]; then
+        __blood_term_ready=0
+        __blood_term_in_cmd=1
+        printf '\033]133;C\007'
+    fi
+    __blood_term_in_preexec=0
+    return "$__bt_rc"
+}
+
+__blood_term_trap_sync=1
+__bt_pre_cmd='__bt_ps=$?; if [ "${__blood_term_trap_sync:-0}" -eq 1 ]; then __blood_term_trap_sync=0; __bt_rt="$(trap -p DEBUG)"; __blood_term_record_prev "$__bt_rt"; unset __bt_rt; if [ "${__blood_term_need_trap:-0}" -eq 1 ]; then trap '\''__blood_term_preexec'\'' DEBUG; fi; unset __blood_term_need_trap; fi; __blood_term_ret "$__bt_ps"; __blood_term_precmd'
+if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
+    case " ${PROMPT_COMMAND[*]} " in
+        *" __blood_term_precmd "*) ;;
+        *) PROMPT_COMMAND=("$__bt_pre_cmd" "${PROMPT_COMMAND[@]}" __blood_term_arm) ;;
+    esac
+else
+    case "${PROMPT_COMMAND:-}" in
+        *__blood_term_precmd*) ;;
+        "") PROMPT_COMMAND="$__bt_pre_cmd"$'\n'"__blood_term_arm" ;;
+        *) PROMPT_COMMAND="$__bt_pre_cmd"$'\n'"${PROMPT_COMMAND}"$'\n'"__blood_term_arm" ;;
+    esac
+fi
+unset __bt_pre_cmd
+"##
+}
+
+priv fn fish_integration_script() -> str {
+    r##"# Blood terminal shell integration (Fish)
+if set -q __BLOOD_TERM_INTEGRATION
+    return 0
+end
+set -g __BLOOD_TERM_INTEGRATION 1
+
+function __blood_term_emit_cwd --on-variable PWD
+    set -l bt_pwd (string replace -a '%2F' '/' -- (string escape --style=url -- "$PWD"))
+    printf '\033]7;file://%s%s\007' "$hostname" "$bt_pwd"
+end
+
+function __blood_term_preexec --on-event fish_preexec
+    printf '\033]133;C\007'
+end
+
+function __blood_term_postexec --on-event fish_postexec
+    set -l bt_status $status
+    printf '\033]133;D;%d\007' "$bt_status"
+end
+
+function __blood_term_restore_status
+    return $argv[1]
+end
+
+if functions -q fish_prompt; and not functions -q __blood_term_orig_fish_prompt
+    functions -c fish_prompt __blood_term_orig_fish_prompt
+    function fish_prompt
+        set -l bt_status $status
+        __blood_term_emit_cwd
+        printf '\033]133;A\007'
+        __blood_term_restore_status $bt_status
+        __blood_term_orig_fish_prompt
+        printf '\033]133;B\007'
+    end
+end
+"##
+}
+
+/// Stages POSIX shell integration hooks (`Zsh`, `Bash`, `Fish`) under `root` and returns the
+/// environment overrides and launch hook. Caller supplies any existing `ZDOTDIR` / `XDG_DATA_DIRS`.
+pub fn stage_posix_shell_hook_with(
+    kind: ShellKind,
+    root: str,
+    login_shell: bool,
+    orig_zdotdir: Option<str>,
+    orig_xdg_data_dirs: Option<str>,
+) -> (Vec<(str, str)>, ShellHook) needs { std.sys.Fs, std.sys.Process } {
+    let env: Vec<(str, str)> = Vec.new<(str, str)>()
+    match kind {
+        .Zsh => {
+            let zdir: str = join_rel(root, "zsh", '/')
+            let made: bool = try { std.sys.Fs.make_dir_all(zdir)?; true } catch { _ => false }
+            if !made { return (move env, .None) }
+            let hook_path: str = join_rel(zdir, "integration.zsh", '/')
+            let zshenv: str = r##"__bt_self="${ZDOTDIR:-}"
+__bt_user="${BLOODTERM_ORIG_ZDOTDIR:-$HOME}"
+[[ -n "$__bt_user" && "$__bt_user" != "$__bt_self" && -r "$__bt_user/.zshenv" ]] && source "$__bt_user/.zshenv"
+unset __bt_self __bt_user
+"##
+            let zprofile: str = r##"__bt_self="${ZDOTDIR:-}"
+__bt_user="${BLOODTERM_ORIG_ZDOTDIR:-$HOME}"
+[[ -n "$__bt_user" && "$__bt_user" != "$__bt_self" && -r "$__bt_user/.zprofile" ]] && source "$__bt_user/.zprofile"
+unset __bt_self __bt_user
+"##
+            let zshrc: str = r##"__bt_dir="${ZDOTDIR:-}"
+if [[ -n "${BLOODTERM_ORIG_ZDOTDIR:-}" && "$BLOODTERM_ORIG_ZDOTDIR" != "$__bt_dir" ]]; then export ZDOTDIR="$BLOODTERM_ORIG_ZDOTDIR"; else unset ZDOTDIR; fi
+unset BLOODTERM_ORIG_ZDOTDIR
+__bt_user="${ZDOTDIR:-$HOME}"
+[[ -n "$__bt_user" && "$__bt_user" != "$__bt_dir" && -r "$__bt_user/.zshrc" ]] && source "$__bt_user/.zshrc"
+[[ -n "$__bt_dir" && -r "$__bt_dir/integration.zsh" ]] && source "$__bt_dir/integration.zsh"
+unset __bt_dir __bt_user
+"##
+            let zlogin: str = r##"__bt_self="${ZDOTDIR:-}"
+__bt_user="${BLOODTERM_ORIG_ZDOTDIR:-$HOME}"
+if [[ -n "${BLOODTERM_ORIG_ZDOTDIR:-}" && "$BLOODTERM_ORIG_ZDOTDIR" != "$__bt_self" ]]; then export ZDOTDIR="$BLOODTERM_ORIG_ZDOTDIR"; else unset ZDOTDIR; fi
+unset BLOODTERM_ORIG_ZDOTDIR
+[[ -n "$__bt_user" && "$__bt_user" != "$__bt_self" && -r "$__bt_user/.zlogin" ]] && source "$__bt_user/.zlogin"
+unset __bt_self __bt_user
+"##
+            let ok: bool = write_str_file(hook_path, zsh_integration_script())
+                && write_str_file(join_rel(zdir, ".zshenv", '/'), zshenv)
+                && write_str_file(join_rel(zdir, ".zprofile", '/'), zprofile)
+                && write_str_file(join_rel(zdir, ".zshrc", '/'), zshrc)
+                && write_str_file(join_rel(zdir, ".zlogin", '/'), zlogin)
+            if ok {
+                if orig_zdotdir is .Some(orig)
+                    && orig.len() > 0u64
+                    && sh_strip_trailing_slashes(orig) != sh_strip_trailing_slashes(zdir)
+                {
+                    env.push(("BLOODTERM_ORIG_ZDOTDIR", orig.clone()))
+                } else {
+                    env.push(("BLOODTERM_ORIG_ZDOTDIR", ""))
+                }
+                env.push(("ZDOTDIR", zdir))
+            }
+            (move env, .None)
+        }
+        .Bash => {
+            let bdir: str = join_rel(root, "bash", '/')
+            let made: bool = try { std.sys.Fs.make_dir_all(bdir)?; true } catch { _ => false }
+            if !made { return (move env, .None) }
+            let hook_path: str = join_rel(bdir, "integration.bash", '/')
+            let rc_path: str = join_rel(bdir, "bashrc", '/')
+            let rc: str = r##"if [ "${BLOODTERM_LOGIN:-}" = "1" ]; then
+    [ -r /etc/profile ] && . /etc/profile
+    if [ -r "$HOME/.bash_profile" ]; then . "$HOME/.bash_profile"
+    elif [ -r "$HOME/.bash_login" ]; then . "$HOME/.bash_login"
+    elif [ -r "$HOME/.profile" ]; then . "$HOME/.profile"
+    fi
+else
+    [ -r "$HOME/.bashrc" ] && . "$HOME/.bashrc"
+fi
+[ -n "${BLOODTERM_BASH_HOOK:-}" ] && [ -r "$BLOODTERM_BASH_HOOK" ] && . "$BLOODTERM_BASH_HOOK"
+unset BLOODTERM_LOGIN BLOODTERM_BASH_HOOK
+"##
+            if write_str_file(hook_path, bash_integration_script())
+                && write_str_file(rc_path, rc)
+            {
+                let login_val: str = if login_shell { "1" } else { "" }
+                env.push(("BLOODTERM_LOGIN", login_val))
+                env.push(("BLOODTERM_BASH_HOOK", hook_path))
+                (move env, .BashRc(rc_path))
+            } else {
+                (move env, .None)
+            }
+        }
+        .Fish => {
+            let froot: str = join_rel(root, "fish", '/')
+            let vdir: str = join_rel(froot, "fish/vendor_conf.d", '/')
+            let made: bool = try { std.sys.Fs.make_dir_all(vdir)?; true } catch { _ => false }
+            if !made { return (move env, .None) }
+            let hook_path: str = join_rel(vdir, "bloodterm-shell-integration.fish", '/')
+            if write_str_file(hook_path, fish_integration_script()) {
+                let prev: str = match orig_xdg_data_dirs {
+                    .Some(v) => if v.len() > 0u64 { v } else { "/usr/local/share:/usr/share" },
+                    .None => "/usr/local/share:/usr/share",
+                }
+                if !sh_colon_list_contains(prev, froot) {
+                    env.push(("XDG_DATA_DIRS", "${froot}:${prev}"))
+                }
+            }
+            (move env, .None)
+        }
+        _ => (move env, .None),
+    }
+}
+
+/// Stages POSIX shell integration hooks using the current process's `ZDOTDIR` and `XDG_DATA_DIRS`.
+pub fn stage_posix_shell_hook(
+    kind: ShellKind,
+    root: str,
+    login_shell: bool,
+) -> (Vec<(str, str)>, ShellHook) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    stage_posix_shell_hook_with(
+        kind,
+        root,
+        login_shell,
+        std.sys.Env.var("ZDOTDIR"),
+        std.sys.Env.var("XDG_DATA_DIRS"),
+    )
 }
 
 /// Writes the PowerShell integration script under `root\powershell\integration.ps1` and returns its path.

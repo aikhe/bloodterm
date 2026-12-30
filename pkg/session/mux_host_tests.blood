@@ -5,12 +5,17 @@ priv const MXT_WAIT_NS: u64 = 10_000_000_000u64
 priv const MXT_READ_WAIT_NS: u64 = 25_000_000_000u64
 
 priv fn sht_is_windows() -> bool { std.os.target_os() == 2u8 }
+priv fn sht_is_supported() -> bool { std.os.target_os() == 2u8 || std.os.target_os() == 0u8 }
 
 priv fn sht_unique_pipe(tag: str) -> str needs { std.sys.Process } {
     let pid: u64 = std.sys.Process.pid().to_u64()
     let seq: u64 = std.sync.next_unique_id()
     let t: u64 = std.perf.now_ns() & 0xFFFF_FFFFu64
-    "\\\\.\\pipe\\bt-sh-test-${tag}-${pid}-${seq}-${t}"
+    if std.os.target_os() == 0u8 {
+        "/tmp/bt-sh-${tag}-${pid}-${seq}-${t}.sock"
+    } else {
+        "\\\\.\\pipe\\bt-sh-test-${tag}-${pid}-${seq}-${t}"
+    }
 }
 
 priv fn sht_set_stop(stop: std.sync.Shared<std.sync.Atomic<u32>>) {
@@ -400,7 +405,7 @@ priv fn mxt_wait_msg(mut c: MxRpcClient, wanted: MxHostMsg -> bool) -> MxHostMsg
 }
 
 test "mx host: sessions, tabs, splits, attach, takeover, switch and kill" {
-    if !sht_is_windows() { return }
+    if !sht_is_supported() { return }
     provide {
         std.sys.SystemEnv,
         std.sys.FsSys,
@@ -412,6 +417,8 @@ test "mx host: sessions, tabs, splits, attach, takeover, switch and kill" {
         pipe.Sys,
         std.tasks.Tasks = std.tasks.PoolTasks,
     } {
+        let is_win: bool = sht_is_windows()
+        let plain_shell: str = if is_win { "cmd.exe" } else { "/bin/sh" }
         let pipe_name: str = sht_unique_pipe("mx-main")
         let stop: std.sync.Shared<std.sync.Atomic<u32>> = std.sync.Shared.new_atomic<u32>(0u32)
         defer std.sync.Shared.release_atomic<u32>(move stop)
@@ -428,13 +435,18 @@ test "mx host: sessions, tabs, splits, attach, takeover, switch and kill" {
             defer MxRpcClient.close(move cli)
 
             // The creating window sees its shell, and the shell knows where it runs.
-            let (sid, pane): (u64, u64) = mxt_create(mut gui, "work", "cmd.exe", [], true)?
+            let (sid, pane): (u64, u64) = mxt_create(mut gui, "work", plain_shell, [], true)?
             let term: vt.Terminal = sht_make_term(24u64, 100u64, 1000u64)
-            mxt_type(mut cli, pane, "echo [%BMUX_SESSION%:%BMUX_PANE%:%BMUX_PIPE%]\r")?
+            let env_cmd: str = if is_win {
+                "echo [%BMUX_SESSION%:%BMUX_PANE%:%BMUX_PIPE%]\r"
+            } else {
+                "echo \"[$$BMUX_SESSION:$$BMUX_PANE:$$BMUX_PIPE]\"\r"
+            }
+            mxt_type(mut cli, pane, env_cmd)?
             assert mxt_wait_text(mut gui, pane, mut term, "[${sid}:${pane}:${pipe_name}]")?
 
             // A split and a tab from the command line show up in the window without being asked for.
-            let _split: u64 = mxt_split(mut cli, sid, pane, "cmd.exe", [])?
+            let _split: u64 = mxt_split(mut cli, sid, pane, plain_shell, [])?
             let pushed: MxHostMsg = mxt_wait_msg(mut gui, { m => m is .SessionState(st) && st.request_id == 0u64 && st.panes.len() == 2u64 })?
             assert pushed is .SessionState(st) && st.panes.len() == 2u64
             let tab_req: u64 = cli.alloc_req_id()
@@ -443,7 +455,7 @@ test "mx host: sessions, tabs, splits, attach, takeover, switch and kill" {
                 session_id: sid,
                 title: .Some("logs"),
                 folder: "",
-                program: "cmd.exe",
+                program: plain_shell.clone(),
                 args: Vec.new<str>(),
                 env: Vec.new<SpEnvVar>(),
                 size: mxt_size(),
@@ -459,7 +471,8 @@ test "mx host: sessions, tabs, splits, attach, takeover, switch and kill" {
             assert taken == .SessionDetached { session_id: sid, reason: .TakenOver }
             let term2: vt.Terminal = sht_make_term(24u64, 100u64, 1000u64)
             assert mxt_wait_text(mut tui, pane, mut term2, "[${sid}:${pane}:${pipe_name}]")?
-            tui.send(.Input { pane_id: pane, data: std.bytes.of_str("echo live-%BMUX_PANE%\r") }, MXT_WAIT_NS)?
+            let live_cmd: str = if is_win { "echo live-%BMUX_PANE%\r" } else { "echo live-$$BMUX_PANE\r" }
+            tui.send(.Input { pane_id: pane, data: std.bytes.of_str(live_cmd) }, MXT_WAIT_NS)?
             assert mxt_wait_text(mut tui, pane, mut term2, "live-${pane}")?
 
             // Input from a client that no longer holds the session is ignored.
@@ -471,7 +484,8 @@ test "mx host: sessions, tabs, splits, attach, takeover, switch and kill" {
 
             // A command inside a pane asks the terminal showing it to switch.
             gui.send(.WatchStatus, MXT_WAIT_NS)?
-            let (other, _other_pane): (u64, u64) = mxt_create(mut cli, "other", "cmd.exe", [], false)?
+            let _ = mxt_wait_msg(mut gui, { m => m is .StatusList { .. } })?
+            let (other, _other_pane): (u64, u64) = mxt_create(mut cli, "other", plain_shell, [], false)?
             // A window that watches hears about the new session without asking.
             let .SessionList { sessions: listed, .. } = mxt_wait_msg(mut gui, { m => m is .SessionList { .. } })? else { assert false; return }
             assert listed.len() == 2u64 && listed[1u64].name == "other"
@@ -497,7 +511,7 @@ test "mx host: sessions, tabs, splits, attach, takeover, switch and kill" {
 }
 
 test "mx host: reads wait for commands, exits and quiet" {
-    if !sht_is_windows() { return }
+    if !sht_is_supported() { return }
     provide {
         std.sys.SystemEnv,
         std.sys.FsSys,
@@ -509,6 +523,9 @@ test "mx host: reads wait for commands, exits and quiet" {
         pipe.Sys,
         std.tasks.Tasks = std.tasks.PoolTasks,
     } {
+        let is_win: bool = sht_is_windows()
+        let marked_shell: str = if is_win { "powershell.exe" } else { "/bin/bash" }
+        let plain_shell: str = if is_win { "cmd.exe" } else { "/bin/sh" }
         let pipe_name: str = sht_unique_pipe("mx-read")
         let stop: std.sync.Shared<std.sync.Atomic<u32>> = std.sync.Shared.new_atomic<u32>(0u32)
         defer std.sync.Shared.release_atomic<u32>(move stop)
@@ -523,11 +540,14 @@ test "mx host: reads wait for commands, exits and quiet" {
             let cli: MxRpcClient = mxt_connect(pipe_name, .Cli)?
             defer MxRpcClient.close(move cli)
 
-            // Sent before PowerShell has started, so there is no prompt mark yet. Which text belongs to
-            // a command is tested in mux_store_tests: tests run on the console built into Windows, and
-            // the one in Windows 10 sends marks ahead of the text around them.
-            let (sid, ps): (u64, u64) = mxt_create(mut cli, "ps", "powershell.exe", [], false)?
-            mxt_type(mut cli, ps, "cmd /c 'echo first-result& exit 3'\r")?
+            // Sent before the shell has printed its first prompt, so there is no prompt mark yet.
+            let (sid, ps): (u64, u64) = mxt_create(mut cli, "ps", marked_shell, [], false)?
+            let first_cmd: str = if is_win {
+                "cmd /c 'echo first-result& exit 3'\r"
+            } else {
+                "sh -c 'echo first-result; exit 3'\r"
+            }
+            mxt_type(mut cli, ps, first_cmd)?
             let first: MxPaneTextReply = mxt_read(mut cli, ps, .Command, 0u32)?
             assert first.cmd_exit_code == .Some(3i32) && first.state == .Running
 
@@ -537,15 +557,20 @@ test "mx host: reads wait for commands, exits and quiet" {
             let second: MxPaneTextReply = mxt_read(mut cli, ps, .Command, 0u32)?
             assert second.cmd_exit_code == .Some(0i32)
 
-            // cmd.exe has no marks: --wait-command says so instead of hanging, --wait-idle works.
-            let plain: u64 = mxt_split(mut cli, sid, ps, "cmd.exe", [])?
+            // Plain shell has no marks: --wait-command says so instead of hanging, --wait-idle works.
+            let plain: u64 = mxt_split(mut cli, sid, ps, plain_shell, [])?
             assert mxt_read_fail_code(mut cli, plain, .Command, 0u32) == .Some(.InvalidRequest)
             mxt_type(mut cli, plain, "echo quiet-result\r")?
             let quiet: MxPaneTextReply = mxt_read(mut cli, plain, .Idle { ms: 400u32 }, 0u32)?
             assert std.text.from_utf8(quiet.data)?.contains("\nquiet-result")
 
             // A program that ends: the waiting read gets its last line and exit code, a busy one times out.
-            let job: u64 = mxt_split(mut cli, sid, plain, "cmd.exe", ["/c", "ping -n 2 127.0.0.1 >nul & echo job-done & exit 7"])?
+            let job_args: Vec<str> = if is_win {
+                ["/c", "ping -n 2 127.0.0.1 >nul & echo job-done & exit 7"]
+            } else {
+                ["-c", "sleep 1; echo job-done; exit 7"]
+            }
+            let job: u64 = mxt_split(mut cli, sid, plain, plain_shell, job_args)?
             assert mxt_read_fail_code(mut cli, job, .Exit, 50u32) == .Some(.TimedOut)
             let done: MxPaneTextReply = mxt_read(mut cli, job, .Exit, 0u32)?
             assert std.text.from_utf8(done.data)?.contains("job-done") && done.state == .Exited(7i32)
@@ -593,7 +618,14 @@ priv fn mxt_bad_clients(pipe_name: str) needs { pipe.Sys, std.sys.Clock } fails 
     // This window stops reading while its shell prints far more than the queues hold.
     let stalled: MxRpcClient = mxt_connect(pipe_name, .Gui)?
     defer MxRpcClient.close(move stalled)
-    let (sid, flood): (u64, u64) = mxt_create(mut stalled, "flood", "cmd.exe", ["/c", "for /l %i in (1,1,6000) do @echo line-%i-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"], true)?
+    let is_win: bool = sht_is_windows()
+    let flood_prog: str = if is_win { "cmd.exe" } else { "/bin/sh" }
+    let flood_args: Vec<str> = if is_win {
+        ["/c", "for /l %i in (1,1,6000) do @echo line-%i-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"]
+    } else {
+        ["-c", "i=1; while [ $$i -le 6000 ]; do printf 'line-%d-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' $$i; i=$$((i+1)); done"]
+    }
+    let (sid, flood): (u64, u64) = mxt_create(mut stalled, "flood", flood_prog, flood_args, true)?
     let end: MxPaneTextReply = mxt_read(mut good, flood, .Exit, 0u32)?
     let text: str = std.text.from_utf8_lossy(end.data.view_of())
     assert sht_count_occurrences(text, "line-6000-") == 1u64 && sht_count_occurrences(text, "line-5999-") == 1u64
@@ -608,7 +640,7 @@ priv fn mxt_bad_clients(pipe_name: str) needs { pipe.Sys, std.sys.Clock } fails 
 }
 
 test "mx host: a stalled or broken client does not hold up others, and an idle host exits" {
-    if !sht_is_windows() { return }
+    if !sht_is_supported() { return }
     provide {
         std.sys.SystemEnv,
         std.sys.FsSys,

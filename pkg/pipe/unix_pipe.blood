@@ -1,0 +1,394 @@
+/// Linux Unix domain socket and detached spawn implementation for `pkg/pipe`
+/// (`std.os.target_os() == 0u8`).
+namespace pipe
+
+priv const UNIX_PIPE_OK: i32 = 0i32
+priv const UNIX_PIPE_ERR_INVALID: i32 = -1i32
+priv const UNIX_PIPE_ERR_ALREADY_EXISTS: i32 = -2i32
+priv const UNIX_PIPE_ERR_NOT_FOUND: i32 = -3i32
+priv const UNIX_PIPE_ERR_BUSY: i32 = -4i32
+priv const UNIX_PIPE_ERR_PERMISSION_DENIED: i32 = -5i32
+priv const UNIX_PIPE_ERR_PEER_MISMATCH: i32 = -6i32
+priv const UNIX_PIPE_ERR_CLOSED: i32 = -7i32
+priv const UNIX_PIPE_ERR_WOULD_BLOCK: i32 = -8i32
+
+priv const UNIX_POLLIN: i16 = 1i16
+priv const UNIX_POLLOUT: i16 = 2i16
+priv const UNIX_SUN_PATH_MAX: u64 = 107u64
+priv const UNIX_READ_CHUNK: u64 = 65536u64
+
+// ---------------------------------------------------------------------------
+// Pure offline-testable helpers (run on every OS)
+// ---------------------------------------------------------------------------
+
+/// Validates that `name` is a POSIX absolute Unix domain socket path that fits in `sockaddr_un`.
+priv fn validate_unix_pipe_name(name: str) fails { Error } {
+    if name.len() < 2u64 || name.len() > UNIX_SUN_PATH_MAX || !name.starts_with("/") || name.ends_with("/") || has_nul(name) {
+        fail .Invalid("unix socket path must be an absolute path under 108 bytes without NUL")
+    }
+}
+
+/// Formats `<runtime_dir>/<prefix>-<uid>-v<protocol_version>.sock`.
+priv fn format_unix_default(runtime_dir: str, prefix: str, uid: u32, protocol_version: u32) -> str {
+    let dir: str = if runtime_dir.len() > 1u64 && runtime_dir.ends_with("/") {
+        runtime_dir[0u64..(runtime_dir.len() - 1u64)]
+    } else {
+        runtime_dir
+    }
+    "${dir}/${prefix}-${uid}-v${protocol_version}.sock"
+}
+
+/// Packs `args` into contiguous NUL-terminated UTF-8 bytes for `blood_pipe_spawn_detached`.
+priv fn unix_pack_args(args: [str]) -> Vec<u8> fails { Error } {
+    let total: u64 = 0u64
+    for i in 0u64..args.len {
+        if has_nul(args[i]) {
+            fail .Invalid("argument contains NUL byte")
+        }
+        total += args[i].len() + 1u64
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(total)
+    for i in 0u64..args.len {
+        let a: str = args[i]
+        for j in 0u64..a.len() {
+            out.push(a.byte(j))
+        }
+        out.push(0u8)
+    }
+    out
+}
+
+priv fn unix_map_err(rc: i32, detail: str) -> Error {
+    if rc == UNIX_PIPE_ERR_INVALID {
+        .Invalid(detail.clone())
+    } else if rc == UNIX_PIPE_ERR_ALREADY_EXISTS {
+        .AlreadyExists
+    } else if rc == UNIX_PIPE_ERR_NOT_FOUND {
+        .NotFound
+    } else if rc == UNIX_PIPE_ERR_BUSY {
+        .Busy
+    } else if rc == UNIX_PIPE_ERR_PERMISSION_DENIED {
+        .PermissionDenied
+    } else if rc == UNIX_PIPE_ERR_PEER_MISMATCH {
+        .PeerMismatch
+    } else if rc == UNIX_PIPE_ERR_CLOSED {
+        .Closed
+    } else if rc > 0i32 {
+        .Os { code: rc.to_u32(), detail: detail.clone() }
+    } else {
+        .Os { code: 0u32, detail: detail.clone() }
+    }
+}
+
+priv fn unix_duration_to_ms(d: std.time.Duration) -> i32 {
+    if d.ns <= 0i64 {
+        return 0i32
+    }
+    let ns: u64 = d.ns.to_u64()
+    let ms: u64 = (ns / 1_000_000u64) + (if ns % 1_000_000u64 > 0u64 { 1u64 } else { 0u64 })
+    if ms > 0x7FFF_FFFFu64 { 0x7FFF_FFFFi32 } else { ms.to_i32() }
+}
+
+// ---------------------------------------------------------------------------
+// Target-guarded Linux helpers (`std.os.target_os() == 0u8`)
+// ---------------------------------------------------------------------------
+
+priv fn unix_default_name_for(prefix: str, protocol_version: u32) -> str needs { Sys } fails { Error } {
+    if std.os.target_os() != 0u8 {
+        fail .Unsupported
+    }
+    if prefix.is_empty() || has_nul(prefix) || std.text.find_byte_in(prefix, 0u64, prefix.len(), '/') < prefix.len() || std.text.find_byte_in(prefix, 0u64, prefix.len(), '\\') < prefix.len() {
+        fail .Invalid("pipe prefix must be non-empty without path separators or NUL")
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(512u64, 0u8)
+    let out_len: u64 = 0u64
+    let rc: i32 = {
+        let dst: [u8] = buf.slice_mut(0u64, 512u64)
+        Sys.unix_default_dir(mut dst, 512u64, mut out_len)
+    }
+    if rc != UNIX_PIPE_OK {
+        fail unix_map_err(rc, "default_dir")
+    }
+    let dir: str = std.text.from_utf8_lossy(buf.view_of()[0u64..out_len])
+    let uid: u32 = Sys.unix_current_uid()
+    let full: str = format_unix_default(dir, prefix, uid, protocol_version)
+    validate_unix_pipe_name(full)?
+    full
+}
+
+priv fn unix_server_listen(name: str) -> Server needs { Sys } fails { Error } {
+    if std.os.target_os() != 0u8 {
+        fail .Unsupported
+    }
+    validate_unix_pipe_name(name)?
+    let listen_fd: i32 = -1i32
+    let lock_fd: i32 = -1i32
+    let name_bytes: Vec<u8> = std.bytes.of_str(name)
+    let rc: i32 = Sys.unix_listen(name_bytes.view_of(), name_bytes.len(), mut listen_fd, mut lock_fd)
+    if rc != UNIX_PIPE_OK {
+        fail unix_map_err(rc, "listen")
+    }
+    Server {
+        guard: pipe_guard_open(),
+        name: name.clone(),
+        name_u16: Vec.new<u16>(),
+        sd: 0u64,
+        h_pending: 0u64,
+        h_accept_ev: 0u64,
+        accept_ov_ptr: 0u64,
+        accept_in_flight: false,
+        accept_ready: false,
+        write_cap: DEFAULT_WRITE_CAP,
+        unix_fd: listen_fd,
+        unix_lock_fd: lock_fd,
+    }
+}
+
+priv fn unix_conn_from_fd(fd: i32, is_server: bool, peer_pid: u32, write_cap: u64) -> Conn {
+    Conn {
+        guard: pipe_guard_open(),
+        h_pipe: 0u64,
+        is_server,
+        peer_pid,
+        h_read_ev: 0u64,
+        h_write_ev: 0u64,
+        io_mem: 0u64,
+        read_pos: 0u64,
+        read_end: 0u64,
+        read_in_flight: false,
+        peer_closed: false,
+        eof_reported: false,
+        pending_read_err: 0u32,
+        write_buf_off: 0u64,
+        write_buf_end: 0u64,
+        write_in_flight: false,
+        write_queue: std.bytes.Bytes.new(),
+        write_queue_off: 0u64,
+        write_cap: if write_cap == 0u64 { DEFAULT_WRITE_CAP } else { write_cap },
+        write_closed: false,
+        unix_fd: fd,
+    }
+}
+
+priv fn unix_server_try_accept(mut s: Server) -> Option<Conn> needs { Sys } fails { Error } {
+    if std.os.target_os() != 0u8 {
+        fail .Unsupported
+    }
+    let cfd: i32 = -1i32
+    let peer_pid: u32 = 0u32
+    let rc: i32 = Sys.unix_accept(s.unix_fd, mut cfd, mut peer_pid)
+    if rc == UNIX_PIPE_ERR_WOULD_BLOCK {
+        return .None
+    }
+    if rc != UNIX_PIPE_OK {
+        fail unix_map_err(rc, "accept")
+    }
+    .Some(unix_conn_from_fd(cfd, true, peer_pid, s.write_cap))
+}
+
+priv fn unix_server_close(move s: Server) needs { Sys } {
+    if std.os.target_os() == 0u8 {
+        let name_bytes: Vec<u8> = std.bytes.of_str(s.name)
+        Sys.unix_close_server(s.unix_fd, s.unix_lock_fd, name_bytes.view_of(), name_bytes.len())
+    }
+    pipe_guard_close(move s.guard)
+}
+
+priv fn unix_connect(name: str, timeout: std.time.Duration) -> Conn needs { Sys } fails { Error } {
+    if std.os.target_os() != 0u8 {
+        fail .Unsupported
+    }
+    validate_unix_pipe_name(name)?
+    let cfd: i32 = -1i32
+    let peer_pid: u32 = 0u32
+    let timeout_ms: i32 = unix_duration_to_ms(timeout)
+    let name_bytes: Vec<u8> = std.bytes.of_str(name)
+    let rc: i32 = Sys.unix_connect(name_bytes.view_of(), name_bytes.len(), timeout_ms, mut cfd, mut peer_pid)
+    if rc != UNIX_PIPE_OK {
+        fail unix_map_err(rc, "connect")
+    }
+    unix_conn_from_fd(cfd, false, peer_pid, DEFAULT_WRITE_CAP)
+}
+
+priv fn unix_conn_read(mut c: Conn, mut into: std.bytes.Bytes) -> ReadStatus needs { Sys } fails { Error } {
+    if std.os.target_os() != 0u8 {
+        fail .Unsupported
+    }
+    if c.peer_closed {
+        c.eof_reported = true
+        return .Closed
+    }
+    let start: u64 = into.len()
+    into.resize(start + UNIX_READ_CHUNK, 0u8)
+    let got: u64 = 0u64
+    let rc: i32 = {
+        let dst: [u8] = into.slice_mut(start, start + UNIX_READ_CHUNK)
+        Sys.unix_read(c.unix_fd, mut dst, UNIX_READ_CHUNK, mut got)
+    }
+    if rc == UNIX_PIPE_OK {
+        into.truncate(start + got)
+        .Data(got)
+    } else if rc == UNIX_PIPE_ERR_WOULD_BLOCK {
+        into.truncate(start)
+        .Empty
+    } else if rc == UNIX_PIPE_ERR_CLOSED {
+        into.truncate(start)
+        c.peer_closed = true
+        c.eof_reported = true
+        .Closed
+    } else {
+        into.truncate(start)
+        fail unix_map_err(rc, "recv")
+    }
+}
+
+priv fn unix_conn_clear_write_state(mut c: Conn) {
+    c.write_queue.clear()
+    c.write_queue_off = 0u64
+    c.write_closed = true
+}
+
+priv fn unix_conn_pump_write(mut c: Conn) needs { Sys } fails { Error } {
+    if std.os.target_os() != 0u8 {
+        fail .Unsupported
+    }
+    if c.write_closed {
+        fail .Closed
+    }
+    loop {
+        let avail: u64 = win_queue_len(c.write_queue, c.write_queue_off)
+        if avail == 0u64 {
+            break
+        }
+        let wrote: u64 = 0u64
+        let rc: i32 = {
+            let src: [u8] = c.write_queue.view_of()
+            Sys.unix_write(c.unix_fd, src[c.write_queue_off..(c.write_queue_off + avail)], avail, mut wrote)
+        }
+        if rc == UNIX_PIPE_OK {
+            if wrote == 0u64 {
+                break
+            }
+            c.write_queue_off += wrote
+            win_queue_compact(mut c.write_queue, mut c.write_queue_off)
+            if wrote < avail {
+                break
+            }
+        } else if rc == UNIX_PIPE_ERR_WOULD_BLOCK {
+            break
+        } else {
+            unix_conn_clear_write_state(mut c)
+            fail unix_map_err(rc, "send")
+        }
+    }
+}
+
+priv fn unix_conn_write(mut c: Conn, bytes: [u8]) -> WriteStatus needs { Sys } fails { Error } {
+    if std.os.target_os() != 0u8 {
+        fail .Unsupported
+    }
+    if c.write_closed {
+        fail .Closed
+    }
+    if c.pending_len() > 0u64 {
+        unix_conn_pump_write(mut c)?
+    }
+    if bytes.len == 0u64 {
+        return .Accepted
+    }
+    let cur: u64 = c.pending_len()
+    if cur > c.write_cap || bytes.len > c.write_cap - cur {
+        return .QueueFull
+    }
+    if cur == 0u64 {
+        let wrote: u64 = 0u64
+        let rc: i32 = Sys.unix_write(c.unix_fd, bytes, bytes.len, mut wrote)
+        if rc == UNIX_PIPE_OK {
+            if wrote < bytes.len {
+                c.write_queue.push_bytes(bytes[wrote..bytes.len])
+            }
+            return .Accepted
+        } else if rc == UNIX_PIPE_ERR_WOULD_BLOCK {
+            c.write_queue.push_bytes(bytes)
+            return .Accepted
+        } else {
+            unix_conn_clear_write_state(mut c)
+            fail unix_map_err(rc, "send")
+        }
+    }
+    c.write_queue.push_bytes(bytes)
+    unix_conn_pump_write(mut c)?
+    .Accepted
+}
+
+priv fn unix_conn_close(move c: Conn) needs { Sys } {
+    if std.os.target_os() == 0u8 {
+        Sys.unix_close_fd(c.unix_fd)
+    }
+    pipe_guard_close(move c.guard)
+}
+
+priv fn unix_wake_event_new() -> WakeEvent needs { Sys } fails { Error } {
+    if std.os.target_os() != 0u8 {
+        fail .Unsupported
+    }
+    let h: u64 = 0u64
+    let rc: i32 = Sys.unix_wake_new(mut h)
+    if rc != UNIX_PIPE_OK {
+        fail unix_map_err(rc, "eventfd")
+    }
+    WakeEvent { guard: pipe_guard_open(), h_event: h }
+}
+
+priv fn unix_wait_set(mut w: WaitSet, timeout: std.time.Duration) -> WaitOutcome needs { Sys } fails { Error } {
+    if std.os.target_os() != 0u8 {
+        fail .Unsupported
+    }
+    if w.ready_now {
+        return .Ready
+    }
+    let count: u64 = w.poll_fds.len()
+    let ready: i32 = 0i32
+    let rc: i32 = if count == 0u64 {
+        let dummy_fds: [i32; 1] = [0i32]
+        let dummy_ev: [i16; 1] = [0i16]
+        Sys.unix_poll(dummy_fds[0u64..1u64], dummy_ev[0u64..1u64], 0u64, timeout.ns, mut ready)
+    } else {
+        Sys.unix_poll(w.poll_fds.view_of(), w.poll_events.view_of(), count, timeout.ns, mut ready)
+    }
+    if rc != UNIX_PIPE_OK {
+        fail unix_map_err(rc, "ppoll")
+    }
+    if ready != 0i32 { .Ready } else { .TimedOut }
+}
+
+priv fn unix_set_current_dir(path: str) -> bool needs { Sys } {
+    if std.os.target_os() != 0u8 || path.len() == 0u64 || has_nul(path) {
+        return false
+    }
+    let path_bytes: Vec<u8> = std.bytes.of_str(path)
+    Sys.unix_set_cwd(path_bytes.view_of(), path_bytes.len()) == UNIX_PIPE_OK
+}
+
+priv fn unix_spawn_detached(program: str, args: [str]) -> u32 needs { Sys } fails { Error } {
+    if std.os.target_os() != 0u8 {
+        fail .Unsupported
+    }
+    if program.len() == 0u64 || !program.starts_with("/") || has_nul(program) {
+        fail .Invalid("program path must be an absolute file path")
+    }
+    let packed: Vec<u8> = unix_pack_args(args)?
+    let prog_bytes: Vec<u8> = std.bytes.of_str(program)
+    let pid: u32 = 0u32
+    let rc: i32 = if packed.len() == 0u64 {
+        let dummy: [u8; 1] = [0u8]
+        Sys.unix_spawn_detached(prog_bytes.view_of(), prog_bytes.len(), dummy[0u64..1u64], 0u64, 0u64, mut pid)
+    } else {
+        Sys.unix_spawn_detached(prog_bytes.view_of(), prog_bytes.len(), packed.view_of(), packed.len(), args.len, mut pid)
+    }
+    let _keep: u64 = packed.len()
+    if rc != UNIX_PIPE_OK {
+        fail unix_map_err(rc, "spawn_detached")
+    }
+    pid
+}

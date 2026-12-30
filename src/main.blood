@@ -8,7 +8,7 @@ priv const dm_WORKER_BATCH_BYTES: u64 = 16_384u64
 
 /// Opens the split whose notification the user clicked.
 priv fn bt_follow_notif_clicks(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.Log, std.sys.Clock, std.sys.Fs } {
-    if !(std.os.target() is .Windows) { return }
+    if !(std.os.target() is .Windows || std.os.target() is .Linux) { return }
     let clicked: Option<str> = try { desktop.poll_notification_click()? } catch { _ => .None }
     let .Some(id) = clicked else { return }
     let .Some((win_id, session_id, pane_id)) = bt_notif_source(id) else { return }
@@ -390,7 +390,7 @@ priv fn bt_run_app(parsed: DmArgs) -> u8
         ),
         rx_buf: std.bytes.Bytes.with_capacity(dm_LOCAL_RX_CAP),
     }
-    if app.cfg.persist_sessions && !is_demo && !is_headless && (std.os.target() is .Windows) && std.tasks.Tasks.width() > 1u64 {
+    if app.cfg.persist_sessions && !is_demo && !is_headless && (std.os.target() is .Windows || std.os.target() is .Linux) && std.tasks.Tasks.width() > 1u64 {
         let pipe_opt: Option<str> = match parsed.session_pipe {
             .Some(name) => .Some(name.clone()),
             .None => try { .Some(session.mx_default_pipe_name()?) } catch { _ => .None },

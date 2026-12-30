@@ -313,6 +313,10 @@ priv fn bt_handle_settings_event(
         app.wins[wi].has_ptr = true
         app.wins[wi].pointer_x = px
         app.wins[wi].pointer_y = py
+        let btn: u32 = (ev.mods >> 16u32) & 3u32
+        if btn == 1u32 || btn == 2u32 {
+            return BtInputEffect {}
+        }
         if bt_settings_scrollbar_hit(app.wins[wi], px, py) is .Some((ly, thumb_top, thumb_h)) {
             let on_thumb: bool = ly >= thumb_top && ly <= thumb_top + thumb_h
             let grab: f32 = if on_thumb { ly - thumb_top } else { thumb_h * 0.5 }
@@ -388,6 +392,10 @@ priv fn bt_handle_settings_event(
         app.wins[wi].has_ptr = true
         app.wins[wi].pointer_x = px
         app.wins[wi].pointer_y = py
+        let btn: u32 = (ev.mods >> 16u32) & 3u32
+        if btn == 1u32 || btn == 2u32 {
+            return BtInputEffect {}
+        }
         if app.wins[wi].model.settings_scroll_dragging {
             app.wins[wi].model.settings_scroll_dragging = false
             app.wins[wi].settings_scroll_grab_pt = 0.0
@@ -1044,6 +1052,11 @@ priv fn bt_handle_host_event(
         app.wins[wi].has_ptr = true
         app.wins[wi].pointer_x = px
         app.wins[wi].pointer_y = py
+        let btn: u32 = (ev.mods >> 16u32) & 3u32
+        if btn == 1u32 || btn == 2u32 {
+            bt_handle_click(mut app, win_id, desktop.Click { right: btn == 1u32, down: true, x: px, y: py }, ev.mods, mux, now_ns)
+            return vis_only
+        }
         if bt_in_bar(app.wins[wi].model, px, py) {
             app.wins[wi].bar_press_active = true
             app.wins[wi].last_ptr_in_bar = true
@@ -1141,6 +1154,11 @@ priv fn bt_handle_host_event(
         app.wins[wi].has_ptr = true
         app.wins[wi].pointer_x = px
         app.wins[wi].pointer_y = py
+        let btn: u32 = (ev.mods >> 16u32) & 3u32
+        if btn == 1u32 || btn == 2u32 {
+            bt_handle_click(mut app, win_id, desktop.Click { right: btn == 1u32, down: false, x: px, y: py }, ev.mods, mux, now_ns)
+            return vis_only
+        }
         if app.wins[wi].bar_press_active {
             app.wins[wi].bar_press_active = false
             let _ = bt_scene_input(mut app.wins[wi], ev, px, py)

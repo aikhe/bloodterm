@@ -293,17 +293,22 @@ priv fn bt_nerd_font_name(family: str) -> str {
     if family.is_empty() { "" } else { std.text.concat(bt_strip_spaces(family), " Nerd Font") }
 }
 
-/// Default Windows font fallback order when no font family is configured.
+/// Default terminal font preference on Windows and Linux when no font family is configured.
 priv const BT_WIN_DEFAULT_FONT: str = "JetBrains Mono"
 
-/// Loads the four styles of the font in `cfg`, or JetBrains Mono / its Nerd Font / Cascadia Mono / Consolas
-/// when none is configured or the chosen font is missing. Returns the name of the font in use.
+/// Loads the four styles of the font in `cfg`, or a platform monospace fallback chain when none
+/// is configured or the chosen font is missing. Returns the name of the font in use.
 priv fn bt_bind_windows_fonts(mut win: BtWin, cfg: BtConfig) -> str needs { ui.WindowHost, desktop.Host } {
     let (want, weight): (str, u32) = (cfg.font_family.trim().clone(), cfg.font_weight)
     let is_italic: bool = cfg.font_style is BtFontStyle.Italic
     let preferred: str = if want.is_empty() { BT_WIN_DEFAULT_FONT.clone() } else { want.clone() }
+    let fallbacks: Vec<str> = if std.os.target() is .Linux {
+        [preferred.clone(), bt_nerd_font_name(preferred), "DejaVu Sans Mono", "Liberation Mono", "Ubuntu Mono", "monospace"]
+    } else {
+        [preferred.clone(), bt_nerd_font_name(preferred), "Cascadia Mono", "Consolas"]
+    }
     let used = ""
-    for family in [preferred.clone(), bt_nerd_font_name(preferred), "Cascadia Mono", "Consolas"] {
+    for family in fallbacks {
         if !family.is_empty() && (bt_bind_windows_face(mut win.sh, bt_FACE_REG_CUSTOM, family, weight, is_italic)
             || (is_italic && bt_bind_windows_face(mut win.sh, bt_FACE_REG_CUSTOM, family, weight, false)))
         {
@@ -344,10 +349,21 @@ priv fn bt_bind_ui_font(mut win: BtWin, cfg: BtConfig, term_family: str, now_ns:
     win.bound_ui_font = key
     win.model.own_ui_font = false
     win.model.dirty = true
-    let is_windows: bool = std.os.target() is .Windows
-    if is_windows {
+    let uses_desktop_fonts: bool = (std.os.target() is .Windows) || (std.os.target() is .Linux)
+    if uses_desktop_fonts {
         let candidates: Vec<str> = if explicit {
             [want.clone(), bt_nerd_font_name(want)]
+        } else if std.os.target() is .Linux {
+            [
+                family.clone(),
+                bt_nerd_font_name(family),
+                BT_WIN_DEFAULT_FONT.clone(),
+                bt_nerd_font_name(BT_WIN_DEFAULT_FONT),
+                "DejaVu Sans Mono",
+                "Liberation Mono",
+                "Ubuntu Mono",
+                "monospace",
+            ]
         } else {
             [
                 family.clone(),
@@ -456,7 +472,7 @@ priv fn bt_bind_window_fonts(mut win: BtWin, cfg: BtConfig, now_ns: u64) -> bool
         win.bound_font_weight = cfg.font_weight
         win.bound_font_style = cfg.font_style
         win.bound_font_styles = styles
-        if std.os.target() is .Windows {
+        if (std.os.target() is .Windows) || (std.os.target() is .Linux) {
             let used = bt_bind_windows_fonts(mut win, cfg)
             win.bound_term_family = used.clone()
             if !want.is_empty() && used != want && used != bt_nerd_font_name(want) {

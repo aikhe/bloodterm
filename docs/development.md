@@ -3,19 +3,27 @@
 Install Blood 0.0.26, then fetch the libraries once.
 
 ```powershell
+# Windows
 blood pkg fetch
 blood check
 blood build --dev bloodterm.main -o build\bloodterm.exe
 blood build launcher.main -o build\bmux.exe
 ```
 
-`--dev` builds faster but prints output about three times slower. `scripts\install.ps1` uses the release options.
+```bash
+# Linux x86-64 (requires Clang 19+, Wayland/X11/FreeType/HarfBuzz/Fontconfig/Vulkan dev libs, wgpu-native v29)
+blood pkg fetch
+blood check
+FETCH_WGPU=1 bash scripts/package-linux.sh
+```
+
+`--dev` builds faster but prints output about three times slower. `scripts\install.ps1` (Windows) and `scripts/install.sh` (Linux) use release options.
 
 ## Architecture
 
-1. **Session host:** A [background process](../pkg/session/mux_host.blood) owns every shell, tab, and split. GUI windows and `bmux` clients attach over a [user-scoped private pipe](../pkg/pipe/win_pipe.blood), so closing or restarting a window leaves shells running.
-2. **Shell runtime:** On Windows, each split runs inside a bundled Microsoft [ConPTY](../pkg/session/console_win.c) runtime with shell integration for working directory and prompt tracking.
-3. **Terminal & renderer:** Blood's VT parser and a native Direct3D 11 / DirectWrite renderer (from [aikhe/blood:fast-windows](https://github.com/aikhe/blood/tree/fast-windows)) draw text, box-drawing, and inline images.
+1. **Session host:** A [background process](../pkg/session/mux_host.blood) owns every shell, tab, and split. GUI windows and `bmux` clients attach over a user-scoped private IPC channel ([Windows named pipe](../pkg/pipe/win_pipe.blood) or [Linux Unix domain socket](../pkg/pipe/unix_pipe.blood) under `$XDG_RUNTIME_DIR/bloodterm` with `0600` permissions and `SO_PEERCRED` verification), so closing or restarting a window leaves shells running.
+2. **Shell runtime:** On Windows, each split runs inside a bundled Microsoft [ConPTY](../pkg/session/console_win.c) runtime; on Linux, each split runs inside a POSIX PTY (`pkg/pty`) with `bash`/`zsh`/`fish` shell integration for working directory and prompt tracking.
+3. **Terminal & renderer:** Blood's VT parser and native GPU renderer (Direct3D 11 / DirectWrite on Windows; Wayland/X11 + `wgpu-native` Vulkan + HarfBuzz/FreeType/Fontconfig on Linux) draw text, box-drawing, and inline images.
 4. **UI chrome:** [Tabs, splits, search, and Settings](../src/ui/chrome.blood) are rendered directly by Bloodterm inside a native OS window.
 
 ## Layout
@@ -27,8 +35,8 @@ blood build launcher.main -o build\bmux.exe
 | `apps/bmux-cli` | Standalone `bmux` entry point for macOS/Linux |
 | `apps/launcher` | The small Windows launcher behind the `bloodterm` and `bmux` commands |
 | `pkg/session` | Session host, protocol, split layout, and project search |
-| `pkg/pipe` | Named pipes that only the same user can open |
-| `pkg/desktop` | Title bar, notifications, and other OS desktop features |
+| `pkg/pipe` | Same-user IPC (Windows named pipes, Linux Unix domain sockets) and detached launcher |
+| `pkg/desktop` | Title bar, Fontconfig/DirectWrite fonts, `xdg-open`, notifications, and OS desktop features |
 
 Layout inside `src`:
 
@@ -55,4 +63,5 @@ blood test pkg/session/   # on its own, it measures time
 
 ## Packaging
 
-`scripts\package.ps1` builds a zip to install on another PC.
+- Windows: `scripts\package.ps1` builds `build\Bloodterm-win-x64.zip`.
+- Linux x86-64: `FETCH_WGPU=1 bash scripts/package-linux.sh` builds `build/Bloodterm-linux-x64.tar.gz` with bundled `lib/libwgpu_native.so` (`$ORIGIN/lib` rpath), `install.sh`, `uninstall.sh`, icon, and `.desktop` file.

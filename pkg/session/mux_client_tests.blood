@@ -35,7 +35,7 @@ priv fn mct_wait_events(h: view MxClientHandle, max_cap: u64, deadline_ns: u64) 
 }
 
 test "mx worker: a stalled window reconnects and still gets every line once" {
-    if !sht_is_windows() { return }
+    if !sht_is_supported() { return }
     provide {
         pipe.Sys,
         pty.PtySys,
@@ -48,6 +48,7 @@ test "mx worker: a stalled window reconnects and still gets every line once" {
         SctNoopWake,
         std.tasks.Tasks = std.tasks.PoolTasks,
     } {
+        let is_win: bool = sht_is_windows()
         let pipe_name: str = sht_unique_pipe("mx-reconnect")
         let stop: std.sync.Shared<std.sync.Atomic<u32>> = std.sync.Shared.new_atomic<u32>(0u32)
         defer std.sync.Shared.release_atomic<u32>(move stop)
@@ -78,13 +79,19 @@ test "mx worker: a stalled window reconnects and still gets every line once" {
             }
             let client_task = fork { mx_worker_main(parent_tid, cfg, wake_h, shared.share()) }
             let handle: MxClientHandle = MxClientHandle { shared: shared.share(), wake_handle: wake_h }
-            let script: str = r##"$pad = 'X' * 2400; 1..120 | ForEach-Object { [Console]::WriteLine(('NUM_' + $_.ToString('D3') + ' ' + $pad)); Start-Sleep -Milliseconds 15 }; exit 0"##
+            let (prog, prog_args): (str, Vec<str>) = if is_win {
+                let script: str = r##"$pad = 'X' * 2400; 1..120 | ForEach-Object { [Console]::WriteLine(('NUM_' + $_.ToString('D3') + ' ' + $pad)); Start-Sleep -Milliseconds 15 }; exit 0"##
+                ("powershell.exe", ["-NoLogo", "-NoProfile", "-Command", script])
+            } else {
+                let script: str = r##"pad=$(printf '%2400s' '' | tr ' ' 'X'); for ((i=1; i<=120; i++)); do printf 'NUM_%03d %s\n' "$i" "$pad"; sleep 0.015; done; exit 0"##
+                ("/bin/bash", ["-c", script])
+            }
             mx_push_cmd(handle, .CreateSession(MxCreateSessionReq {
                 request_id: 1u64,
                 name: .None,
                 folder: "",
-                program: "powershell.exe",
-                args: ["-NoLogo", "-NoProfile", "-Command", script],
+                program: prog,
+                args: prog_args,
                 env: Vec.new<SpEnvVar>(),
                 size: SpTermSize { rows: 24u16, cols: 100u16 },
                 attach: true,
@@ -135,7 +142,7 @@ test "mx worker: a stalled window reconnects and still gets every line once" {
 }
 
 test "mx clients: a missing host fails a command at once and never delays closing a window" {
-    if !sht_is_windows() { return }
+    if !sht_is_supported() { return }
     provide {
         pipe.Sys,
         pty.PtySys,
@@ -212,11 +219,17 @@ test "sc early input buffering and post-spawn resize handle typing and WM resize
 }
 
 test "sc_spawn_folder resolves folders against the window's folder, not the host's" {
-    assert sc_spawn_folder("C:\\work\\app", "") == "C:\\work\\app"
-    assert sc_spawn_folder("C:\\work\\app", ".") == "C:\\work\\app"
-    assert sc_spawn_folder("C:\\work\\app", "..\\lib") == "C:\\work\\lib"
-    assert sc_spawn_folder("C:\\work\\app", "D:\\other") == "D:\\other"
-    assert sc_spawn_folder("", "D:\\other") == "D:\\other"
+    assert sc_spawn_folder_for("C:\\work\\app", "", .Windows) == "C:\\work\\app"
+    assert sc_spawn_folder_for("C:\\work\\app", ".", .Windows) == "C:\\work\\app"
+    assert sc_spawn_folder_for("C:\\work\\app", "..\\lib", .Windows) == "C:\\work\\lib"
+    assert sc_spawn_folder_for("C:\\work\\app", "D:\\other", .Windows) == "D:\\other"
+    assert sc_spawn_folder_for("", "D:\\other", .Windows) == "D:\\other"
+
+    assert sc_spawn_folder_for("/home/me/app", "", .Posix) == "/home/me/app"
+    assert sc_spawn_folder_for("/home/me/app", ".", .Posix) == "/home/me/app"
+    assert sc_spawn_folder_for("/home/me/app", "../lib", .Posix) == "/home/me/lib"
+    assert sc_spawn_folder_for("/home/me/app", "/opt/other", .Posix) == "/opt/other"
+    assert sc_spawn_folder_for("", "/opt/other", .Posix) == "/opt/other"
 }
 
 test "sc persist_sessions toggle closes hosted shells when turned off and detaches when on" {

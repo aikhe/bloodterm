@@ -1585,11 +1585,11 @@ priv fn mx_poll_clients(
     did_work
 }
 
-priv fn mx_poll_one_pane_read(mut host: MxHost, pidx: u64, now_ns: u64) -> bool needs { pipe.Sys, pty.PtySys, std.os.Libc } {
+/// Reports whether the host may read more output from a pane now, or must wait for its client.
+priv fn mx_can_read_pane(host: MxHost, pidx: u64) -> bool {
     let pid: u64 = host.panes[pidx].id
     let sid: u64 = mx_pane_session_id(host.store, pid) ?? 0u64
-    let owner: Option<u64> = ss_attached_client(host.store.panes, pid)
-    let (attached, client_pending, client_cap): (bool, u64, u64) = match owner {
+    let (attached, client_pending, client_cap): (bool, u64, u64) = match ss_attached_client(host.store.panes, pid) {
         .Some(cid) => match mx_find_client_idx(host.clients, cid) {
             .Some(cidx) => (true, host.clients[cidx].pipe.conn.pending_len(), host.clients[cidx].pipe.conn.write_cap()),
             .None => (false, 0u64, host.cfg.client_write_cap),
@@ -1598,15 +1598,25 @@ priv fn mx_poll_one_pane_read(mut host: MxHost, pidx: u64, now_ns: u64) -> bool 
     }
     let snap_blocking: bool = host.panes[pidx].snap_pending
         || (sid != 0u64 && mx_session_has_pending_snapshot(host, sid))
-
-    if !sh_can_read_shell(
+    sh_can_read_shell(
         attached,
         snap_blocking,
         sh_rt_held_len(host.panes[pidx]),
         host.cfg.held_output_cap,
         client_pending,
         client_cap,
-    ) {
+    )
+}
+
+priv fn mx_poll_one_pane_read(mut host: MxHost, pidx: u64, now_ns: u64) -> bool needs { pipe.Sys, pty.PtySys, std.os.Libc } {
+    let pid: u64 = host.panes[pidx].id
+    let sid: u64 = mx_pane_session_id(host.store, pid) ?? 0u64
+    let owner: Option<u64> = ss_attached_client(host.store.panes, pid)
+    let attached: bool = if owner is .Some(cid) { mx_find_client_idx(host.clients, cid) is .Some(_) } else { false }
+    let snap_blocking: bool = host.panes[pidx].snap_pending
+        || (sid != 0u64 && mx_session_has_pending_snapshot(host, sid))
+
+    if !mx_can_read_pane(host, pidx) {
         return false
     }
 
@@ -1933,6 +1943,20 @@ priv fn mx_run_host_stoppable(
             wait_set.add_conn(host.clients[wi].pipe.conn)
             wi += 1u64
         }
+        if std.os.target() is .Linux {
+            let pi: u64 = 0u64
+            while pi < host.panes.len() {
+                // A paused pane stays readable, so waiting on it would return at once and spin.
+                if !host.panes[pi].draining && mx_can_read_pane(host, pi) {
+                    if host.panes[pi].pty is .Some(ref_pty) {
+                        if ref_pty.raw_fd() is .Some(pfd) {
+                            wait_set.add_read_fd(pfd)
+                        }
+                    }
+                }
+                pi += 1u64
+            }
+        }
         let _ = try {
             let _ = wait_set.wait(std.time.nanos(wait_ns))?
             true
@@ -1959,7 +1983,11 @@ pub fn mx_run_cli(
     let (pipe_name, is_default): (str, bool) = match pipe_name_opt {
         .Some(name) => {
             let same_as_default: bool = match default_opt {
-                .Some(d) => std.text.eq_ignore_ascii_case(d, name),
+                .Some(d) => if std.os.target() is .Windows {
+                    std.text.eq_ignore_ascii_case(d, name)
+                } else {
+                    d == name
+                },
                 .None => false,
             }
             (name.clone(), same_as_default)
@@ -2054,7 +2082,15 @@ priv fn sh_capture_win_base_env() -> Vec<(str, str)> needs { std.sys.Env } {
 }
 
 priv fn sh_capture_bmux_unset_keys() -> Vec<str> needs { std.sys.Env } {
-    let out: Vec<str> = ["BMUX_PANE", "BMUX_SESSION", "BMUX_PIPE", "BLOODTERM_PS_HOOK"]
+    let out: Vec<str> = [
+        "BMUX_PANE",
+        "BMUX_SESSION",
+        "BMUX_PIPE",
+        "BLOODTERM_PS_HOOK",
+        "BLOODTERM_BASH_HOOK",
+        "BLOODTERM_LOGIN",
+        "BLOODTERM_ORIG_ZDOTDIR",
+    ]
     for entry in move std.sys.Env.vars_bytes() {
         let key_opt: Option<str> = try { .Some(std.bytes.to_str(entry.key.view_of())?) } catch { std.Malformed { .. } => .None }
         if key_opt is .Some(k) && sh_is_bmux_env_key(k) {
@@ -2660,25 +2696,55 @@ priv fn sh_pixel_size(size: SpTermSize) -> Option<vt.PixelSize> {
     }
 }
 
+priv fn sh_req_env_lookup(req_env: [SpEnvVar], key: str) -> Option<str> {
+    let i: u64 = 0u64
+    while i < req_env.len() {
+        if req_env[i].key == key {
+            return .Some(req_env[i].value.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn sh_pairs_has_key(pairs: [(str, str)], key: str, is_win: bool) -> bool {
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        let eq: bool = if is_win {
+            std.text.eq_ignore_ascii_case(pairs[i].0, key)
+        } else {
+            pairs[i].0 == key
+        }
+        if eq {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
 priv fn sh_stage_shell_env(
     shell: str,
     integration_root: Option<str>,
+    req_env: [SpEnvVar],
     is_win: bool,
 ) -> (Vec<(str, str)>, ShellHook) needs { std.sys.Fs, std.sys.Process } {
     let env: Vec<(str, str)> = Vec.new<(str, str)>()
-    if !is_win {
-        return (move env, .None)
-    }
     let .Some(kind) = detect_shell_kind(shell) else { return (move env, .None) }
-    if !(kind is .PowerShell) {
+    let .Some(root) = integration_root else { return (move env, .None) }
+    if is_win {
+        if !(kind is .PowerShell) {
+            return (move env, .None)
+        }
+        if stage_powershell_hook(root) is .Some(hook_path) {
+            env.push(("BLOODTERM_PS_HOOK", hook_path))
+            return (move env, .PowerShellHook)
+        }
         return (move env, .None)
     }
-    let .Some(root) = integration_root else { return (move env, .None) }
-    if stage_powershell_hook(root) is .Some(hook_path) {
-        env.push(("BLOODTERM_PS_HOOK", hook_path))
-        return (move env, .PowerShellHook)
-    }
-    (move env, .None)
+    let orig_zdotdir: Option<str> = sh_req_env_lookup(req_env, "ZDOTDIR")
+    let orig_xdg_data: Option<str> = sh_req_env_lookup(req_env, "XDG_DATA_DIRS")
+    stage_posix_shell_hook_with(kind, root, false, orig_zdotdir, orig_xdg_data)
 }
 
 priv fn sh_req_env_has_key(req_env: [SpEnvVar], key: str) -> bool {
@@ -2723,7 +2789,10 @@ priv fn sh_build_spawn_env_policy(
         let ei: u64 = 0u64
         while ei < req_env.len() {
             let k: str = req_env[ei].key
-            let drop: bool = sh_is_bmux_env_key(k) || std.text.eq_ignore_ascii_case(k, "BLOODTERM_PS_HOOK")
+            let drop: bool = sh_is_bmux_env_key(k)
+                || sh_is_shell_hook_env_key(k)
+                || sh_pairs_has_key(staged_env, k, is_win)
+                || sh_pairs_has_key(extra_host_env, k, is_win)
             if !drop {
                 out.push((k.clone(), req_env[ei].value.clone()))
             }
@@ -2776,7 +2845,7 @@ priv fn sh_spawn_pty_shell(
             shell.clone()
         }
         let shell_cmd: std.sys.Command = local_shell_command(eff_shell, "", is_win)
-        let (s_env, hook) = sh_stage_shell_env(eff_shell.program, env.integration_root, is_win)
+        let (s_env, hook) = sh_stage_shell_env(eff_shell.program, env.integration_root, req_env, is_win)
         apply_shell_integration_args(mut shell_cmd, eff_shell, "", is_win, false, hook)
         prog = shell_cmd.program.clone()
         args = move shell_cmd.args
@@ -2886,14 +2955,16 @@ priv fn sh_release_stop(move stop: Option<std.sync.Shared<std.sync.Atomic<u32>>>
     }
 }
 
-/// Moves the host's working directory to a stable system folder (`safe_cwd` or `C:\`) so it
+/// Moves the host's working directory to a stable system folder (`safe_cwd`, `C:\`, or `/`) so it
 /// never holds a directory lock on the folder it was launched from.
 priv fn sh_move_to_safe_cwd(safe_cwd: str) needs { pipe.Sys } {
-    if !(std.os.target() is .Windows) {
+    let is_win: bool = std.os.target() is .Windows
+    let is_linux: bool = std.os.target() is .Linux
+    if !is_win && !is_linux {
         return
     }
     if safe_cwd.len() > 0u64 && pipe.set_current_dir(safe_cwd) {
         return
     }
-    let _ = pipe.set_current_dir("C:\\")
+    let _ = pipe.set_current_dir(if is_win { "C:\\" } else { "/" })
 }
