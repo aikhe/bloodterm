@@ -36,7 +36,7 @@ bloodterm +list-actions           # list all action names for [keys]
 
 | Setting | Default | What it does |
 | --- | --- | --- |
-| `font_family` | `""` | Any installed fixed-width font. Settings > Text or `bloodterm +list-fonts` lists them (add `--family <name>` to filter). Empty tries JetBrains Mono, its Nerd Font version, then platform fallbacks (Cascadia Mono / Consolas on Windows; DejaVu Sans Mono / Liberation Mono / Ubuntu Mono / `monospace` on Linux). |
+| `font_family` | `""` | Any installed fixed-width font. Settings > Text or `bloodterm +list-fonts` lists them (add `--family <name>` to filter). Empty tries JetBrains Mono, its Nerd Font version, then platform fallbacks (Cascadia Mono / Consolas on Windows; DejaVu Sans Mono / Liberation Mono / Ubuntu Mono / `monospace` on Linux). Characters it lacks come from other installed fonts; on Linux, Chinese, Japanese and Korean need one such as Noto Sans CJK, and color emoji need Noto Color Emoji. |
 | `font_family_bold`, `font_family_italic`, `font_family_bold_italic` | `""` | A different font for one style. |
 | `font_weight` | `"regular"` | `"thin"` to `"black"`, or `100` to `900`. |
 | `font_style` | `"regular"` | `"regular"` (or `"normal"`) or `"italic"`. |

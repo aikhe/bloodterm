@@ -4,7 +4,7 @@ Lock {
       name: "abi"
       url: "https://github.com/aikhe/blood.git"
       version: "0.1.0"
-      commit: "144975d571529239d72a80d3c9d299836e29ae9d"
+      commit: "051394dd78607df03521b6bbed1e9934cc57a274"
       hash: "blake3:b12dd6455b464e246e213db75138ecd6bb65ea6cef4c573bf8699bb48d87f1c7"
       path: "pkg/abi"
     }
@@ -12,7 +12,7 @@ Lock {
       name: "ansi"
       url: "https://github.com/aikhe/blood.git"
       version: "0.1.0"
-      commit: "144975d571529239d72a80d3c9d299836e29ae9d"
+      commit: "051394dd78607df03521b6bbed1e9934cc57a274"
       hash: "blake3:6288eb46ff4aa7d3f93197f80cbd12d68df81f75f21918159efac4388dd7db5c"
       path: "pkg/ansi"
     }
@@ -20,7 +20,7 @@ Lock {
       name: "color"
       url: "https://github.com/aikhe/blood.git"
       version: "0.1.0"
-      commit: "144975d571529239d72a80d3c9d299836e29ae9d"
+      commit: "051394dd78607df03521b6bbed1e9934cc57a274"
       hash: "blake3:484063e81d436a451d6068e93f7bda269d90cb1a928fab6ea83a7bfb465809d5"
       path: "pkg/color"
     }
@@ -28,7 +28,7 @@ Lock {
       name: "gpu"
       url: "https://github.com/aikhe/blood.git"
       version: "0.1.0"
-      commit: "144975d571529239d72a80d3c9d299836e29ae9d"
+      commit: "051394dd78607df03521b6bbed1e9934cc57a274"
       hash: "blake3:0e9491dc755e3c03694b36e9e23efb6e5827cb254b43209ad15883026c6bedd3"
       path: "pkg/gpu"
     }
@@ -36,7 +36,7 @@ Lock {
       name: "html"
       url: "https://github.com/aikhe/blood.git"
       version: "0.1.0"
-      commit: "144975d571529239d72a80d3c9d299836e29ae9d"
+      commit: "051394dd78607df03521b6bbed1e9934cc57a274"
       hash: "blake3:164602169fc9b3b85f1164b3439c19ad9514f593584e7ec2a5356a5707702b20"
       path: "pkg/html"
     }
@@ -44,7 +44,7 @@ Lock {
       name: "http"
       url: "https://github.com/aikhe/blood.git"
       version: "0.1.0"
-      commit: "144975d571529239d72a80d3c9d299836e29ae9d"
+      commit: "051394dd78607df03521b6bbed1e9934cc57a274"
       hash: "blake3:4132cdf34e913d486bf2e4bfb5faafd99ff349479eca3b72b574b56288dc4b4b"
       path: "pkg/http"
       deps: ["html", "schedule", "tls", "tls.io"]
@@ -54,7 +54,7 @@ Lock {
       name: "image"
       url: "https://github.com/aikhe/blood.git"
       version: "0.1.0"
-      commit: "144975d571529239d72a80d3c9d299836e29ae9d"
+      commit: "051394dd78607df03521b6bbed1e9934cc57a274"
       hash: "blake3:6761a7d96cb23baeb6328b6fc69d577be5712f369ebddf77a76d3f1429a50621"
       path: "pkg/image"
     }
@@ -62,7 +62,7 @@ Lock {
       name: "log"
       url: "https://github.com/aikhe/blood.git"
       version: "0.1.0"
-      commit: "144975d571529239d72a80d3c9d299836e29ae9d"
+      commit: "051394dd78607df03521b6bbed1e9934cc57a274"
       hash: "blake3:1c0b98a9c6a78c442d0e8a153a84176d2f0174716b1ffa7a802e1f687e7e05f6"
       path: "pkg/log"
       caps: [.Clock, .Env, .Fs, .Stdio]
@@ -71,7 +71,7 @@ Lock {
       name: "motion"
       url: "https://github.com/aikhe/blood.git"
       version: "0.1.0"
-      commit: "144975d571529239d72a80d3c9d299836e29ae9d"
+      commit: "051394dd78607df03521b6bbed1e9934cc57a274"
       hash: "blake3:ae0fdf7f5fab0cb421a4cd6b2d77927ac693fe5537f883c328c778bf04c022db"
       path: "pkg/motion"
     }
@@ -79,7 +79,7 @@ Lock {
       name: "pty"
       url: "https://github.com/aikhe/blood.git"
       version: "0.1.0"
-      commit: "144975d571529239d72a80d3c9d299836e29ae9d"
+      commit: "051394dd78607df03521b6bbed1e9934cc57a274"
       hash: "blake3:fbec7233eeba357d5b5416932e73a5a8ac2e68ce5fab93b5ebb88977664f606a"
       path: "pkg/pty"
       allow_ffi: true
@@ -88,7 +88,7 @@ Lock {
       name: "schedule"
       url: "https://github.com/aikhe/blood.git"
       version: "0.1.0"
-      commit: "144975d571529239d72a80d3c9d299836e29ae9d"
+      commit: "051394dd78607df03521b6bbed1e9934cc57a274"
       hash: "blake3:6c4a18901093f6877cc41058199ca413ae592f0f141721b7e60f6efac0acd288"
       path: "pkg/schedule"
       caps: [.Clock]
@@ -97,7 +97,7 @@ Lock {
       name: "terminal"
       url: "https://github.com/aikhe/blood.git"
       version: "0.1.0"
-      commit: "144975d571529239d72a80d3c9d299836e29ae9d"
+      commit: "051394dd78607df03521b6bbed1e9934cc57a274"
       hash: "blake3:d959362455142324c9a6667481a05cdb3588cc1576ddc04952ad7448356059a6"
       path: "pkg/terminal"
       deps: ["ansi", "ui.tokens"]
@@ -108,7 +108,7 @@ Lock {
       name: "tls"
       url: "https://github.com/aikhe/blood.git"
       version: "0.1.0"
-      commit: "144975d571529239d72a80d3c9d299836e29ae9d"
+      commit: "051394dd78607df03521b6bbed1e9934cc57a274"
       hash: "blake3:51a776daeb370556ffca449b970638b07023084b3a419c43ab3a1abe1dbda80f"
       path: "pkg/tls"
       caps: [.Fs]
@@ -117,7 +117,7 @@ Lock {
       name: "tls.io"
       url: "https://github.com/aikhe/blood.git"
       version: "0.1.0"
-      commit: "144975d571529239d72a80d3c9d299836e29ae9d"
+      commit: "051394dd78607df03521b6bbed1e9934cc57a274"
       hash: "blake3:0c1048d39067478bd68c443b072b155c0ec3a120415415a8251bda7cf7b6f929"
       path: "pkg/tls/io"
       deps: ["tls"]
@@ -127,7 +127,7 @@ Lock {
       name: "toml"
       url: "https://github.com/aikhe/blood.git"
       version: "0.1.0"
-      commit: "144975d571529239d72a80d3c9d299836e29ae9d"
+      commit: "051394dd78607df03521b6bbed1e9934cc57a274"
       hash: "blake3:8a6e9b4319d2960b54e8b4e28c98e7ed8ea0cc2a61a0a713363bc9de0174becc"
       path: "pkg/toml"
     }
@@ -135,8 +135,8 @@ Lock {
       name: "ui"
       url: "https://github.com/aikhe/blood.git"
       version: "0.1.0"
-      commit: "144975d571529239d72a80d3c9d299836e29ae9d"
-      hash: "blake3:f9c155bf91e39164c5ef4c66ca89d9f7e7906c645a18195a0ad53c33f9199f35"
+      commit: "051394dd78607df03521b6bbed1e9934cc57a274"
+      hash: "blake3:8f8759e2c63a44c5a39d98fe09f487ad4c4ef44ef45481cbaead3c4c6957a16f"
       path: "pkg/ui"
       deps: ["abi", "color", "gpu", "motion", "ui.authority", "ui.doc", "ui.handoff", "ui.render_plan", "ui.tokens"]
       allow_ffi: true
@@ -146,7 +146,7 @@ Lock {
       name: "ui.authority"
       url: "https://github.com/aikhe/blood.git"
       version: "0.1.0"
-      commit: "144975d571529239d72a80d3c9d299836e29ae9d"
+      commit: "051394dd78607df03521b6bbed1e9934cc57a274"
       hash: "blake3:956769adefe0641503da78682715c709f344f15d4fddda0e5fb7a503476c82e3"
       path: "pkg/ui/authority"
     }
@@ -154,7 +154,7 @@ Lock {
       name: "ui.doc"
       url: "https://github.com/aikhe/blood.git"
       version: "0.1.0"
-      commit: "144975d571529239d72a80d3c9d299836e29ae9d"
+      commit: "051394dd78607df03521b6bbed1e9934cc57a274"
       hash: "blake3:f2bbd5fbc98d3a7af4d0d83351490d4330fd3bc95f47197f77f8c871819c850d"
       path: "pkg/ui/doc"
     }
@@ -162,7 +162,7 @@ Lock {
       name: "ui.handoff"
       url: "https://github.com/aikhe/blood.git"
       version: "0.1.0"
-      commit: "144975d571529239d72a80d3c9d299836e29ae9d"
+      commit: "051394dd78607df03521b6bbed1e9934cc57a274"
       hash: "blake3:2c70316937e7668ffcbb8a6ca004480e9f27dd47ff4691f6fe615681a2c1020e"
       path: "pkg/ui/handoff"
     }
@@ -170,7 +170,7 @@ Lock {
       name: "ui.render_plan"
       url: "https://github.com/aikhe/blood.git"
       version: "0.1.0"
-      commit: "144975d571529239d72a80d3c9d299836e29ae9d"
+      commit: "051394dd78607df03521b6bbed1e9934cc57a274"
       hash: "blake3:0cfcb6d2f1c6e4b2ae5d6670d687c077071ce1ff00c7b20812d2d4a5213d7b08"
       path: "pkg/ui/render_plan"
       deps: ["gpu"]
@@ -179,7 +179,7 @@ Lock {
       name: "ui.terminal"
       url: "https://github.com/aikhe/blood.git"
       version: "0.1.0"
-      commit: "144975d571529239d72a80d3c9d299836e29ae9d"
+      commit: "051394dd78607df03521b6bbed1e9934cc57a274"
       hash: "blake3:266b4efea43f9e3f5c92c1b4806eebde9a0a1c471fd067c416b7c42393b920c6"
       path: "pkg/ui/terminal"
       deps: ["color", "http", "image", "pty", "ui", "ui.tokens", "vt"]
@@ -190,7 +190,7 @@ Lock {
       name: "ui.tokens"
       url: "https://github.com/aikhe/blood.git"
       version: "0.1.0"
-      commit: "144975d571529239d72a80d3c9d299836e29ae9d"
+      commit: "051394dd78607df03521b6bbed1e9934cc57a274"
       hash: "blake3:639667957deda428cb8f0944907858b626546482ad79fdde497d5796e2c96299"
       path: "pkg/ui/tokens"
     }
@@ -198,7 +198,7 @@ Lock {
       name: "vt"
       url: "https://github.com/aikhe/blood.git"
       version: "0.1.0"
-      commit: "144975d571529239d72a80d3c9d299836e29ae9d"
+      commit: "051394dd78607df03521b6bbed1e9934cc57a274"
       hash: "blake3:d57d79b7974bb8a3ba12e90250205d99cd3164c0e17b1d1b7efead90a44444bc"
       path: "pkg/vt"
       deps: ["ui.tokens"]
