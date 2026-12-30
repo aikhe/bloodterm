@@ -530,16 +530,6 @@ priv fn dm_run(parsed: DmArgs) -> u8
 /// Executable entry point (`blood build --dev bloodterm.main -o /tmp/bloodterm`).
 pub fn main() -> u8 {
     let words: Vec<str> = provide { std.sys.SystemEnv } { std.os.args() }
-    // `bmux.exe` starts this program to run bmux.
-    if words.len() > 0u64 && words[0u64] == "--bmux" {
-        return provide {
-            std.sys.Host, std.tasks.PoolTasks, std.os.Libc, std.os.ExitCleanup, ConsoleSys,
-            pipe.Sys, bmux.BmuxClipSys, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, pty.PtySys,
-        } {
-            console_attach_parent()
-            bmux.run_cli(words.view_of()[1u64..])
-        }
-    }
     // Internal background session host mode returns before any window, GPU, font, or config work.
     let host_rc: Option<u8> = provide {
         std.sys.SystemEnv,

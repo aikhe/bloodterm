@@ -7,7 +7,8 @@ Install Blood 0.0.26, then fetch the libraries once.
 blood pkg fetch
 blood check
 blood build --dev bloodterm.main -o build\bloodterm.exe
-blood build launcher.main -o build\bmux.exe
+blood build launcher.main -o build\bloodterm.com
+blood build --dev bmux_cli.main -o build\bmux.exe
 ```
 
 ```bash
@@ -32,8 +33,8 @@ FETCH_WGPU=1 bash scripts/package-linux.sh
 | --- | --- |
 | `src` | The app: window, tabs, settings, and shortcuts |
 | `apps/bmux` | bmux library (CLI, TUI, and `bmux mcp`) |
-| `apps/bmux-cli` | Standalone `bmux` entry point for macOS/Linux |
-| `apps/launcher` | The small Windows launcher behind the `bloodterm` and `bmux` commands |
+| `apps/bmux-cli` | Standalone `bmux` executable entry point (`bmux_cli.main`) |
+| `apps/launcher` | The small Windows console wrapper (`bloodterm.com`) for `bloodterm.exe` |
 | `pkg/session` | Session host, protocol, split layout, and project search |
 | `pkg/pipe` | Same-user IPC (Windows named pipes, Linux Unix domain sockets) and detached launcher |
 | `pkg/desktop` | Title bar, Fontconfig/DirectWrite fonts, `xdg-open`, notifications, and OS desktop features |
@@ -64,5 +65,5 @@ blood test pkg/session/   # on its own, it measures time
 ## Packaging
 
 - Windows: `scripts\package.ps1` builds `build\bloodterm-<version>-windows-x64.zip` and, when Inno Setup 6 (`ISCC.exe`) is installed, `build\bloodterm-<version>-windows-x64-setup.exe`.
-- Linux (x86-64 and ARM64): `FETCH_WGPU=1 bash scripts/package-linux.sh` builds `build/bloodterm-<version>-linux-<arch>.tar.gz` with bundled `lib/libwgpu_native.so` (`$ORIGIN/lib` rpath), `install.sh`, `uninstall.sh`, icon, and `.desktop` file. Add `BUILD_DEB=1` and/or `BUILD_APPIMAGE=1 FETCH_APPIMAGETOOL=1` to also build `.deb` and `.AppImage` packages.
+- Linux (x86-64 and ARM64): `FETCH_WGPU=1 bash scripts/package-linux.sh` builds `build/bloodterm-<version>-linux-<arch>.tar.gz` (with stripped `bloodterm` and `lib/libwgpu_native.so`, `$ORIGIN/lib` rpath, `install.sh`, `uninstall.sh`, icon, and `.desktop` file) plus the standalone `build/bmux-<version>-linux-<arch>.tar.gz` archive (set `BUILD_BMUX=0` to skip `bmux`). Add `BUILD_DEB=1` and/or `BUILD_APPIMAGE=1 FETCH_APPIMAGETOOL=1` to also build `.deb` and `.AppImage` packages for `bloodterm`.
 - See [.github/RELEASING.md](../.github/RELEASING.md) for the release and draft-publishing workflow.

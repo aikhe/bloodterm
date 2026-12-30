@@ -1,6 +1,7 @@
-# Installs bloodterm for the current user: the app, a Start menu shortcut and the `bloodterm` and `bmux` commands.
+# Installs bloodterm for the current user: the app, a Start menu shortcut and the `bloodterm` (and optional `bmux`) commands.
 #   scripts\install.ps1                                  builds first (or installs from an extracted release folder)
-#   scripts\install.ps1 -Exe build\install\Bloodterm.exe installs an existing build, with the bmux.exe beside it if any
+#   scripts\install.ps1 -Exe build\install\Bloodterm.exe installs an existing build, with bloodterm.com and optional bmux.exe beside it
+#   scripts\install.ps1 -SkipBmux                        installs Bloodterm without standalone bmux.exe
 #   scripts\install.ps1 -Force                           does not ask when an older version still has shells
 # Task Manager shows the name the file was built with, so build it as Bloodterm.exe.
 param(
@@ -9,6 +10,7 @@ param(
     [string]$StartMenu = [Environment]::GetFolderPath("Programs"),
     [switch]$SkipPath,
     [switch]$SkipRegistry,
+    [switch]$SkipBmux,
     [switch]$Force
 )
 $ErrorActionPreference = "Stop"
@@ -92,11 +94,12 @@ public static extern void NotifyAll(int change, uint flags, IntPtr item, IntPtr 
     }
 }
 
-# Builds release binaries for Bloodterm.exe and its sibling bmux.exe launcher.
+# Builds release binaries for Bloodterm.exe, its bloodterm.com console wrapper, and standalone bmux.exe.
 function Invoke-BloodtermBuild {
     param(
         [string]$RootDir,
-        [string]$OutExe
+        [string]$OutExe,
+        [switch]$SkipBmux
     )
     New-Item -ItemType Directory -Force (Split-Path $OutExe) | Out-Null
     Push-Location $RootDir
@@ -105,7 +108,8 @@ function Invoke-BloodtermBuild {
     try {
         blood pkg fetch
         if ($LASTEXITCODE -eq 0) { blood build @small bloodterm.main -o $OutExe }
-        if ($LASTEXITCODE -eq 0) { blood build @small launcher.main -o (Join-Path (Split-Path $OutExe) "bmux.exe") }
+        if ($LASTEXITCODE -eq 0) { blood build @small launcher.main -o (Join-Path (Split-Path $OutExe) "bloodterm.com") }
+        if ($LASTEXITCODE -eq 0 -and -not $SkipBmux) { blood build @small bmux_cli.main -o (Join-Path (Split-Path $OutExe) "bmux.exe") }
     } finally { Pop-Location }
     if ($LASTEXITCODE -ne 0) { throw "The build failed." }
 }
@@ -298,7 +302,7 @@ if ($MyInvocation.InvocationName -ne '.') {
             $Exe = $portableExe
         } else {
             $Exe = Join-Path $root "build\install\Bloodterm.exe"
-            Invoke-BloodtermBuild -RootDir $root -OutExe $Exe
+            Invoke-BloodtermBuild -RootDir $root -OutExe $Exe -SkipBmux:$SkipBmux
         }
     }
 
@@ -332,17 +336,21 @@ if ($MyInvocation.InvocationName -ne '.') {
         $icoBytes = [Bloodterm.Resources]::ExtractIconBytes($target)
     }
 
-    $bmuxSrc = Join-Path $exeDir "bmux.exe"
     $comSrc = Join-Path $exeDir "bloodterm.com"
-    if (-not (Test-Path -LiteralPath $comSrc)) { $comSrc = $bmuxSrc }
-    $installedBmux = $false
-    if (Test-Path -LiteralPath $bmuxSrc) {
+    if (Test-Path -LiteralPath $comSrc) {
         # Shells run bloodterm.com before bloodterm.exe. It lets them wait for what Bloodterm prints.
-        Install-BloodtermFile -Source $bmuxSrc -Destination (Join-Path $InstallDir "bmux.exe") | Out-Null
         Install-BloodtermFile -Source $comSrc -Destination (Join-Path $InstallDir "bloodterm.com") | Out-Null
-        $installedBmux = $true
     } else {
-        Write-Warning "bmux.exe was not found next to $resolvedExe; skipping bmux.exe and bloodterm.com."
+        Write-Warning "bloodterm.com was not found next to $resolvedExe; skipping bloodterm.com."
+    }
+
+    $bmuxSrc = Join-Path $exeDir "bmux.exe"
+    $installedBmux = $false
+    if (-not $SkipBmux -and (Test-Path -LiteralPath $bmuxSrc)) {
+        Install-BloodtermFile -Source $bmuxSrc -Destination (Join-Path $InstallDir "bmux.exe") | Out-Null
+        $installedBmux = $true
+    } elseif (-not $SkipBmux) {
+        Write-Warning "bmux.exe was not found next to $resolvedExe; skipping bmux.exe."
     }
 
     # Adds Microsoft's newer console, which runs the shells. Without it bloodterm uses the one built into Windows.

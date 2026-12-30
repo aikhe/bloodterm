@@ -221,20 +221,22 @@ jobs:
           bash scripts/package-linux.sh
           version=$(sed -nE 's/^priv const dm_VERSION: str = "([^"]+)"$/\1/p' src/cli/args.blood)
           dist="build/bloodterm-${version}-linux-x64"
+          bmux_dist="build/bmux-${version}-linux-x64"
           "$dist/bloodterm" --version
+          test ! -e "$dist/bmux"
           "$dist/bloodterm" +list-fonts | head -n 10
           "$dist/bloodterm" +show-config | head -n 10
-          "$dist/bmux" --version
+          "$bmux_dist/bmux" --version
 
           # Headless bmux Unix socket round-trip
           sock="/tmp/ci-bmux-$$.sock"
-          "$dist/bmux" --pipe "$sock" new -d ci-smoke
-          pane_id="$("$dist/bmux" --pipe "$sock" list --panes | awk 'NR==1 {print $1}')"
+          "$bmux_dist/bmux" --pipe "$sock" new -d ci-smoke
+          pane_id="$("$bmux_dist/bmux" --pipe "$sock" list --panes | awk 'NR==1 {print $1}')"
           test -n "$pane_id"
-          "$dist/bmux" --pipe "$sock" send -t "$pane_id" -e "echo bloodterm-linux-ok"
-          out="$("$dist/bmux" --pipe "$sock" read -t "$pane_id" --wait-idle 500 --timeout 10000)"
+          "$bmux_dist/bmux" --pipe "$sock" send -t "$pane_id" -e "echo bloodterm-linux-ok"
+          out="$("$bmux_dist/bmux" --pipe "$sock" read -t "$pane_id" --wait-idle 500 --timeout 10000)"
           echo "$out" | grep -q "bloodterm-linux-ok"
-          "$dist/bmux" --pipe "$sock" kill --session ci-smoke
+          "$bmux_dist/bmux" --pipe "$sock" kill --session ci-smoke
 
           # Headless Vulkan Lavapipe screenshot smoke test when software ICD is present
           if [ -f /usr/share/vulkan/icd.d/lvp_icd.x86_64.json ]; then
@@ -243,13 +245,15 @@ jobs:
             test -s "$RUNNER_TEMP/demo.png"
           fi
 
-      - name: Upload Linux test tarball
+      - name: Upload Linux test tarballs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.package.outputs.name }}-ci
           path: |
             build/${{ steps.package.outputs.archive }}
             build/${{ steps.package.outputs.archive }}.sha256
+            build/${{ steps.package.outputs.bmux_archive }}
+            build/${{ steps.package.outputs.bmux_archive }}.sha256
           retention-days: 7
           if-no-files-found: error
 

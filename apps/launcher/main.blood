@@ -1,4 +1,4 @@
-/// Entry point of `bmux.exe` and `bloodterm.com` on Windows.
+/// Entry point of `bloodterm.com` on Windows.
 namespace launcher
 
 extern service LaunchSys {

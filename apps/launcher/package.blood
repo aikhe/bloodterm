@@ -1,7 +1,7 @@
-/// The `bmux` and `bloodterm` commands on Windows (`launcher.main`). A tiny program that runs the
-/// `bloodterm.exe` beside it, installed as `bmux.exe` and `bloodterm.com`. Shells don't wait for a
-/// windowed program, and a windowed program can't use their console by itself. Other platforms run
-/// `bloodterm.main` and `bmux.main` directly.
+/// The `bloodterm` console wrapper on Windows (`launcher.main`). A tiny console program that runs
+/// the `bloodterm.exe` beside it, installed as `bloodterm.com`. Shells don't wait for a windowed
+/// program, and a windowed program can't use their console by itself. `bmux` is built as its own
+/// standalone console executable (`bmux_cli.main`). Other platforms run `bloodterm.main` directly.
 Package {
     name: "launcher"
     src: "."

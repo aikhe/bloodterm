@@ -2,7 +2,12 @@
 
 > **Experimental:** `bmux` is still early and its CLI, shortcuts, and MCP interface may change.
 
-bmux runs in any terminal and keeps your shells going after you close it. It can share its sessions with Bloodterm: once you turn on `persist_sessions = true` in `config.toml` (or **Keep shells running after closing** in Settings) and restart Bloodterm, `bmux attach` inside Bloodterm opens the session in Bloodterm's own tabs and splits.
+`bmux` is a standalone terminal multiplexer executable (`bmux_cli.main`) separate from `bloodterm`. It runs in any terminal and keeps your shells going after you close it. It can also share its sessions with Bloodterm: once you turn on `persist_sessions = true` in `config.toml` (or **Keep shells running after closing** in Settings) and restart Bloodterm, `bmux attach` inside Bloodterm opens the session in Bloodterm's own tabs and splits.
+
+## Install
+
+- **Linux:** download the standalone `bmux-<version>-linux-<arch>.tar.gz` from Releases and copy `bmux` onto your `PATH` (for example `~/.local/bin/bmux`), or pass `--with-bmux` to `scripts/install.sh` when building from source.
+- **Windows:** `bmux.exe` is built as a standalone console binary alongside `bloodterm.exe` in the Windows installer/zip (pass `-SkipBmux` to `scripts\install.ps1` to omit it).
 
 ## Keys
 

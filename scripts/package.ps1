@@ -1,7 +1,7 @@
 # Makes the Windows release downloads: a portable zip and (when Inno Setup is available) a Setup .exe,
 # each with a .sha256 file.
 #   scripts\package.ps1                                   builds first
-#   scripts\package.ps1 -Exe build\install\Bloodterm.exe  packs an existing build, with the bmux.exe beside it
+#   scripts\package.ps1 -Exe build\install\Bloodterm.exe  packs an existing build, with bloodterm.com and bmux.exe beside it
 #   scripts\package.ps1 -RequireInstaller                 fails if Inno Setup (ISCC.exe) is not found
 #   scripts\package.ps1 -SkipInstaller                    skips building the Setup .exe
 param(
@@ -33,7 +33,8 @@ if (-not $build) {
     Invoke-BloodtermBuild -RootDir $root -OutExe $build
 }
 $buildDir = Split-Path (Resolve-Path -LiteralPath $build).ProviderPath
-$launcher = Join-Path $buildDir "bmux.exe"
+$comLauncher = Join-Path $buildDir "bloodterm.com"
+$bmuxExe = Join-Path $buildDir "bmux.exe"
 
 $name = "bloodterm-$ver-windows-x64"
 $folder = Join-Path $OutDir $name
@@ -42,8 +43,8 @@ New-Item -ItemType Directory -Force $folder | Out-Null
 
 $icoPath = Join-Path $root "assets\icon\bloodterm.ico"
 Write-BloodtermGuiExe -SourceExe $build -DestExe (Join-Path $folder "bloodterm.exe") -IcoPath $icoPath
-Copy-Item -LiteralPath $launcher (Join-Path $folder "bmux.exe")
-Copy-Item -LiteralPath $launcher (Join-Path $folder "bloodterm.com")
+Copy-Item -LiteralPath $comLauncher (Join-Path $folder "bloodterm.com")
+Copy-Item -LiteralPath $bmuxExe (Join-Path $folder "bmux.exe")
 Install-BloodtermConpty -DestDir $folder -CacheDir (Join-Path $root "build") -SiblingDir $buildDir -Required
 Copy-BloodtermLicenses -SourceRoot $root -DestDir $folder
 Copy-Item (Join-Path $PSScriptRoot "install.ps1"), (Join-Path $PSScriptRoot "uninstall.ps1") $folder
