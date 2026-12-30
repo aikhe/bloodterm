@@ -2124,6 +2124,9 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
         cfg_push_kv_str(mut out, "quick_terminal_hotkey", quick_terminal_hotkey)
     }
     cfg_push_look(mut out, look, d_look, include_defaults)
+    if !include_defaults && keys != d_keys && keys.len() == 0u64 {
+        out.push_str("keys = {}\n")
+    }
     if colors != d_colors || (include_defaults && colors != BtColors {}) {
         cfg_push_colors_table(mut out, colors)
     }
@@ -2134,16 +2137,8 @@ priv fn cfg_render_toml_filtered(cfg: BtConfig, include_defaults: bool, defaults
             out.push_str(" = ${toml.format_toml_string(env[i].value)}\n")
         }
     }
-    if include_defaults {
-        if keys.len() > 0u64 {
-            cfg_push_keys_table(mut out, keys.view_of())
-        }
-    } else if keys != d_keys {
-        if keys.len() == 0u64 {
-            out.push_str("keys = {}\n")
-        } else {
-            cfg_push_keys_table(mut out, keys.view_of())
-        }
+    if keys.len() > 0u64 && (include_defaults || keys != d_keys) {
+        cfg_push_keys_table(mut out, keys.view_of())
     }
     out.into_str_lossy()
 }

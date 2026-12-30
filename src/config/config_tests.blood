@@ -709,7 +709,7 @@ bar_button = "#ffffff"
     assert load.config.colors.session_active_border == .Some(bt_hex(0x333333))
     assert load.config.colors.bar_button == .Some(bt_hex(0xFFFFFF))
     let .Ok(again) = cfg_parse_toml(cfg_render_toml(load.config)) else { assert false; return }
-    assert again.warnings.is_empty() && again.config == load.config
+    assert again.warnings.is_empty() && again.config == load.config && cfg_clone(load.config) == load.config
 
     // Legacy values for tab_close_button and removed prompt_marks load without warnings.
     let .Ok(legacy_hover) = cfg_parse_toml("tab_close_button = \"hover\"\n") else { assert false; return }
@@ -721,4 +721,41 @@ bar_button = "#ffffff"
     let .Ok(old_marks) = cfg_parse_toml("prompt_marks = true\n") else { assert false; return }
     assert old_marks.warnings.is_empty()
     assert !cfg_render_toml(old_marks.config).contains("prompt_marks")
+}
+
+test "cfg_render_toml_filtered emits empty keys in root table before [colors] and [env]" {
+    let defaults: BtConfig = cfg_default()
+    defaults.keys.push(BtKeybind { chord: "ctrl+k", action: "clear_scrollback" })
+
+    // Custom colors + cleared keys must not place keys = {} inside [colors].
+    let with_colors: BtConfig = cfg_default()
+    with_colors.colors.foreground = .Some(bt_hex(0xAABBCC))
+    let diff_colors: str = cfg_render_toml_filtered(with_colors, false, defaults)
+    assert diff_colors.starts_with("keys = {}\n")
+    let .Ok(parsed_colors) = cfg_parse_toml(diff_colors) else { assert false; return }
+    assert parsed_colors.warnings.is_empty()
+    assert parsed_colors.config.colors.foreground == .Some(bt_hex(0xAABBCC))
+    assert parsed_colors.config.keys.is_empty()
+
+    // Custom env + cleared keys must not place keys = {} inside [env].
+    let with_env: BtConfig = cfg_default()
+    with_env.env.push(BtEnvVar { name: "EDITOR", value: "nvim" })
+    let diff_env: str = cfg_render_toml_filtered(with_env, false, defaults)
+    assert diff_env.starts_with("keys = {}\n")
+    let .Ok(parsed_env) = cfg_parse_toml(diff_env) else { assert false; return }
+    assert parsed_env.warnings.is_empty()
+    assert parsed_env.config.env == [BtEnvVar { name: "EDITOR", value: "nvim" }]
+    assert parsed_env.config.keys.is_empty()
+
+    // Both colors and env + cleared keys round-trip cleanly without warnings.
+    let with_both: BtConfig = cfg_default()
+    with_both.colors.background = .Some(bt_hex(0x010203))
+    with_both.env.push(BtEnvVar { name: "TERM_APP", value: "bloodterm" })
+    let diff_both: str = cfg_render_toml_filtered(with_both, false, defaults)
+    assert diff_both.starts_with("keys = {}\n")
+    let .Ok(parsed_both) = cfg_parse_toml(diff_both) else { assert false; return }
+    assert parsed_both.warnings.is_empty()
+    assert parsed_both.config.colors.background == .Some(bt_hex(0x010203))
+    assert parsed_both.config.env == [BtEnvVar { name: "TERM_APP", value: "bloodterm" }]
+    assert parsed_both.config.keys.is_empty()
 }
