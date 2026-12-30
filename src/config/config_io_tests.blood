@@ -102,45 +102,102 @@ priv layer CiotEnv(vars: Vec<(str, str)>): std.sys.Env {
 
 test "cfg_clone deep-copies all fields independently" {
     let orig: BtConfig = BtConfig {
-        title_bar: true,
+        theme: "Nord",
+        title_bar: false,
         window_buttons: false,
         font_family: "Commit Mono",
+        font_family_bold: "Commit Mono Bold",
+        font_family_italic: "Commit Mono Italic",
+        font_family_bold_italic: "Commit Mono Bold Italic",
+        font_weight: 600u32,
+        font_style: BtFontStyle.Italic,
         font_size: 15.5,
         line_height: 1.2,
         cell_width: 0.95,
         font_features: ["-calt", "ss01"],
         padding_x: 6.0,
-        padding_y: 4.0,
+        padding_y: 8.0,
         background_opacity: 0.9,
         glass: true,
         unfocused_split_opacity: 0.75,
+        split_width: 2.5,
+        minimum_contrast: 3.0,
         option_as_alt: vt.OptionAsAlt.Left,
         scrollback_lines: 25000u64,
         shell: session.Shell.new("cmd.exe", ["/k"]),
         projects: ["~/code", "D:/work"],
+        start_folder: "/tmp",
+        inherit_folder: false,
+        exit_behavior: BtExitBehavior.Hold,
         shell_integration: false,
         confirm_close: false,
         persist_sessions: true,
+        window_columns: 132u64,
+        window_rows: 42u64,
+        window_maximized: true,
         copy_on_select: true,
+        right_click: BtClick.Paste,
+        middle_click: BtClick.CopyOrPaste,
+        paste_protection: false,
+        scroll_speed: 2.25,
+        focus_follows_mouse: true,
         clipboard_write: BtClipboardPolicy.Ask,
         bell_visual: false,
+        notifications: false,
+        agent_notifications: false,
         bell_haptic: false,
         cursor_blink: false,
+        cursor_style: vt.CursorShape.Underline,
         quick_terminal_hotkey: "ctrl+grave",
+        look: BtLook {
+            padding_right: .Some(12.0),
+            padding_bottom: .Some(14.0),
+            padding_balance: true,
+            bold_is_bright: true,
+            cursor_trail: BtCursorTrail.Blood,
+            tab_bar: BtTabBar.Auto,
+            tab_title: "{index}: {title}",
+            bar: BtBar {
+                left: [.Sessions],
+                center: [.Tabs],
+                right: [.NewTab, .NewSession],
+            },
+            ui_font_family: "Inter",
+            ui_font_weight: .Some(500u32),
+            ui_font_style: BtUiFontStyle.Italic,
+            background_image: "/tmp/bg.png",
+            window_position: .Some((10i32, 20i32)),
+            background_blur: desktop.WindowBlur.Acrylic,
+        },
+        colors: BtColors {
+            foreground: .Some(bt_hex(0xEEEEEE)),
+            background: .Some(bt_hex(0x111111)),
+        },
+        env: [BtEnvVar { name: "FOO", value: "bar" }],
         keys: [BtKeybind { chord: "f1", action: "toggle_fullscreen" }],
     }
     let cloned: BtConfig = cfg_clone(orig)
     assert cloned == orig
+    assert cloned.font_style is BtFontStyle.Italic
+    assert cloned.look.ui_font_style is BtUiFontStyle.Italic
 
+    cloned.theme = "Vesper"
     cloned.font_family = "Hack"
+    cloned.font_style = .Regular
     cloned.font_features.push("liga")
     cloned.shell.args.push("echo")
     cloned.projects.push("E:/more")
+    cloned.look.bar.left.push(.NewTab)
+    cloned.env.push(BtEnvVar { name: "BAZ", value: "qux" })
     cloned.keys.push(BtKeybind { chord: "f2", action: "copy" })
+    assert orig.theme == "Nord"
     assert orig.font_family == "Commit Mono"
+    assert orig.font_style is BtFontStyle.Italic
     assert orig.font_features.len() == 2u64
     assert orig.shell.args.len() == 1u64
     assert orig.projects.len() == 2u64
+    assert orig.look.bar.left == [BtBarItem.Sessions]
+    assert orig.env.len() == 1u64
     assert orig.keys.len() == 1u64
 }
 
@@ -1064,5 +1121,89 @@ test "cio_poll_reload avoids default flash on brief delete-recreate and empty tr
             .Some(reset) => assert reset == cfg_default(),
             .None => assert false,
         }
+    }
+}
+
+test "themes/Blood.toml overrides built-in Blood and reloads on edit or delete" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let dir: str = ciot_temp_dir("blood-override")?
+        defer { let _ = ciot_remove_tree(dir) }
+
+        let cfg_path: str = session.join_rel(dir, "config.toml", '/')
+        let themes_dir: str = session.join_rel(dir, "themes", '/')
+        let blood_path: str = session.join_rel(themes_dir, "Blood.toml", '/')
+        std.sys.Fs.make_dir_all(themes_dir)?
+        std.sys.write_text(cfg_path, "theme = \"Blood\"\n")?
+        std.sys.write_text(blood_path, "background = \"#102030\"\n")?
+
+        let (_, store): (BtConfig, BtConfigStore) = cio_load(cfg_path)
+        assert store.theme_warnings.is_empty()
+        assert store.theme_colors.background == .Some(bt_hex(0x102030))
+        assert store.theme_colors.tab_active is .None
+        assert (cio_poll_reload(mut store) is .None)
+
+        // Editing themes/Blood.toml triggers hot reload.
+        let prev_ns: i64 = store.theme_stamp.mtime_ns
+        std.sys.write_text(blood_path, "background = \"#304050\"\n")?
+        std.sys.Fs.set_times(blood_path, .Omit, .At { value: std.time.Timestamp { ns: prev_ns + 2_000_000_000i64 } })?
+        assert (cio_poll_reload(mut store) is .Some(_))
+        assert store.theme_warnings.is_empty()
+        assert store.theme_colors.background == .Some(bt_hex(0x304050))
+
+        // Deleting themes/Blood.toml restores built-in Blood with no warnings.
+        std.sys.Fs.remove(blood_path)?
+        assert (cio_poll_reload(mut store) is .Some(_))
+        assert store.theme_warnings.is_empty()
+        assert store.theme_colors == bt_blood_colors()
+
+        // Creating a lowercase themes/blood.toml while using built-in Blood overrides it on poll.
+        let lower_blood: str = session.join_rel(themes_dir, "blood.toml", '/')
+        std.sys.write_text(lower_blood, "background = \"#112233\"\n")?
+        assert (cio_poll_reload(mut store) is .Some(_))
+        assert store.theme_warnings.is_empty()
+        assert store.theme_colors.background == .Some(bt_hex(0x112233))
+    }
+}
+
+test "theme lookup handles uppercase .TOML extensions and case-insensitive overrides on case-sensitive FS" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let dir: str = ciot_temp_dir("theme-case")?
+        defer { let _ = ciot_remove_tree(dir) }
+
+        let cfg_path: str = session.join_rel(dir, "config.toml", '/')
+        let themes_dir: str = session.join_rel(dir, "themes", '/')
+        std.sys.Fs.make_dir_all(themes_dir)?
+        std.sys.write_text(cfg_path, "theme = \"Nord\"\n")?
+
+        let (_, store): (BtConfig, BtConfigStore) = cio_load(cfg_path)
+        assert store.theme_warnings.is_empty()
+        assert store.theme_colors.background == .Some(bt_hex(0x2E3440))
+
+        // Adding lowercase themes/nord.toml overrides built-in "Nord" and reloads via poll.
+        let nord_lower: str = session.join_rel(themes_dir, "nord.toml", '/')
+        std.sys.write_text(nord_lower, "background = \"#040506\"\n")?
+        assert (cio_poll_reload(mut store) is .Some(_))
+        assert store.theme_warnings.is_empty()
+        assert store.theme_colors.background == .Some(bt_hex(0x040506))
+
+        // Uppercase .TOML extension is listed by cio_list_themes and loads cleanly when selected.
+        let moss_upper: str = session.join_rel(themes_dir, "moss.TOML", '/')
+        std.sys.write_text(moss_upper, "background = \"#12160f\"\n")?
+        let listed: Vec<str> = cio_list_themes(cfg_path)
+        assert listed.len() == BT_THEMES.len() + 2u64
+        assert listed[listed.len() - 1u64] == "moss"
+
+        cio_sync_theme(mut store, "moss")
+        assert store.theme_warnings.is_empty()
+        assert store.theme_colors.background == .Some(bt_hex(0x12160F))
+
+        // Exact-case filename takes precedence over uppercase extension when both exist, and list stays deduplicated.
+        let moss_exact: str = session.join_rel(themes_dir, "moss.toml", '/')
+        std.sys.write_text(moss_exact, "background = \"#abcdef\"\n")?
+        let listed_again: Vec<str> = cio_list_themes(cfg_path)
+        assert listed_again.len() == BT_THEMES.len() + 2u64
+        cio_sync_theme(mut store, "moss")
+        assert store.theme_warnings.is_empty()
+        assert store.theme_colors.background == .Some(bt_hex(0xABCDEF))
     }
 }

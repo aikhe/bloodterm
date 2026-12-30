@@ -157,3 +157,32 @@ test "a trail of blood colors the cursor too" {
     let green = bt_effective_colors(cfg, BtColors {})
     assert green.cursor == .Some(bt_hex(0x40FF80)) && green.cursor_text == .Some(bt_hex(0x120304))
 }
+
+test "bl_find_pairs uses bounded spatial hash even for widely separated drops" {
+    // Small unit (0.4 => reach = 2.8) across huge coordinates would have allocated millions of cells.
+    let f = bl_new(2560.0, 1440.0, 1.0, 0.4)
+    // Cluster 1 near origin straddling negative/positive cell boundary.
+    f.drops.push(BlDrop { x: -0.5, y: 0.0, vx: 0.0, vy: 0.0, r: 1.5 })
+    f.drops.push(BlDrop { x: 0.5, y: 0.0, vx: 0.0, vy: 0.0, r: 1.5 })
+    // Cluster 2 across a 4K-scale viewport.
+    f.drops.push(BlDrop { x: 2560.0, y: 1440.0, vx: 0.0, vy: 0.0, r: 1.5 })
+    f.drops.push(BlDrop { x: 2561.0, y: 1441.0, vx: 0.0, vy: 0.0, r: 1.5 })
+    // Cluster 3 extremely far away and negative y.
+    f.drops.push(BlDrop { x: 50_000.0, y: -30.0, vx: 0.0, vy: 0.0, r: 1.5 })
+    f.drops.push(BlDrop { x: 50_001.0, y: -29.0, vx: 0.0, vy: 0.0, r: 1.5 })
+    // Airborne drop right on top of cluster 1 must not pair.
+    f.drops.push(BlDrop { x: 0.0, y: 0.0, vx: 0.0, vy: 0.0, r: 1.5, air: 0.1 })
+
+    bl_find_pairs(mut f)
+    assert f.heads.len() == BL_GRID_BUCKETS
+    assert f.pairs.len() == 3u64
+    for i in 0u64..6u64 {
+        assert f.drops[i].rho > 0.0 && f.drops[i].near > 0.0
+    }
+    assert f.drops[6].rho == 0.0 && f.drops[6].near == 0.0
+
+    // Re-running reuses the fixed table cleanly with identical pair count.
+    bl_find_pairs(mut f)
+    assert f.heads.len() == BL_GRID_BUCKETS
+    assert f.pairs.len() == 3u64
+}

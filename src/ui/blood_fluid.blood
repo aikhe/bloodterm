@@ -12,6 +12,9 @@ priv const BL_TILE: u64 = 256u64
 priv const BL_BLOCK: u64 = 32u64
 priv const BL_TILE_BLOCKS: u64 = 8u64
 priv const BL_MAX_DROPS: u64 = 1100u64
+/// Fixed bucket count for the spatial hash in `bl_find_pairs` (power of two).
+priv const BL_GRID_BUCKETS: u64 = 2048u64
+priv const BL_GRID_MASK: i64 = 2047i64
 /// Above this many texels, large or dense screens get a coarser picture.
 priv const BL_MAX_TEXELS: f32 = 2_600_000.0
 priv const BL_STEP_S: f32 = 0.008333333
@@ -271,48 +274,55 @@ priv fn bl_splash(mut f: BlFluid, x: f32, y: f32, dir_x: f32, dir_y: f32, way: f
     }
 }
 
+priv fn bl_grid_cell(v: f32, reach: f32) -> i64 {
+    let q: f32 = std.f32.clamp(v / reach, -1_000_000_000.0, 1_000_000_000.0)
+    std.f32.floor(q).to_i64()
+}
+
+priv fn bl_grid_bucket(cx: i64, cy: i64) -> u64 {
+    // 73856093 ≡ 989 (mod 2048) and 19349663 ≡ 1695 (mod 2048); no non-zero (dx, dy)
+    // in {-2..2}^2 satisfies dx * 989 + dy * 1695 ≡ 0 (mod 2048), so the 9 cells of any
+    // 3x3 neighborhood always map to 9 distinct buckets with zero duplicate pair visits.
+    let h: i64 = cx.wrapping_mul(73_856_093i64).wrapping_add(cy.wrapping_mul(19_349_663i64))
+    (h & BL_GRID_MASK).to_u64()
+}
+
 /// Finds which drops touch, and how much is around each of them.
 priv fn bl_find_pairs(mut f: BlFluid) {
     let n: u64 = f.drops.len()
     f.pairs.clear()
-    let reach: f32 = bl_reach(f)
-    let lo_x: f32 = std.f32.MAX
-    let lo_y: f32 = std.f32.MAX
-    let hi_x: f32 = 0.0
-    let hi_y: f32 = 0.0
     for i in 0u64..n {
-        lo_x = std.f32.min(lo_x, f.drops[i].x)
-        lo_y = std.f32.min(lo_y, f.drops[i].y)
-        hi_x = std.f32.max(hi_x, f.drops[i].x)
-        hi_y = std.f32.max(hi_y, f.drops[i].y)
         f.drops[i].rho = 0.0
         f.drops[i].near = 0.0
     }
     if n < 2u64 { return }
-    let nx: u64 = ((hi_x - lo_x) / reach).to_u64() + 1u64
-    let ny: u64 = ((hi_y - lo_y) / reach).to_u64() + 1u64
+    let reach: f32 = bl_reach(f)
+    let reach2: f32 = reach * reach
     let none: u32 = std.u32.MAX
-    f.heads.clear()
-    for _ in 0u64..nx * ny { f.heads.push(none) }
+    if f.heads.len() != BL_GRID_BUCKETS {
+        f.heads = Vec.filled<u32>(BL_GRID_BUCKETS, none)
+    } else {
+        for b in 0u64..BL_GRID_BUCKETS { f.heads[b] = none }
+    }
     f.links.clear()
     for i in 0u64..n {
         let a: BlDrop = f.drops[i]
-        let cx: u64 = ((a.x - lo_x) / reach).to_u64()
-        let cy: u64 = ((a.y - lo_y) / reach).to_u64()
-        if a.air <= 0.0 {
+        if a.air <= 0.0 && std.f32.is_finite(a.x) && std.f32.is_finite(a.y) {
+            let cx: i64 = bl_grid_cell(a.x, reach)
+            let cy: i64 = bl_grid_cell(a.y, reach)
             // Only the drops before this one are in the lists, so each pair is found once.
-            for gy in cy.saturating_sub(1u64)..std.num.min(cy + 2u64, ny) {
-                for gx in cx.saturating_sub(1u64)..std.num.min(cx + 2u64, nx) {
-                    let j: u32 = f.heads[gy * nx + gx]
+            for dy in -1i64..2i64 {
+                for dx in -1i64..2i64 {
+                    let j: u32 = f.heads[bl_grid_bucket(cx + dx, cy + dy)]
                     while j != none {
                         let b: BlDrop = f.drops[j.to_u64()]
-                        let dx: f32 = b.x - a.x
-                        let dy: f32 = b.y - a.y
-                        let d2: f32 = dx * dx + dy * dy
-                        if d2 < reach * reach {
+                        let rx: f32 = b.x - a.x
+                        let ry: f32 = b.y - a.y
+                        let d2: f32 = rx * rx + ry * ry
+                        if d2 < reach2 {
                             let d: f32 = std.f32.sqrt(d2)
                             let q: f32 = 1.0 - d / reach
-                            let (ux, uy): (f32, f32) = if d > 0.001 { (dx / d, dy / d) } else { (0.0, 1.0) }
+                            let (ux, uy): (f32, f32) = if d > 0.001 { (rx / d, ry / d) } else { (0.0, 1.0) }
                             f.pairs.push(BlPair { i: i.to_u32(), j, q, nx: ux, ny: uy })
                             let wa: f32 = bl_mass(a, f.unit)
                             let wb: f32 = bl_mass(b, f.unit)
@@ -325,8 +335,9 @@ priv fn bl_find_pairs(mut f: BlFluid) {
                     }
                 }
             }
-            f.links.push(f.heads[cy * nx + cx])
-            f.heads[cy * nx + cx] = i.to_u32()
+            let bucket: u64 = bl_grid_bucket(cx, cy)
+            f.links.push(f.heads[bucket])
+            f.heads[bucket] = i.to_u32()
         } else {
             f.links.push(none)
         }

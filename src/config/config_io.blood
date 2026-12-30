@@ -136,83 +136,146 @@ priv fn cio_read_text_bounded(path: str, prefix: str) -> BtReadResult needs { st
 }
 
 /// Deep-clones every field of `BtConfig`, including its lists.
+/// Destructures `BtConfig` exhaustively so adding a field keeps `cfg_clone` in sync.
 priv fn cfg_clone(cfg: BtConfig) -> BtConfig {
-    let feat_len: u64 = cfg.font_features.len()
+    let BtConfig {
+        theme,
+        title_bar,
+        window_buttons,
+        font_family,
+        font_family_bold,
+        font_family_italic,
+        font_family_bold_italic,
+        font_weight,
+        font_style,
+        font_size,
+        line_height,
+        cell_width,
+        font_features: orig_features,
+        padding_x,
+        padding_y,
+        background_opacity,
+        glass,
+        unfocused_split_opacity,
+        split_width,
+        minimum_contrast,
+        option_as_alt,
+        scrollback_lines,
+        shell,
+        projects: orig_projects,
+        start_folder,
+        inherit_folder,
+        exit_behavior,
+        shell_integration,
+        confirm_close,
+        persist_sessions,
+        window_columns,
+        window_rows,
+        window_maximized,
+        copy_on_select,
+        right_click,
+        middle_click,
+        paste_protection,
+        scroll_speed,
+        focus_follows_mouse,
+        clipboard_write,
+        bell_visual,
+        notifications,
+        agent_notifications,
+        bell_haptic,
+        cursor_blink,
+        cursor_style,
+        quick_terminal_hotkey,
+        look,
+        colors,
+        env: orig_env,
+        keys: orig_keys,
+    } = cfg
+    let feat_len: u64 = orig_features.len()
     let font_features: Vec<str> = Vec.with_capacity<str>(feat_len)
     let fi: u64 = 0u64
     while fi < feat_len {
-        font_features.push(cfg.font_features[fi].clone())
+        font_features.push(orig_features[fi].clone())
         fi += 1u64
     }
-    let key_len: u64 = cfg.keys.len()
+    let key_len: u64 = orig_keys.len()
     let keys: Vec<BtKeybind> = Vec.with_capacity<BtKeybind>(key_len)
     let ki: u64 = 0u64
     while ki < key_len {
         keys.push(BtKeybind {
-            chord: cfg.keys[ki].chord.clone(),
-            action: cfg.keys[ki].action.clone(),
+            chord: orig_keys[ki].chord.clone(),
+            action: orig_keys[ki].action.clone(),
         })
         ki += 1u64
     }
-    let env = Vec.new<BtEnvVar>()
-    for i in 0u64..cfg.env.len() { env.push(BtEnvVar { name: cfg.env[i].name.clone(), value: cfg.env[i].value.clone() }) }
-    let projects: Vec<str> = Vec.with_capacity<str>(cfg.projects.len())
-    for i in 0u64..cfg.projects.len() { projects.push(cfg.projects[i].clone()) }
+    let env: Vec<BtEnvVar> = Vec.with_capacity<BtEnvVar>(orig_env.len())
+    for i in 0u64..orig_env.len() {
+        env.push(BtEnvVar { name: orig_env[i].name.clone(), value: orig_env[i].value.clone() })
+    }
+    let projects: Vec<str> = Vec.with_capacity<str>(orig_projects.len())
+    for i in 0u64..orig_projects.len() {
+        projects.push(orig_projects[i].clone())
+    }
     BtConfig {
-        theme: cfg.theme.clone(),
-        title_bar: cfg.title_bar,
-        window_buttons: cfg.window_buttons,
-        font_family: cfg.font_family.clone(),
-        font_family_bold: cfg.font_family_bold.clone(),
-        font_family_italic: cfg.font_family_italic.clone(),
-        font_family_bold_italic: cfg.font_family_bold_italic.clone(),
-        font_weight: cfg.font_weight,
-        font_size: cfg.font_size,
-        line_height: cfg.line_height,
-        cell_width: cfg.cell_width,
+        theme: theme.clone(),
+        title_bar,
+        window_buttons,
+        font_family: font_family.clone(),
+        font_family_bold: font_family_bold.clone(),
+        font_family_italic: font_family_italic.clone(),
+        font_family_bold_italic: font_family_bold_italic.clone(),
+        font_weight,
+        font_style,
+        font_size,
+        line_height,
+        cell_width,
         font_features,
-        padding_x: cfg.padding_x,
-        padding_y: cfg.padding_y,
-        background_opacity: cfg.background_opacity,
-        glass: cfg.glass,
-        unfocused_split_opacity: cfg.unfocused_split_opacity,
-        split_width: cfg.split_width,
-        minimum_contrast: cfg.minimum_contrast,
-        option_as_alt: cfg.option_as_alt,
-        scrollback_lines: cfg.scrollback_lines,
-        shell: cfg.shell.clone(),
+        padding_x,
+        padding_y,
+        background_opacity,
+        glass,
+        unfocused_split_opacity,
+        split_width,
+        minimum_contrast,
+        option_as_alt,
+        scrollback_lines,
+        shell: shell.clone(),
         projects,
-        start_folder: cfg.start_folder.clone(),
-        inherit_folder: cfg.inherit_folder,
-        exit_behavior: cfg.exit_behavior,
-        shell_integration: cfg.shell_integration,
-        confirm_close: cfg.confirm_close,
-        persist_sessions: cfg.persist_sessions,
-        window_columns: cfg.window_columns,
-        window_rows: cfg.window_rows,
-        window_maximized: cfg.window_maximized,
-        copy_on_select: cfg.copy_on_select,
-        right_click: cfg.right_click,
-        middle_click: cfg.middle_click,
-        paste_protection: cfg.paste_protection,
-        scroll_speed: cfg.scroll_speed,
-        focus_follows_mouse: cfg.focus_follows_mouse,
-        clipboard_write: cfg.clipboard_write,
-        bell_visual: cfg.bell_visual,
-        notifications: cfg.notifications,
-        agent_notifications: cfg.agent_notifications,
-        bell_haptic: cfg.bell_haptic,
-        cursor_blink: cfg.cursor_blink,
-        cursor_style: cfg.cursor_style,
-        quick_terminal_hotkey: cfg.quick_terminal_hotkey.clone(),
+        start_folder: start_folder.clone(),
+        inherit_folder,
+        exit_behavior,
+        shell_integration,
+        confirm_close,
+        persist_sessions,
+        window_columns,
+        window_rows,
+        window_maximized,
+        copy_on_select,
+        right_click,
+        middle_click,
+        paste_protection,
+        scroll_speed,
+        focus_follows_mouse,
+        clipboard_write,
+        bell_visual,
+        notifications,
+        agent_notifications,
+        bell_haptic,
+        cursor_blink,
+        cursor_style,
+        quick_terminal_hotkey: quick_terminal_hotkey.clone(),
         look: BtLook {
-            tab_title: cfg.look.tab_title.clone(),
-            bar: cfg.look.bar.clone(),
-            ui_font_family: cfg.look.ui_font_family.clone(),
-            background_image: cfg.look.background_image.clone(),
-            ..cfg.look
+            tab_title: look.tab_title.clone(),
+            bar: BtBar {
+                left: look.bar.left.clone(),
+                center: look.bar.center.clone(),
+                right: look.bar.right.clone(),
+            },
+            ui_font_family: look.ui_font_family.clone(),
+            background_image: look.background_image.clone(),
+            ..look
         },
-        colors: cfg.colors,
+        colors,
         env,
         keys,
     }
@@ -305,11 +368,50 @@ priv fn cio_themes_dir(config_path: str) -> Option<str> {
     .Some(std.path.join_in(std.path.host_flavor(), parent, "themes"))
 }
 
-/// Resolves `themes/<name>.toml` beside `config_path` when `name` is valid.
-priv fn cio_theme_file_path(config_path: str, name: str) -> Option<str> {
-    if !bt_valid_theme_name(name) { return .None }
+priv fn cio_theme_lookup_name(theme_name: str) -> str {
+    if bt_is_blood_theme(theme_name) { "Blood" } else { theme_name.trim().clone() }
+}
+
+/// Resolves a theme file beside `config_path`, preferring `themes/<name>.toml` and falling back
+/// to a case-insensitive `<name>.toml` match (including `.TOML` extension casing) in `themes/`.
+priv fn cio_theme_file_path(config_path: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let trimmed: str = name.trim().clone()
+    if !bt_valid_theme_name(trimmed) { return .None }
     let dir: str = cio_themes_dir(config_path) ?? return .None
-    .Some(std.path.join_in(std.path.host_flavor(), dir, "${name}.toml"))
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let exact_path: str = std.path.join_in(flavor, dir, "${trimmed}.toml")
+    if cio_path_exists(exact_path) {
+        return .Some(exact_path)
+    }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+    let best_name: Option<str> = .None
+    let best_exact_stem: bool = false
+    for entry in entries {
+        if !(entry.kind is std.sys.FileKind.File) && !(entry.kind is std.sys.FileKind.Symlink) { continue }
+        let n: u64 = entry.name.len()
+        if n <= 5u64 || !entry.name[n - 5u64..n].eq_ignore_ascii_case(".toml") { continue }
+        let stem: str = entry.name[0u64..n - 5u64].clone()
+        if !stem.eq_ignore_ascii_case(trimmed) { continue }
+        let exact_stem: bool = stem == trimmed
+        let take: bool = match best_name {
+            .None => true,
+            .Some(prev) => {
+                if exact_stem != best_exact_stem {
+                    exact_stem
+                } else {
+                    entry.name.cmp(prev) is .Less
+                }
+            },
+        }
+        if take {
+            best_name = .Some(entry.name.clone())
+            best_exact_stem = exact_stem
+        }
+    }
+    match move best_name {
+        .Some(matched) => .Some(std.path.join_in(flavor, dir, matched)),
+        .None => .Some(exact_path),
+    }
 }
 
 /// Lists the built-in themes, `"Blood"` first, and then the sorted names of the files in `themes/` beside `config_path`.
@@ -328,12 +430,19 @@ priv fn cio_list_themes(config_path: str) -> Vec<str> needs { std.sys.Fs } {
         found.push(move stem)
     }
     found.sort_by(|a: str, b: str| -> Ordering { a.cmp(b) })
-    for i in 0u64..found.len() { out.push(found[i].clone()) }
+    for i in 0u64..found.len() {
+        if i > 0u64 && found[i] == found[i - 1u64] { continue }
+        out.push(found[i].clone())
+    }
     out
 }
 
 /// Uses the built-in theme with this name, or keeps Blood and warns when there is none.
 priv fn cio_use_builtin_theme(mut store: BtConfigStore, theme_name: str) {
+    if bt_is_blood_theme(theme_name) {
+        store.theme_colors = bt_blood_colors()
+        return
+    }
     match bt_builtin_theme(theme_name) {
         .Some(colors) => store.theme_colors = colors,
         .None => {
@@ -344,15 +453,15 @@ priv fn cio_use_builtin_theme(mut store: BtConfigStore, theme_name: str) {
 }
 
 /// Loads a theme into `store.theme_colors`. A file at `themes/<theme_name>.toml` beside `store.path`
-/// goes before the built-in theme with the same name. An invalid file keeps Blood and warns.
+/// goes before the built-in theme with the same name (including `"Blood"`). An invalid file keeps Blood and warns.
 priv fn cio_sync_theme(mut store: BtConfigStore, theme_name: str) needs { std.sys.Fs } {
     store.theme_name = theme_name.clone()
     store.theme_path = ""
     store.theme_stamp = cio_empty_stamp()
     store.theme_colors = bt_blood_colors()
     store.theme_warnings.clear()
-    if bt_is_blood_theme(theme_name) { return }
-    let .Some(path) = cio_theme_file_path(store.path, theme_name) else {
+    let lookup_name: str = cio_theme_lookup_name(theme_name)
+    let .Some(path) = cio_theme_file_path(store.path, lookup_name) else {
         cio_use_builtin_theme(mut store, theme_name)
         return
     }
@@ -378,24 +487,35 @@ priv fn cio_sync_theme(mut store: BtConfigStore, theme_name: str) needs { std.sy
     }
 }
 
+priv fn cio_theme_file_changed(store: BtConfigStore) -> bool needs { std.sys.Fs } {
+    let lookup_name: str = cio_theme_lookup_name(store.theme_name)
+    let .Some(resolved_path) = cio_theme_file_path(store.path, lookup_name) else {
+        return store.theme_stamp.exists
+    }
+    match cio_stat_checked(resolved_path) {
+        .Missing => store.theme_stamp.exists,
+        .Present(st) => resolved_path != store.theme_path || st != store.theme_stamp,
+        .Err(_) => false,
+    }
+}
+
 /// Loads `path` into a `(BtConfig, BtConfigStore)` pair and probes for a Ghostty config to import.
 /// Missing or empty paths return `cfg_default()` with `BtConfigStatus.Default`.
 priv fn cio_load(path: str) -> (BtConfig, BtConfigStore) needs { std.sys.Env, std.sys.Fs } {
     let ghostty_path: Option<str> = cio_ghostty_config_path()
     let stamp: BtFileStamp = match cio_stat_checked(path) {
         .Missing => {
-            return (
-                cfg_default(),
-                BtConfigStore {
-                    path: path.clone(),
-                    stamp: cio_empty_stamp(),
-                    raw: "",
-                    status: .Default,
-                    warnings: Vec.new<str>(),
-                    ghostty_path,
-                    save_seq: 0u64,
-                },
-            )
+            let store = BtConfigStore {
+                path: path.clone(),
+                stamp: cio_empty_stamp(),
+                raw: "",
+                status: .Default,
+                warnings: Vec.new<str>(),
+                ghostty_path,
+                save_seq: 0u64,
+            }
+            cio_sync_theme(mut store, "Blood")
+            return (cfg_default(), store)
         },
         .Err(msg) => {
             return (
@@ -505,14 +625,15 @@ priv fn cio_poll_reload(mut store: BtConfigStore) -> Option<BtConfig> needs { st
                 store.status = .Default
                 store.warnings.clear()
                 store.transient_err = false
-                store.theme_name = "Blood"
-                store.theme_path = ""
-                store.theme_stamp = cio_empty_stamp()
-                store.theme_colors = bt_blood_colors()
-                store.theme_warnings.clear()
+                cio_sync_theme(mut store, "Blood")
                 if should_reset {
                     return .Some(cfg_default())
                 }
+            }
+            if cio_theme_file_changed(store) {
+                let name: str = store.theme_name.clone()
+                cio_sync_theme(mut store, name)
+                return .Some(cfg_default())
             }
             return .None
         },
@@ -528,20 +649,13 @@ priv fn cio_poll_reload(mut store: BtConfigStore) -> Option<BtConfig> needs { st
     let was_missing: bool = store.missing_once
     store.missing_once = false
     if next_stamp == store.stamp && !store.transient_err && !was_missing && !store.empty_once {
-        if !store.theme_path.is_empty() {
-            let theme_changed: bool = match cio_stat_checked(store.theme_path) {
-                .Missing => store.theme_stamp.exists,
-                .Present(st) => st != store.theme_stamp,
-                .Err(_) => false,
-            }
-            if theme_changed {
-                let name: str = store.theme_name.clone()
-                cio_sync_theme(mut store, name)
-                if cfg_parse_toml(store.raw) is .Ok(load) {
-                    let BtConfigLoad { config, warnings } = move load
-                    store.warnings = move warnings
-                    return .Some(move config)
-                }
+        if cio_theme_file_changed(store) {
+            let name: str = store.theme_name.clone()
+            cio_sync_theme(mut store, name)
+            if cfg_parse_toml(store.raw) is .Ok(load) {
+                let BtConfigLoad { config, warnings } = move load
+                store.warnings = move warnings
+                return .Some(move config)
             }
         }
         return .None
