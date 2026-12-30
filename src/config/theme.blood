@@ -12,12 +12,14 @@ priv const BT_BLOOD_SELECTION_TEXT: u32 = 0xFFFFFF
 /// Interface colors for the built-in Blood theme only: red open tab, session and chosen row, quiet idle labels.
 priv fn bt_blood_colors() -> BtColors {
     BtColors {
+        tab_bar: .Some(bt_hex(0x0A0A0A)),
         tab_text: .Some(bt_hex(0x666666)),
         tab_active: .Some(bt_hex(0xDC1F3A)),
         tab_active_text: .Some(bt_hex(0xF2F2F2)),
         session_text: .Some(bt_hex(0x666666)),
         session_active: .Some(bt_hex(0xDC1F3A)),
         session_active_text: .Some(bt_hex(0xF2F2F2)),
+        bar_button: .Some(bt_hex(0xE3E1DD)),
         ui_selected: .Some(bt_hex(0xDC1F3A)),
     }
 }

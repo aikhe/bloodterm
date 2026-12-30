@@ -14,8 +14,8 @@ Bloodterm is built on Blood's VT terminal engine and native UI stack. Compiling 
 
 | Platform | Status / Needs |
 | --- | --- |
-| Windows 10/11 x86-64 | Available. Pre-built installer (`setup.exe`) and portable zip bundle ConPTY (`OpenConsole.exe` / `conpty.dll`). Building from source needs Blood 0.0.26, Clang 16+, and Visual Studio C++ build tools. |
-| Linux x86-64 / ARM64 | Available (Wayland with X11 fallback, Vulkan via bundled `wgpu-native`). Pre-built `.deb`, `.AppImage`, and `.tar.gz` packages include `bloodterm` and desktop integration; standalone `bmux` is published as a separate `.tar.gz` archive. Building from source needs Blood 0.0.26, Clang 19+, Vulkan/Wayland/X11/FreeType/HarfBuzz/Fontconfig dev libs, and `wgpu-native` v29. |
+| Windows 10/11 x86-64 | Available. Pre-built installer (`setup.exe`) and portable zip bundle ConPTY (`OpenConsole.exe` / `conpty.dll`). Building from source needs Blood 0.0.28, Clang 16+, and Visual Studio C++ build tools. |
+| Linux x86-64 / ARM64 | Available (Wayland with X11 fallback, Vulkan via bundled `wgpu-native`). Pre-built `.deb`, `.AppImage`, and `.tar.gz` packages include `bloodterm` and desktop integration; standalone `bmux` is published as a separate `.tar.gz` archive. Building from source needs Blood 0.0.28, Clang 19+, Vulkan/Wayland/X11/FreeType/HarfBuzz/Fontconfig dev libs, and `wgpu-native` v29. |
 | macOS | Planned (`pkg/desktop/mac` desktop integration in progress) |
 
 > [!NOTE]
@@ -40,26 +40,26 @@ Download from [Releases](https://github.com/aikhe/bloodterm/releases):
 
 - **Debian / Ubuntu (`.deb`):**
   ```bash
-  sudo apt install ./bloodterm-0.1.0-amd64.deb   # or arm64
+  sudo apt install ./bloodterm-0.1.1-amd64.deb   # or arm64
   ```
-- **AppImage:** make `bloodterm-0.1.0-x86_64.AppImage` (or `arm64`) executable and run it directly.
+- **AppImage:** make `bloodterm-0.1.1-x86_64.AppImage` (or `arm64`) executable and run it directly.
 - **Tarball:** extract and run `./bloodterm` directly or install into `~/.local`:
   ```bash
-  tar -xzf bloodterm-0.1.0-linux-x64.tar.gz      # or linux-arm64
-  cd bloodterm-0.1.0-linux-x64
+  tar -xzf bloodterm-0.1.1-linux-x64.tar.gz      # or linux-arm64
+  cd bloodterm-0.1.1-linux-x64
   ./install.sh
   ```
-- **Standalone `bmux` (optional):** download `bmux-0.1.0-linux-x64.tar.gz` (or `linux-arm64`) and install `bmux` to `~/.local/bin/bmux` (or pass `--with-bmux` when installing from source).
+- **Standalone `bmux` (optional):** download `bmux-0.1.1-linux-x64.tar.gz` (or `linux-arm64`) and install `bmux` to `~/.local/bin/bmux` (or pass `--with-bmux` when installing from source).
 
 ### Build from source
 
-**Windows** — requires [Blood](https://github.com/anomalyco/blood) 0.0.26, Clang 16+, and Visual Studio C++ build tools:
+**Windows** — requires [Blood](https://github.com/anomalyco/blood) 0.0.28, Clang 16+, and Visual Studio C++ build tools:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1
 ```
 
-**Linux x86-64** — requires [Blood](https://github.com/anomalyco/blood) 0.0.26, Clang 19+, Wayland/X11/Fontconfig/FreeType/HarfBuzz/Vulkan development libraries, and `patchelf` (`install.sh` automatically fetches `wgpu-native` v29 when not already installed):
+**Linux x86-64** — requires [Blood](https://github.com/anomalyco/blood) 0.0.28, Clang 19+, Wayland/X11/Fontconfig/FreeType/HarfBuzz/Vulkan development libraries, and `patchelf` (`install.sh` automatically fetches `wgpu-native` v29 when not already installed):
 
 ```bash
 bash scripts/install.sh              # Bloodterm only

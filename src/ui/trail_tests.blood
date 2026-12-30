@@ -72,6 +72,7 @@ test "typing leaves no trail and a jump does" {
 
 test "the trail asks for frames only while it moves" {
     let m = cht_model()
+    m.cfg.look.cursor_trail = .None
     m.trail.goal = .Some(trt_spot(0.0, 0.0))
     m.trail.seen = .Some(trt_spot(90.0, 0.0))
     m.trail.seen_ns = 1_000_000_000u64
@@ -148,6 +149,7 @@ test "the cursor is a drop of blood that keeps its letter readable and then rest
 
 test "a trail of blood colors the cursor too" {
     let cfg = cfg_default()
+    cfg.look.cursor_trail = .None
     let plain = bt_effective_colors(cfg, BtColors {})
     assert (plain.cursor is .None) && (plain.cursor_trail is .None)
     cfg.look.cursor_trail = .Blood
