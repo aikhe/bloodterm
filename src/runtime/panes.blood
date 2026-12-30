@@ -221,6 +221,8 @@ priv fn bt_dispatch_pane_actions(
                             let is_active: bool = session.ly_active_pane(app.wins[wi].model.ws) == .Some(pane_id)
                             if (app.wins[wi].model.overlay is BtOverlay.None) && is_active {
                                 app.wins[wi].pending_clipboard = text.clone()
+                                app.wins[wi].question_shown = false
+                                app.wins[wi].confirm_ready_ns = 0u64
                                 bt_clear_win_pointer_state(mut app.wins[wi])
                                 app.wins[wi].model.overlay = BtOverlay.Confirm {
                                     kind: BtConfirmKind.ClipboardWrite,
@@ -480,6 +482,7 @@ priv fn bt_ask_paste(mut win: BtWin, pi: u64, cfg: BtConfig, mut actions: Vec<ui
     }
     win.pending_clipboard = prompt.text.clone()
     win.question_shown = false
+    win.confirm_ready_ns = 0u64
     let title = bt_clipboard_preview(prompt.text)
     let lines = if prompt.has_control || prompt.has_bracket_end { 0u64 } else { prompt.line_count }
     win.model.panes[pi].state.cancel_overlay()
@@ -512,6 +515,27 @@ priv fn bt_scroll_pane(mut app: BtApp, win_id: u64, target: vt.ScrollTarget) {
     app.wins[wi].model.dirty = true
 }
 
+priv fn bt_send_pane_input(
+    mut app: BtApp,
+    win_id: u64,
+    pane_id: session.PaneId,
+    inp: ui.terminal.PaneInput,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pane_id) else { return }
+    if app.wins[wi].model.panes[pi].state.has_pending_snapshot() {
+        app.wins[wi].model.panes[pi].state.flush_snapshot()
+    }
+    let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    app.wins[wi].model.panes[pi].state.handle_input(inp, now_ns, mut actions)
+    bt_ask_paste(mut app.wins[wi], pi, app.cfg, mut actions)
+    if actions.len() > 0u64 {
+        bt_dispatch_pane_actions(mut app, win_id, pane_id, mut actions, mux, now_ns, true, true)
+    }
+}
+
 priv fn bt_send_focused_input(
     mut app: BtApp,
     win_id: u64,
@@ -521,16 +545,7 @@ priv fn bt_send_focused_input(
 ) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     let .Some(pid) = session.ly_active_pane(app.wins[wi].model.ws) else { return }
-    let .Some(pi) = bt_find_pane_idx(app.wins[wi].model.panes.view_of(), pid) else { return }
-    if app.wins[wi].model.panes[pi].state.has_pending_snapshot() {
-        app.wins[wi].model.panes[pi].state.flush_snapshot()
-    }
-    let actions: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
-    app.wins[wi].model.panes[pi].state.handle_input(inp, now_ns, mut actions)
-    bt_ask_paste(mut app.wins[wi], pi, app.cfg, mut actions)
-    if actions.len() > 0u64 {
-        bt_dispatch_pane_actions(mut app, win_id, pid, mut actions, mux, now_ns, true, true)
-    }
+    bt_send_pane_input(mut app, win_id, pid, inp, mux, now_ns)
 }
 
 /// Tells a program that asked for focus reports whether its pane has the focus right now, as it may

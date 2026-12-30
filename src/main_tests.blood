@@ -983,3 +983,485 @@ test "bt_bind_window_fonts tracks bound_font_features and CAP_ICONS on headless 
         }
     }
 }
+
+priv fn bt_test_make_headless_app(cfg: BtConfig, win_w: f32, win_h: f32) -> (BtApp, u64, session.PaneId) {
+    let (ws, pid) = session.ly_workspace_new()
+    let pane_state: ui.terminal.PaneState = ui.terminal.PaneState.with_scrollback(24u64, 80u64, .Dark, 1000u64, .Other)
+    let metrics: ui.terminal.CellMetrics = ui.terminal.CellMetrics.default_mono()
+    pane_state.set_metrics(metrics, 13.0)
+    let pane: BtPaneEntry = BtPaneEntry {
+        id: pid,
+        mux_id: 1u64,
+        state: move pane_state,
+        title: "shell",
+        cwd: "",
+        running: true,
+        exited_banner: false,
+        exit_status: "",
+        notif_buf: Vec.new<DmNotifPending>(),
+        a11y_tracker: DmA11yTracker {},
+        is_hosted: true,
+        session_id: 0u64,
+    }
+    let model: BtWinModel = BtWinModel {
+        win_id: 1u64,
+        is_quick: false,
+        is_focused: true,
+        win_w,
+        win_h,
+        top_inset: 0.0,
+        ws: move ws,
+        panes: [move pane],
+        cfg: cfg_clone(cfg),
+        theme: bt_blood_theme(),
+        is_dark: true,
+        home: "",
+        platform: .Other,
+        overlay: .None,
+        palette_entries: Vec.new<BtPaletteEntry>(),
+        palette_filtered: Vec.new<u64>(),
+        config_error: "",
+        config_warn_count: 0u64,
+        config_path: "",
+        has_ghostty: false,
+        toast: "",
+        bell_flash: false,
+        native_title: "test",
+        dirty: false,
+        pending_msgs: Vec.new<BtMsg>(),
+    }
+    let sh: ui.Window = ui.Window.headless(.Dark)
+    let scene: ui.Scene<BtMsg> = ui.Scene.open<BtMsg>(1024u64, win_w, win_h)
+    let win: BtWin = BtWin {
+        sh: move sh,
+        scene: move scene,
+        model: move model,
+        reg_face: ui.FACE_MONO,
+        bold_face: ui.FACE_MONO,
+        italic_face: ui.FACE_MONO,
+        bold_italic_face: ui.FACE_MONO,
+        bound_font_family: "",
+        ime_scratch: std.buf.filled<u8>(64u64, 0u8),
+        tracker: ui.terminal.InputTracker.new(),
+        last_ime: DmCursorIme {},
+        chrome_theme_synced: true,
+        last_chrome_dark: true,
+        pending_show: false,
+    }
+    let keymap: BtKeymap = km_build(.Other, cfg.keys.view_of())
+    let app: BtApp = BtApp {
+        is_demo: true,
+        is_headless: true,
+        default_cols: 80u64,
+        default_rows: 24u64,
+        initial_cmd: "",
+        initial_cwd: "",
+        platform: .Other,
+        home: "",
+        local_host: "localhost",
+        kitty_limits: ui.terminal.KittyTransferLimits.local_with_tmpdir(.None),
+        cfg: cfg_clone(cfg),
+        cfg_store: bt_empty_config_store(""),
+        keymap: move keymap,
+        wins: [move win],
+        focused_win_id: 1u64,
+        next_win_id: 2u64,
+        next_mux_id: 2u64,
+        hotkey_raw: "",
+        inline_locals: Vec.new<BtInlineLocal>(),
+        ev_buf: std.buf.filled<ui.engine.HostEvent>(16u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 }),
+        rx_buf: std.bytes.Bytes.new(),
+    }
+    (move app, 1u64, pid)
+}
+
+priv fn bt_test_step_win(mut win: BtWin) {
+    let _ = win.scene.step_with(win.model, mut win.sh, ui.OutlineText {}, bt_draw_window)
+}
+
+priv fn bt_test_present_confirm(mut win: BtWin, pres_end_ns: u64) {
+    bt_sync_confirm_shown_on_present(win.model.overlay, pres_end_ns, mut win.question_shown, mut win.confirm_ready_ns)
+}
+
+test "side tab bar scrolls with mouse wheel on left and right without scrolling active pane" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.os.Libc,
+        pipe.Sys,
+        pty.PtySys,
+        ui.WindowHost,
+        desktop.DesktopSys,
+        std.Log.Null,
+    } {
+        provide { desktop.Host.Live } {
+            for side in [BtBarSide.Left, BtBarSide.Right] {
+                let cfg: BtConfig = cfg_default()
+                cfg.look.tab_bar = .Always
+                cfg.look.tab_bar_position = side
+                let (app, win_id, _) = bt_test_make_headless_app(cfg, 800.0, 300.0)
+                let mux: BtMux = BtMux.None
+                // Populate scrollback on the active pane so we can verify it does not scroll.
+                let acts: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+                for i in 0u64..80u64 {
+                    app.wins[0u64].model.panes[0u64].state.feed("line ${i}\r\n", 1_000u64 + i, mut acts)
+                }
+                app.wins[0u64].model.panes[0u64].state.flush_snapshot()
+                // Add enough tabs to overflow the 300 pt side bar vertically.
+                for _ in 0u64..20u64 {
+                    let _ = session.ly_new_tab(mut app.wins[0u64].model.ws)
+                }
+                bt_test_step_win(mut app.wins[0u64])
+                let tabs_id: ui.Id = ui.Id.root()
+                    .child("bt_root")
+                    .child("bt_main")
+                    .child("bt_body")
+                    .child("bt_side_bar")
+                    .child("tabs")
+                let tabs_rect_opt: Option<ui.Rect> = app.wins[0u64].scene.rect_of(tabs_id)
+                assert tabs_rect_opt is .Some(_)
+                if tabs_rect_opt is .Some(tabs_rect) {
+                    assert app.wins[0u64].scene.scroll_of(tabs_id) == 0.0
+
+                    let cx: f32 = tabs_rect.x + tabs_rect.w * 0.5
+                    let cy: f32 = tabs_rect.y + tabs_rect.h * 0.5
+                    assert bt_in_bar(app.wins[0u64].model, cx, cy)
+                    let move_ev: ui.engine.HostEvent = ui.engine.HostEvent {
+                        kind: ui.engine.EV_MOVE,
+                        mods: 0u32,
+                        a: bt_pt_to_fx(cx),
+                        b: bt_pt_to_fx(cy),
+                        t_ns: 10_000u64,
+                    }
+                    let _ = bt_handle_host_event(mut app, win_id, move_ev, "", mux, 10_000u64)
+
+                    // Negative ev.b maps to positive dy (scroll down) in ui.Scene.
+                    let scroll_down: ui.engine.HostEvent = ui.engine.HostEvent {
+                        kind: ui.engine.EV_SCROLL,
+                        mods: 0u32,
+                        a: 0i32,
+                        b: -1600i32,
+                        t_ns: 20_000u64,
+                    }
+                    let eff_down: BtInputEffect = bt_handle_host_event(mut app, win_id, scroll_down, "", mux, 20_000u64)
+                    assert eff_down.visual_dirty
+                    let scrolled_y: f32 = app.wins[0u64].scene.scroll_of(tabs_id)
+                    assert scrolled_y > 0.0
+                    assert app.wins[0u64].model.panes[0u64].state.term.viewport_offset() == 0u64
+
+                    // Scrolling back up returns the side tab bar toward the top.
+                    let scroll_up: ui.engine.HostEvent = ui.engine.HostEvent {
+                        kind: ui.engine.EV_SCROLL,
+                        mods: 0u32,
+                        a: 0i32,
+                        b: 1600i32,
+                        t_ns: 30_000u64,
+                    }
+                    let _ = bt_handle_host_event(mut app, win_id, scroll_up, "", mux, 30_000u64)
+                    assert app.wins[0u64].scene.scroll_of(tabs_id) < scrolled_y
+                    assert app.wins[0u64].model.panes[0u64].state.term.viewport_offset() == 0u64
+                }
+                bt_mux_release(move mux)
+                bt_consume_app(move app)
+            }
+        }
+    }
+}
+
+test "clipboard_write ask prompt blocks early or mid-typing Enter until arming delay elapses" {
+    // Pure guard behavior for user-initiated vs unsolicited OSC 52 prompts.
+    let shown: bool = false
+    let ready_ns: u64 = 0u64
+    let close_ov: BtOverlay = BtOverlay.Confirm { kind: .ClosePane(1u64), running_count: 1u64, title: "vim" }
+    let clip_ov: BtOverlay = BtOverlay.Confirm { kind: .ClipboardWrite, running_count: 0u64, title: "secret" }
+    assert !bt_confirm_enter_ready(.ClosePane(1u64), shown, ready_ns, 1_000_000_000u64)
+    assert !bt_confirm_enter_ready(.ClipboardWrite, shown, ready_ns, 1_000_000_000u64)
+
+    bt_sync_confirm_shown_on_present(close_ov, 1_000_000_000u64, mut shown, mut ready_ns)
+    assert shown && ready_ns == 0u64
+    assert bt_confirm_enter_ready(.ClosePane(1u64), shown, ready_ns, 1_000_000_000u64)
+
+    bt_sync_confirm_shown_on_present(BtOverlay.None, 1_100_000_000u64, mut shown, mut ready_ns)
+    assert !shown && ready_ns == 0u64
+
+    bt_sync_confirm_shown_on_present(clip_ov, 2_000_000_000u64, mut shown, mut ready_ns)
+    assert shown && ready_ns == 2_000_000_000u64 + bt_CLIPBOARD_CONFIRM_DELAY_NS
+    assert !bt_confirm_enter_ready(.ClipboardWrite, shown, ready_ns, 2_000_000_000u64)
+    assert !bt_confirm_enter_ready(.ClipboardWrite, shown, ready_ns, 2_000_000_000u64 + bt_CLIPBOARD_CONFIRM_DELAY_NS - 1u64)
+    assert bt_confirm_enter_ready(.ClipboardWrite, shown, ready_ns, 2_000_000_000u64 + bt_CLIPBOARD_CONFIRM_DELAY_NS)
+
+    // End-to-end OSC 52 CopyText -> Confirm overlay -> Enter / typing / Escape handling.
+    provide {
+        std.sys.SystemEnv,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.os.Libc,
+        pipe.Sys,
+        pty.PtySys,
+        ui.WindowHost,
+        desktop.DesktopSys,
+        std.Log.Null,
+    } {
+        provide { desktop.Host.Live } {
+            let cfg: BtConfig = cfg_default()
+            cfg.clipboard_write = .Ask
+            let (app, win_id, pid) = bt_test_make_headless_app(cfg, 800.0, 500.0)
+            let mux: BtMux = BtMux.None
+            let t0: u64 = 5_000_000_000u64
+            let actions: Vec<ui.terminal.PaneAction> = [ui.terminal.PaneAction.CopyText("evil")]
+            bt_dispatch_pane_actions(mut app, win_id, pid, mut actions, mux, t0, false, false)
+            assert app.wins[0u64].model.overlay is BtOverlay.Confirm { kind: .ClipboardWrite, .. }
+            assert app.wins[0u64].pending_clipboard == "evil"
+            assert !app.wins[0u64].question_shown && app.wins[0u64].confirm_ready_ns == 0u64
+
+            let enter_ev: ui.engine.HostEvent = ui.engine.HostEvent {
+                kind: ui.engine.EV_KEY,
+                mods: 0u32,
+                a: ui.engine.HOST_KEY_ENTER,
+                b: 0i32,
+                t_ns: t0 + 10_000_000u64,
+            }
+            // Enter before first frame present must not approve.
+            let _ = bt_handle_host_event(mut app, win_id, enter_ev, "", mux, t0 + 10_000_000u64)
+            assert app.wins[0u64].model.overlay is BtOverlay.Confirm { kind: .ClipboardWrite, .. }
+
+            // Present one frame: question is now on screen, armed for t_pres + bt_CLIPBOARD_CONFIRM_DELAY_NS.
+            let t_pres: u64 = t0 + 16_000_000u64
+            bt_test_present_confirm(mut app.wins[0u64], t_pres)
+            // Enter shortly after presentation (user was already pressing Enter) must not approve.
+            let _ = bt_handle_host_event(mut app, win_id, enter_ev, "", mux, t_pres + 100_000_000u64)
+            assert app.wins[0u64].model.overlay is BtOverlay.Confirm { kind: .ClipboardWrite, .. }
+
+            // Continued typing while the prompt is open extends the arming window.
+            let text_ev: ui.engine.HostEvent = ui.engine.HostEvent {
+                kind: ui.engine.EV_TEXT,
+                mods: 0u32,
+                a: 0i32,
+                b: 97i32,
+                t_ns: t_pres + 450_000_000u64,
+            }
+            let _ = bt_handle_host_event(mut app, win_id, text_ev, "", mux, t_pres + 450_000_000u64)
+            // Enter at t_pres + 600ms is past the initial 500ms, but only 150ms after the typed 'a', so still blocked.
+            let _ = bt_handle_host_event(mut app, win_id, enter_ev, "", mux, t_pres + 600_000_000u64)
+            assert app.wins[0u64].model.overlay is BtOverlay.Confirm { kind: .ClipboardWrite, .. }
+
+            // Deliberate Enter after a quiet arming delay approves and clears pending_clipboard.
+            let _ = bt_handle_host_event(
+                mut app,
+                win_id,
+                enter_ev,
+                "",
+                mux,
+                t_pres + 450_000_000u64 + bt_CLIPBOARD_CONFIRM_DELAY_NS,
+            )
+            assert app.wins[0u64].model.overlay is BtOverlay.None
+            assert app.wins[0u64].pending_clipboard.is_empty()
+
+            // Escape cancels immediately even before the arming delay elapses.
+            let actions2: Vec<ui.terminal.PaneAction> = [ui.terminal.PaneAction.CopyText("second")]
+            bt_dispatch_pane_actions(mut app, win_id, pid, mut actions2, mux, t0 + 2_000_000_000u64, false, false)
+            bt_test_present_confirm(mut app.wins[0u64], t0 + 2_016_000_000u64)
+            let esc_ev: ui.engine.HostEvent = ui.engine.HostEvent {
+                kind: ui.engine.EV_KEY,
+                mods: 0u32,
+                a: ui.engine.HOST_KEY_ESCAPE,
+                b: 0i32,
+                t_ns: t0 + 2_020_000_000u64,
+            }
+            let _ = bt_handle_host_event(mut app, win_id, esc_ev, "", mux, t0 + 2_020_000_000u64)
+            assert app.wins[0u64].model.overlay is BtOverlay.None
+            assert app.wins[0u64].pending_clipboard.is_empty()
+            bt_mux_release(move mux)
+            bt_consume_app(move app)
+        }
+    }
+}
+
+test "right and middle mouse release outside pressed pane is delivered to the pressed pane" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.os.Libc,
+        pipe.Sys,
+        pty.PtySys,
+        ui.WindowHost,
+        desktop.DesktopSys,
+        std.Log.Null,
+    } {
+        provide { desktop.Host.Live } {
+            let cfg: BtConfig = cfg_default()
+            cfg.look.tab_bar = .Always
+            cfg.look.tab_bar_position = .Top
+            cfg.focus_follows_mouse = true
+            let (app, win_id, pane_a) = bt_test_make_headless_app(cfg, 800.0, 500.0)
+            let mux: BtMux = BtMux.None
+            // Split horizontally so pane_a is on the left and pane_b is on the right.
+            let split_opt: Option<session.PaneId> = session.ly_split(mut app.wins[0u64].model.ws, .Horizontal)
+            assert split_opt is .Some(_)
+            if split_opt is .Some(pane_b) {
+                let st_b: ui.terminal.PaneState = ui.terminal.PaneState.with_scrollback(24u64, 80u64, .Dark, 1000u64, .Other)
+                st_b.set_metrics(ui.terminal.CellMetrics.default_mono(), 13.0)
+                app.wins[0u64].model.panes.push(BtPaneEntry {
+                    id: pane_b,
+                    mux_id: 2u64,
+                    state: move st_b,
+                    title: "shell-b",
+                    cwd: "",
+                    running: true,
+                    exited_banner: false,
+                    exit_status: "",
+                    notif_buf: Vec.new<DmNotifPending>(),
+                    a11y_tracker: DmA11yTracker {},
+                    is_hosted: true,
+                    session_id: 0u64,
+                })
+                let _ = session.ly_focus_pane(mut app.wins[0u64].model.ws, pane_a)
+
+                // Enable SGR mouse button-motion tracking on both panes.
+                let feed_acts: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+                app.wins[0u64].model.panes[0u64].state.feed("\x1b[?1002h\x1b[?1006h", 1_000u64, mut feed_acts)
+                app.wins[0u64].model.panes[1u64].state.feed("\x1b[?1002h\x1b[?1006h", 1_000u64, mut feed_acts)
+
+                let rect_a: session.LyRect = bt_pane_rect_for(app.wins[0u64].model, pane_a)
+                let rect_b: session.LyRect = bt_pane_rect_for(app.wins[0u64].model, pane_b)
+                let ax: f32 = rect_a.x + 24.0
+                let ay: f32 = rect_a.y + 24.0
+                let bx: f32 = rect_b.x + 40.0
+                let by: f32 = rect_b.y + 40.0
+
+                // Right press in pane_a, drag into pane_b, release in pane_b.
+                let right_mods: u32 = 1u32 << 16u32
+                let _ = bt_handle_host_event(mut app, win_id, ui.engine.HostEvent {
+                    kind: ui.engine.EV_DOWN, mods: right_mods, a: bt_pt_to_fx(ax), b: bt_pt_to_fx(ay), t_ns: 10_000u64,
+                }, "", mux, 10_000u64)
+                assert app.wins[0u64].right_press_pane == .Some(pane_a)
+                let press_str: str = std.text.from_utf8_lossy(app.wins[0u64].model.panes[0u64].pending_input.view_of())
+                assert press_str.contains("\x1b[<2;") && press_str.ends_with("M")
+
+                let _ = bt_handle_host_event(mut app, win_id, ui.engine.HostEvent {
+                    kind: ui.engine.EV_MOVE, mods: 0u32, a: bt_pt_to_fx(bx), b: bt_pt_to_fx(by), t_ns: 15_000u64,
+                }, "", mux, 15_000u64)
+                // Dragging across panes must not steal focus or leak motion into pane_b.
+                assert session.ly_active_pane(app.wins[0u64].model.ws) == .Some(pane_a)
+                assert app.wins[0u64].model.panes[1u64].pending_input.is_empty()
+
+                app.wins[0u64].model.panes[0u64].pending_input.clear()
+                let _ = bt_handle_host_event(mut app, win_id, ui.engine.HostEvent {
+                    kind: ui.engine.EV_UP, mods: right_mods, a: bt_pt_to_fx(bx), b: bt_pt_to_fx(by), t_ns: 20_000u64,
+                }, "", mux, 20_000u64)
+                assert app.wins[0u64].right_press_pane is .None
+                assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.None
+                let rel_str: str = std.text.from_utf8_lossy(app.wins[0u64].model.panes[0u64].pending_input.view_of())
+                assert rel_str.contains("\x1b[<2;") && rel_str.ends_with("m")
+                assert app.wins[0u64].model.panes[1u64].pending_input.is_empty()
+
+                // Middle press in pane_a, release over the top tab bar (outside all panes).
+                app.wins[0u64].model.panes[0u64].pending_input.clear()
+                let mid_mods: u32 = 2u32 << 16u32
+                let _ = bt_handle_host_event(mut app, win_id, ui.engine.HostEvent {
+                    kind: ui.engine.EV_DOWN, mods: mid_mods, a: bt_pt_to_fx(ax), b: bt_pt_to_fx(ay), t_ns: 30_000u64,
+                }, "", mux, 30_000u64)
+                assert app.wins[0u64].middle_press_pane == .Some(pane_a)
+                let mpress_str: str = std.text.from_utf8_lossy(app.wins[0u64].model.panes[0u64].pending_input.view_of())
+                assert mpress_str.contains("\x1b[<1;") && mpress_str.ends_with("M")
+
+                app.wins[0u64].model.panes[0u64].pending_input.clear()
+                let _ = bt_handle_host_event(mut app, win_id, ui.engine.HostEvent {
+                    kind: ui.engine.EV_UP, mods: mid_mods, a: bt_pt_to_fx(10.0), b: bt_pt_to_fx(10.0), t_ns: 40_000u64,
+                }, "", mux, 40_000u64)
+                assert app.wins[0u64].middle_press_pane is .None
+                assert app.wins[0u64].model.panes[0u64].state.drag is ui.terminal.DragState.None
+                let mrel_str: str = std.text.from_utf8_lossy(app.wins[0u64].model.panes[0u64].pending_input.view_of())
+                assert mrel_str.contains("\x1b[<1;") && mrel_str.ends_with("m")
+            }
+            bt_mux_release(move mux)
+            bt_consume_app(move app)
+        }
+    }
+}
+
+test "bt_scale_scroll_delta and EV_SCROLL accumulate fractional deltas when scroll_speed < 1" {
+    let accum: f32 = 0.0
+    let sum_pos: i32 = 0i32
+    for _ in 0u64..10u64 {
+        sum_pos += bt_scale_scroll_delta(1i32, 0u32, 0.3, mut accum)
+    }
+    assert sum_pos == 3i32
+
+    let neg_accum: f32 = 0.0
+    let sum_neg: i32 = 0i32
+    for _ in 0u64..5u64 {
+        sum_neg += bt_scale_scroll_delta(-2i32, 0u32, 0.3, mut neg_accum)
+    }
+    assert sum_neg == -3i32
+
+    // Precise gesture boundaries clear residual sub-unit accumulation.
+    let p_accum: f32 = 0.0
+    let precise_changed: u32 = ui.engine.pack_wheel_mods(ui.Mods {}, .Changed, .None, true)
+    let precise_end: u32 = ui.engine.pack_wheel_mods(ui.Mods {}, .Ended, .None, true)
+    assert bt_scale_scroll_delta(2i32, precise_changed, 0.3, mut p_accum) == 0i32
+    assert p_accum > 0.5
+    assert bt_scale_scroll_delta(0i32, precise_end, 0.3, mut p_accum) == 0i32
+    assert p_accum == 0.0
+
+    // End-to-end slow precision-touchpad scroll events with scroll_speed = 0.3 must scroll the pane.
+    provide {
+        std.sys.SystemEnv,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.os.Libc,
+        pipe.Sys,
+        pty.PtySys,
+        ui.WindowHost,
+        desktop.DesktopSys,
+        std.Log.Null,
+    } {
+        provide { desktop.Host.Live } {
+            let cfg: BtConfig = cfg_default()
+            cfg.scroll_speed = 0.3
+            let (app, win_id, pid) = bt_test_make_headless_app(cfg, 800.0, 500.0)
+            let mux: BtMux = BtMux.None
+            let acts: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+            for i in 0u64..100u64 {
+                app.wins[0u64].model.panes[0u64].state.feed("scroll line ${i}\r\n", 1_000u64 + i, mut acts)
+            }
+            app.wins[0u64].model.panes[0u64].state.flush_snapshot()
+            let rect: session.LyRect = bt_pane_rect_for(app.wins[0u64].model, pid)
+            let _ = bt_handle_host_event(mut app, win_id, ui.engine.HostEvent {
+                kind: ui.engine.EV_MOVE,
+                mods: 0u32,
+                a: bt_pt_to_fx(rect.x + 40.0),
+                b: bt_pt_to_fx(rect.y + 40.0),
+                t_ns: 10_000u64,
+            }, "", mux, 10_000u64)
+
+            // Every single event has ev.b = 2, which previously truncated (2 * 0.3) -> 0 forever.
+            for step in 0u64..800u64 {
+                let _ = bt_handle_host_event(mut app, win_id, ui.engine.HostEvent {
+                    kind: ui.engine.EV_SCROLL,
+                    mods: precise_changed,
+                    a: 0i32,
+                    b: 2i32,
+                    t_ns: 20_000u64 + step * 1_000u64,
+                }, "", mux, 20_000u64 + step * 1_000u64)
+            }
+            assert app.wins[0u64].model.panes[0u64].state.term.viewport_offset() > 0u64
+            bt_mux_release(move mux)
+            bt_consume_app(move app)
+        }
+    }
+}
