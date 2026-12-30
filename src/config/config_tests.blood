@@ -32,7 +32,7 @@ test "cfg_default sets expected field defaults" {
     assert cfg.projects.is_empty()
     assert cfg.shell_integration
     assert cfg.confirm_close
-    assert cfg.persist_sessions
+    assert !cfg.persist_sessions
     assert !cfg.copy_on_select
     assert cfg.clipboard_write == BtClipboardPolicy.Allow
     assert cfg.bell_visual
@@ -59,7 +59,7 @@ test "cfg_default sets expected field defaults" {
 }
 
 test "cfg_parse_toml parses valid config including int-for-float, enums, features, and keys" {
-    let src: str = "title_bar = true\nwindow_buttons = false\nfont_family = \"JetBrains Mono\"\nfont_size = 14\nline_height = 1.25\ncell_width = 0.95\nfont_features = [\"-calt\", \"ss01\"]\npadding_x = 8\npadding_y = 6.5\nbackground_opacity = 0.1\nglass = true\nunfocused_split_opacity = 1\noption_as_alt = \"Left\"\nscrollback_lines = 50000\nshell = \"cmd.exe\"\nprojects = \"~/code\"\nshell_integration = false\nconfirm_close = false\npersist_sessions = false\ncopy_on_select = true\nclipboard_write = \"Ask\"\nbell_visual = false\nbell_haptic = false\ncursor_blink = false\nprompt_marks = true\nquick_terminal_hotkey = \"ctrl+grave\"\n\n[keys]\n\"shift+enter\" = \"text:\\\\x1b\\\\r\"\nf1 = \"toggle_fullscreen\"\n"
+    let src: str = "title_bar = true\nwindow_buttons = false\nfont_family = \"JetBrains Mono\"\nfont_size = 14\nline_height = 1.25\ncell_width = 0.95\nfont_features = [\"-calt\", \"ss01\"]\npadding_x = 8\npadding_y = 6.5\nbackground_opacity = 0.1\nglass = true\nunfocused_split_opacity = 1\noption_as_alt = \"Left\"\nscrollback_lines = 50000\nshell = \"cmd.exe\"\nprojects = \"~/code\"\nshell_integration = false\nconfirm_close = false\npersist_sessions = true\ncopy_on_select = true\nclipboard_write = \"Ask\"\nbell_visual = false\nbell_haptic = false\ncursor_blink = false\nprompt_marks = true\nquick_terminal_hotkey = \"ctrl+grave\"\n\n[keys]\n\"shift+enter\" = \"text:\\\\x1b\\\\r\"\nf1 = \"toggle_fullscreen\"\n"
     match cfg_parse_toml(src) {
         .Ok(load) => {
             assert load.warnings.len() == 0u64
@@ -80,7 +80,7 @@ test "cfg_parse_toml parses valid config including int-for-float, enums, feature
             assert !load.config.confirm_close
             assert load.config.shell == session.Shell.from_program("cmd.exe")
             assert load.config.projects == ["~/code"]
-            assert !load.config.persist_sessions
+            assert load.config.persist_sessions
             assert load.config.title_bar
             assert !load.config.window_buttons
             assert load.config.copy_on_select

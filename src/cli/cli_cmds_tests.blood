@@ -274,7 +274,7 @@ test "bt_fmt_cli_show_config diffs defaults, lists all fields, clamps, and forma
     assert full.contains("shell = \"\"\n")
     assert full.contains("shell_integration = true\n")
     assert full.contains("confirm_close = true\n")
-    assert full.contains("persist_sessions = true\n")
+    assert full.contains("persist_sessions = false\n")
     assert full.contains("copy_on_select = false\n")
     assert full.contains("clipboard_write = \"allow\"\n")
     assert full.contains("bell_visual = true\n")
