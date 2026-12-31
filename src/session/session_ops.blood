@@ -79,6 +79,160 @@ priv fn bt_mx_find_win_by_attach_req(wins: [BtWin], req_id: u64) -> Option<u64> 
     .None
 }
 
+priv const bt_MX_MAX_DEFERRED_OPS: u64 = 16u64
+
+@derive(Copy, Eq, Show)
+priv enum BtMxWinMode {
+    Local,
+    Ready,
+    Pending,
+    Unavailable,
+}
+
+priv fn bt_mx_win_has_hosted_pane(win: BtWin) -> bool {
+    let i: u64 = 0u64
+    while i < win.model.panes.len() {
+        if win.model.panes[i].is_hosted {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn bt_mx_win_mode(app: BtApp, win: BtWin) -> BtMxWinMode {
+    if app.mx_session is .None {
+        return .Local
+    }
+    let has_create: bool = win.mx.pending_create_req != 0u64
+    let has_attach: bool = win.mx.pending_attach_req != 0u64
+    let has_hosted_pane: bool = bt_mx_win_has_hosted_pane(win)
+    // A local window opened after turning `persist_sessions` off has no hosted state or panes.
+    if win.mx.session_id == 0u64 && !has_create && !has_attach && !win.mx.replacing_session && !has_hosted_pane {
+        return .Local
+    }
+    if has_create || has_attach {
+        return .Pending
+    }
+    if win.mx.session_id != 0u64 {
+        if win.mx.replacing_session {
+            // `SessionCreated` arrived for a replacement session, but `ws` still holds the old
+            // session's panes until `SessionState` replaces them and clears `replacing_session`.
+            return .Pending
+        }
+        return .Ready
+    }
+    if !app.mx_ready && !win.mx.replacing_session {
+        return .Pending
+    }
+    .Unavailable
+}
+
+priv fn bt_mx_count_deferred_ops(pending: [BtMxPendingOp]) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < pending.len() {
+        if pending[i].request_id == 0u64 {
+            n += 1u64
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn bt_mx_defer_new_tab(mut app: BtApp, win_id: u64, cwd: str, allow_cwd_fallback: bool) {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if bt_mx_count_deferred_ops(app.wins[wi].mx.pending_ops.view_of()) >= bt_MX_MAX_DEFERRED_OPS {
+        return
+    }
+    app.wins[wi].mx.pending_ops.push(BtMxPendingOp {
+        request_id: 0u64,
+        kind: .NewTab { folder: cwd.clone(), allow_cwd_fallback },
+    })
+}
+
+priv fn bt_mx_defer_split(
+    mut app: BtApp,
+    win_id: u64,
+    dir: session.SplitDir,
+    ratio: f32,
+    cwd: str,
+    allow_cwd_fallback: bool,
+) {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if bt_mx_count_deferred_ops(app.wins[wi].mx.pending_ops.view_of()) >= bt_MX_MAX_DEFERRED_OPS {
+        return
+    }
+    app.wins[wi].mx.pending_ops.push(BtMxPendingOp {
+        request_id: 0u64,
+        kind: .SplitPane { target_pane_id: 0u64, dir, ratio, folder: cwd.clone(), allow_cwd_fallback },
+    })
+}
+
+priv fn bt_mx_drop_inflight_ops(mut wins: Vec<BtWin>, win_id: u64) {
+    let .Some(wi) = bt_find_win_idx(wins.view_of(), win_id) else { return }
+    let kept: Vec<BtMxPendingOp> = Vec.new<BtMxPendingOp>()
+    let prev: Vec<BtMxPendingOp> = std.mem.replace(mut wins[wi].mx.pending_ops, Vec.new<BtMxPendingOp>())
+    for op in move prev {
+        if op.request_id == 0u64 {
+            kept.push(move op)
+        }
+    }
+    wins[wi].mx.pending_ops = move kept
+}
+
+priv fn bt_mx_take_deferred_ops(mut wins: Vec<BtWin>, win_id: u64) -> Vec<BtMxPendingOpKind> {
+    let out: Vec<BtMxPendingOpKind> = Vec.new<BtMxPendingOpKind>()
+    let .Some(wi) = bt_find_win_idx(wins.view_of(), win_id) else { return out }
+    let kept: Vec<BtMxPendingOp> = Vec.new<BtMxPendingOp>()
+    let prev: Vec<BtMxPendingOp> = std.mem.replace(mut wins[wi].mx.pending_ops, Vec.new<BtMxPendingOp>())
+    for op in move prev {
+        if op.request_id == 0u64 {
+            out.push(move op.kind)
+        } else {
+            kept.push(move op)
+        }
+    }
+    wins[wi].mx.pending_ops = move kept
+    out
+}
+
+priv fn bt_mx_flush_deferred_ops(
+    mut app: BtApp,
+    win_id: u64,
+    now_ns: u64,
+) needs { ui.WindowHost, pipe.Sys, std.sys.Env, std.sys.Fs } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if !(bt_mx_win_mode(app, app.wins[wi]) is .Ready)
+        || bt_mx_count_deferred_ops(app.wins[wi].mx.pending_ops.view_of()) == 0u64
+    {
+        return
+    }
+    let deferred: Vec<BtMxPendingOpKind> = bt_mx_take_deferred_ops(mut app.wins, win_id)
+    for kind in move deferred {
+        match move kind {
+            .NewTab { folder, allow_cwd_fallback } => {
+                let eff_cwd: str = if folder.is_empty() { bt_focused_cwd(app, win_id) } else { folder }
+                bt_mx_enqueue_new_tab(mut app, win_id, eff_cwd, allow_cwd_fallback, now_ns)
+            }
+            .SplitPane { dir, ratio, folder, allow_cwd_fallback, .. } => {
+                if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
+                    if session.ly_active_pane(app.wins[wi2].model.ws) is .Some(target_pid) {
+                        if bt_find_pane_idx(app.wins[wi2].model.panes.view_of(), target_pid) is .Some(pi)
+                            && app.wins[wi2].model.panes[pi].session_id != 0u64
+                        {
+                            let host_pid: u64 = app.wins[wi2].model.panes[pi].session_id
+                            let eff_cwd: str = if folder.is_empty() { bt_focused_cwd(app, win_id) } else { folder }
+                            bt_mx_enqueue_split(mut app, win_id, host_pid, dir, ratio, eff_cwd, allow_cwd_fallback, now_ns)
+                        }
+                    }
+                }
+            }
+            .Layout | .RenameSession => {}
+        }
+    }
+}
+
 priv fn bt_mx_take_pending_op(mut wins: Vec<BtWin>, req_id: u64) -> Option<(u64, BtMxPendingOp)> {
     if req_id == 0u64 {
         return .None
@@ -139,8 +293,15 @@ priv fn bt_mx_enqueue_create_session(
     if app.mx_session is .None {
         return false
     }
+    let .Some(wi0) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
+    if app.wins[wi0].mx.pending_create_req != 0u64 {
+        return false
+    }
     let (spawn, folder): (session.Shell, str) = bt_mx_build_spawn_params(mut app, win_id, cwd, cmd, now_ns)
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
+    if app.wins[wi].mx.pending_create_req != 0u64 {
+        return false
+    }
     let req_id: u64 = session.sc_alloc_req_id()
     let spawn_sz: session.SpTermSize = session.sc_term_size_from_grid(size, .None)
     app.wins[wi].mx.pending_create_req = req_id
@@ -540,6 +701,9 @@ priv fn bt_mx_start_session(
     now_ns: u64,
 ) needs { ui.WindowHost, desktop.Host, pipe.Sys, std.sys.Env, std.sys.Fs } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if app.wins[wi].mx.pending_create_req != 0u64 {
+        return
+    }
     bt_clear_win_pointer_state(mut app.wins[wi])
     bt_close_settings(mut app.wins[wi])
     app.wins[wi].model.overlay = BtOverlay.None

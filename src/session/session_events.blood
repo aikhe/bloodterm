@@ -632,9 +632,14 @@ priv fn bt_apply_mx_events(
                 app.session_action = .None
                 if bt_mx_find_win_by_session(app.wins.view_of(), session_id) is .Some(wid) {
                     if bt_find_win_idx(app.wins.view_of(), wid) is .Some(wi) {
+                        if app.wins[wi].mx.pending_attach_req != 0u64 {
+                            app.wins[wi].mx.pending_attach_req = 0u64
+                            app.wins[wi].mx.switching_from_session_id = 0u64
+                            app.wins[wi].mx.replacing_session = true
+                        }
                         app.wins[wi].mx.expecting_reattach_snapshots = true
                         app.wins[wi].mx.has_held_state = false
-                        app.wins[wi].mx.pending_ops.clear()
+                        bt_mx_drop_inflight_ops(mut app.wins, wid)
                     }
                 }
             },
@@ -832,6 +837,7 @@ priv fn bt_apply_mx_events(
                                 session.mx_push_cmd(mx, .Input { pane_id, data: move early_input })
                             }
                         }
+                        bt_mx_flush_deferred_ops(mut app, win_id, now_ns)
                     } else if app.mx_session is .Some(mx) {
                         // Window closed while the session was being created.
                         session.mx_push_cmd(mx, .KillSession { request_id: session.sc_alloc_req_id(), session_id })
@@ -880,6 +886,7 @@ priv fn bt_apply_mx_events(
                         }
                         if !behind {
                             bt_mx_apply_state_to_win(mut app, win_id, state, is_replace, is_reattach, mux, now_ns)
+                            bt_mx_flush_deferred_ops(mut app, win_id, now_ns)
                         }
                     }
                 },
@@ -1076,6 +1083,8 @@ priv fn bt_apply_mx_events(
                         } else {
                             bt_close_window_force(mut app, win_id, mux)
                         }
+                    } else if bt_mx_unsolicited_fail_toast(request_id, message) is .Some(toast) && app.wins.len() > 0u64 {
+                        bt_set_toast(mut app, app.focused_win_id, toast, now_ns)
                     }
                 },
                 .Welcome { .. } | .PaneText { .. } | .Snapshot { .. } | .Output { .. } => {},
@@ -1086,4 +1095,12 @@ priv fn bt_apply_mx_events(
         bt_apply_mux_events(mut app, move mux_batch, mux, now_ns)
     }
     rx_bytes
+}
+
+priv fn bt_mx_unsolicited_fail_toast(request_id: u64, message: str) -> Option<str> {
+    if request_id == 0u64 && !message.is_empty() {
+        .Some(message.clone())
+    } else {
+        .None
+    }
 }

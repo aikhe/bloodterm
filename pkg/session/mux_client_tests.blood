@@ -335,4 +335,294 @@ test "mx worker helpers: lost creates fail, default pipe omits --session-pipe, a
     let q: ScOutboundQueue = sc_outbound_queue_new()
     assert sc_outbound_queue_push(mut q, Vec.filled<u8>(SC_MAX_OUTBOUND_BYTES, 1u8))
     assert !sc_outbound_queue_push(mut q, [1u8])
+
+    // Rejection messages distinguish single oversized pastes from queue-full backpressure.
+    assert mx_input_rejected_message(SP_MAX_INPUT_CHUNK + 1u64, 0u64) == "paste too large for session host"
+    assert mx_input_rejected_message(1_000_000u64, 3_500_000u64) == "pane input queue full"
+}
+
+priv fn mct_accept_within(mut s: pipe.Server, timeout_ms: u64) -> pipe.Conn needs { pipe.Sys } fails { pipe.Error } {
+    let deadline: u64 = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    let w: pipe.WaitSet = pipe.WaitSet.new()
+    defer pipe.WaitSet.close(move w)
+    loop {
+        if s.try_accept()? is .Some(conn) {
+            break move conn
+        }
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline {
+            fail .Closed
+        }
+        w.clear()
+        w.add_server(s)
+        let _ = w.wait(std.time.nanos(deadline - now))?
+    }
+}
+
+test "mx worker: client-side and host-side input queue failures emit Failed events" {
+    if !sht_is_supported() { return }
+    provide {
+        pipe.Sys,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        SctNoopWake,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        // mx_queued_input_bytes tracks pending Input bytes in the mailbox and ignores non-Input cmds.
+        let wake0: pipe.WakeEvent = pipe.WakeEvent.new()?
+        defer pipe.WakeEvent.close(move wake0)
+        let sh0: std.sync.Shared<std.sync.Mutex<Vec<MxClientShared>>> = mx_new_shared()
+        defer mx_release_shared(move sh0)
+        let h0: MxClientHandle = MxClientHandle { shared: sh0.share(), wake_handle: wake0.raw_handle() }
+        assert mx_queued_input_bytes(h0) == 0u64
+        mx_push_cmd(h0, .Input { pane_id: 1u64, data: Vec.filled<u8>(1_000_000u64, 65u8) })
+        mx_push_cmd(h0, .ListSessions { request_id: 7u64 })
+        mx_push_cmd(h0, .Input { pane_id: 1u64, data: Vec.filled<u8>(500_000u64, 66u8) })
+        assert mx_queued_input_bytes(h0) == 1_500_000u64
+        mx_release_handle(move h0)
+
+        let pipe_name: str = sht_unique_pipe("mx-client-qfull")
+        let server: pipe.Server = pipe.Server.listen(pipe_name)?
+        defer pipe.Server.close(move server)
+        let wake: pipe.WakeEvent = pipe.WakeEvent.new()?
+        defer pipe.WakeEvent.close(move wake)
+        let wake_h: u64 = wake.raw_handle()
+        let shared: std.sync.Shared<std.sync.Mutex<Vec<MxClientShared>>> = mx_new_shared()
+        defer mx_release_shared(move shared)
+        let cfg: MxClientConfig = MxClientConfig {
+            connect: MxConnectConfig { pipe_name: pipe_name.clone(), client_kind: .Gui },
+        }
+        let parent_tid: u64 = std.perf.thread_id()
+        let saw_oversized: bool = false
+        let saw_client_qfull: bool = false
+        let saw_host_qfull: bool = false
+
+        scope {
+            let client_task = fork { mx_worker_main(parent_tid, cfg, wake_h, shared.share()) }
+            defer {
+                mx_signal_shutdown(shared, wake_h)
+                std.tasks.Task.join_ok(move client_task)
+            }
+            let srv_conn: pipe.Conn = mct_accept_within(mut server, 3000u64)?
+            defer pipe.Conn.close(move srv_conn)
+            let dec: MxDecoder = mx_decoder_new()
+            let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_536u64)
+            let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+            let ws: pipe.WaitSet = pipe.WaitSet.new()
+            defer pipe.WaitSet.close(move ws)
+
+            let dl: u64 = std.sys.Clock.now().saturating_add(5_000_000_000u64)
+            let got_hello: bool = false
+            while !got_hello && std.sys.Clock.now() < dl {
+                rx.clear()
+                if (try { srv_conn.read(mut rx)? } catch { _ => .Empty }) is .Data(_) {
+                    mx_decoder_push(mut dec, rx.view_of())
+                    if mx_decoder_next_client(mut dec) is .Ok(.Some(.Hello { .. })) {
+                        got_hello = true
+                    }
+                } else {
+                    ws.clear(); ws.add_conn(srv_conn)
+                    let _ = try { let _ = ws.wait(std.time.millis(20i64))?; true } catch { _ => false }
+                }
+            }
+            assert got_hello
+            tx.clear()
+            assert mx_encode_host(.Welcome { version: MX_PROTOCOL_VERSION, flags: 0u32 }, mut tx) is .Ok(_)
+            let _ = try { let _ = srv_conn.write(tx.view_of())?; srv_conn.flush()?; true } catch { _ => false }
+
+            let list_req: u64 = 0u64
+            while list_req == 0u64 && std.sys.Clock.now() < dl {
+                if mx_decoder_next_client(mut dec) is .Ok(.Some(.ListSessions { request_id })) {
+                    list_req = request_id
+                    break
+                }
+                rx.clear()
+                if (try { srv_conn.read(mut rx)? } catch { _ => .Empty }) is .Data(_) {
+                    mx_decoder_push(mut dec, rx.view_of())
+                } else {
+                    ws.clear(); ws.add_conn(srv_conn)
+                    let _ = try { let _ = ws.wait(std.time.millis(20i64))?; true } catch { _ => false }
+                }
+            }
+            assert list_req != 0u64
+            tx.clear()
+            assert mx_encode_host(.SessionList { request_id: list_req, sessions: Vec.new<MxSessionSummary>() }, mut tx) is .Ok(_)
+            let _ = try { let _ = srv_conn.write(tx.view_of())?; srv_conn.flush()?; true } catch { _ => false }
+
+            let handle: MxClientHandle = MxClientHandle { shared: shared.share(), wake_handle: wake_h }
+            defer mx_release_handle(move handle)
+            let evs0: Vec<MxClientEvent> = mct_wait_events(handle, SC_MAX_QUEUED_OUTPUT_BYTES, dl)
+            assert evs0.len() > 0u64
+
+            // 1. Single Input larger than 4 MiB emits Failed(LimitReached) instead of silent drop.
+            mx_push_cmd(handle, .Input { pane_id: 1u64, data: Vec.filled<u8>(SP_MAX_INPUT_CHUNK + 1u64, 65u8) })
+            let ov_dl: u64 = std.sys.Clock.now().saturating_add(3_000_000_000u64)
+            while !saw_oversized && std.sys.Clock.now() < ov_dl {
+                for ev in move mct_wait_events(handle, SC_MAX_QUEUED_OUTPUT_BYTES, ov_dl) {
+                    if ev is .HostMsg(.Failed { request_id: 0u64, code: .LimitReached, message })
+                        && message == "paste too large for session host"
+                    {
+                        saw_oversized = true
+                    }
+                }
+            }
+
+            // 2. While the peer is not reading, repeated 1 MiB Inputs overflow the client queue
+            //    and emit Failed(LimitReached, "pane input queue full") instead of silent drop.
+            let chunk: Vec<u8> = Vec.filled<u8>(1_000_000u64, 66u8)
+            let ci: u64 = 0u64
+            while ci < 8u64 {
+                mx_push_cmd(handle, .Input { pane_id: 1u64, data: chunk.clone() })
+                ci += 1u64
+            }
+            let qf_dl: u64 = std.sys.Clock.now().saturating_add(3_000_000_000u64)
+            while !saw_client_qfull && std.sys.Clock.now() < qf_dl {
+                for ev in move mct_wait_events(handle, SC_MAX_QUEUED_OUTPUT_BYTES, qf_dl) {
+                    if ev is .HostMsg(.Failed { request_id: 0u64, code: .LimitReached, message })
+                        && message == "pane input queue full"
+                    {
+                        saw_client_qfull = true
+                    }
+                }
+            }
+
+            // 3. Host-originated unsolicited Failed(0, LimitReached) is forwarded to the caller
+            //    with a distinct message so leftover client-side rejections cannot satisfy it.
+            tx.clear()
+            assert mx_encode_host(.Failed {
+                request_id: 0u64,
+                code: .LimitReached,
+                message: "host-side full",
+            }, mut tx) is .Ok(_)
+            let _ = try { let _ = srv_conn.write(tx.view_of())?; srv_conn.flush()?; true } catch { _ => false }
+            let hf_dl: u64 = std.sys.Clock.now().saturating_add(3_000_000_000u64)
+            while !saw_host_qfull && std.sys.Clock.now() < hf_dl {
+                for ev in move mct_wait_events(handle, SC_MAX_QUEUED_OUTPUT_BYTES, hf_dl) {
+                    if ev is .HostMsg(.Failed { request_id: 0u64, code: .LimitReached, message })
+                        && message == "host-side full"
+                    {
+                        saw_host_qfull = true
+                    }
+                }
+            }
+        }
+        assert saw_oversized && saw_client_qfull && saw_host_qfull
+    }
+}
+
+test "mx worker: queued input bytes clears promptly after peer drains 4 MiB input" {
+    if !sht_is_supported() { return }
+    provide {
+        pipe.Sys,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        SctNoopWake,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let pipe_name: str = sht_unique_pipe("mx-client-drain-clear")
+        let server: pipe.Server = pipe.Server.listen(pipe_name)?
+        defer pipe.Server.close(move server)
+        let wake: pipe.WakeEvent = pipe.WakeEvent.new()?
+        defer pipe.WakeEvent.close(move wake)
+        let wake_h: u64 = wake.raw_handle()
+        let shared: std.sync.Shared<std.sync.Mutex<Vec<MxClientShared>>> = mx_new_shared()
+        defer mx_release_shared(move shared)
+        let cfg: MxClientConfig = MxClientConfig {
+            connect: MxConnectConfig { pipe_name: pipe_name.clone(), client_kind: .Gui },
+        }
+        let parent_tid: u64 = std.perf.thread_id()
+        let queued_after: u64 = 1u64
+
+        scope {
+            let client_task = fork { mx_worker_main(parent_tid, cfg, wake_h, shared.share()) }
+            defer {
+                mx_signal_shutdown(shared, wake_h)
+                std.tasks.Task.join_ok(move client_task)
+            }
+            let srv_conn: pipe.Conn = mct_accept_within(mut server, 3000u64)?
+            defer pipe.Conn.close(move srv_conn)
+            let dec: MxDecoder = mx_decoder_new()
+            let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_536u64)
+            let tx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+            let ws: pipe.WaitSet = pipe.WaitSet.new()
+            defer pipe.WaitSet.close(move ws)
+
+            let dl: u64 = std.sys.Clock.now().saturating_add(5_000_000_000u64)
+            let got_hello: bool = false
+            while !got_hello && std.sys.Clock.now() < dl {
+                rx.clear()
+                if (try { srv_conn.read(mut rx)? } catch { _ => .Empty }) is .Data(_) {
+                    mx_decoder_push(mut dec, rx.view_of())
+                    if mx_decoder_next_client(mut dec) is .Ok(.Some(.Hello { .. })) {
+                        got_hello = true
+                    }
+                } else {
+                    ws.clear(); ws.add_conn(srv_conn)
+                    let _ = try { let _ = ws.wait(std.time.millis(20i64))?; true } catch { _ => false }
+                }
+            }
+            assert got_hello
+            tx.clear()
+            assert mx_encode_host(.Welcome { version: MX_PROTOCOL_VERSION, flags: 0u32 }, mut tx) is .Ok(_)
+            let _ = try { let _ = srv_conn.write(tx.view_of())?; srv_conn.flush()?; true } catch { _ => false }
+
+            let list_req: u64 = 0u64
+            while list_req == 0u64 && std.sys.Clock.now() < dl {
+                if mx_decoder_next_client(mut dec) is .Ok(.Some(.ListSessions { request_id })) {
+                    list_req = request_id
+                    break
+                }
+                rx.clear()
+                if (try { srv_conn.read(mut rx)? } catch { _ => .Empty }) is .Data(_) {
+                    mx_decoder_push(mut dec, rx.view_of())
+                } else {
+                    ws.clear(); ws.add_conn(srv_conn)
+                    let _ = try { let _ = ws.wait(std.time.millis(20i64))?; true } catch { _ => false }
+                }
+            }
+            assert list_req != 0u64
+            tx.clear()
+            assert mx_encode_host(.SessionList { request_id: list_req, sessions: Vec.new<MxSessionSummary>() }, mut tx) is .Ok(_)
+            let _ = try { let _ = srv_conn.write(tx.view_of())?; srv_conn.flush()?; true } catch { _ => false }
+
+            let handle: MxClientHandle = MxClientHandle { shared: shared.share(), wake_handle: wake_h }
+            defer mx_release_handle(move handle)
+            let evs0: Vec<MxClientEvent> = mct_wait_events(handle, SC_MAX_QUEUED_OUTPUT_BYTES, dl)
+            assert evs0.len() > 0u64
+
+            let payload_len: u64 = SP_MAX_INPUT_CHUNK
+            mx_push_cmd(handle, .Input { pane_id: 1u64, data: Vec.filled<u8>(payload_len, 65u8) })
+
+            let drain_dl: u64 = std.sys.Clock.now().saturating_add(5_000_000_000u64)
+            let got_input_bytes: u64 = 0u64
+            while got_input_bytes < payload_len && std.sys.Clock.now() < drain_dl {
+                rx.clear()
+                if (try { srv_conn.read(mut rx)? } catch { _ => .Empty }) is .Data(_) {
+                    mx_decoder_push(mut dec, rx.view_of())
+                    loop {
+                        match mx_decoder_next_client(mut dec) {
+                            .Ok(.Some(.Input { data, .. })) => { got_input_bytes += data.len() },
+                            .Ok(.Some(_)) => {},
+                            .Ok(.None) | .Err(_) => { break },
+                        }
+                    }
+                } else {
+                    ws.clear(); ws.add_conn(srv_conn)
+                    let _ = try { let _ = ws.wait(std.time.millis(5i64))?; true } catch { _ => false }
+                }
+            }
+            assert got_input_bytes == payload_len
+
+            // Without sending another command or host message to wake the worker, the published
+            // backlog must drop back to 0 well before the 250 ms idle wait expires.
+            let clear_dl: u64 = std.sys.Clock.now().saturating_add(120_000_000u64)
+            while mx_queued_input_bytes(handle) != 0u64 && std.sys.Clock.now() < clear_dl {
+                std.sys.Clock.sleep(std.time.millis(2i64))
+            }
+            queued_after = mx_queued_input_bytes(handle)
+        }
+        assert queued_after == 0u64
+        let probe: Vec<u8> = Vec.filled<u8>(1024u64, 67u8)
+        assert sc_input_fits_hosted_queue(probe.view_of(), queued_after)
+    }
 }

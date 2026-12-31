@@ -19,6 +19,8 @@
 #   APPIMAGETOOL       Path to appimagetool executable (or auto-downloaded when FETCH_APPIMAGETOOL=1)
 #   FETCH_APPIMAGETOOL Set to 1 to download pinned appimagetool 1.9.1 into build/.appimagetool
 #   DEV_BUILD          Set to 1 for faster unstripped `--dev` builds
+#   MAX_GLIBC_VERSION  Optional glibc ceiling (e.g. `2.35`) enforced on built `bloodterm`,
+#                      bundled `libwgpu_native.so`, and standalone `bmux` via `readelf`
 #   OUT_DIR            Folder to package from, replaced on each run (default: build/bloodterm-<ver>-linux-<arch>).
 #                      The archive always goes to build/. Refused if it holds anything but an earlier package.
 
@@ -267,6 +269,66 @@ if command -v ldd >/dev/null 2>&1; then
     fi
 fi
 
+# Verifies that an ELF binary's `.gnu.version_r` GLIBC requirements stay at or
+# below MAX_GLIBC_VERSION (e.g. `2.35` for Ubuntu 22.04 LTS) and rejects
+# non-numeric GLIBC tags such as `GLIBC_ABI_DT_RELR` (glibc 2.36+) or `GLIBC_PRIVATE`.
+check_glibc_floor() {
+    local bin="$1" max_ver="${MAX_GLIBC_VERSION:-}"
+    [ -n "$max_ver" ] || return 0
+    if ! command -v readelf >/dev/null 2>&1; then
+        echo "error: readelf is required when MAX_GLIBC_VERSION is set" >&2
+        exit 1
+    fi
+    local raw versions highest="" found=0 bad=0 tag ver
+    if ! raw="$(readelf --version-info "$bin")"; then
+        echo "error: readelf failed on $bin" >&2
+        exit 1
+    fi
+    versions="$(printf '%s\n' "$raw" | sed -nE 's/.*Name:[[:space:]]*(GLIBC_[^[:space:]]+).*/\1/p' | sort -u)"
+    if [ -z "$versions" ]; then
+        echo "error: no GLIBC version requirements found in $bin" >&2
+        exit 1
+    fi
+    while IFS= read -r tag; do
+        [ -n "$tag" ] || continue
+        found=1
+        case "$tag" in
+            GLIBC_PRIVATE)
+                echo "error: $bin requires private glibc version $tag" >&2
+                bad=1
+                ;;
+            GLIBC_[0-9]*)
+                ver="${tag#GLIBC_}"
+                if [[ ! "$ver" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+                    echo "error: $bin requires unrecognized glibc version tag $tag" >&2
+                    bad=1
+                    continue
+                fi
+                if [ "$(printf '%s\n%s\n' "$ver" "$max_ver" | LC_ALL=C sort -V | tail -n1)" != "$max_ver" ]; then
+                    echo "error: $bin requires $tag (exceeds MAX_GLIBC_VERSION=$max_ver)" >&2
+                    bad=1
+                fi
+                if [ -z "$highest" ] || [ "$(printf '%s\n%s\n' "$ver" "$highest" | LC_ALL=C sort -V | tail -n1)" = "$ver" ]; then
+                    highest="$ver"
+                fi
+                ;;
+            *)
+                echo "error: $bin requires glibc ABI tag $tag (disallowed with MAX_GLIBC_VERSION=$max_ver)" >&2
+                bad=1
+                ;;
+        esac
+    done <<< "$versions"
+    if [ "$found" -eq 0 ] || [ "$bad" -ne 0 ]; then
+        echo "GLIBC version requirements in $bin:" >&2
+        printf '%s\n' "$versions" >&2
+        exit 1
+    fi
+    echo "Verified glibc floor for $(basename -- "$bin"): max GLIBC_${highest} <= ${max_ver}"
+}
+
+check_glibc_floor "$OUT_DIR/bloodterm"
+check_glibc_floor "$OUT_DIR/lib/libwgpu_native.so"
+
 cp "$ROOT_DIR/assets/linux/bloodterm.desktop" "$OUT_DIR/bloodterm.desktop"
 cp "$ROOT_DIR/assets/icon/bloodterm.svg" "$OUT_DIR/bloodterm.svg"
 cp "$ROOT_DIR/scripts/install.sh" "$OUT_DIR/install.sh"
@@ -308,6 +370,7 @@ if [ "$BUILD_BMUX" = "1" ]; then
             exit 1
         fi
     fi
+    check_glibc_floor "$BMUX_OUT_DIR/bmux"
     cp "$ROOT_DIR/LICENSE" "$BMUX_OUT_DIR/LICENSE"
     cp "$ROOT_DIR/licenses/README.md" "$BMUX_OUT_DIR/licenses/README.md"
     cp "$ROOT_DIR/licenses/BLOOD.md" "$BMUX_OUT_DIR/licenses/BLOOD.md"
@@ -363,7 +426,7 @@ Architecture: ${DEB_ARCH}
 Installed-Size: ${INSTALLED_KB}
 Maintainer: aikhe <ikeandrie.ro@gmail.com>
 Homepage: https://github.com/aikhe/bloodterm
-Depends: libc6, libfontconfig1, libfreetype6, libharfbuzz0b, libvulkan1, libwayland-client0, libxkbcommon0, libxcb1, libxcb-xkb1, libxcb-randr0, libxcb-icccm4, libxcb-keysyms1
+Depends: libc6 (>= 2.35), libgcc-s1 (>= 12), libfontconfig1, libfreetype6, libharfbuzz0b, libvulkan1, libwayland-client0, libxkbcommon0, libxcb1, libxcb-xkb1, libxcb-randr0, libxcb-icccm4, libxcb-keysyms1
 Description: Fast, native GPU-accelerated terminal emulator written in Blood
  Bloodterm is a native GPU-accelerated terminal emulator with tabs, splits,
  live settings, and themes.

@@ -180,6 +180,89 @@ out="$(package WGPU_NATIVE_DIR= 2>&1)" || true
 [[ "$out" == *"skipping wgpu-native in $SRC/build/.wgpu-native: found v27"* ]] || fail "found wgpu not checked: $out"
 ok "checks the wgpu-native version"
 
+STUB_BIN="$T/stub-bin"
+mkdir -p "$STUB_BIN"
+cat > "$STUB_BIN/readelf" <<'SH'
+#!/bin/sh
+case "${STUB_READELF_MODE:-}" in
+    pass)
+        cat <<'EOF'
+Version needs section '.gnu.version_r' contains 2 entries:
+ Addr: 0x0000000000001000  Offset: 0x001000  Link: 6 (.dynstr)
+  000000: Version: 1  File: libgcc_s.so.1  Cnt: 1
+  0x0010:   Name: GCC_12.0.0  Flags: none  Version: 6
+  0x0020: Version: 1  File: libc.so.6  Cnt: 3
+  0x0030:   Name: GLIBC_2.2.5  Flags: none  Version: 4
+  0x0040:   Name: GLIBC_2.34  Flags: none  Version: 3
+  0x0050:   Name: GLIBC_2.35  Flags: none  Version: 2
+EOF
+        ;;
+    bmux_238)
+        case "$2" in
+            */bmux)
+                printf '  0x0010:   Name: GLIBC_2.34  Flags: none  Version: 3\n'
+                printf '  0x0020:   Name: GLIBC_2.38  Flags: none  Version: 2\n'
+                ;;
+            *)
+                printf '  0x0010:   Name: GLIBC_2.35  Flags: none  Version: 2\n'
+                ;;
+        esac
+        ;;
+    glibc_238)
+        printf '  0x0010:   Name: GLIBC_2.34  Flags: none  Version: 3\n'
+        printf '  0x0020:   Name: GLIBC_2.38  Flags: none  Version: 2\n'
+        ;;
+    dt_relr)
+        printf '  0x0010:   Name: GLIBC_2.34  Flags: none  Version: 3\n'
+        printf '  0x0020:   Name: GLIBC_ABI_DT_RELR  Flags: none  Version: 2\n'
+        ;;
+    private)
+        printf '  0x0010:   Name: GLIBC_2.34  Flags: none  Version: 3\n'
+        printf '  0x0020:   Name: GLIBC_PRIVATE  Flags: none  Version: 2\n'
+        ;;
+    error)
+        echo "readelf: Error: Not an ELF file" >&2
+        exit 1
+        ;;
+    empty)
+        ;;
+    *)
+        echo "unknown STUB_READELF_MODE=${STUB_READELF_MODE:-}" >&2
+        exit 2
+        ;;
+esac
+SH
+chmod +x "$STUB_BIN/readelf"
+
+out="$(package PATH="$STUB_BIN:$PATH" MAX_GLIBC_VERSION=2.35 STUB_READELF_MODE=pass 2>&1)" \
+    || fail "check_glibc_floor rejected GLIBC_2.35: $out"
+[[ "$out" == *"Verified glibc floor for bloodterm: max GLIBC_2.35 <= 2.35"* ]] || fail "missing bloodterm glibc verification: $out"
+[[ "$out" == *"Verified glibc floor for libwgpu_native.so: max GLIBC_2.35 <= 2.35"* ]] || fail "missing wgpu glibc verification: $out"
+[[ "$out" == *"Verified glibc floor for bmux: max GLIBC_2.35 <= 2.35"* ]] || fail "missing bmux glibc verification: $out"
+
+if out="$(package PATH="$STUB_BIN:$PATH" MAX_GLIBC_VERSION=2.35 STUB_READELF_MODE=bmux_238 2>&1)"; then
+    fail "check_glibc_floor accepted GLIBC_2.38 in bmux"
+fi
+[[ "$out" == *"requires GLIBC_2.38 (exceeds MAX_GLIBC_VERSION=2.35)"* ]] || fail "bmux GLIBC_2.38 message: $out"
+
+for tc in \
+    "glibc_238:exceeds MAX_GLIBC_VERSION=2.35" \
+    "dt_relr:GLIBC_ABI_DT_RELR" \
+    "private:GLIBC_PRIVATE" \
+    "error:readelf failed on" \
+    "empty:no GLIBC version requirements found"; do
+    mode="${tc%%:*}"
+    expect="${tc#*:}"
+    if out="$(package BUILD_BMUX=0 PATH="$STUB_BIN:$PATH" MAX_GLIBC_VERSION=2.35 STUB_READELF_MODE="$mode" 2>&1)"; then
+        fail "check_glibc_floor accepted mode=$mode"
+    fi
+    [[ "$out" == *"$expect"* ]] || fail "check_glibc_floor mode=$mode: $out"
+    if [ "$mode" = "error" ]; then
+        [[ "$out" == *"Not an ELF file"* ]] || fail "check_glibc_floor swallowed readelf stderr: $out"
+    fi
+done
+ok "enforces MAX_GLIBC_VERSION floor and handles readelf errors"
+
 clean BLOOD_BIN="$T/blood" WGPU_NATIVE_DIR="$T/wgpu29" DEV_BUILD=1 OUT_DIR=build/other bash "$SRC/scripts/install.sh" >/dev/null 2>&1 || fail "install from source"
 [ -x "$APP/bloodterm" ] || fail "install from source installed nothing"
 clean bash "$APP/uninstall.sh" >/dev/null

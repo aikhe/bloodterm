@@ -1368,8 +1368,15 @@ priv fn mx_dispatch_client_msg(
                 return
             }
             if sh_find_rt_idx(host.panes, pane_id) is .Some(pidx) {
-                let _ = sh_rt_enqueue_pty_input(mut host.panes[pidx], data.view_of(), now_ns)
-                host.fast_until_ns = now_ns.saturating_add(SH_FAST_WINDOW_NS)
+                match sh_rt_enqueue_pty_input(mut host.panes[pidx], data.view_of(), now_ns) {
+                    .Accepted => {
+                        host.fast_until_ns = now_ns.saturating_add(SH_FAST_WINDOW_NS)
+                    },
+                    .QueueFull => {
+                        mx_reply_failed(mut host, cid, 0u64, .LimitReached, "pane input queue full")
+                    },
+                    .Closed => {},
+                }
             }
         },
         .SendInput { request_id, pane_id, data } => {
@@ -1377,13 +1384,16 @@ priv fn mx_dispatch_client_msg(
                 mx_reply_failed(mut host, cid, request_id, .NotFound, "pane not found")
                 return
             }
-            if host.panes[pidx].draining || host.panes[pidx].exited {
-                mx_reply_failed(mut host, cid, request_id, .InvalidRequest, "pane has exited")
-                return
-            }
-            if !sh_rt_enqueue_pty_input(mut host.panes[pidx], data.view_of(), now_ns) {
-                mx_reply_failed(mut host, cid, request_id, .LimitReached, "pane input queue full")
-                return
+            match sh_rt_enqueue_pty_input(mut host.panes[pidx], data.view_of(), now_ns) {
+                .Accepted => {},
+                .QueueFull => {
+                    mx_reply_failed(mut host, cid, request_id, .LimitReached, "pane input queue full")
+                    return
+                },
+                .Closed => {
+                    mx_reply_failed(mut host, cid, request_id, .InvalidRequest, "pane has exited")
+                    return
+                },
             }
             match mx_note_send_input(mut host.store, pane_id, data.view_of(), now_ns) {
                 .Ok(_) => {
@@ -2617,28 +2627,67 @@ priv fn sh_rt_try_flush_pty_tx(mut s: ShPtyRuntime, now_ns: u64) needs { pty.Pty
     sh_put_pty(mut s.pty, move local)
 }
 
-/// Queues input for a shell atomically. Returns `false` if the shell is not running or `data`
-/// does not fit inside the 4 MiB per-shell TX queue cap.
-priv fn sh_rt_enqueue_pty_input(mut s: ShPtyRuntime, data: [u8], now_ns: u64) -> bool needs { pty.PtySys, std.os.Libc } {
+/// Outcome of enqueueing bytes into a hosted pane's bounded 4 MiB PTY TX queue.
+@derive(Copy, Eq, Hash, Show)
+priv enum ShInputEnqueueStatus {
+    Accepted,
+    QueueFull,
+    Closed,
+}
+
+/// Queues input for a shell atomically. Returns `.Closed` if the shell is no longer accepting
+/// input, or `.QueueFull` if `data` does not fit inside the 4 MiB per-shell TX queue cap even
+/// after attempting a non-blocking flush.
+priv fn sh_rt_enqueue_pty_input(mut s: ShPtyRuntime, data: [u8], now_ns: u64) -> ShInputEnqueueStatus needs { pty.PtySys, std.os.Libc } {
     if s.draining || s.exited {
-        return false
+        return .Closed
     }
     if data.len() == 0u64 {
-        return true
+        return .Accepted
     }
     let pty_opt: Option<PtyShell> = std.mem.replace(mut s.pty, .None)
-    let .Some(local) = move pty_opt else { return false }
-    let accepted: bool = try {
+    let .Some(local) = move pty_opt else { return .Closed }
+    let status: ShInputEnqueueStatus = try {
         local.enqueue_write(data)?
-        true
+        .Accepted
     } catch {
-        _ => false,
+        _ => .QueueFull,
+    }
+    if (status is .QueueFull) && local.has_pending_tx() {
+        let flush_res: Result<u64, std.sys.IoError> = try {
+            .Ok(local.flush_tx()?)
+        } catch {
+            err => .Err(err),
+        }
+        match flush_res {
+            .Ok(wrote) => {
+                if wrote > 0u64 {
+                    s.tx_backoff_until_ns = 0u64
+                    status = try {
+                        local.enqueue_write(data)?
+                        .Accepted
+                    } catch {
+                        _ => .QueueFull,
+                    }
+                } else {
+                    s.tx_backoff_until_ns = now_ns.saturating_add(SH_TX_BACKOFF_NS)
+                }
+            },
+            .Err(err) => {
+                if err.kind is std.sys.IoKind.WouldBlock {
+                    s.tx_backoff_until_ns = now_ns.saturating_add(SH_TX_BACKOFF_NS)
+                } else {
+                    local.clear_tx()
+                    status = .Closed
+                }
+            },
+        }
     }
     sh_put_pty(mut s.pty, move local)
-    if accepted && now_ns >= s.tx_backoff_until_ns {
+    if (status is .Accepted) && now_ns >= s.tx_backoff_until_ns {
         sh_rt_try_flush_pty_tx(mut s, now_ns)
     }
-    accepted
+    status
 }
 
 priv fn sh_rt_resize_pty(mut s: ShPtyRuntime, size: SpTermSize) needs { pty.PtySys, std.os.Libc } {

@@ -266,7 +266,7 @@ pub struct MxRpcClient {
 priv fn mx_host_msg_request_id(msg: MxHostMsg) -> Option<u64> {
     match msg {
         .Ok { request_id } => .Some(request_id),
-        .Failed { request_id, .. } => .Some(request_id),
+        .Failed { request_id, .. } => if request_id != 0u64 { .Some(request_id) } else { .None },
         .SessionList { request_id, .. } => .Some(request_id),
         .SessionCreated { request_id, .. } => .Some(request_id),
         .PaneCreated { request_id, .. } => .Some(request_id),
@@ -451,6 +451,8 @@ pub struct MxClientShared {
     cmds: Vec<MxClientMsg>,
     events: Vec<MxClientEvent>,
     queued_output_bytes: u64,
+    queued_cmd_input_bytes: u64,
+    worker_outbound_bytes: u64,
     host_handles: Vec<u64>,
     wake_posted: bool,
     shutdown: bool,
@@ -471,6 +473,8 @@ pub fn mx_new_shared() -> std.sync.Shared<std.sync.Mutex<Vec<MxClientShared>>> {
         cmds: Vec.new<MxClientMsg>(),
         events: Vec.new<MxClientEvent>(),
         queued_output_bytes: 0u64,
+        queued_cmd_input_bytes: 0u64,
+        worker_outbound_bytes: 0u64,
         host_handles: Vec.new<u64>(),
         wake_posted: false,
         shutdown: false,
@@ -493,10 +497,25 @@ pub fn mx_release_handle(move h: MxClientHandle) {
 
 /// Enqueues a client message for `mx_worker_main` and wakes it immediately without blocking.
 pub fn mx_push_cmd(h: view MxClientHandle, move msg: MxClientMsg) needs { pipe.Sys } {
+    let input_len: u64 = match msg {
+        .Input { data, .. } => data.len(),
+        _ => 0u64,
+    }
     std.sync.Shared.with_mutex<Vec<MxClientShared>, ()>(h.shared, |mut stb: Vec<MxClientShared>| {
+        if input_len > 0u64 {
+            stb[0u64].queued_cmd_input_bytes = stb[0u64].queued_cmd_input_bytes.saturating_add(input_len)
+        }
         stb[0u64].cmds.push(move msg)
     })
     pipe.signal_raw_wake(h.wake_handle)
+}
+
+/// Returns the number of queued `.Input` and outbound pipe bytes currently held by the client
+/// mailbox and worker, for callers checking remaining hosted queue capacity before pushing input.
+pub fn mx_queued_input_bytes(h: view MxClientHandle) -> u64 {
+    std.sync.Shared.with_mutex<Vec<MxClientShared>, u64>(h.shared, |mut stb: Vec<MxClientShared>| -> u64 {
+        stb[0u64].queued_cmd_input_bytes.saturating_add(stb[0u64].worker_outbound_bytes)
+    })
 }
 
 /// Updates the set of caller handles woken via `ScWake` when host events arrive.
@@ -944,10 +963,19 @@ priv fn mx_record_durable_msg(mut st: MxWorkerState, msg: MxClientMsg) {
     }
 }
 
+priv fn mx_input_rejected_message(data_len: u64, queued_bytes: u64) -> str {
+    if data_len > SP_MAX_INPUT_CHUNK || data_len > TX_QUEUE_CAP_BYTES || queued_bytes == 0u64 {
+        "paste too large for session host"
+    } else {
+        "pane input queue full"
+    }
+}
+
 priv fn mx_process_worker_cmd(
     mut conn: pipe.Conn,
     mut st: MxWorkerState,
     move msg: MxClientMsg,
+    mut out_events: Vec<MxClientEvent>,
 ) -> bool needs { pipe.Sys } {
     match move msg {
         .CreateSession(req) => {
@@ -972,7 +1000,22 @@ priv fn mx_process_worker_cmd(
         },
         .Input { pane_id, data } => {
             let queued_now: u64 = conn.pending_len().saturating_add(st.outbound.bytes)
+            if !sc_input_fits_hosted_queue(data.view_of(), queued_now)
+                && queued_now > 0u64
+                && data.len() <= SP_MAX_INPUT_CHUNK
+                && data.len() <= TX_QUEUE_CAP_BYTES
+            {
+                if !sc_outbound_queue_pump(mut conn, mut st.outbound) {
+                    return false
+                }
+                queued_now = conn.pending_len().saturating_add(st.outbound.bytes)
+            }
             if !sc_input_fits_hosted_queue(data.view_of(), queued_now) {
+                out_events.push(.HostMsg(.Failed {
+                    request_id: 0u64,
+                    code: .LimitReached,
+                    message: mx_input_rejected_message(data.len(), queued_now),
+                }))
                 return true
             }
             mx_worker_enqueue(mut conn, mut st, .Input { pane_id, data: move data })
@@ -1112,11 +1155,17 @@ pub fn mx_worker_main(
         pipe.reset_raw_wake(wake_handle)
         let shutdown: bool = false
         let read_paused: bool = false
+        let outbound_now: u64 = conn.pending_len().saturating_add(st.outbound.bytes)
+        let outbound_published: u64 = outbound_now
         let cmds: Vec<MxClientMsg> = std.sync.Shared.with_mutex<Vec<MxClientShared>, Vec<MxClientMsg>>(
             shared,
             |mut stb: Vec<MxClientShared>| -> Vec<MxClientMsg> {
                 shutdown = stb[0u64].shutdown
                 read_paused = stb[0u64].queued_output_bytes >= st.cfg.max_queued_output_bytes
+                let drained_in: u64 = stb[0u64].queued_cmd_input_bytes
+                stb[0u64].queued_cmd_input_bytes = 0u64
+                outbound_published = outbound_now.saturating_add(drained_in)
+                stb[0u64].worker_outbound_bytes = outbound_published
                 std.mem.replace(mut stb[0u64].cmds, Vec.new<MxClientMsg>())
             },
         )
@@ -1129,7 +1178,7 @@ pub fn mx_worker_main(
                 mx_record_durable_msg(mut st, cmd)
                 continue
             }
-            if !mx_process_worker_cmd(mut conn, mut st, move cmd) {
+            if !mx_process_worker_cmd(mut conn, mut st, move cmd, mut out_events) {
                 conn_broken = true
             }
         }
@@ -1197,6 +1246,9 @@ pub fn mx_worker_main(
         if conn_broken {
             pipe.Conn.close(move conn)
             sc_outbound_queue_clear(mut st.outbound)
+            std.sync.Shared.with_mutex<Vec<MxClientShared>, ()>(shared, |mut stb: Vec<MxClientShared>| {
+                stb[0u64].worker_outbound_bytes = 0u64
+            })
             st.snap_panes.clear()
             st.pane_sessions.clear()
             st.pending_attaches.clear()
@@ -1331,6 +1383,15 @@ pub fn mx_worker_main(
 
         if did_work {
             continue
+        }
+
+        // Republish outbound backlog after pumping so callers see the drained count before the
+        // worker sleeps in ws.wait (leaving queued_cmd_input_bytes untouched for concurrent pushes).
+        let outbound_after: u64 = conn.pending_len().saturating_add(st.outbound.bytes)
+        if outbound_after != outbound_published {
+            std.sync.Shared.with_mutex<Vec<MxClientShared>, ()>(shared, |mut stb: Vec<MxClientShared>| {
+                stb[0u64].worker_outbound_bytes = outbound_after
+            })
         }
 
         ws.clear()
