@@ -68,9 +68,17 @@ priv fn bt_exec_new_tab(
     now_ns: u64,
 ) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Poll, std.sys.Clock } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
-    if (app.mx_session is .Some(_)) && app.wins[wi].mx.session_id != 0u64 {
-        bt_mx_enqueue_new_tab(mut app, win_id, cwd, true, now_ns)
-        return
+    match bt_mx_win_mode(app, app.wins[wi]) {
+        .Ready => {
+            bt_mx_enqueue_new_tab(mut app, win_id, cwd, true, now_ns)
+            return
+        }
+        .Pending => {
+            bt_mx_defer_new_tab(mut app, win_id, cwd, true)
+            return
+        }
+        .Unavailable => return,
+        .Local => {}
     }
     let .Some(new_pane) = session.ly_new_tab(mut app.wins[wi].model.ws) else { return }
     let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
@@ -95,11 +103,23 @@ priv fn bt_exec_split(
 ) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Poll, std.sys.Clock } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
     let cwd: str = bt_focused_cwd(app, win_id)
-    if (app.mx_session is .Some(_)) && app.wins[wi].mx.session_id != 0u64 {
-        if session.ly_active_pane(app.wins[wi].model.ws) is .Some(target_pid) {
-            bt_mx_enqueue_split(mut app, win_id, target_pid.raw, dir, 0.5f32, cwd, true, now_ns)
+    match bt_mx_win_mode(app, app.wins[wi]) {
+        .Ready => {
+            if session.ly_active_pane(app.wins[wi].model.ws) is .Some(target_pid) {
+                if bt_find_pane_idx(app.wins[wi].model.panes.view_of(), target_pid) is .Some(pi)
+                    && app.wins[wi].model.panes[pi].session_id != 0u64
+                {
+                    bt_mx_enqueue_split(mut app, win_id, app.wins[wi].model.panes[pi].session_id, dir, 0.5f32, cwd, true, now_ns)
+                }
+            }
+            return
         }
-        return
+        .Pending => {
+            bt_mx_defer_split(mut app, win_id, dir, 0.5f32, "", true)
+            return
+        }
+        .Unavailable => return,
+        .Local => {}
     }
     let .Some(new_pane) = session.ly_split(mut app.wins[wi].model.ws, dir) else { return }
     let bounds: session.LyRect = bt_ws_bounds(app.wins[wi].model)
@@ -154,8 +174,14 @@ priv fn bt_exec_action(
     match action {
         .Unbound => {}
         .NewTab => {
-            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { bt_close_settings(mut app.wins[wi]) }
-            bt_exec_new_tab(mut app, win_id, bt_focused_cwd(app, win_id), mux, now_ns)
+            let cwd: str = ""
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                bt_close_settings(mut app.wins[wi])
+                if !app.wins[wi].mx.replacing_session {
+                    cwd = bt_focused_cwd(app, win_id)
+                }
+            }
+            bt_exec_new_tab(mut app, win_id, cwd, mux, now_ns)
         }
         .CloseTab => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {

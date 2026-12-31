@@ -832,6 +832,7 @@ priv fn bt_apply_mx_events(
                                 session.mx_push_cmd(mx, .Input { pane_id, data: move early_input })
                             }
                         }
+                        bt_mx_flush_deferred_ops(mut app, win_id, now_ns)
                     } else if app.mx_session is .Some(mx) {
                         // Window closed while the session was being created.
                         session.mx_push_cmd(mx, .KillSession { request_id: session.sc_alloc_req_id(), session_id })
@@ -880,6 +881,7 @@ priv fn bt_apply_mx_events(
                         }
                         if !behind {
                             bt_mx_apply_state_to_win(mut app, win_id, state, is_replace, is_reattach, mux, now_ns)
+                            bt_mx_flush_deferred_ops(mut app, win_id, now_ns)
                         }
                     }
                 },
