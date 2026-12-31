@@ -15,7 +15,7 @@ Bloodterm is built on Blood's VT terminal engine and native UI stack. Compiling 
 | Platform | Status / Needs |
 | --- | --- |
 | Windows 10/11 x86-64 | Available. Pre-built installer (`setup.exe`) and portable zip bundle ConPTY (`OpenConsole.exe` / `conpty.dll`). Building from source needs Blood 0.0.28, Clang 16+, and Visual Studio C++ build tools. |
-| Linux x86-64 / ARM64 | Available (Wayland with X11 fallback, Vulkan via bundled `wgpu-native`). Pre-built `.deb`, `.AppImage`, and `.tar.gz` packages include `bloodterm` and desktop integration, and standalone `bmux` is published as a separate `.tar.gz` archive (releases after `v0.1.1` target glibc 2.35+ / Ubuntu 22.04 LTS / Debian 12+; `v0.1.1` and earlier require glibc 2.38+). Building from source needs Blood 0.0.28, Clang 19+, Vulkan/Wayland/X11/FreeType/HarfBuzz/Fontconfig dev libs, and `wgpu-native` v29. |
+| Linux x86-64 / ARM64 | Available (Wayland with X11 fallback, Vulkan via bundled `wgpu-native`). Pre-built `.deb`, `.AppImage`, and `.tar.gz` packages include `bloodterm` and desktop integration, and standalone `bmux` is published as a separate `.tar.gz` archive (glibc 2.35+ / Ubuntu 22.04 LTS / Debian 12+). Building from source needs Blood 0.0.28, Clang 19+, Vulkan/Wayland/X11/FreeType/HarfBuzz/Fontconfig dev libs, and `wgpu-native` v29. |
 | macOS | Planned (`pkg/desktop/mac` desktop integration in progress) |
 
 > [!NOTE]
@@ -40,22 +40,22 @@ Download from [Releases](https://github.com/aikhe/bloodterm/releases):
 
 - **Debian / Ubuntu (`.deb`):**
   ```bash
-  sudo apt install ./bloodterm-0.1.1-amd64.deb   # or arm64
+  sudo apt install ./bloodterm-0.1.2-amd64.deb   # or arm64
   ```
-- **AppImage:** make `bloodterm-0.1.1-x86_64.AppImage` (or `arm64`) executable and run it directly.
+- **AppImage:** make `bloodterm-0.1.2-x86_64.AppImage` (or `arm64`) executable and run it directly.
 - **Tarball:** extract and run `./bloodterm` directly or install into `~/.local`:
   ```bash
-  tar -xzf bloodterm-0.1.1-linux-x64.tar.gz      # or linux-arm64
-  cd bloodterm-0.1.1-linux-x64
+  tar -xzf bloodterm-0.1.2-linux-x64.tar.gz      # or linux-arm64
+  cd bloodterm-0.1.2-linux-x64
   ./install.sh
   ```
-- **Standalone `bmux` (optional):** download `bmux-0.1.1-linux-x64.tar.gz` (or `linux-arm64`) and install `bmux` to `~/.local/bin/bmux` (or pass `--with-bmux` when installing from source).
+- **Standalone `bmux` (optional):** download `bmux-0.1.2-linux-x64.tar.gz` (or `linux-arm64`) and install `bmux` to `~/.local/bin/bmux` (or pass `--with-bmux` when installing from source).
 
 **Linux runtime requirements (pre-built binaries):**
 
-- **glibc:** 2.35 or newer for releases after `v0.1.1` (built in Ubuntu 22.04 LTS; compatible with Ubuntu 22.04+, Debian 12+, Fedora, Arch, etc.). Published `v0.1.1` and earlier binaries were built on Ubuntu 24.04 and require glibc 2.38+.
+- **glibc:** 2.35 or newer (`v0.1.2+`, built in Ubuntu 22.04 LTS; compatible with Ubuntu 22.04+, Debian 12+, Fedora, Arch, etc.; `v0.1.1` and earlier required glibc 2.38+).
 - **`bloodterm` shared libraries (`.tar.gz` / `.AppImage`):** `libgcc_s` (GCC 12+ on x64), `libwayland-client` (`wayland-client`), `libxkbcommon` (`xkbcommon`), `libxcb` (`xcb`), `libxcb-randr` (`xcb-randr`), `libharfbuzz` (`harfbuzz`), `libfreetype` (`freetype`), `libfontconfig` (`fontconfig`), and a Vulkan loader/driver (`libvulkan`). Optional `libdbus-1` enables D-Bus notifications and file-manager reveal (falls back to `notify-send` / `xdg-open`). The `.deb` package declares these runtime dependencies automatically, and `libwgpu_native.so` is bundled.
-- **`bmux`:** `libc.so.6` only (glibc 2.35+ for releases after `v0.1.1`, 2.38+ for `v0.1.1` and earlier) — no display server, font, or Vulkan libraries required.
+- **`bmux`:** `libc.so.6` only (glibc 2.35+) — no display server, font, or Vulkan libraries required.
 
 ### Build from source
 

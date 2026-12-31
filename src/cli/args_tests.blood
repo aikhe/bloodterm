@@ -32,7 +32,7 @@ test "dm_parse_args defaults, demo mode, sizing, screenshot, and help" {
     let short_ver: DmArgs = dm_parse_args(["-V"])
     assert short_ver.show_version && (short_ver.error is .None)
     assert !dm_parse_args(["--version", "--bogus"]).show_version
-    assert dm_version_text().contains("bloodterm 0.1.1")
+    assert dm_version_text().contains("bloodterm 0.1.2")
     assert dm_parse_args(["+list-actions"]).info == .Some(.ListActions) && dm_parse_args(["+list-actions", "--bogus"]).info is .None
     let usage: str = dm_help_text()
     assert usage.contains("usage: bloodterm [OPTIONS]")
