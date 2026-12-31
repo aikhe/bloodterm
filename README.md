@@ -15,7 +15,7 @@ Bloodterm is built on Blood's VT terminal engine and native UI stack. Compiling 
 | Platform | Status / Needs |
 | --- | --- |
 | Windows 10/11 x86-64 | Available. Pre-built installer (`setup.exe`) and portable zip bundle ConPTY (`OpenConsole.exe` / `conpty.dll`). Building from source needs Blood 0.0.28, Clang 16+, and Visual Studio C++ build tools. |
-| Linux x86-64 / ARM64 | Available (Wayland with X11 fallback, Vulkan via bundled `wgpu-native`). Pre-built `.deb`, `.AppImage`, and `.tar.gz` packages include `bloodterm` and desktop integration; standalone `bmux` is published as a separate `.tar.gz` archive. Building from source needs Blood 0.0.28, Clang 19+, Vulkan/Wayland/X11/FreeType/HarfBuzz/Fontconfig dev libs, and `wgpu-native` v29. |
+| Linux x86-64 / ARM64 | Available (Wayland with X11 fallback, Vulkan via bundled `wgpu-native`). Pre-built `.deb`, `.AppImage`, and `.tar.gz` packages target glibc 2.35+ (Ubuntu 22.04 LTS / Debian 12+) and include `bloodterm` and desktop integration; standalone `bmux` is published as a separate `.tar.gz` archive (glibc 2.35+ only). Building from source needs Blood 0.0.28, Clang 19+, Vulkan/Wayland/X11/FreeType/HarfBuzz/Fontconfig dev libs, and `wgpu-native` v29. |
 | macOS | Planned (`pkg/desktop/mac` desktop integration in progress) |
 
 > [!NOTE]
@@ -50,6 +50,12 @@ Download from [Releases](https://github.com/aikhe/bloodterm/releases):
   ./install.sh
   ```
 - **Standalone `bmux` (optional):** download `bmux-0.1.1-linux-x64.tar.gz` (or `linux-arm64`) and install `bmux` to `~/.local/bin/bmux` (or pass `--with-bmux` when installing from source).
+
+**Linux runtime requirements (pre-built binaries):**
+
+- **glibc:** 2.35 or newer (built in Ubuntu 22.04 LTS; compatible with Ubuntu 22.04+, Debian 12+, Fedora, Arch, etc.).
+- **`bloodterm` shared libraries (`.tar.gz` / `.AppImage`):** `libwayland-client` (`wayland-client`), `libxkbcommon` (`xkbcommon`), `libxcb` (`xcb`), `libxcb-randr` (`xcb-randr`), `libharfbuzz` (`harfbuzz`), `libfreetype` (`freetype`), `libfontconfig` (`fontconfig`), and a Vulkan loader/driver (`libvulkan`). Optional `libdbus-1` enables D-Bus notifications and file-manager reveal (falls back to `notify-send` / `xdg-open`). The `.deb` package declares these runtime dependencies automatically, and `libwgpu_native.so` is bundled.
+- **`bmux`:** glibc 2.35+ (`libc.so.6`) only — no display server, font, or Vulkan libraries required.
 
 ### Build from source
 

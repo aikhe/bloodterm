@@ -29,6 +29,7 @@ env:
   # Commit SHA of anomalyco/blood tag v0.0.28 so installer scripts are pinned.
   BLOOD_INSTALLER_REF: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
   WGPU_NATIVE_VERSION: "v29.0.1.1"
+  LINUX_MAX_GLIBC: "2.35"
 
 jobs:
   check:
@@ -237,6 +238,12 @@ jobs:
             wgpu_sha256: "015fcdf1dbae82e614a783cc38017e5399ae0927a889fe9b69c9b664bc61b47a"
             lavapipe_icd: /usr/share/vulkan/icd.d/lvp_icd.aarch64.json
     runs-on: ${{ matrix.runner }}
+    container:
+      image: ubuntu:22.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      LANG: C.UTF-8
+      SHELL: /bin/bash
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -247,14 +254,22 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang-19 lld-19 pkg-config patchelf unzip file \
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl gnupg git zstd binutils \
+            pkg-config patchelf unzip file \
             libfontconfig1-dev libfreetype-dev libharfbuzz-dev \
             libwayland-dev wayland-protocols libxkbcommon-dev \
             libxcb1-dev libxcb-xkb-dev libxcb-randr0-dev libxcb-icccm4-dev libxcb-keysyms1-dev \
             libvulkan-dev mesa-vulkan-drivers fonts-dejavu-core fonts-noto-color-emoji
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-19 main" \
+            > /etc/apt/sources.list.d/llvm-19.list
+          apt-get update
+          apt-get install -y --no-install-recommends clang-19 lld-19
           clang-19 --version
+          ldd --version | head -n 1
 
       - name: Cache wgpu-native
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -278,9 +293,9 @@ jobs:
             unzip -qo "$RUNNER_TEMP/wgpu.zip" -d "$wgpu_dir"
             rm -f "$RUNNER_TEMP/wgpu.zip"
           fi
-          sudo cp -r "$wgpu_dir/include/." /usr/local/include/
-          sudo cp "$wgpu_dir/lib/libwgpu_native.so" /usr/local/lib/
-          sudo ldconfig
+          cp -r "$wgpu_dir/include/." /usr/local/include/
+          cp "$wgpu_dir/lib/libwgpu_native.so" /usr/local/lib/
+          ldconfig
           echo "BLOOD_CC=$(command -v clang-19)" >> "$GITHUB_ENV"
 
       - name: Cache Blood toolchain
@@ -324,7 +339,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          BUILD_DEB=1 BUILD_APPIMAGE=1 FETCH_APPIMAGETOOL=1 bash scripts/package-linux.sh
+          MAX_GLIBC_VERSION="${LINUX_MAX_GLIBC}" BUILD_DEB=1 BUILD_APPIMAGE=1 FETCH_APPIMAGETOOL=1 bash scripts/package-linux.sh
 
       - name: Smoke-test tarballs, deb, and AppImage
         shell: bash
@@ -383,11 +398,11 @@ jobs:
           fi
 
           # Verify .deb installation and removal
-          sudo apt-get install -y "./build/$DEB_NAME"
+          apt-get install -y "./build/$DEB_NAME"
           deb_bt_ver="$(/usr/bin/bloodterm --version | tr -d '\r\n')"
           echo "Deb: $deb_bt_ver"
           test "$deb_bt_ver" = "bloodterm $EXPECTED_VERSION"
-          sudo apt-get remove -y bloodterm
+          apt-get remove -y bloodterm
 
           # Verify AppImage execution without FUSE
           ai_bt_ver="$(APPIMAGE_EXTRACT_AND_RUN=1 "./build/$APPIMAGE_NAME" --version | tr -d '\r\n')"

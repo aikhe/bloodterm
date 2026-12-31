@@ -18,6 +18,7 @@ env:
   BLOOD_INSTALLER_REF: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
   WGPU_NATIVE_VERSION: "v29.0.1.1"
   WGPU_NATIVE_SHA256: "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a"
+  LINUX_MAX_GLIBC: "2.35"
 
 jobs:
   windows:
@@ -113,6 +114,12 @@ jobs:
   linux:
     name: Linux (check, tests, and package)
     runs-on: ubuntu-24.04
+    container:
+      image: ubuntu:22.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      LANG: C.UTF-8
+      SHELL: /bin/bash
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -123,14 +130,22 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang-19 lld-19 pkg-config patchelf unzip \
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl gnupg git zstd binutils \
+            pkg-config patchelf unzip \
             libfontconfig1-dev libfreetype-dev libharfbuzz-dev \
             libwayland-dev wayland-protocols libxkbcommon-dev \
             libxcb1-dev libxcb-xkb-dev libxcb-randr0-dev libxcb-icccm4-dev libxcb-keysyms1-dev \
             libvulkan-dev mesa-vulkan-drivers fonts-dejavu-core fonts-noto-color-emoji
+          curl -fsSL --retry 3 https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-19 main" \
+            > /etc/apt/sources.list.d/llvm-19.list
+          apt-get update
+          apt-get install -y --no-install-recommends clang-19 lld-19
           clang-19 --version
+          ldd --version | head -n 1
 
       - name: Cache wgpu-native
         id: cache-wgpu
@@ -151,9 +166,9 @@ jobs:
             unzip -qo "$RUNNER_TEMP/wgpu.zip" -d "$wgpu_dir"
             rm -f "$RUNNER_TEMP/wgpu.zip"
           fi
-          sudo cp -r "$wgpu_dir/include/." /usr/local/include/
-          sudo cp "$wgpu_dir/lib/libwgpu_native.so" /usr/local/lib/
-          sudo ldconfig
+          cp -r "$wgpu_dir/include/." /usr/local/include/
+          cp "$wgpu_dir/lib/libwgpu_native.so" /usr/local/lib/
+          ldconfig
           echo "BLOOD_CC=$(command -v clang-19)" >> "$GITHUB_ENV"
 
       - name: Cache Blood toolchain
@@ -218,7 +233,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bash scripts/package-linux.sh
+          MAX_GLIBC_VERSION="${LINUX_MAX_GLIBC}" bash scripts/package-linux.sh
           version=$(sed -nE 's/^priv const dm_VERSION: str = "([^"]+)"$/\1/p' src/cli/args.blood)
           dist="build/bloodterm-${version}-linux-x64"
           bmux_dist="build/bmux-${version}-linux-x64"
