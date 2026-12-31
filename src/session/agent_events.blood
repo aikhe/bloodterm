@@ -180,7 +180,8 @@ priv fn bt_show_pane(
     }
     let id: u64 = app.wins[wi].model.win_id
     let dismissed: bool = bt_dismiss_for_notif(mut app.wins[wi].model)
-    if !app.wins[wi].model.is_focused { desktop.Host.activate_window(app.wins[wi].model.frame) }
+    let dwin: u64 = bt_desktop_win(app.wins[wi])
+    if !app.wins[wi].model.is_focused && dwin != 0u64 { desktop.Host.activate_window(dwin) }
     if shown is .None {
         // The host moves the focus first, so the session opens with this split.
         if app.mx_session is .Some(mx) {

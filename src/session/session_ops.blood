@@ -369,9 +369,14 @@ priv fn bt_mx_focus_existing_window(mut app: BtApp, win_id: u64) needs { ui.Wind
         app.wins[wi].sh.set_visible(true)
         app.wins[wi].visible = true
     }
-    app.focused_win_id = win_id
+    if app.is_headless || app.wins[wi].model.is_focused {
+        app.focused_win_id = win_id
+    }
     app.wins[wi].model.dirty = true
-    desktop.Host.activate_window(app.wins[wi].model.frame)
+    let dwin: u64 = bt_desktop_win(app.wins[wi])
+    if dwin != 0u64 {
+        desktop.Host.activate_window(dwin)
+    }
 }
 
 priv fn bt_mx_switch_window_to_session(

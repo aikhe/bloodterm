@@ -1,8 +1,9 @@
 /// Native `Host` layer (`Host.Live`) backed by the narrow C ABI in `desktop_abi.h`.
 ///
 /// On macOS, calls dispatch into `mac/desktop_mac.m`. On Windows, calls dispatch into
-/// `win/desktop_win.c`, `win/font_win.c`, and `win/toast_win.c`. On Linux, `desktop_stub.c`
-/// returns `Unsupported`. On WebAssembly targets, calls short-circuit to `Unsupported` without linking.
+/// `win/desktop_win.c`, `win/font_win.c`, and `win/toast_win.c`. On Linux, calls dispatch into
+/// `linux/desktop_linux.c` and `linux/font_linux.c`. On WebAssembly targets, calls short-circuit
+/// to `Unsupported` without linking.
 namespace desktop
 
 priv const DESKTOP_OK: i32 = 0i32
@@ -50,7 +51,7 @@ pub extern service DesktopSys {
     fn poll_notification_click(mut out_token: u64, mut out_len: u64) -> i32 =
         "blood_ui_desktop_poll_notification_click"
 
-    @target(os = "windows")
+    @target(os = "windows", os = "linux")
     fn adopt_window() -> u64 = "blood_ui_desktop_adopt_window"
 
     @target(os = "windows")
@@ -62,13 +63,13 @@ pub extern service DesktopSys {
     @target(os = "windows")
     fn window_minimize(window: u64) = "blood_ui_desktop_window_minimize"
 
-    @target(os = "windows")
+    @target(os = "windows", os = "linux")
     fn window_maximize(window: u64) = "blood_ui_desktop_window_maximize"
 
-    @target(os = "windows")
+    @target(os = "windows", os = "linux")
     fn window_position(window: u64, x: i32, y: i32) = "blood_ui_desktop_window_position"
 
-    @target(os = "windows")
+    @target(os = "windows", os = "linux")
     fn window_activate(window: u64) = "blood_ui_desktop_window_activate"
 
     @target(os = "windows")
@@ -235,7 +236,7 @@ pub layer Host.Live: Host needs { DesktopSys } {
     }
 
     fn adopt_window() -> u64 {
-        if std.os.target() is .Windows { DesktopSys.adopt_window() } else { 0u64 }
+        if std.os.target() is .Windows || std.os.target() is .Linux { DesktopSys.adopt_window() } else { 0u64 }
     }
 
     fn window_overhang(window: u64) -> f32 {
@@ -265,15 +266,15 @@ pub layer Host.Live: Host needs { DesktopSys } {
     }
 
     fn maximize_window(window: u64) {
-        if std.os.target() is .Windows { DesktopSys.window_maximize(window) }
+        if std.os.target() is .Windows || std.os.target() is .Linux { DesktopSys.window_maximize(window) }
     }
 
     fn set_window_position(window: u64, x: i32, y: i32) {
-        if std.os.target() is .Windows { DesktopSys.window_position(window, x, y) }
+        if std.os.target() is .Windows || std.os.target() is .Linux { DesktopSys.window_position(window, x, y) }
     }
 
     fn activate_window(window: u64) {
-        if std.os.target() is .Windows { DesktopSys.window_activate(window) }
+        if std.os.target() is .Windows || std.os.target() is .Linux { DesktopSys.window_activate(window) }
     }
 
     fn set_window_progress(window: u64, progress: WindowProgress) {

@@ -440,7 +440,7 @@ priv fn bt_exec_action(
         .ScrollToTop => bt_scroll_pane(mut app, win_id, .Top),
         .ScrollToBottom => bt_scroll_pane(mut app, win_id, .Bottom),
         .ToggleMaximize => {
-            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { desktop.Host.maximize_window(app.wins[wi].model.frame) }
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { desktop.Host.maximize_window(bt_desktop_win(app.wins[wi])) }
         }
         .SendText(idx) => {
             if idx < app.keymap.send_texts.len() {
@@ -500,7 +500,7 @@ priv fn bt_handle_msg(
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { desktop.Host.minimize_window(app.wins[wi].model.frame) }
         }
         .MaximizeWindow => {
-            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { desktop.Host.maximize_window(app.wins[wi].model.frame) }
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { desktop.Host.maximize_window(bt_desktop_win(app.wins[wi])) }
         }
         .CloseWindow => bt_exec_action(mut app, win_id, BtAction.CloseWindow, mux, now_ns),
         .StepFontSize(dir) => {
