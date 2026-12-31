@@ -141,7 +141,7 @@ palette = [
 | `window_columns`, `window_rows` | `100`, `30` | Size of a new window. |
 | `window_maximized` | `false` | Opens windows maximized. |
 | `window_fullscreen` | `false` | Opens windows in fullscreen. |
-| `window_position` | `[]` | `[x, y]` in screen pixels for the first window. |
+| `window_position` | `[]` | `[x, y]` in screen pixels for the first window (Windows and Linux X11; ignored on Wayland, where the compositor controls placement). |
 | `window_corners` | `"small"` | `"round"`, `"small"` or `"square"`. Windows 11 only. |
 | `padding_x`, `padding_y` | `4`, `4` | Space around the text in each split, 0 to 64. At 0 the text touches the edge. |
 | `window_padding_x`, `window_padding_y` | `4`, `4` | Space around all splits together, 0 to 64. |
@@ -150,7 +150,7 @@ palette = [
 
 A list sets each side of a padding: `padding_x = [left, right]`, `padding_y = [top, bottom]`.
 
-`F11` switches fullscreen, and the action `toggle_always_on_top` keeps a window above the others.
+`F11` switches fullscreen, and the action `toggle_always_on_top` keeps a window above the others (Windows, macOS, and Linux X11; not supported on Wayland).
 
 ## Tabs and sessions
 
@@ -383,3 +383,4 @@ background_blur = "acrylic"
 
 - `glass`, `option_as_alt`, `bell_haptic`, and `quick_terminal_hotkey` only apply on macOS.
 - `title_bar`, `window_buttons`, `window_corners`, `window_border`, `background_blur`, and `background_image` currently apply on Windows only.
+- On Linux under Wayland, `window_position` and `toggle_always_on_top` are not supported because compositors control placement and stacking for standard `xdg-shell` windows (both work under X11). Window activation (such as clicking a notification or switching to another Bloodterm window) uses `xdg-activation-v1` and is subject to compositor focus policy.

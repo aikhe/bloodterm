@@ -287,7 +287,14 @@ priv struct BtWin {
     bg_img_cover: bool = false,
     bg_img_failed_key: str = "",
     always_on_top: bool = false,
+    /// Native window handle from `desktop.Host.adopt_window` for maximize, position, and activation
+    /// (separate from `model.frame`, which also enables Windows custom title-bar chrome).
+    desktop_win: u64 = 0u64,
     mx: BtWinMux = BtWinMux {},
+}
+
+priv fn bt_desktop_win(win: BtWin) -> u64 {
+    if win.desktop_win != 0u64 { win.desktop_win } else { win.model.frame }
 }
 
 /// A program that waits for the user, and whether that was already said.

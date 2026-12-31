@@ -199,12 +199,15 @@ priv fn bt_open_window_opt(
         win.model.win_h = want_h_u32.to_f32()
         if can_own_bar {
             win.model.frame = desktop.Host.adopt_window()
+            win.desktop_win = win.model.frame
             bt_sync_window_frame(mut win)
+        } else if std.os.target() is .Linux {
+            win.desktop_win = desktop.Host.adopt_window()
         }
         if !app.positioned_first_win {
             app.positioned_first_win = true
             if app.cfg.look.window_position is .Some((x, y)) {
-                desktop.Host.set_window_position(win.model.frame, x, y)
+                desktop.Host.set_window_position(bt_desktop_win(win), x, y)
             }
         }
         win.scene.input_with(
@@ -262,7 +265,7 @@ priv fn bt_open_window_opt(
             if app.cfg.look.window_fullscreen {
                 ui.engine.Backend.fullscreen(mut app.wins[wi].sh)
             } else if !app.wins[wi].pending_show && app.cfg.window_maximized {
-                desktop.Host.maximize_window(app.wins[wi].model.frame)
+                desktop.Host.maximize_window(bt_desktop_win(app.wins[wi]))
             }
         }
     }
