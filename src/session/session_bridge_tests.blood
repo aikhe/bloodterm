@@ -613,3 +613,17 @@ test "session shortcuts go by name, wrap around and skip sessions in use after a
     // Also falls back to a remaining free session when the closed one was already pruned from the list.
     assert bt_mx_session_after_close(sessions.view_of()[1u64..3u64], 1u64) == .Some(3u64)
 }
+
+test "hosted input rejection and unsolicited host failures surface GUI toasts" {
+    let one_mb: std.bytes.Bytes = std.bytes.Bytes.zeroed(1_000_000u64)
+    assert bt_hosted_input_reject_toast(one_mb.view_of(), 0u64) is .None
+    assert bt_hosted_input_reject_toast(one_mb.view_of(), 3_500_000u64) == .Some("Pane input queue full")
+
+    let over_4m: std.bytes.Bytes = std.bytes.Bytes.zeroed(4_194_305u64)
+    assert bt_hosted_input_reject_toast(over_4m.view_of(), 0u64) == .Some("Paste too large for session host")
+    assert bt_hosted_input_reject_toast(over_4m.view_of(), 3_500_000u64) == .Some("Paste too large for session host")
+
+    assert bt_mx_unsolicited_fail_toast(0u64, "pane input queue full") == .Some("pane input queue full")
+    assert bt_mx_unsolicited_fail_toast(0u64, "") is .None
+    assert bt_mx_unsolicited_fail_toast(42u64, "pane input queue full") is .None
+}

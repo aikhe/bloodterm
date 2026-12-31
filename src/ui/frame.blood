@@ -557,18 +557,34 @@ priv fn bt_poll_one_win(
     }
 }
 
+priv fn bt_poll_wait_idx(wins: [BtWin], focused_win_id: u64) -> Option<u64> {
+    if bt_find_win_idx(wins, focused_win_id) is .Some(idx) {
+        if wins[idx].sh.is_open() {
+            return .Some(idx)
+        }
+    }
+    let i: u64 = 0u64
+    while i < wins.len() {
+        if wins[i].sh.is_open() {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Polls every open window, blocking up to `wait_ms` on the focused open window (falling back to
+/// the first open window) and draining sibling windows immediately afterward. On macOS, Windows,
+/// and Linux (`ui_linux_poll_fds`), blocking on one window wakes immediately when input or posted
+/// events arrive on any same-thread open sibling window.
 priv fn bt_poll_all_windows(
     mut app: BtApp,
     wait_ms: u64,
     mut out: Vec<(u64, Vec<(ui.engine.HostEvent, str)>)>,
 ) needs { ui.WindowHost } {
     let n: u64 = app.wins.len()
-    if n == 0u64 {
+    let .Some(first_idx) = bt_poll_wait_idx(app.wins.view_of(), app.focused_win_id) else {
         return
-    }
-    let first_idx: u64 = match bt_find_win_idx(app.wins.view_of(), app.focused_win_id) {
-        .Some(idx) => idx,
-        .None => 0u64,
     }
     let first_events: Vec<(ui.engine.HostEvent, str)> = Vec.new<(ui.engine.HostEvent, str)>()
     let first_id: u64 = app.wins[first_idx].model.win_id

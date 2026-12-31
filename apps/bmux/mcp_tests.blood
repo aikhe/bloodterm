@@ -484,3 +484,55 @@ test "mcp bmux_read and bmux_run keep valid values and defaults" {
     let .Ok(run) = mcp_parse_run(.Some(mt_json("{\"command\":\" ls\"}"))) else { assert false; return }
     assert run.command == " ls" && run.lines == 80u32 && run.timeout_ms == 60_000u32 && run.wait_mode is .Command
 }
+
+test "mcp bmux_run rejects line breaks when wait is command, but allows them with wait idle" {
+    let expected: str = "'command' must be a single line (no '\\n' or '\\r') when wait='command'; chain commands with '&&' or ';', or use wait='idle'."
+    // Default wait ('command') and explicit wait='command' reject LF, CR, CRLF, leading, and trailing line breaks.
+    for cmd in [
+        "echo start\\nsleep 2\\necho done",
+        "echo start\\rsleep 2",
+        "echo start\\r\\necho done",
+        "echo hello\\n",
+        "echo hello\\r",
+        "\\necho hello",
+    ] {
+        assert mt_why("bmux_run", "{\"command\":\"$cmd\"}") == expected
+        assert mt_why("bmux_run", "{\"command\":\"$cmd\",\"wait\":\"command\"}") == expected
+    }
+    // Whitespace-only with newlines still reports missing command.
+    assert mt_why("bmux_run", "{\"command\":\" \\n\\r \"}") == "'command' is required."
+    // Chained single-line commands remain valid in command wait mode.
+    let .Ok(chained) = mcp_parse_run(.Some(mt_json("{\"command\":\"echo start && sleep 2 && echo done\",\"wait\":\"command\"}"))) else { assert false; return }
+    assert chained.command == "echo start && sleep 2 && echo done" && chained.wait_mode is .Command
+    // Multi-line commands are allowed when wait='idle'.
+    let .Ok(idle_multi) = mcp_parse_run(.Some(mt_json("{\"command\":\"echo start\\nsleep 2\\necho done\",\"wait\":\"idle\",\"idle_ms\":1500}"))) else { assert false; return }
+    assert idle_multi.command == "echo start\nsleep 2\necho done" && idle_multi.wait_mode == .Idle { ms: 1500u32 }
+
+    // End-to-end JSON-RPC tools/call returns a structured tool error without touching a session host.
+    provide { std.sys.Host, pipe.Sys } {
+        let req: str = "{\"jsonrpc\":\"2.0\",\"id\":44,\"method\":\"tools/call\",\"params\":{\"name\":\"bmux_run\",\"arguments\":{\"target\":\"1\",\"command\":\"echo start\\nsleep 2\\necho done\",\"wait\":\"command\"}}}"
+        let reply: str = mt_rpc(req)
+        assert reply.contains("\"isError\":true")
+        assert reply.contains("must be a single line")
+        assert reply.contains("wait='idle'")
+    }
+
+    // Tool schema documents the single-line constraint for wait='command'.
+    let catalog: std.json.Value = mt_json(MCP_TOOLS_JSON)
+    let .Some(tools) = catalog.get_view("tools") else { assert false; return }
+    let saw_desc: bool = false
+    for i in 0u64..tools.len() {
+        let .Some(tool) = tools.at_view(i) else { continue }
+        if tool.get_view("name") is .Some(nv) && nv.as_str() == .Some("bmux_run") {
+            let .Some(schema) = tool.get_view("inputSchema") else { assert false; return }
+            let .Some(props) = schema.get_view("properties") else { assert false; return }
+            let .Some(cmd_prop) = props.get_view("command") else { assert false; return }
+            let .Some(desc_val) = cmd_prop.get_view("description") else { assert false; return }
+            let desc: str = desc_val.as_str() ?? ""
+            assert desc.contains("single line") && desc.contains("\\n") && desc.contains("\\r")
+            assert desc.contains("&&") && desc.contains("wait='idle'")
+            saw_desc = true
+        }
+    }
+    assert saw_desc
+}
