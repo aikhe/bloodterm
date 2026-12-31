@@ -1076,6 +1076,8 @@ priv fn bt_apply_mx_events(
                         } else {
                             bt_close_window_force(mut app, win_id, mux)
                         }
+                    } else if bt_mx_unsolicited_fail_toast(request_id, message) is .Some(toast) && app.wins.len() > 0u64 {
+                        bt_set_toast(mut app, app.focused_win_id, toast, now_ns)
                     }
                 },
                 .Welcome { .. } | .PaneText { .. } | .Snapshot { .. } | .Output { .. } => {},
@@ -1086,4 +1088,12 @@ priv fn bt_apply_mx_events(
         bt_apply_mux_events(mut app, move mux_batch, mux, now_ns)
     }
     rx_bytes
+}
+
+priv fn bt_mx_unsolicited_fail_toast(request_id: u64, message: str) -> Option<str> {
+    if request_id == 0u64 && !message.is_empty() {
+        .Some(message.clone())
+    } else {
+        .None
+    }
 }

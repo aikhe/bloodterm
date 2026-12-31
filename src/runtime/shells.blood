@@ -127,6 +127,17 @@ priv fn bt_inline_send_tx(mut slot: BtInlineLocal, data: [u8]) needs { pty.PtySy
     }
 }
 
+priv fn bt_hosted_input_reject_toast(data: [u8], queued_bytes: u64) -> Option<str> {
+    if session.sc_input_fits_hosted_queue(data, queued_bytes) {
+        return .None
+    }
+    if !session.sc_input_fits_hosted_queue(data, 0u64) {
+        .Some("Paste too large for session host")
+    } else {
+        .Some("Pane input queue full")
+    }
+}
+
 priv fn bt_send_pty_bytes(
     mut app: BtApp,
     mux_id: u64,
@@ -144,8 +155,12 @@ priv fn bt_send_pty_bytes(
             }
             return
         }
-        if !session.sc_input_fits_hosted_queue(bytes.view_of(), 0u64) {
-            bt_set_toast(mut app, win_id, "Paste too large for session host", std.sys.Clock.now())
+        let queued_now: u64 = match app.mx_session {
+            .Some(mx) => session.mx_queued_input_bytes(mx),
+            .None => 0u64,
+        }
+        if bt_hosted_input_reject_toast(bytes.view_of(), queued_now) is .Some(toast) {
+            bt_set_toast(mut app, win_id, toast, std.sys.Clock.now())
             return
         }
         app.pty_tx_seq += 1u64
