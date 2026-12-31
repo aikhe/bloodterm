@@ -3,7 +3,7 @@
 /// pure functions separated from the RPC runner so they can be tested without a host.
 namespace bmux
 
-pub const BMUX_VERSION: str = "0.1.1"
+pub const BMUX_VERSION: str = "0.1.2"
 
 pub const EXIT_OK: u8 = 0u8
 pub const EXIT_ERROR: u8 = 1u8
