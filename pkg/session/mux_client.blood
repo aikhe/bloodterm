@@ -1156,6 +1156,7 @@ pub fn mx_worker_main(
         let shutdown: bool = false
         let read_paused: bool = false
         let outbound_now: u64 = conn.pending_len().saturating_add(st.outbound.bytes)
+        let outbound_published: u64 = outbound_now
         let cmds: Vec<MxClientMsg> = std.sync.Shared.with_mutex<Vec<MxClientShared>, Vec<MxClientMsg>>(
             shared,
             |mut stb: Vec<MxClientShared>| -> Vec<MxClientMsg> {
@@ -1163,7 +1164,8 @@ pub fn mx_worker_main(
                 read_paused = stb[0u64].queued_output_bytes >= st.cfg.max_queued_output_bytes
                 let drained_in: u64 = stb[0u64].queued_cmd_input_bytes
                 stb[0u64].queued_cmd_input_bytes = 0u64
-                stb[0u64].worker_outbound_bytes = outbound_now.saturating_add(drained_in)
+                outbound_published = outbound_now.saturating_add(drained_in)
+                stb[0u64].worker_outbound_bytes = outbound_published
                 std.mem.replace(mut stb[0u64].cmds, Vec.new<MxClientMsg>())
             },
         )
@@ -1381,6 +1383,15 @@ pub fn mx_worker_main(
 
         if did_work {
             continue
+        }
+
+        // Republish outbound backlog after pumping so callers see the drained count before the
+        // worker sleeps in ws.wait (leaving queued_cmd_input_bytes untouched for concurrent pushes).
+        let outbound_after: u64 = conn.pending_len().saturating_add(st.outbound.bytes)
+        if outbound_after != outbound_published {
+            std.sync.Shared.with_mutex<Vec<MxClientShared>, ()>(shared, |mut stb: Vec<MxClientShared>| {
+                stb[0u64].worker_outbound_bytes = outbound_after
+            })
         }
 
         ws.clear()
