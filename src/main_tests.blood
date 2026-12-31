@@ -1465,3 +1465,196 @@ test "bt_scale_scroll_delta and EV_SCROLL accumulate fractional deltas when scro
         }
     }
 }
+
+priv fn bt_test_wrap_window(win_id: u64, is_focused: bool, move sh: ui.Window, cfg: BtConfig) -> BtWin {
+    let (ws, pid) = session.ly_workspace_new()
+    let pane_state: ui.terminal.PaneState = ui.terminal.PaneState.with_scrollback(24u64, 80u64, .Dark, 100u64, .Other)
+    let pane: BtPaneEntry = BtPaneEntry {
+        id: pid,
+        mux_id: win_id,
+        state: move pane_state,
+        title: "shell",
+        cwd: "",
+        running: true,
+        exited_banner: false,
+        exit_status: "",
+        notif_buf: Vec.new<DmNotifPending>(),
+        a11y_tracker: DmA11yTracker {},
+        is_hosted: true,
+        session_id: 0u64,
+    }
+    let model: BtWinModel = BtWinModel {
+        win_id,
+        is_quick: false,
+        is_focused,
+        win_w: 320.0,
+        win_h: 200.0,
+        top_inset: 0.0,
+        ws: move ws,
+        panes: [move pane],
+        cfg: cfg_clone(cfg),
+        theme: bt_blood_theme(),
+        is_dark: true,
+        home: "",
+        platform: .Other,
+        overlay: .None,
+        palette_entries: Vec.new<BtPaletteEntry>(),
+        palette_filtered: Vec.new<u64>(),
+        config_error: "",
+        config_warn_count: 0u64,
+        config_path: "",
+        has_ghostty: false,
+        toast: "",
+        bell_flash: false,
+        native_title: "test",
+        dirty: false,
+        pending_msgs: Vec.new<BtMsg>(),
+    }
+    let scene: ui.Scene<BtMsg> = ui.Scene.open<BtMsg>(64u64, 320.0, 200.0)
+    BtWin {
+        sh: move sh,
+        scene: move scene,
+        model: move model,
+        reg_face: ui.FACE_MONO,
+        bold_face: ui.FACE_MONO,
+        italic_face: ui.FACE_MONO,
+        bold_italic_face: ui.FACE_MONO,
+        bound_font_family: "",
+        ime_scratch: std.buf.filled<u8>(dm_IME_BUF_CAP, 0u8),
+        tracker: ui.terminal.InputTracker.new(),
+        last_ime: DmCursorIme {},
+        chrome_theme_synced: true,
+        last_chrome_dark: true,
+        pending_show: false,
+    }
+}
+
+test "bt_poll_wait_idx picks the focused open window and falls back when focused is closed" {
+    provide {
+        std.sys.Clock.Live,
+        std.os.Libc,
+        pty.PtySys,
+        ui.WindowHost,
+    } {
+        let empty: Vec<BtWin> = Vec.new<BtWin>()
+        assert bt_poll_wait_idx(empty.view_of(), 1u64) is .None
+
+        let cfg: BtConfig = cfg_default()
+        let w1: BtWin = bt_test_wrap_window(1u64, true, ui.Window.headless(.Dark), cfg)
+        let w2: BtWin = bt_test_wrap_window(2u64, false, ui.Window.headless(.Dark), cfg)
+        let wins: Vec<BtWin> = [move w1, move w2]
+        assert bt_poll_wait_idx(wins.view_of(), 1u64) is .None
+        for w in move wins {
+            let BtWin { sh, scene, .. } = move w
+            scene.close()
+            sh.close()
+        }
+
+        if std.os.target() is .Linux {
+            let sh1: ui.Window = ui.Window.open(320.0, 200.0, "bt-idx-1", .Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+            let sh2: ui.Window = ui.Window.open(320.0, 200.0, "bt-idx-2", .Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+            if sh1.is_open() && sh2.is_open() {
+                let lw1: BtWin = bt_test_wrap_window(10u64, true, move sh1, cfg)
+                let lw2: BtWin = bt_test_wrap_window(20u64, false, move sh2, cfg)
+                let lwins: Vec<BtWin> = [move lw1, move lw2]
+                assert bt_poll_wait_idx(lwins.view_of(), 10u64) == .Some(0u64)
+                assert bt_poll_wait_idx(lwins.view_of(), 20u64) == .Some(1u64)
+                assert bt_poll_wait_idx(lwins.view_of(), 999u64) == .Some(0u64)
+                lwins[0u64].sh.close()
+                assert bt_poll_wait_idx(lwins.view_of(), 10u64) == .Some(1u64)
+                for w in move lwins {
+                    let BtWin { sh, scene, .. } = move w
+                    scene.close()
+                    sh.close()
+                }
+            } else {
+                sh1.close()
+                sh2.close()
+            }
+        }
+    }
+}
+
+test "bt_poll_all_windows wakes immediately on unfocused sibling window without idle spinning on Linux" {
+    if !(std.os.target() is .Linux) {
+        return
+    }
+    provide {
+        std.sys.Clock.Live,
+        std.os.Libc,
+        pty.PtySys,
+        ui.WindowHost,
+        DmHostPostSys,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        if std.tasks.Tasks.width() <= 1u64 {
+            return
+        }
+        let sh1: ui.Window = ui.Window.open(320.0, 200.0, "bt-mw-1", .Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+        let sh2: ui.Window = ui.Window.open(320.0, 200.0, "bt-mw-2", .Dark, ui.SurfaceMode.Headless { scale: .Scale1x })
+        if !sh1.is_open() || !sh2.is_open() {
+            sh1.close()
+            sh2.close()
+            return
+        }
+        let h2: u64 = sh2.host_handle()
+        let cfg: BtConfig = cfg_default()
+        let w1: BtWin = bt_test_wrap_window(1u64, true, move sh1, cfg)
+        let w2: BtWin = bt_test_wrap_window(2u64, false, move sh2, cfg)
+        let app: BtApp = BtApp {
+            is_demo: true,
+            is_headless: true,
+            default_cols: 80u64,
+            default_rows: 24u64,
+            initial_cmd: "",
+            initial_cwd: "",
+            platform: .Other,
+            home: "",
+            local_host: "localhost",
+            kitty_limits: ui.terminal.KittyTransferLimits.local_with_tmpdir(.None),
+            cfg: cfg_clone(cfg),
+            cfg_store: bt_empty_config_store(""),
+            keymap: km_build(.Other, cfg.keys.view_of()),
+            wins: [move w1, move w2],
+            focused_win_id: 1u64,
+            next_win_id: 3u64,
+            next_mux_id: 3u64,
+            hotkey_raw: "",
+            inline_locals: Vec.new<BtInlineLocal>(),
+            ev_buf: std.buf.filled<ui.engine.HostEvent>(dm_EVENT_BUF_CAP, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 }),
+            rx_buf: std.bytes.Bytes.new(),
+        }
+        // Drain any initial events on both windows.
+        let init_polled: Vec<(u64, Vec<(ui.engine.HostEvent, str)>)> = Vec.new<(u64, Vec<(ui.engine.HostEvent, str)>)>()
+        bt_poll_all_windows(mut app, 0u64, mut init_polled)
+
+        // 1. An event arriving on unfocused window 2 wakes a 2000 ms wait on focused window 1 immediately.
+        let polled: Vec<(u64, Vec<(ui.engine.HostEvent, str)>)> = Vec.new<(u64, Vec<(ui.engine.HostEvent, str)>)>()
+        let elapsed_ns: u64 = 0u64
+        scope {
+            let poster = fork {
+                std.sys.Clock.sleep(std.time.millis(25i64))
+                let _ = DmHostPostSys.post_event(h2, ui.engine.EV_SCROLL.to_u64(), 0u64, 0i64, -16i64)
+            }
+            let t0: u64 = std.sys.Clock.now()
+            bt_poll_all_windows(mut app, 2000u64, mut polled)
+            elapsed_ns = dm_elapsed_ns(t0, std.sys.Clock.now())
+            std.tasks.Task.join_ok(move poster)
+        }
+        assert elapsed_ns < 500_000_000u64
+        assert polled.len() == 1u64
+        assert polled[0u64].0 == 2u64
+        assert polled[0u64].1.len() == 1u64
+        assert polled[0u64].1[0u64].0.kind == ui.engine.EV_SCROLL
+
+        // 2. Idle two-window wait sleeps the requested timeout without busy-looping.
+        let idle_polled: Vec<(u64, Vec<(ui.engine.HostEvent, str)>)> = Vec.new<(u64, Vec<(ui.engine.HostEvent, str)>)>()
+        let t1: u64 = std.sys.Clock.now()
+        bt_poll_all_windows(mut app, 60u64, mut idle_polled)
+        let idle_ns: u64 = dm_elapsed_ns(t1, std.sys.Clock.now())
+        assert idle_polled.len() == 0u64
+        assert idle_ns >= 40_000_000u64
+
+        bt_consume_app(move app)
+    }
+}
