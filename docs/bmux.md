@@ -83,7 +83,7 @@ bmux read -t $id --wait-command --timeout 60000
 
 - `bmux_list`: list open sessions or panes
 - `bmux_open`: open a visible split (`h` / `v`), tab, or detached session
-- `bmux_run`: run a command in a warm shell pane and wait (`command` or `idle`) in one call
+- `bmux_run`: run a command in a warm shell pane and wait (`command` for a single-line command via OSC 133, or `idle`) in one call
 - `bmux_send`: send UTF-8 text or named keys (`C-c`, `Enter`, arrows, etc.)
 - `bmux_read`: read screen/scrollback text or wait for `command`, `exit`, or `idle`
 - `bmux_kill`: close a pane or session created by the agent
