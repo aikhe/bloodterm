@@ -269,7 +269,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends clang-19 lld-19
           clang-19 --version
-          ldd --version | head -n 1
+          ldd --version | sed -n '1p'
 
       - name: Cache wgpu-native
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
