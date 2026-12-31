@@ -268,7 +268,9 @@ jobs:
             > /etc/apt/sources.list.d/llvm-19.list
           apt-get update
           apt-get install -y --no-install-recommends clang-19 lld-19
-          clang-19 --version
+          ln -sf /usr/bin/clang-19 /usr/local/bin/clang
+          ln -sf /usr/bin/ld.lld-19 /usr/local/bin/ld.lld
+          clang --version
           ldd --version | sed -n '1p'
 
       - name: Cache wgpu-native
