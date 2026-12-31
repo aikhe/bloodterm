@@ -92,7 +92,7 @@ Pick one in Settings > Look, or set its name, such as `theme = "Nord"`. Your own
 
 Blood, Blood Light, Ayu Dark, Ayu Light, Ayu Mirage, Catppuccin Frappe, Catppuccin Latte, Catppuccin Macchiato, Catppuccin Mocha, Dawnfox, Dayfox, Dracula, Everforest Dark, Everforest Light, Flexoki Dark, Flexoki Light, GitHub Dark, GitHub Light, Gruvbox Dark, Gruvbox Light, Kanagawa Dragon, Kanagawa Lotus, Kanagawa Wave, Monokai Pro, Nightfox, Nord, Nord Light, One Dark, One Light, Oxocarbon Dark, Oxocarbon Light, Poimandres, Rose Pine, Rose Pine Dawn, Rose Pine Moon, Solarized Dark, Solarized Light, Tokyo Night, Tokyo Night Day, Tokyo Night Moon, Tokyo Night Storm, Vesper.
 
-To make your own, write a file with the same names as `[colors]`, without the table. Save it as `%APPDATA%\bloodterm\themes\moss.toml` and set `theme = "moss"`. It reloads when you save it. Terminal colors you leave out stay Blood's, while bar and UI colors you leave out follow `background` (not Blood's red open tab and session). A file with the name of a built-in theme replaces it.
+To make your own, write a file with the same names as `[colors]`, without the table. Save it as `%APPDATA%\bloodterm\themes\moss.toml` on Windows or `$XDG_CONFIG_HOME/bloodterm/themes/moss.toml` (`~/.config/bloodterm/themes/moss.toml`) on Linux and set `theme = "moss"`. It reloads when you save it. Terminal colors you leave out stay Blood's, while bar and UI colors you leave out follow `background` (not Blood's red open tab and session). A file with the name of a built-in theme replaces it.
 
 ```toml
 foreground = "#d5dccb"
@@ -125,7 +125,7 @@ palette = [
 | `cursor_blink_interval` | `530` | Milliseconds it stays on, and then off. 100 to 5000. |
 | `cursor_opacity` | `1.0` | 0.1 to 1. |
 | `cursor_thickness` | `2` | Thickness of the bar and the underline, 0.5 to 12. |
-| `cursor_trail` | `"blood"` | What follows the cursor when it jumps. `"smooth"` is a streak that catches up. `"blood"` smears, splashes and drips, and leaves stains that dry and fade, and the cursor itself is a drop of blood. |
+| `cursor_trail` | `"blood"` | What follows the cursor when it jumps: `"none"`, `"smooth"`, or `"blood"`. `"none"` turns the trail off. `"smooth"` is a streak that catches up. `"blood"` smears, splashes and drips, and leaves stains that dry and fade, and the cursor itself is a drop of blood. |
 | `cursor_trail_duration` | `0.4` | Seconds until the end of the trail catches up, 0.05 to 3. |
 | `cursor_trail_threshold` | `2` | Jumps of this many cells or fewer leave no trail, so typing stays clean. 0 to 500. |
 | `cursor_trail_blood` | `1.0` | How much blood a jump spills, 0.1 to 3. |
