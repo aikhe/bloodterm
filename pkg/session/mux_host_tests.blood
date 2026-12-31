@@ -796,3 +796,83 @@ test "mx host: a pane ends with its shell even when a background job keeps the t
         }
     }
 }
+
+test "mx host: interactive Input reports queue full instead of silently discarding bytes" {
+    if !sht_is_supported() { return }
+    provide {
+        std.sys.SystemEnv,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.os.Libc,
+        pty.PtySys,
+        pipe.Sys,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let is_win: bool = sht_is_windows()
+        let (wait_prog, wait_args): (str, Vec<str>) = if is_win {
+            ("cmd.exe", ["/c", "ping -n 30 127.0.0.1 >nul"])
+        } else {
+            ("/bin/sh", ["-c", "sleep 30"])
+        }
+        let (exit_prog, exit_args): (str, Vec<str>) = if is_win {
+            ("cmd.exe", ["/c", "exit 0"])
+        } else {
+            ("/bin/sh", ["-c", "exit 0"])
+        }
+        let pipe_name: str = sht_unique_pipe("mx-input-full")
+        let stop: std.sync.Shared<std.sync.Atomic<u32>> = std.sync.Shared.new_atomic<u32>(0u32)
+        defer std.sync.Shared.release_atomic<u32>(move stop)
+        let env: ShEnv = sh_capture_env()
+        scope {
+            let host_task = fork { mx_run_host_stoppable(pipe_name, false, ShConfig {}, env, .Some(stop.share())) }
+            defer {
+                sht_set_stop(stop)
+                let _ = std.tasks.Task.join_ok(move host_task)
+            }
+            let gui: MxRpcClient = mxt_connect(pipe_name, .Gui)?
+            defer MxRpcClient.close(move gui)
+            let cli: MxRpcClient = mxt_connect(pipe_name, .Cli)?
+            defer MxRpcClient.close(move cli)
+
+            // Pane whose foreground process is not reading stdin.
+            let (sid, busy_pane): (u64, u64) = mxt_create(mut gui, "paste-full", wait_prog, wait_args, true)?
+            let chunk: Vec<u8> = Vec.filled<u8>(1_000_000u64, 65u8)
+            let i: u64 = 0u64
+            while i < 8u64 {
+                gui.send(.Input { pane_id: busy_pane, data: chunk.clone() }, MXT_WAIT_NS)?
+                i += 1u64
+            }
+            // Fence with an RPC so all prior Input frames have been processed by the host.
+            assert mxt_session_count(mut gui)? == 1u64
+
+            let saw_input_full: bool = false
+            while gui.queued.len() > 0u64 {
+                if gui.recv(MXT_WAIT_NS)? is .Failed { request_id: 0u64, code: .LimitReached, message } {
+                    if message == "pane input queue full" {
+                        saw_input_full = true
+                    }
+                }
+            }
+            assert saw_input_full
+
+            // SendInput on the same full pane still fails with its own request_id.
+            let send_req: u64 = cli.alloc_req_id()
+            assert mxt_fail_code(mut cli, .SendInput { request_id: send_req, pane_id: busy_pane, data: chunk.clone() }, send_req) == .Some(.LimitReached)
+
+            // Interactive Input sent to an already-exited pane must not emit a spurious queue-full error.
+            let exited_pane: u64 = mxt_split(mut cli, sid, busy_pane, exit_prog, exit_args)?
+            let _ = mxt_wait_msg(mut gui, { m => m is .Exited { pane_id, .. } && pane_id == exited_pane })?
+            gui.send(.Input { pane_id: exited_pane, data: std.bytes.of_str("after-exit") }, MXT_WAIT_NS)?
+            assert mxt_session_count(mut gui)? == 1u64
+            let saw_spurious_fail: bool = false
+            while gui.queued.len() > 0u64 {
+                if gui.recv(MXT_WAIT_NS)? is .Failed { .. } {
+                    saw_spurious_fail = true
+                }
+            }
+            assert !saw_spurious_fail
+        }
+    }
+}
