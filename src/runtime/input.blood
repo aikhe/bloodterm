@@ -983,7 +983,10 @@ priv fn bt_handle_host_event(
         let _ = bt_scene_input(mut app.wins[wi], ev, 0.0, 0.0)
         bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
         if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
-            if app.wins[wi2].model.is_quick && app.wins[wi2].visible && (app.wins[wi2].model.overlay is BtOverlay.None) {
+            if app.wins[wi2].model.is_quick && app.wins[wi2].visible
+                && (app.wins[wi2].model.overlay is BtOverlay.None)
+                && bt_can_hide_quick_terminal_resident(app)
+            {
                 bt_hide_quick_terminal(mut app, win_id, mux, now_ns)
             }
         }
