@@ -153,14 +153,14 @@ jobs:
         id: cache-wgpu
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/wgpu-native/${{ env.WGPU_NATIVE_VERSION }}
-          key: wgpu-native-linux-x64-${{ env.WGPU_NATIVE_VERSION }}-v2
+          path: ~/.cache/wgpu-native/${{ env.WGPU_NATIVE_VERSION }}-x64
+          key: wgpu-native-jammy-linux-x64-${{ env.WGPU_NATIVE_VERSION }}-v2
 
       - name: Install wgpu-native ${{ env.WGPU_NATIVE_VERSION }}
         shell: bash
         run: |
           set -euo pipefail
-          wgpu_dir="$HOME/.cache/wgpu-native/${WGPU_NATIVE_VERSION}"
+          wgpu_dir="$HOME/.cache/wgpu-native/${WGPU_NATIVE_VERSION}-x64"
           if [ ! -f "$wgpu_dir/lib/libwgpu_native.so" ]; then
             mkdir -p "$wgpu_dir"
             curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_NATIVE_VERSION}/wgpu-linux-x86_64-release.zip" -o "$RUNNER_TEMP/wgpu.zip"
@@ -177,15 +177,15 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.blood
-          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-v1
+          key: blood-toolchain-jammy-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-v1
 
       - name: Cache Blood packages
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/blood/v1/pkgs
-          key: blood-pkgs-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+          key: blood-pkgs-jammy-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
           restore-keys: |
-            blood-pkgs-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
+            blood-pkgs-jammy-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
 
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         shell: bash
@@ -229,6 +229,11 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: blood test pkg/session/
+
+      - name: Test Linux installer and packaging scripts
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: bash scripts/tests/linux-installers.sh
 
       - id: package
         name: Package and smoke-test Linux binaries

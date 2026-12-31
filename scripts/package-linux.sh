@@ -279,8 +279,12 @@ check_glibc_floor() {
         echo "error: readelf is required when MAX_GLIBC_VERSION is set" >&2
         exit 1
     fi
-    local versions highest="" found=0 bad=0 tag ver
-    versions="$(readelf --version-info "$bin" 2>/dev/null | sed -nE 's/.*Name:[[:space:]]*(GLIBC_[^[:space:]]+).*/\1/p' | sort -u)"
+    local raw versions highest="" found=0 bad=0 tag ver
+    if ! raw="$(readelf --version-info "$bin")"; then
+        echo "error: readelf failed on $bin" >&2
+        exit 1
+    fi
+    versions="$(printf '%s\n' "$raw" | sed -nE 's/.*Name:[[:space:]]*(GLIBC_[^[:space:]]+).*/\1/p' | sort -u)"
     if [ -z "$versions" ]; then
         echo "error: no GLIBC version requirements found in $bin" >&2
         exit 1
@@ -422,7 +426,7 @@ Architecture: ${DEB_ARCH}
 Installed-Size: ${INSTALLED_KB}
 Maintainer: aikhe <ikeandrie.ro@gmail.com>
 Homepage: https://github.com/aikhe/bloodterm
-Depends: libc6 (>= 2.35), libfontconfig1, libfreetype6, libharfbuzz0b, libvulkan1, libwayland-client0, libxkbcommon0, libxcb1, libxcb-xkb1, libxcb-randr0, libxcb-icccm4, libxcb-keysyms1
+Depends: libc6 (>= 2.35), libgcc-s1 (>= 12), libfontconfig1, libfreetype6, libharfbuzz0b, libvulkan1, libwayland-client0, libxkbcommon0, libxcb1, libxcb-xkb1, libxcb-randr0, libxcb-icccm4, libxcb-keysyms1
 Description: Fast, native GPU-accelerated terminal emulator written in Blood
  Bloodterm is a native GPU-accelerated terminal emulator with tabs, splits,
  live settings, and themes.

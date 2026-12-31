@@ -277,7 +277,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/wgpu-native/${{ env.WGPU_NATIVE_VERSION }}-${{ matrix.arch }}
-          key: wgpu-native-linux-${{ matrix.arch }}-${{ env.WGPU_NATIVE_VERSION }}-v2
+          key: wgpu-native-jammy-linux-${{ matrix.arch }}-${{ env.WGPU_NATIVE_VERSION }}-v2
 
       - name: Install wgpu-native ${{ env.WGPU_NATIVE_VERSION }} (${{ matrix.wgpu_arch }})
         shell: bash
@@ -304,15 +304,15 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.blood
-          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-v1
+          key: blood-toolchain-jammy-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-v1
 
       - name: Cache Blood packages
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/blood/v1/pkgs
-          key: blood-pkgs-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+          key: blood-pkgs-jammy-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
           restore-keys: |
-            blood-pkgs-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
+            blood-pkgs-jammy-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
 
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         shell: bash
