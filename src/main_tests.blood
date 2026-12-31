@@ -1465,3 +1465,298 @@ test "bt_scale_scroll_delta and EV_SCROLL accumulate fractional deltas when scro
         }
     }
 }
+
+priv fn bt_test_set_pane_busy(mut pane: BtPaneEntry, busy: bool) {
+    let acts: Vec<ui.terminal.PaneAction> = Vec.new<ui.terminal.PaneAction>()
+    if busy {
+        pane.state.feed("\x1b]133;A\x07$ \x1b]133;B\x07\x1b]133;C\x07running\r\n", 1_000u64, mut acts)
+    } else {
+        pane.state.feed("\x1b]133;A\x07$ \x1b]133;B\x07\x1b]133;D;0\x07", 1_000u64, mut acts)
+    }
+}
+
+priv fn bt_test_push_quick_win(mut app: BtApp, visible: bool, busy: bool) -> u64 {
+    let (ws, pid) = session.ly_workspace_new()
+    let pane_state: ui.terminal.PaneState = ui.terminal.PaneState.with_scrollback(24u64, 80u64, .Dark, 1000u64, app.platform)
+    pane_state.set_metrics(ui.terminal.CellMetrics.default_mono(), 13.0)
+    let mux_id: u64 = app.next_mux_id
+    app.next_mux_id += 1u64
+    let pane: BtPaneEntry = BtPaneEntry {
+        id: pid,
+        mux_id,
+        state: move pane_state,
+        title: "quick-shell",
+        cwd: "",
+        running: true,
+        exited_banner: false,
+        exit_status: "",
+        notif_buf: Vec.new<DmNotifPending>(),
+        a11y_tracker: DmA11yTracker {},
+        is_hosted: false,
+        session_id: 0u64,
+    }
+    bt_test_set_pane_busy(mut pane, busy)
+    let win_id: u64 = app.next_win_id
+    app.next_win_id += 1u64
+    let model: BtWinModel = BtWinModel {
+        win_id,
+        is_quick: true,
+        is_focused: visible,
+        win_w: 800.0,
+        win_h: 400.0,
+        top_inset: 0.0,
+        ws: move ws,
+        panes: [move pane],
+        cfg: cfg_clone(app.cfg),
+        theme: bt_blood_theme(),
+        is_dark: true,
+        home: "",
+        platform: app.platform,
+        overlay: .None,
+        palette_entries: Vec.new<BtPaletteEntry>(),
+        palette_filtered: Vec.new<u64>(),
+        config_error: "",
+        config_warn_count: 0u64,
+        config_path: "",
+        has_ghostty: false,
+        toast: "",
+        bell_flash: false,
+        native_title: "Quick Terminal",
+        dirty: false,
+        pending_msgs: Vec.new<BtMsg>(),
+    }
+    let sh: ui.Window = ui.Window.headless(.Dark)
+    let scene: ui.Scene<BtMsg> = ui.Scene.open<BtMsg>(1024u64, 800.0, 400.0)
+    let win: BtWin = BtWin {
+        sh: move sh,
+        scene: move scene,
+        model: move model,
+        reg_face: ui.FACE_MONO,
+        bold_face: ui.FACE_MONO,
+        italic_face: ui.FACE_MONO,
+        bold_italic_face: ui.FACE_MONO,
+        bound_font_family: "",
+        ime_scratch: std.buf.filled<u8>(64u64, 0u8),
+        tracker: ui.terminal.InputTracker.new(),
+        last_ime: DmCursorIme {},
+        chrome_theme_synced: true,
+        last_chrome_dark: true,
+        visible,
+        pending_show: false,
+    }
+    app.wins.push(move win)
+    win_id
+}
+
+test "quick terminal blur and hide without resident hotkey never silently quit with running jobs" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.os.Libc,
+        pipe.Sys,
+        pty.PtySys,
+        ui.WindowHost,
+        desktop.DesktopSys,
+        std.Log.Null,
+    } {
+        provide { desktop.Host.Live } {
+            let cfg: BtConfig = cfg_default()
+            cfg.confirm_close = true
+            let (app, std_id, _) = bt_test_make_headless_app(cfg, 800.0, 500.0)
+            app.is_headless = false
+            app.wins[0u64].visible = true
+            app.wins[0u64].model.panes[0u64].is_hosted = false
+            bt_test_set_pane_busy(mut app.wins[0u64].model.panes[0u64], false)
+            let quick_id: u64 = bt_test_push_quick_win(mut app, true, true)
+            let mux: BtMux = BtMux.None
+
+            // Close the idle regular window while the quick terminal is visible.
+            bt_request_close_window(mut app, std_id, mux)
+            assert !app.quitting
+            assert app.wins.len() == 1u64 && app.wins[0u64].model.win_id == quick_id
+            assert app.wins[0u64].visible
+
+            // Blurring the sole quick terminal with no global hotkey must not hide or quit.
+            let blur_ev: ui.engine.HostEvent = ui.engine.HostEvent {
+                kind: ui.engine.EV_BLUR,
+                mods: 0u32,
+                a: 0i32,
+                b: 0i32,
+                t_ns: 10_000u64,
+            }
+            let _ = bt_handle_host_event(mut app, quick_id, blur_ev, "", mux, 10_000u64)
+            bt_reconcile_hotkey_and_liveness(mut app, mux, 11_000u64)
+            assert !app.quitting
+            assert app.wins[0u64].visible
+            assert app.wins[0u64].model.overlay is BtOverlay.None
+
+            // Explicitly hiding the sole quick terminal asks before quitting when jobs are running.
+            bt_hide_quick_terminal(mut app, quick_id, mux, 20_000u64)
+            assert !app.quitting
+            assert app.wins[0u64].visible
+            assert app.wins[0u64].model.overlay is BtOverlay.Confirm { kind: .QuitApp, running_count: 1u64, .. }
+
+            // Canceling keeps the quick terminal visible and alive.
+            bt_handle_msg(mut app, quick_id, BtMsg.ConfirmCancel, mux, 25_000u64)
+            assert !app.quitting
+            assert app.wins[0u64].visible
+            assert app.wins[0u64].model.overlay is BtOverlay.None
+
+            // Once the job finishes (pane is idle), hiding the sole quick terminal quits cleanly.
+            bt_test_set_pane_busy(mut app.wins[0u64].model.panes[0u64], false)
+            bt_hide_quick_terminal(mut app, quick_id, mux, 30_000u64)
+            assert app.quitting
+
+            bt_mux_release(move mux)
+            bt_consume_app(move app)
+        }
+    }
+}
+
+test "closing last regular window counts running jobs in hidden quick terminal before quitting" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.os.Libc,
+        pipe.Sys,
+        pty.PtySys,
+        ui.WindowHost,
+        desktop.DesktopSys,
+        std.Log.Null,
+    } {
+        provide { desktop.Host.Live } {
+            let cfg: BtConfig = cfg_default()
+            cfg.confirm_close = true
+            cfg.persist_sessions = true
+            // Even if a macOS hotkey is present in a shared config, Windows/Linux have no global hotkey.
+            cfg.quick_terminal_hotkey = "ctrl+grave"
+            let (app, std_id, _) = bt_test_make_headless_app(cfg, 800.0, 500.0)
+            app.is_headless = false
+            app.wins[0u64].visible = true
+            app.wins[0u64].model.panes[0u64].is_hosted = false
+            bt_test_set_pane_busy(mut app.wins[0u64].model.panes[0u64], false)
+            let quick_id: u64 = bt_test_push_quick_win(mut app, true, true)
+            let mux: BtMux = BtMux.None
+
+            // While the regular window is open, blurring the quick terminal hides it cleanly.
+            let blur_ev: ui.engine.HostEvent = ui.engine.HostEvent {
+                kind: ui.engine.EV_BLUR,
+                mods: 0u32,
+                a: 0i32,
+                b: 0i32,
+                t_ns: 10_000u64,
+            }
+            let _ = bt_handle_host_event(mut app, quick_id, blur_ev, "", mux, 10_000u64)
+            assert !app.quitting
+            assert !app.wins[1u64].visible
+
+            // Closing the idle regular window must prompt because the hidden quick terminal is busy.
+            bt_request_close_window(mut app, std_id, mux)
+            assert !app.quitting
+            assert app.wins.len() == 2u64
+            assert app.wins[0u64].model.overlay is BtOverlay.Confirm { kind: .QuitApp, running_count: 1u64, .. }
+
+            // Cancel, mark the regular window busy too, and verify both running jobs are counted.
+            bt_handle_msg(mut app, std_id, BtMsg.ConfirmCancel, mux, 15_000u64)
+            bt_test_set_pane_busy(mut app.wins[0u64].model.panes[0u64], true)
+            bt_request_close_window(mut app, std_id, mux)
+            assert !app.quitting
+            assert app.wins[0u64].model.overlay is BtOverlay.Confirm { kind: .QuitApp, running_count: 2u64, .. }
+
+            // If the regular window is force-closed (e.g. its shell exited), resident liveness
+            // reveals the hidden quick terminal with a QuitApp confirmation instead of quitting.
+            bt_close_window_force(mut app, std_id, mux)
+            assert app.wins.len() == 1u64 && !app.wins[0u64].visible
+            bt_reconcile_hotkey_and_liveness(mut app, mux, 20_000u64)
+            assert !app.quitting
+            assert app.wins[0u64].visible
+            assert app.wins[0u64].model.overlay is BtOverlay.Confirm { kind: .QuitApp, running_count: 1u64, .. }
+
+            // With confirm_close disabled, hiding the sole quick terminal exits without prompting.
+            bt_handle_msg(mut app, quick_id, BtMsg.ConfirmCancel, mux, 25_000u64)
+            app.cfg.confirm_close = false
+            bt_hide_quick_terminal(mut app, quick_id, mux, 30_000u64)
+            assert app.quitting
+
+            bt_mux_release(move mux)
+            bt_consume_app(move app)
+        }
+    }
+}
+
+test "macos resident quick terminal hotkey keeps blur-to-hide and protects busy hidden quick terminal on clear" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.os.Libc,
+        pipe.Sys,
+        pty.PtySys,
+        ui.WindowHost,
+        desktop.DesktopSys,
+        std.Log.Null,
+    } {
+        provide { desktop.Host.Live } {
+            let cfg: BtConfig = cfg_default()
+            cfg.confirm_close = true
+            cfg.quick_terminal_hotkey = "ctrl+grave"
+            let (app, std_id, _) = bt_test_make_headless_app(cfg, 800.0, 500.0)
+            app.platform = .MacOs
+            app.is_headless = false
+            app.wins[0u64].visible = true
+            app.wins[0u64].model.platform = .MacOs
+            app.wins[0u64].model.panes[0u64].is_hosted = false
+            bt_test_set_pane_busy(mut app.wins[0u64].model.panes[0u64], false)
+            let quick_id: u64 = bt_test_push_quick_win(mut app, false, true)
+            app.hotkey_win_id = std_id
+            app.hotkey_raw = "ctrl+grave"
+            let mux: BtMux = BtMux.None
+
+            // On macOS with a registered hotkey, closing the last regular window migrates the hotkey.
+            assert !bt_closing_win_quits_app(app, std_id)
+            bt_request_close_window(mut app, std_id, mux)
+            assert !app.quitting
+            assert app.wins.len() == 1u64 && app.wins[0u64].model.win_id == quick_id
+            assert app.hotkey_needs_sync
+
+            // Simulate the hotkey active on the quick terminal: blur hides it while staying resident.
+            app.hotkey_needs_sync = false
+            app.hotkey_win_id = quick_id
+            app.hotkey_raw = "ctrl+grave"
+            app.wins[0u64].visible = true
+            let blur_ev: ui.engine.HostEvent = ui.engine.HostEvent {
+                kind: ui.engine.EV_BLUR,
+                mods: 0u32,
+                a: 0i32,
+                b: 0i32,
+                t_ns: 10_000u64,
+            }
+            let _ = bt_handle_host_event(mut app, quick_id, blur_ev, "", mux, 10_000u64)
+            assert !app.quitting
+            assert !app.wins[0u64].visible
+
+            // Clearing the hotkey while the hidden quick terminal is busy must reveal a quit prompt,
+            // never silently force-close the quick terminal.
+            app.cfg.quick_terminal_hotkey = ""
+            bt_sync_hotkey(mut app, mux, 20_000u64)
+            assert !app.quitting
+            assert app.wins.len() == 1u64
+            assert app.wins[0u64].visible
+            assert app.wins[0u64].model.overlay is BtOverlay.Confirm { kind: .QuitApp, running_count: 1u64, .. }
+
+            bt_mux_release(move mux)
+            bt_consume_app(move app)
+        }
+    }
+}

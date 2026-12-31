@@ -3,11 +3,49 @@ namespace bloodterm
 
 priv const bt_QUICK_HOTKEY_ID: u64 = 1u64
 
-priv fn bt_check_resident_liveness(mut app: BtApp) {
-    if !app.is_headless && !bt_has_standard_or_visible_window(app.wins.view_of())
+/// Reports whether the quick terminal can hide without leaving the app unreachable.
+priv fn bt_can_hide_quick_terminal_resident(app: BtApp) -> bool {
+    bt_has_standard_win(app.wins.view_of()) || app.hotkey_win_id != 0u64 || app.hotkey_needs_sync
+}
+
+/// Reports whether closing `win_id` would leave no standard/visible window and no resident hotkey.
+priv fn bt_closing_win_quits_app(app: BtApp, win_id: u64) -> bool {
+    if app.is_headless {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < app.wins.len() {
+        if app.wins[i].model.win_id != win_id {
+            if !app.wins[i].model.is_quick || app.wins[i].visible {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    let keeps_hotkey: bool = (app.hotkey_win_id != 0u64 && app.hotkey_win_id != win_id)
+        || app.hotkey_needs_sync
+        || (app.hotkey_win_id == win_id
+            && (app.platform is ui.terminal.HostPlatform.MacOs)
+            && !app.cfg.quick_terminal_hotkey.trim().is_empty())
+    !keeps_hotkey
+}
+
+priv fn bt_check_resident_liveness(
+    mut app: BtApp,
+    mux: view BtMux,
+    now_ns: u64,
+) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
+    if app.quitting || app.is_headless {
+        return
+    }
+    if !bt_has_standard_or_visible_window(app.wins.view_of())
         && app.hotkey_win_id == 0u64 && !app.hotkey_needs_sync
     {
-        app.quitting = true
+        if app.wins.len() == 0u64 {
+            app.quitting = true
+        } else {
+            bt_request_quit(mut app, mux, now_ns)
+        }
     }
 }
 
@@ -315,7 +353,10 @@ priv fn bt_close_window_force(
     for mid in removed_mux {
         bt_remove_pty(mut app, mid, mux)
     }
-    if (was_hotkey_win || was_quick) && !app.quitting && !app.is_headless && app.cfg.quick_terminal_hotkey.trim().len() > 0u64 {
+    if (was_hotkey_win || was_quick) && !app.quitting && !app.is_headless
+        && (app.platform is ui.terminal.HostPlatform.MacOs)
+        && app.cfg.quick_terminal_hotkey.trim().len() > 0u64
+    {
         app.hotkey_needs_sync = true
     }
     if app.focused_win_id == win_id {
@@ -517,6 +558,25 @@ priv fn bt_request_close_window(
     mux: view BtMux,
 ) needs { ui.WindowHost, pipe.Sys, pty.PtySys, std.os.Libc } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if bt_closing_win_quits_app(app, win_id) && app.wins.len() > 1u64 {
+        let total_running: u64 = bt_count_running_all(app.wins.view_of(), app.cfg.persist_sessions)
+        if app.cfg.confirm_close && total_running > 0u64 {
+            if bt_any_win_confirming_quit(app.wins.view_of()) {
+                return
+            }
+            bt_clear_pending_clipboard_if_overlay(mut app, wi)
+            bt_clear_win_pointer_state(mut app.wins[wi])
+            app.wins[wi].model.overlay = BtOverlay.Confirm {
+                kind: BtConfirmKind.QuitApp,
+                running_count: total_running,
+                title: "",
+            }
+            app.wins[wi].model.dirty = true
+            return
+        }
+        bt_close_window_force(mut app, win_id, mux)
+        return
+    }
     let running: u64 = bt_count_running_in_win(app.wins[wi].model, app.cfg.persist_sessions)
     if app.cfg.confirm_close && running > 0u64 {
         let title: str = app.wins[wi].model.native_title.clone()
@@ -568,7 +628,17 @@ priv fn bt_request_quit(
     mux: view BtMux,
     now_ns: u64,
 ) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
-    if app.quitting || bt_any_win_confirming_quit(app.wins.view_of()) {
+    if app.quitting {
+        return
+    }
+    if bt_any_win_confirming_quit(app.wins.view_of()) {
+        if !app.is_headless && bt_find_quick_win_id(app.wins.view_of()) is .Some(qid) {
+            if bt_find_win_idx(app.wins.view_of(), qid) is .Some(qwi) {
+                if !app.wins[qwi].visible && bt_overlay_is_confirm_kind(app.wins[qwi].model.overlay, BtConfirmKind.QuitApp) {
+                    bt_show_quick_terminal(mut app, qid, mux, now_ns)
+                }
+            }
+        }
         return
     }
     let running: u64 = bt_count_running_all(app.wins.view_of(), app.cfg.persist_sessions)
@@ -611,8 +681,12 @@ priv fn bt_hide_quick_terminal(
     now_ns: u64,
 ) needs { ui.WindowHost, desktop.Host, pipe.Sys, pty.PtySys, std.os.Libc, std.Log, std.sys.Clock } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), quick_id) else { return }
+    if !app.is_headless && !bt_can_hide_quick_terminal_resident(app) {
+        bt_request_quit(mut app, mux, now_ns)
+        return
+    }
     if !app.wins[wi].visible {
-        bt_check_resident_liveness(mut app)
+        bt_check_resident_liveness(mut app, mux, now_ns)
         return
     }
     bt_clear_win_pointer_state(mut app.wins[wi])
@@ -625,7 +699,7 @@ priv fn bt_hide_quick_terminal(
         app.wins[wi].sh.set_visible(false)
     }
     bt_sync_window_layout(mut app, quick_id, mux, now_ns, false)
-    bt_check_resident_liveness(mut app)
+    bt_check_resident_liveness(mut app, mux, now_ns)
 }
 
 priv fn bt_position_quick_window(mut win: BtWin) needs { ui.WindowHost } {
@@ -729,22 +803,24 @@ priv fn bt_sync_hotkey(
     if want.is_empty() {
         if had_hotkey && bt_find_quick_win_id(app.wins.view_of()) is .Some(qid) {
             if bt_find_win_idx(app.wins.view_of(), qid) is .Some(qwi) {
-                if !app.wins[qwi].visible {
+                let busy: bool = app.cfg.confirm_close
+                    && bt_count_running_in_win(app.wins[qwi].model, app.cfg.persist_sessions) > 0u64
+                if !app.wins[qwi].visible && !busy {
                     bt_close_window_force(mut app, qid, mux)
                     app.hotkey_needs_sync = false
                 }
             }
         }
-        bt_check_resident_liveness(mut app)
+        bt_check_resident_liveness(mut app, mux, now_ns)
         return
     }
     if !(app.platform is ui.terminal.HostPlatform.MacOs) {
-        bt_check_resident_liveness(mut app)
+        bt_check_resident_liveness(mut app, mux, now_ns)
         return
     }
     let .Some((vk, mods)) = km_to_macos_hotkey(want) else {
         bt_set_toast(mut app, app.focused_win_id, "Could not register global hotkey", now_ns)
-        bt_check_resident_liveness(mut app)
+        bt_check_resident_liveness(mut app, mux, now_ns)
         return
     }
     let target_id_opt: Option<u64> = .None
@@ -769,7 +845,7 @@ priv fn bt_sync_hotkey(
             }
         }
         if target_id_opt is .None {
-            bt_check_resident_liveness(mut app)
+            bt_check_resident_liveness(mut app, mux, now_ns)
             return
         }
     } else {
@@ -800,7 +876,7 @@ priv fn bt_sync_hotkey(
             }
         }
     }
-    bt_check_resident_liveness(mut app)
+    bt_check_resident_liveness(mut app, mux, now_ns)
 }
 
 priv fn bt_reconcile_hotkey_and_liveness(
@@ -815,6 +891,6 @@ priv fn bt_reconcile_hotkey_and_liveness(
         }
     }
     if !app.quitting {
-        bt_check_resident_liveness(mut app)
+        bt_check_resident_liveness(mut app, mux, now_ns)
     }
 }
