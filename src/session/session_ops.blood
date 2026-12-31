@@ -169,6 +169,18 @@ priv fn bt_mx_defer_split(
     })
 }
 
+priv fn bt_mx_drop_inflight_ops(mut wins: Vec<BtWin>, win_id: u64) {
+    let .Some(wi) = bt_find_win_idx(wins.view_of(), win_id) else { return }
+    let kept: Vec<BtMxPendingOp> = Vec.new<BtMxPendingOp>()
+    let prev: Vec<BtMxPendingOp> = std.mem.replace(mut wins[wi].mx.pending_ops, Vec.new<BtMxPendingOp>())
+    for op in move prev {
+        if op.request_id == 0u64 {
+            kept.push(move op)
+        }
+    }
+    wins[wi].mx.pending_ops = move kept
+}
+
 priv fn bt_mx_take_deferred_ops(mut wins: Vec<BtWin>, win_id: u64) -> Vec<BtMxPendingOpKind> {
     let out: Vec<BtMxPendingOpKind> = Vec.new<BtMxPendingOpKind>()
     let .Some(wi) = bt_find_win_idx(wins.view_of(), win_id) else { return out }

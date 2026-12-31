@@ -632,9 +632,14 @@ priv fn bt_apply_mx_events(
                 app.session_action = .None
                 if bt_mx_find_win_by_session(app.wins.view_of(), session_id) is .Some(wid) {
                     if bt_find_win_idx(app.wins.view_of(), wid) is .Some(wi) {
+                        if app.wins[wi].mx.pending_attach_req != 0u64 {
+                            app.wins[wi].mx.pending_attach_req = 0u64
+                            app.wins[wi].mx.switching_from_session_id = 0u64
+                            app.wins[wi].mx.replacing_session = true
+                        }
                         app.wins[wi].mx.expecting_reattach_snapshots = true
                         app.wins[wi].mx.has_held_state = false
-                        app.wins[wi].mx.pending_ops.clear()
+                        bt_mx_drop_inflight_ops(mut app.wins, wid)
                     }
                 }
             },

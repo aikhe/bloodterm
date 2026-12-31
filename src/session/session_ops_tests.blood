@@ -455,11 +455,17 @@ test "HostDied rejects split/new-tab without local fallback, rapid repeats are c
             assert bt_mx_count_deferred_ops(app.wins[0u64].mx.pending_ops.view_of()) == 0u64
             assert app.wins[0u64].mx.pending_ops.len() == bt_MX_MAX_DEFERRED_OPS
 
-            // After `.HostDied`, the window is Unavailable: split/new-tab neither queue nor fall through.
+            // After `.HostDied` (without `.HostRestarted`), the window is Unavailable and `mx_ready` is false:
+            // split/new-tab surface a toast and neither queue nor fall through.
             let _ = bt_apply_mx_events(mut app, [.HostDied], mux, now_ns + 60u64)
+            assert !app.mx_ready
             assert bt_mx_win_mode(app, app.wins[0u64]) == .Unavailable
+            app.wins[0u64].model.toast = ""
             bt_exec_action(mut app, win_id, BtAction.NewTab, mux, now_ns + 61u64)
+            assert app.wins[0u64].model.toast == "Session host unavailable"
+            app.wins[0u64].model.toast = ""
             bt_exec_action(mut app, win_id, BtAction.SplitRight, mux, now_ns + 62u64)
+            assert app.wins[0u64].model.toast == "Session host unavailable"
             assert app.wins[0u64].mx.pending_create_req == 0u64
             assert app.wins[0u64].mx.pending_ops.len() == 0u64
             assert app.wins[0u64].model.panes.len() == 1u64
@@ -469,6 +475,260 @@ test "HostDied rejects split/new-tab without local fallback, rapid repeats are c
             app.wins[0u64].mx.replacing_session = false
             app.wins[0u64].model.panes[0u64].is_hosted = false
             assert bt_mx_win_mode(app, app.wins[0u64]) == .Local
+
+            bt_mux_release(move mux)
+            bt_consume_app(move app)
+        }
+    }
+}
+
+test "HostDied followed by HostRestarted recovers on NewTab, Split, and folder pick" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.os.Libc,
+        pipe.Sys,
+        pty.PtySys,
+        ui.WindowHost,
+        ui.terminal.KittyTransferSys,
+        desktop.DesktopSys,
+        std.Log.Null,
+    } {
+        provide { desktop.Host.Live } {
+            let wake_ev: pipe.WakeEvent = pipe.WakeEvent.new()?
+            defer pipe.WakeEvent.close(move wake_ev)
+            let mx_shared: std.sync.Shared<std.sync.Mutex<Vec<session.MxClientShared>>> = session.mx_new_shared()
+            defer session.mx_release_shared(move mx_shared)
+            let handle: session.MxClientHandle = session.MxClientHandle {
+                shared: mx_shared.share(),
+                wake_handle: wake_ev.raw_handle(),
+            }
+            let (app, win_id, _) = sot_make_hosted_app(move handle, true)
+            let mux: BtMux = BtMux.None
+            let now_ns: u64 = 3_000_000u64
+
+            // Establish a live hosted session (session 21, pane 61).
+            assert bt_mx_enqueue_create_session(
+                mut app,
+                win_id,
+                .Some("default"),
+                vt.GridSize.new(24u64, 80u64),
+                "",
+                "",
+                true,
+                true,
+                now_ns,
+            )
+            let req0: u64 = app.wins[0u64].mx.pending_create_req
+            let _ = bt_apply_mx_events(
+                mut app,
+                [
+                    .HostMsg(.SessionCreated { request_id: req0, session_id: 21u64, tab_id: 41u64, pane_id: 61u64 }),
+                    .HostMsg(.SessionState(sot_single_pane_state(0u64, 21u64, 41u64, 61u64, "C:\\dead-cwd"))),
+                ],
+                mux,
+                now_ns + 1u64,
+            )
+            assert bt_mx_win_mode(app, app.wins[0u64]) == .Ready
+
+            // 1. Host dies and immediately restarts in one event batch -> NewTab recovers the window.
+            let _ = bt_apply_mx_events(
+                mut app,
+                [.HostDied, .HostRestarted { sessions: [], server_pid: 42u32 }],
+                mux,
+                now_ns + 2u64,
+            )
+            assert app.mx_ready
+            assert app.wins[0u64].mx.session_id == 0u64
+            assert app.wins[0u64].mx.replacing_session
+            assert app.wins[0u64].model.panes[0u64].exited_banner
+            assert bt_mx_win_mode(app, app.wins[0u64]) == .Unavailable
+
+            bt_exec_action(mut app, win_id, BtAction.NewTab, mux, now_ns + 3u64)
+            let rec_req1: u64 = app.wins[0u64].mx.pending_create_req
+            assert rec_req1 != 0u64
+            assert app.wins[0u64].mx.pending_create_cwd == "C:\\dead-cwd"
+            assert bt_mx_win_mode(app, app.wins[0u64]) == .Pending
+            assert app.wins[0u64].model.panes.len() == 1u64
+            assert app.wins[0u64].model.ws.tabs.len() == 1u64
+
+            // A follow-up Split while recovery CreateSession is in flight defers rather than duplicating create.
+            bt_exec_action(mut app, win_id, BtAction.SplitRight, mux, now_ns + 4u64)
+            assert app.wins[0u64].mx.pending_create_req == rec_req1
+            assert bt_mx_count_deferred_ops(app.wins[0u64].mx.pending_ops.view_of()) == 1u64
+
+            // SessionCreated + SessionState replace the dead pane and flush the deferred split.
+            let _ = bt_apply_mx_events(
+                mut app,
+                [
+                    .HostMsg(.SessionCreated { request_id: rec_req1, session_id: 22u64, tab_id: 42u64, pane_id: 62u64 }),
+                    .HostMsg(.SessionState(sot_single_pane_state(0u64, 22u64, 42u64, 62u64, "C:\\recovered"))),
+                ],
+                mux,
+                now_ns + 5u64,
+            )
+            assert app.wins[0u64].mx.pending_create_req == 0u64
+            assert app.wins[0u64].mx.session_id == 22u64
+            assert !app.wins[0u64].mx.replacing_session
+            assert bt_mx_win_mode(app, app.wins[0u64]) == .Ready
+            assert app.wins[0u64].model.panes.len() == 1u64
+            assert app.wins[0u64].model.panes[0u64].id == session.PaneId { raw: 62u64 }
+            assert app.wins[0u64].model.panes[0u64].session_id == 62u64
+            assert app.wins[0u64].model.panes[0u64].is_hosted
+            assert app.wins[0u64].model.panes[0u64].running
+            assert !app.wins[0u64].model.panes[0u64].exited_banner
+            assert bt_mx_count_deferred_ops(app.wins[0u64].mx.pending_ops.view_of()) == 0u64
+            assert app.wins[0u64].mx.pending_ops.len() == 1u64
+            assert app.wins[0u64].mx.pending_ops[0u64].kind is .SplitPane { target_pane_id: 62u64, dir: .Horizontal, folder: "C:\\recovered", .. }
+
+            // 2. Host dies and restarts again -> Split recovers the window.
+            let _ = bt_apply_mx_events(
+                mut app,
+                [.HostDied, .HostRestarted { sessions: [], server_pid: 43u32 }],
+                mux,
+                now_ns + 6u64,
+            )
+            assert bt_mx_win_mode(app, app.wins[0u64]) == .Unavailable
+            bt_exec_action(mut app, win_id, BtAction.SplitDown, mux, now_ns + 7u64)
+            let rec_req2: u64 = app.wins[0u64].mx.pending_create_req
+            assert rec_req2 != 0u64
+            assert app.wins[0u64].mx.pending_create_cwd == "C:\\recovered"
+            assert bt_mx_win_mode(app, app.wins[0u64]) == .Pending
+            assert app.wins[0u64].model.panes.len() == 1u64
+
+            let _ = bt_apply_mx_events(
+                mut app,
+                [
+                    .HostMsg(.SessionCreated { request_id: rec_req2, session_id: 23u64, tab_id: 43u64, pane_id: 63u64 }),
+                    .HostMsg(.SessionState(sot_single_pane_state(0u64, 23u64, 43u64, 63u64, "C:\\recovered-split"))),
+                ],
+                mux,
+                now_ns + 8u64,
+            )
+            assert app.wins[0u64].mx.session_id == 23u64
+            assert bt_mx_win_mode(app, app.wins[0u64]) == .Ready
+            assert app.wins[0u64].model.panes[0u64].session_id == 63u64
+            assert app.wins[0u64].model.panes[0u64].running
+
+            // 3. Explicit folder pick (`bt_exec_new_tab` with explicit path) after restart uses that folder.
+            let _ = bt_apply_mx_events(
+                mut app,
+                [.HostDied, .HostRestarted { sessions: [], server_pid: 44u32 }],
+                mux,
+                now_ns + 9u64,
+            )
+            bt_exec_new_tab(mut app, win_id, "C:\\picked-folder", mux, now_ns + 10u64)
+            assert app.wins[0u64].mx.pending_create_req != 0u64
+            assert app.wins[0u64].mx.pending_create_cwd == "C:\\picked-folder"
+
+            bt_mux_release(move mux)
+            bt_consume_app(move app)
+        }
+    }
+}
+
+test "Reattached during pending AttachSession clears pending_attach_req, preserves deferred ops, and flushes on SessionState" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Poll.Live,
+        std.os.Libc,
+        pipe.Sys,
+        pty.PtySys,
+        ui.WindowHost,
+        ui.terminal.KittyTransferSys,
+        desktop.DesktopSys,
+        std.Log.Null,
+    } {
+        provide { desktop.Host.Live } {
+            let wake_ev: pipe.WakeEvent = pipe.WakeEvent.new()?
+            defer pipe.WakeEvent.close(move wake_ev)
+            let mx_shared: std.sync.Shared<std.sync.Mutex<Vec<session.MxClientShared>>> = session.mx_new_shared()
+            defer session.mx_release_shared(move mx_shared)
+            let handle: session.MxClientHandle = session.MxClientHandle {
+                shared: mx_shared.share(),
+                wake_handle: wake_ev.raw_handle(),
+            }
+            let (app, win_id, _) = sot_make_hosted_app(move handle, true)
+            let mux: BtMux = BtMux.None
+            let now_ns: u64 = 4_000_000u64
+
+            // Bring session 30 (pane 70) to steady state.
+            assert bt_mx_enqueue_create_session(
+                mut app,
+                win_id,
+                .Some("default"),
+                vt.GridSize.new(24u64, 80u64),
+                "",
+                "",
+                true,
+                true,
+                now_ns,
+            )
+            let req0: u64 = app.wins[0u64].mx.pending_create_req
+            let _ = bt_apply_mx_events(
+                mut app,
+                [
+                    .HostMsg(.SessionCreated { request_id: req0, session_id: 30u64, tab_id: 50u64, pane_id: 70u64 }),
+                    .HostMsg(.SessionState(sot_single_pane_state(0u64, 30u64, 50u64, 70u64, "C:\\sess-30"))),
+                ],
+                mux,
+                now_ns + 1u64,
+            )
+            assert bt_mx_win_mode(app, app.wins[0u64]) == .Ready
+
+            // Begin switching to session 31 (`pending_attach_req != 0`).
+            bt_mx_switch_window_to_session(mut app, win_id, 31u64, mux, now_ns + 2u64)
+            let orig_att_req: u64 = app.wins[0u64].mx.pending_attach_req
+            assert orig_att_req != 0u64
+            assert app.wins[0u64].mx.session_id == 31u64
+            assert bt_mx_win_mode(app, app.wins[0u64]) == .Pending
+
+            // Queue a deferred SplitRight and simulate an in-flight op that will be lost on pipe drop.
+            app.wins[0u64].mx.pending_ops.push(BtMxPendingOp { request_id: 9999u64, kind: .Layout })
+            bt_exec_action(mut app, win_id, BtAction.SplitRight, mux, now_ns + 3u64)
+            assert app.wins[0u64].mx.pending_ops.len() == 2u64
+            assert bt_mx_count_deferred_ops(app.wins[0u64].mx.pending_ops.view_of()) == 1u64
+
+            // Pipe drops and reconnects: worker emits `.Reattached` and sends an internal AttachSession
+            // with a different request_id (`internal_req != orig_att_req`).
+            let _ = bt_apply_mx_events(mut app, [.Reattached { session_id: 31u64 }], mux, now_ns + 4u64)
+            assert app.wins[0u64].mx.pending_attach_req == 0u64
+            assert app.wins[0u64].mx.replacing_session
+            assert bt_mx_win_mode(app, app.wins[0u64]) == .Pending
+            // In-flight op (9999) was dropped, deferred op (0) was preserved.
+            assert app.wins[0u64].mx.pending_ops.len() == 1u64
+            assert bt_mx_count_deferred_ops(app.wins[0u64].mx.pending_ops.view_of()) == 1u64
+
+            // Another shortcut before reattached SessionState arrives also defers cleanly.
+            bt_exec_action(mut app, win_id, BtAction.NewTab, mux, now_ns + 5u64)
+            assert bt_mx_count_deferred_ops(app.wins[0u64].mx.pending_ops.view_of()) == 2u64
+
+            // Host replies to the worker's internal attach request ID.
+            let internal_req: u64 = orig_att_req + 77u64
+            let _ = bt_apply_mx_events(
+                mut app,
+                [.HostMsg(.SessionState(sot_single_pane_state(internal_req, 31u64, 51u64, 71u64, "C:\\reattached")))],
+                mux,
+                now_ns + 6u64,
+            )
+            assert bt_mx_win_mode(app, app.wins[0u64]) == .Ready
+            assert !app.wins[0u64].mx.replacing_session
+            assert !app.wins[0u64].mx.expecting_reattach_snapshots
+            assert app.wins[0u64].model.panes.len() == 1u64
+            assert app.wins[0u64].model.panes[0u64].id == session.PaneId { raw: 71u64 }
+            assert app.wins[0u64].model.panes[0u64].session_id == 71u64
+            assert bt_mx_count_deferred_ops(app.wins[0u64].mx.pending_ops.view_of()) == 0u64
+            assert app.wins[0u64].mx.pending_ops.len() == 2u64
+            assert app.wins[0u64].mx.pending_ops[0u64].kind is .SplitPane { target_pane_id: 71u64, dir: .Horizontal, folder: "C:\\reattached", .. }
+            assert app.wins[0u64].mx.pending_ops[1u64].kind is .NewTab { folder: "C:\\reattached", .. }
 
             bt_mux_release(move mux)
             bt_consume_app(move app)

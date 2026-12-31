@@ -77,7 +77,15 @@ priv fn bt_exec_new_tab(
             bt_mx_defer_new_tab(mut app, win_id, cwd, true)
             return
         }
-        .Unavailable => return,
+        .Unavailable => {
+            if app.mx_ready {
+                let start_cwd: str = if cwd.is_empty() { bt_focused_cwd(app, win_id) } else { cwd }
+                bt_mx_start_session(mut app, win_id, .None, start_cwd, true, now_ns)
+            } else {
+                bt_set_toast(mut app, win_id, "Session host unavailable", now_ns)
+            }
+            return
+        }
         .Local => {}
     }
     let .Some(new_pane) = session.ly_new_tab(mut app.wins[wi].model.ws) else { return }
@@ -118,7 +126,14 @@ priv fn bt_exec_split(
             bt_mx_defer_split(mut app, win_id, dir, 0.5f32, "", true)
             return
         }
-        .Unavailable => return,
+        .Unavailable => {
+            if app.mx_ready {
+                bt_mx_start_session(mut app, win_id, .None, cwd, true, now_ns)
+            } else {
+                bt_set_toast(mut app, win_id, "Session host unavailable", now_ns)
+            }
+            return
+        }
         .Local => {}
     }
     let .Some(new_pane) = session.ly_split(mut app.wins[wi].model.ws, dir) else { return }
